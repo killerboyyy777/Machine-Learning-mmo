@@ -469,6 +469,34 @@ def test_gcrl_plugin_episode_identity():
     print("GCRL_PLUGIN_EPISODE_ID_OK")
 
 
+def test_gcrl_plugin_learn_without_reset():
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.goal = []
+            self.stored = []
+
+        def act(self, features, epsilon, mask=None):
+            return 1
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+    fake = ModuleType("torch_agents.dqn_agent")
+    fake.TorchDQNAgent = Recorder
+    env = SimpleNamespace(goal={"w_score": 1.0})
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(her=True)
+            plugin._step_context = (env, None)
+            plugin.learn({}, 0, 1.0, {}, False)
+    episode = plugin._agent.stored[0]["episode"]
+    assert isinstance(episode, str) and str(id(env)) in episode, episode
+    print("GCRL_PLUGIN_LEARN_WITHOUT_RESET_OK")
+
+
 def test_gcrl_agent_learn_with_torch():
     import importlib.util
 
@@ -594,6 +622,7 @@ test_gcrl_checkpoint_refusal()
 test_gcrl_plugin_captures_step_info()
 test_gcrl_plugin_reset_and_goal_fallback()
 test_gcrl_plugin_episode_identity()
+test_gcrl_plugin_learn_without_reset()
 test_gcrl_agent_learn_with_torch()
 test_gcrl_farm_legacy_args()
 

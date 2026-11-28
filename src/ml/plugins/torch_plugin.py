@@ -139,7 +139,11 @@ class TorchPlugin(AgentPlugin):
             context = self._step_context
             env, info = context if context else (None, None)
             key = id(env)
-            state = self._episodes.get(key) or {"episode": 0, "step": 0}
+            state = self._episodes.get(key) or {
+                "episode": 0,
+                "step": 0,
+                "id": f"{key}:0",
+            }
             achieved = self._achieved.get(key) or [0.0] * GOAL_DIM
             goal = goal_vector(getattr(env, "goal", None))
             if not has_positive_goal(goal):
