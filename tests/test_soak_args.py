@@ -11,7 +11,7 @@ import os
 import sys
 from unittest import mock
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 from ml.conductor import soak  # noqa: E402

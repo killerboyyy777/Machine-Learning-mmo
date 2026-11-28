@@ -40,7 +40,7 @@ Key design:
     That is the exploration signal: RND pays for unfamiliar states, and
     spawn_room/spawn_spread moves the character somewhere unfamiliar to
     start with. Do not add a second novelty payment on top (#417).
-  - Save/load weights: torch_agents/ml_weights.json (torch.save format,
+  - Save/load weights: src/torch_agents/ml_weights.json (torch.save format,
     separate from the JSON weights used by ml_client.py); torch_farm.py
     defaults to ml_farm_weights.json / ml_farm_best.json instead. Note:
     obs/action growth (quest blocks, new actions) changes OBS_SIZE/N_ACTIONS,
@@ -54,10 +54,11 @@ import random
 import sys
 from pathlib import Path
 
-# Allow running as `python torch_agents/dqn_agent.py` from the repo root
+# Allow running as `python src/torch_agents/dqn_agent.py` from the repo root
 # without extra PYTHONPATH setup: the Gym-style env lives in the sibling ml/
 # folder.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
+from root_paths import asset_root  # noqa: E402
 
 import torch
 from ml_env import (
@@ -79,7 +80,7 @@ from runlog import seed_everything, start_run
 from torch import nn, optim
 from versioning import checkpoint_version, version_notes
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = asset_root()
 
 
 def _fmt_loss(v) -> str:
@@ -1133,4 +1134,4 @@ if __name__ == "__main__":
         main()
     except (OSError, ConnectionError) as e:
         print(f"Could not reach the server: {e}")
-        print("Start the engine first: python start.py (or python server.py)")
+        print("Start the engine first: python src/start.py (or python src/server.py)")

@@ -12,7 +12,9 @@ import os
 import sys
 import types
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
 
 from ml.conductor.runners import make_env_factory, make_linear_policy, make_torch_policy
 from ml.conductor.supervisor import AgentTask
@@ -92,7 +94,10 @@ print("LEGACY_ARITY_OK")
 sys.path.insert(
     0,
     os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "torch_agents"
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+        ),
+        "torch_agents",
     ),
 )
 from torch_farm import Runner as TorchRunner  # noqa: E402

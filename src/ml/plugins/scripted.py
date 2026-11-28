@@ -7,12 +7,16 @@ machinery. No learning, just behavior trees over the env's valid-action
 mask -- the fixed comparison point for RL runs.
 """
 
-import os
 import random
 import sys
 from typing import ClassVar
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+try:
+    from ..root_paths import asset_root
+except ImportError:  # flat import as the plugins package
+    from root_paths import asset_root
+
+ROOT = asset_root()
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 

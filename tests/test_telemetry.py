@@ -13,7 +13,7 @@ import os
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 from ml.conductor import AgentTask, Conductor, Supervisor  # noqa: E402
@@ -32,7 +32,7 @@ SUPERVISOR_SRC = os.path.join(ROOT, "ml", "conductor", "supervisor.py")
 TELEMETRY_SRC = os.path.join(ROOT, "ml", "telemetry.py")
 ENV_SRC = os.path.join(ROOT, "ml", "ml_env.py")
 SOAK_SRC = os.path.join(ROOT, "ml", "conductor", "soak.py")
-WORKFLOW = os.path.join(ROOT, ".github", "workflows", "tests.yml")
+WORKFLOW = os.path.join(os.path.dirname(ROOT), ".github", "workflows", "tests.yml")
 
 
 def test_default_off():

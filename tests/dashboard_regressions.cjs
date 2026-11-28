@@ -8,7 +8,7 @@ const fs = require("fs");
 const vm = require("vm");
 const path = require("path");
 
-const ROOT = path.join(__dirname, "..");
+const ROOT = path.join(__dirname, "..", "src");
 const html = fs.readFileSync(path.join(ROOT, "dashboard.html"), "utf8");
 
 function extract(startMarker, endMarker) {

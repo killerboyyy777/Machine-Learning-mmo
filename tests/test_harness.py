@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import websockets
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(REPO))
 
 import harness.bridge as bridge_module  # noqa: E402

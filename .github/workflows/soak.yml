@@ -28,7 +28,7 @@ jobs:
           python-version: "3.12"
       - run: pip install websockets==17.4
       - run: echo '{}' > scores.json
-      - run: TEXTMMO_GM_SEED=700 nohup python server.py --config ml/conductor/soak_server_config.json > server.soak.log 2>&1 &
+      - run: TEXTMMO_GM_SEED=700 nohup python src/server.py --config src/ml/conductor/soak_server_config.json > server.soak.log 2>&1 &
       - name: Wait for server health
         run: |
           for i in $(seq 1 60); do
@@ -41,7 +41,7 @@ jobs:
           echo "Server did not answer /health within 60s"
           cat server.soak.log
           exit 1
-      - run: python ml/conductor/soak.py --agents ${{ inputs.agents || 50 }} --duration ${{ inputs.duration || 3600 }} --min-agents 40 --server-log server.soak.log --slot linear --slot linear --slot gather --slot dungeon --slot market --slot commissioner
+      - run: python src/ml/conductor/soak.py --agents ${{ inputs.agents || 50 }} --duration ${{ inputs.duration || 3600 }} --min-agents 40 --server-log server.soak.log --slot linear --slot linear --slot gather --slot dungeon --slot market --slot commissioner
       - uses: actions/upload-artifact@v7
         if: always()
         with:

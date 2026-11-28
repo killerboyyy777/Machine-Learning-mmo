@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 from typing import ClassVar
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 # The sys.path insert above pushes every tui import off the top of the file,
@@ -1426,7 +1426,8 @@ def test_engine_never_imports_rich():
         for name in ("server.py", "start.py", "config_write.py", "config_schema.py")
     ]
     for name in engine_dirs:
-        base = os.path.join(ROOT, name)
+        parent = os.path.dirname(ROOT) if name == "tests" else ROOT
+        base = os.path.join(parent, name)
         for dirpath, _, filenames in os.walk(base):
             engine_files.extend(
                 os.path.join(dirpath, f) for f in filenames if f.endswith(".py")

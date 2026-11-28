@@ -111,6 +111,7 @@ jobs:
       - run: python tests/test_structured_log.py
       - run: python tests/test_wheel_assets.py
       - run: python tests/test_data_dir.py
+      - run: python tests/test_src_layout.py
       - run: python tests/test_ci_config.py
       - run: python tests/test_arena_probe.py
       - run: python tests/test_diversity.py
@@ -144,7 +145,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install websockets==17.4
       - run: echo '{}' > scores.json
-      - run: TEXTMMO_GM_SEED=700 nohup python server.py > server.ci.log 2>&1 &
+      - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
       - name: Wait for server health
         run: |
           for i in $(seq 1 60); do
@@ -159,7 +160,7 @@ jobs:
           exit 1
       - run: python tests/test_live.py
       - run: python tests/test_env.py
-      - run: python ml/conductor/soak.py --agents 2 --duration 20 --min-agents 1 --base-dir soak_smoke
+      - run: python src/ml/conductor/soak.py --agents 2 --duration 20 --min-agents 1 --base-dir soak_smoke
       - run: python -c "import json; d=json.load(open('soak_smoke/soak_report.json')); assert 'tables' in d, d; print('SOAK_SMOKE_OK')"
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -244,7 +245,7 @@ jobs:
       - name: Install Firefox browser
         run: python -m playwright install firefox
       - run: echo '{}' > scores.json
-      - run: TEXTMMO_GM_SEED=700 nohup python server.py > server.ci.log 2>&1 &
+      - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
       - name: Wait for server health
         run: |
           for i in $(seq 1 60); do

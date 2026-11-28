@@ -1,6 +1,7 @@
-include dashboard.html
-include uplot.min.js
-include world.json
-include server_config.json
-recursive-include plugins *
-recursive-include ml *.json
+include src/dashboard.html
+include src/uplot.min.js
+include src/world.json
+include src/server_config.json
+include plugins/README.md
+recursive-include plugins *.py
+recursive-include src/ml *.json

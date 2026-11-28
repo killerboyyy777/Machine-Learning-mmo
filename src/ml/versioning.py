@@ -1,7 +1,7 @@
 """Checkpoint provenance helper, shared by all agents (#53).
 
 Reproducibility metadata embedded on every save: git SHA, config hash
-(server_config.json + ml/ml_config.json), canonical world.json hash,
+(src/server_config.json + src/ml/ml_config.json), canonical world.json hash,
 obs/action dims, timestamp. The world hash is a separate field so old
 checkpoints keep their config hash and are treated as world-compatible.
 Stdlib only and torch-free on purpose -- both ml_client (linear) and
@@ -15,9 +15,14 @@ import os
 import subprocess
 import time
 
+try:
+    from .root_paths import asset_root
+except ImportError:  # flat import from trainers
+    from root_paths import asset_root
+
 
 def _data_paths(root=None):
-    root = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = root or asset_root()
     return (
         os.path.join(root, "server_config.json"),
         os.path.join(root, "ml", "ml_config.json"),
@@ -43,9 +48,7 @@ def _world_hash(path):
 
 
 def checkpoint_version(obs_size, n_actions, root=None):
-    root = os.path.abspath(
-        root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    )
+    root = os.path.abspath(root or asset_root())
     sha = "unknown"
     try:
         out = subprocess.run(

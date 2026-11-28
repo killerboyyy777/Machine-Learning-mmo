@@ -20,7 +20,7 @@ services:
     image: textmmo-server:local
     mem_limit: 512m
     cpus: 1.0
-    command: ["python", "server.py"]
+    command: ["python", "src/server.py"]
     ports:
       - "8765:8765"   # game WebSocket
       - "8766:8766"   # dashboard + /api/state + /health
@@ -51,7 +51,7 @@ services:
         condition: service_healthy
     command:
       - "python"
-      - "ml/ml_botfarm.py"
+      - "src/ml/ml_botfarm.py"
       - "--url"
       - "ws://server:8765"
       - "--bots"
@@ -73,7 +73,7 @@ services:
         condition: service_healthy
     command:
       - "python"
-      - "ml/conductor/soak.py"
+      - "src/ml/conductor/soak.py"
       - "--url"
       - "ws://127.0.0.1:8765"
       - "--gm-url"
@@ -102,7 +102,7 @@ services:
         condition: service_healthy
     command:
       - "python"
-      - "torch_agents/torch_farm.py"
+      - "src/torch_agents/torch_farm.py"
       - "--url"
       - "ws://server:8765"
       - "--agents"

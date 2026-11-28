@@ -6,14 +6,14 @@ verbose logs, default ports) and adds what the .bat could not do: an
 optional bot farm alongside the server and fail-fast port-taken errors.
 
 Usage:
-    python start.py                                   # serve, defaults
-    python start.py serve --roles "gather:8,dungeon:4,market:3,commissioner:2"
-    python start.py tui                               # terminal dashboard (TUI)
-    python start.py botfarm -- --bots 8 --steps 10000  # extra args pass through
-    python start.py client -- --name MLAgent --steps 5000
-    python start.py torch-bot [-- --demo]
-    python start.py torch-farm [-- --agents 4 --steps 1000000]
-    python start.py torch-batch-loop [steps] [rounds]  # stops on a failed worker
+    python src/start.py                                   # serve, defaults
+    python src/start.py serve --roles "gather:8,dungeon:4,market:3,commissioner:2"
+    python src/start.py tui                               # terminal dashboard (TUI)
+    python src/start.py botfarm -- --bots 8 --steps 10000  # extra args pass through
+    python src/start.py client -- --name MLAgent --steps 5000
+    python src/start.py torch-bot [-- --demo]
+    python src/start.py torch-farm [-- --agents 4 --steps 1000000]
+    python src/start.py torch-batch-loop [steps] [rounds]  # stops on a failed worker
 """
 
 import argparse
@@ -65,7 +65,7 @@ def check_ports(game, http, gm):
         print(f"error: port {port} ({name}) is already in use.", file=sys.stderr)
     print("Stop the other process, or move this server, e.g.:", file=sys.stderr)
     print(
-        "  python start.py --port 8770 --http-port 8771 --gm-port 8772",
+        "  python src/start.py --port 8770 --http-port 8771 --gm-port 8772",
         file=sys.stderr,
     )
     return False
@@ -135,13 +135,17 @@ def cmd_serve(args):
         " (dashboard GM tab, loopback-only)"
     )
     print()
-    print("  Train the ML bot:    python start.py client    (single agent)")
-    print("                       python start.py botfarm   (N concurrent bots)")
-    print("                       python start.py torch-bot      (PyTorch DQN, single)")
+    print("  Train the ML bot:    python src/start.py client    (single agent)")
+    print("                       python src/start.py botfarm   (N concurrent bots)")
     print(
-        "                       python start.py torch-farm     (PyTorch DQN, N agents)"
+        "                       python src/start.py torch-bot      (PyTorch DQN, single)"
     )
-    print("                       python start.py torch-batch-loop (4 agents, batches)")
+    print(
+        "                       python src/start.py torch-farm     (PyTorch DQN, N agents)"
+    )
+    print(
+        "                       python src/start.py torch-batch-loop (4 agents, batches)"
+    )
     print("  GM console:          the dashboard's GM tab  (local, no auth)")
     print()
     if args.roles:
@@ -214,7 +218,7 @@ def cmd_client(args):
             " ML Client - online Q-learning agent (trains a character)",
             "=" * 60,
             "",
-            " Make sure the engine is running (python start.py).",
+            " Make sure the engine is running (python src/start.py).",
             "",
         ),
     )
@@ -240,7 +244,7 @@ def cmd_botfarm(args):
     print(" ML Bot Farm - train bots, restart only on normal exit")
     print("=" * 60)
     print()
-    print(" Make sure the engine is running (python start.py).")
+    print(" Make sure the engine is running (python src/start.py).")
     print(" Default: 4 bots until stopped.")
     print()
     base = ["--url", args.url] + args.extra
@@ -268,7 +272,7 @@ def cmd_torch_bot(args):
             " PyTorch DQN Agent for Text MMO",
             "=" * 60,
             "",
-            " Requires: server running (python start.py) and PyTorch installed.",
+            " Requires: server running (python src/start.py) and PyTorch installed.",
             "",
         ),
     )

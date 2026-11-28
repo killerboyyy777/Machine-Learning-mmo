@@ -8,7 +8,7 @@ from pathlib import Path
 
 import websockets
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(REPO))
 
 from server import HANDLERS  # noqa: E402

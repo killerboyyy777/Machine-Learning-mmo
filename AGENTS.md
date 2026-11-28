@@ -4,9 +4,9 @@ This file is for humans and agents working in this repo.
 
 ## Stack
 
-- The Python server (`server.py`) runs the text MMO over WebSocket: port 8765 for the game, 8766 for dashboard HTTP, and 8767 for the GM loopback. The only hard dependency is `websockets`.
-- The dashboard is static HTML (`dashboard.html`) with no build step and no CDN.
-- The ML code lives in `ml/` (environment and conductor) and `torch_agents/` (CPU DQN farm).
+- The Python server (`src/server.py`) runs the text MMO over WebSocket: port 8765 for the game, 8766 for dashboard HTTP, and 8767 for the GM loopback. The only hard dependency is `websockets`.
+- The dashboard is static HTML (`src/dashboard.html`) with no build step and no CDN.
+- The ML code lives in `src/ml/` (environment and conductor) and `src/torch_agents/` (CPU DQN farm).
 - Tests in `tests/` are script-style suites plus fixtures and helpers. Not every `.py` file there is a standalone test. Use the explicit entrypoints in `.github/workflows/tests.yml`. Some need a live server, torch, Node, or Firefox.
 
 ## Rules

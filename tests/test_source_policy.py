@@ -22,8 +22,8 @@ CODE_EXTENSIONS = {"py", "js", "cjs", "html", "css", "yml", "yaml", "sh", "toml"
 # These files pre-date the rule and are documented exceptions.
 ASCII_ALLOWLIST = {
     ".github/labeler.yml",
-    "dashboard.html",
-    "server.py",
+    "src/dashboard.html",
+    "src/server.py",
     "tests/dash2_smoke.cjs",
 }
 
@@ -41,12 +41,12 @@ BUY_RE = re.compile(
 )
 
 # The freeze is on agent code; the server and its tests own the real commands.
-AGENT_CODE_PREFIXES = ("ml/", "torch_agents/")
+AGENT_CODE_PREFIXES = ("src/ml/", "src/torch_agents/")
 BUY_ALLOWLIST = {
-    "ml/ml_env.py": 16,
-    "ml/plugins/scripted.py": 3,
-    "torch_agents/dqn_agent.py": 1,
-    "torch_agents/torch_farm.py": 1,
+    "src/ml/ml_env.py": 16,
+    "src/ml/plugins/scripted.py": 3,
+    "src/torch_agents/dqn_agent.py": 1,
+    "src/torch_agents/torch_farm.py": 1,
 }
 
 VENDORED_SUFFIX = "uplot.min.js"

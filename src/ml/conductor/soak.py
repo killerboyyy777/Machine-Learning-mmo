@@ -9,10 +9,10 @@ verdict line for CI logs and exits nonzero on failure.
 
 Smoke test (needs the server)::
 
-    python ml/conductor/soak.py --agents 2 --duration 20 --min-agents 1
+    python src/ml/conductor/soak.py --agents 2 --duration 20 --min-agents 1
 
 Nightly (CI):: see .github/workflows/soak.yml (server on the short-TTL
-overlay ml/conductor/soak_server_config.json, mixed role slots, 1 hour).
+overlay src/ml/conductor/soak_server_config.json, mixed role slots, 1 hour).
 """
 
 import argparse
@@ -26,16 +26,17 @@ import sys
 import time
 import traceback
 
-sys.path.insert(
-    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from root_paths import asset_root, repo_root  # noqa: E402
+
+sys.path.insert(0, asset_root())
 
 from ml.conductor.conductor import Conductor
 from ml.runlog import new_session_id, seed_everything, start_run
 from ml.structured_log import StructuredLog
 from ml.telemetry import Telemetry
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = repo_root()
 PLUGIN_DIR = os.path.join(REPO_ROOT, "plugins")
 
 
@@ -164,7 +165,7 @@ def parse_args():
     p.add_argument(
         "--checkpoint",
         default=None,
-        help="linear weights (default: ml/ml_best.json when present)",
+        help="linear weights (default: src/ml/ml_best.json when present)",
     )
     p.add_argument(
         "--slot",

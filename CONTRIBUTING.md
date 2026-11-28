@@ -12,7 +12,7 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
    python tests/test_quest_grind.py
    ```
    If you touched the protocol or the economy, also run the live suite against a fresh server. Clear `scores.json` with `echo '{}' > scores.json`, start the server with `TEXTMMO_GM_SEED=700`, then run `python tests/test_live.py && python tests/test_env.py`.
-4. **Keep the protocol stable.** The WebSocket JSON protocol is the contract between the server, dashboard, bots, and agents. If you change a command, event, or observation shape, say so in the PR and update `README.md`, `dashboard.html`, and the ML env in the same PR.
+4. **Keep the protocol stable.** The WebSocket JSON protocol is the contract between the server, dashboard, bots, and agents. If you change a command, event, or observation shape, say so in the PR and update `README.md`, `src/dashboard.html`, and the ML env in the same PR.
 5. **Ship docs with the change.** Every PR updates the docs it affects. Do not open a "docs later" PR. Use `README.md` and the wiki for behavior, the PR body for anything user-visible (release notes are written from it), docstrings for new modules and functions, and `.github/` docs for workflow changes. A PR with stale docs is not done.
 6. **Install the pre-commit hooks once.** Run `pip install pre-commit && pre-commit install`. Black, ruff, mypy, and a fast test subset then run on every commit. See `.pre-commit-config.yaml`.
 
@@ -20,16 +20,16 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
 
 No code required.
 
-- **Tune the game** without touching Python. `server_config.json` covers the economy, leveling, and dungeons. `ml/ml_config.json` covers agent reward shaping. Delete a key to fall back to its default. Validate a file with `python -c "import json; json.load(open('server_config.json'))"`.
-- **Build worlds** in `world.json`: rooms, NPCs, items, and recipes. Restart the server to load changes.
+- **Tune the game** without touching Python. `src/server_config.json` covers the economy, leveling, and dungeons. `src/ml/ml_config.json` covers agent reward shaping. Delete a key to fall back to its default. Validate a file with `python -c "import json; json.load(open('src/server_config.json'))"`.
+- **Build worlds** in `src/world.json`: rooms, NPCs, items, and recipes. Restart the server to load changes.
 - **Report balance issues** as bugs with numbers: faucet and sink math, what an agent or player can extract per hour, and a replay or log.
 - **Suggest dashboard panels** in an issue with a sketch and the `/api/state` fields it needs.
 
 ## Lane 2: researchers and engine hackers (agents, algorithms, experiments)
 
-- **New agent or reward mode?** Reuse the harness. `TextMMOEnv` in `ml/` fixes the observation and action space, `ml/ml_botfarm.py --scripted` holds the baselines, and `python -m torch_agents.eval --checkpoint X --seeds 10` runs evaluation. Report the mean and standard deviation over seeds, never a single run.
+- **New agent or reward mode?** Reuse the harness. `TextMMOEnv` in `src/ml/` fixes the observation and action space, `src/ml/ml_botfarm.py --scripted` holds the baselines, and `python src/torch_agents/eval.py --checkpoint X --seeds 10` runs evaluation. Report the mean and standard deviation over seeds, never a single run.
 - **Checkpoints carry provenance.** The git SHA, config hash, canonical `world.json` hash, and observation and action dimensions are embedded on save (see `checkpoint_version()`). The world hash is separate so checkpoints saved before it existed keep their old config hash and are treated as world-compatible. Mention the hashes when you compare runs.
-- **Conductor runs** need a live server: `python ml/conductor/soak.py --agents N --duration S`. Keep the `--min-agents` gates honest; a failed gate is a failure. The tool resumes prior state by default. Select wipes with `--reset none|lineage|cell|all` and `--resume/--no-resume`.
+- **Conductor runs** need a live server: `python src/ml/conductor/soak.py --agents N --duration S`. Keep the `--min-agents` gates honest; a failed gate is a failure. The tool resumes prior state by default. Select wipes with `--reset none|lineage|cell|all` and `--resume/--no-resume`.
 - **PBT is library-only.** `Conductor(pbt={})` enables `PBTManager`, but the shipped soak CLI does not enroll agents or feed fitness, so a soak emits no exploit/explore rounds; wire those hooks yourself for a PBT experiment.
 - **Mind the perf budget.** The server is single-process asyncio. If your PR adds per-command or per-tick work, note its cost. Watch the nightly soak and the 30-agent farm for regressions.
 
@@ -37,8 +37,8 @@ No code required.
 
 These surfaces are off by default, so a normal test run does not exercise them. Check them when you change the server, dashboard, or conductor:
 
-- `TEXTMMO_METRICS=1` or `python server.py --metrics` exposes `/metrics` on the dashboard port. The route has no auth and serves aggregate gauges only.
-- `TEXTMMO_TELEMETRY=1` or `python ml/conductor/soak.py --telemetry-dir DIR` writes `telemetry.jsonl` and `telemetry.json` for a soak run.
+- `TEXTMMO_METRICS=1` or `python src/server.py --metrics` exposes `/metrics` on the dashboard port. The route has no auth and serves aggregate gauges only.
+- `TEXTMMO_TELEMETRY=1` or `python src/ml/conductor/soak.py --telemetry-dir DIR` writes `telemetry.jsonl` and `telemetry.json` for a soak run.
 - `TEXTMMO_STRUCTURED_LOG=1` or `--structured-log-dir DIR` writes the conductor's `structured.jsonl` event log.
 
 Run `python tests/test_metrics_route.py`, `python tests/test_telemetry.py`, and `python tests/test_structured_log.py` alongside the suites in step 3.

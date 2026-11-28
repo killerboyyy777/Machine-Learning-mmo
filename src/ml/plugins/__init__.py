@@ -40,6 +40,11 @@ import string
 import subprocess
 import sys
 
+try:
+    from ..root_paths import asset_root
+except ImportError:  # flat import as the plugins package
+    from root_paths import asset_root
+
 REGISTRY = {}  # plugin name -> AgentPlugin subclass
 
 _BUILTINS = ("linear", "torch_plugin", "scripted")
@@ -191,7 +196,7 @@ def discover(plugin_dir=None):
     return REGISTRY
 
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_ROOT = asset_root()
 
 # Long enough for a heavy import (a plugin may pull numpy or torch), short
 # enough that a wedged one is named instead of hanging the run before its

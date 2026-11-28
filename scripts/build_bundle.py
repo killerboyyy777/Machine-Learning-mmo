@@ -1,6 +1,6 @@
 """Build and package one standalone server bundle (#841).
 
-PyInstaller freezes server.py with the dashboard, world and config files.
+PyInstaller freezes src/server.py with the dashboard, world and config files.
 The runtime hook keeps mutable state outside the frozen program. Run from
 the repo root:
 
@@ -19,7 +19,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENTRY = ROOT / "server.py"
+SRC = ROOT / "src"
+ENTRY = SRC / "server.py"
 HOOK = ROOT / "scripts" / "bundle_runtime_hook.py"
 WORK = ROOT / "build" / "bundle"
 DIST = ROOT / "dist" / "bundle"
@@ -72,7 +73,7 @@ def build_exe():
         "ml.modes.arena",
     ]
     for rel, dest in ASSETS:
-        cmd.extend(["--add-data", f"{ROOT / rel}{os.pathsep}{dest}"])
+        cmd.extend(["--add-data", f"{SRC / rel}{os.pathsep}{dest}"])
     cmd.append(str(ENTRY))
     proc = subprocess.run(cmd, cwd=str(ROOT))
     if proc.returncode != 0:
@@ -120,7 +121,7 @@ def main():
             f"target {args.target} needs {expected}, got {platform.system()}"
         )
     for rel, _ in ASSETS:
-        if not (ROOT / rel).is_file():
+        if not (SRC / rel).is_file():
             raise SystemExit(f"missing bundle asset: {rel}")
     exe = build_exe()
     package(exe, args.target, resolve_version())

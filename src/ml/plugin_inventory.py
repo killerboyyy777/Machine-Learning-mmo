@@ -21,7 +21,12 @@ import os
 import subprocess
 import sys
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+try:
+    from .root_paths import asset_root, repo_root
+except ImportError:  # flat import in the inventory child
+    from root_paths import asset_root, repo_root
+
+REPO_ROOT = repo_root()
 PLUGIN_DIR = os.path.join(REPO_ROOT, "plugins")
 
 # load_plugins probes every file in its own child before importing it here,
@@ -40,9 +45,10 @@ import json
 import os
 import sys
 
-root, folder = sys.argv[1], sys.argv[2]
+root, folder, code = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, root)
-sys.path.insert(0, os.path.join(root, "ml"))
+sys.path.insert(0, code)
+sys.path.insert(0, os.path.join(code, "ml"))
 import plugin_inventory
 
 # Built-ins print a config line at import time; keep it out of the JSON.
@@ -149,7 +155,14 @@ def _admit(plugin_dir, refresh=False):
     if folder not in _cache:
         try:
             proc = subprocess.run(
-                [sys.executable, "-c", _CHILD_SOURCE, REPO_ROOT, folder],
+                [
+                    sys.executable,
+                    "-c",
+                    _CHILD_SOURCE,
+                    REPO_ROOT,
+                    folder,
+                    asset_root(),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=INVENTORY_TIMEOUT_S,

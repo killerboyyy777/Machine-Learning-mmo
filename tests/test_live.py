@@ -248,7 +248,9 @@ def config_editor_http_check():
     import urllib.error
     import urllib.request
 
-    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ROOT = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+    )
     CFG_PATHS = [
         os.path.join(ROOT, "server_config.json"),
         os.path.join(ROOT, "ml", "ml_config.json"),

@@ -13,7 +13,7 @@ the same --steps value after a completed run performs zero further steps;
 pass a larger total to continue training.
 
 Run from the repository root:
-    python torch_agents/torch_farm.py --agents 4 --steps 1000000
+    python src/torch_agents/torch_farm.py --agents 4 --steps 1000000
 """
 
 import argparse
@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 # Make sibling imports work however this file is launched: `python
-# torch_agents/torch_farm.py` from the repo root, or `python -m
+# src/torch_agents/torch_farm.py` from the repo root, or `python -m
 # torch_agents.torch_farm`.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))

@@ -11,7 +11,9 @@ import os
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
 
 from ml.conductor.conductor import Conductor
 from ml.conductor.metrics import MetricsLogger
@@ -176,7 +178,7 @@ import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 _ROOT = Path(__file__).resolve().parent.parent
-_SOAK = (_ROOT / "ml" / "conductor" / "soak.py").read_text(encoding="utf-8")
+_SOAK = (_ROOT / "src" / "ml" / "conductor" / "soak.py").read_text(encoding="utf-8")
 assert "--pbt" not in _SOAK
 assert not re.search(r"\bpbt\s*=", _SOAK), "soak passes pbt to Conductor"
 _README = (_ROOT / "README.md").read_text(encoding="utf-8")

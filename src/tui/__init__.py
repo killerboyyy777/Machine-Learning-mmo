@@ -4,7 +4,7 @@
 gets, over ssh, with no browser: the tab strip mirrors the dashboard
 tabs and every panel is rendered from `GET /api/state`, the endpoint the
 dashboard already polls. Nothing here is on the engine's import graph --
-`server.py`, `ml/` and `torch_agents/` stay websockets-only -- and the
+`src/server.py`, `src/ml/` and `src/torch_agents/` stay websockets-only -- and the
 TUI itself speaks plain HTTP through the stdlib, so the only new
 dependency is rich, and only for rendering.
 

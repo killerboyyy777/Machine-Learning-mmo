@@ -18,7 +18,7 @@ import urllib.request
 
 import websockets
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 GAME_PORT = 19865
 HTTP_PORT = 19866
 GM_PORT = 19867

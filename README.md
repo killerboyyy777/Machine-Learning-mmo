@@ -23,11 +23,11 @@ Or run from a checkout:
 
 ```bash
 pip install -r requirements.txt
-python3 server.py          # world on ws://0.0.0.0:8765
+python3 src/server.py          # world on ws://0.0.0.0:8765
 # open http://localhost:8766/ for the live dashboard
 ```
 
-Both paths write mutable state to the directory you launch from; see [State files](#state-files). Run `python start.py` on any OS to start the server with a banner. Add `--roles "gather:8,dungeon:4,market:3,commissioner:2"` to also start bots. Edit `world.json` for your own rooms, NPCs, and items. The [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) covers game systems, the ML guide, and the API.
+Both paths write mutable state to the directory you launch from; see [State files](#state-files). Run `python src/start.py` on any OS to start the server with a banner. Add `--roles "gather:8,dungeon:4,market:3,commissioner:2"` to also start bots. Edit `src/world.json` for your own rooms, NPCs, and items. The [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) covers game systems, the ML guide, and the API.
 
 ## Configuration
 
@@ -45,7 +45,7 @@ Environment variables are read at startup. A boolean option is enabled by `1`, `
 | `TEXTMMO_OUTBOUND_QUEUE` | `64` | Cap on the outbound queue. |
 | `TEXTMMO_VERBOSE` | off | Print extra server logs and full tracebacks for handler errors. |
 | `TEXTMMO_LOG_FILE` | unset | Append server stdout and stderr to this file instead of the console. |
-| `TEXTMMO_METRICS` | off | Serve `/metrics` on the dashboard port. Passing `--metrics` to `server.py` does the same; see [Observability](#observability). |
+| `TEXTMMO_METRICS` | off | Serve `/metrics` on the dashboard port. Passing `--metrics` to `src/server.py` does the same; see [Observability](#observability). |
 | `TEXTMMO_TELEMETRY` | off | Conductor/soak only: write `telemetry.jsonl` for a run. |
 | `TEXTMMO_STRUCTURED_LOG` | off | Conductor/soak only: write the `structured.jsonl` event log. |
 | `TEXTMMO_RELOAD` | off | Conductor/soak only: watch the reload directory for changed checkpoints. |
@@ -69,7 +69,7 @@ The server keeps durable state in JSON files in `TEXTMMO_DATA_DIR`, which defaul
 
 Market and commission rows that fail validation are dropped with a warning, and their escrow is banked to the owner for the next login. An unknown version loads empty without blocking later saves. `scores.json` now carries a `version` field and a `scores` object; an unversioned file is read as version 1, invalid entries are skipped with a warning instead of breaking login, and a foreign version is left untouched and blocks later saves until it is moved away. Companions loaded with an out-of-range level are clamped to 1-10, and rows with non-finite XP or timestamps are dropped.
 
-`server_config.json` overrides are limited to keys declared in `config_schema.py` and must fall inside that file's min/max bounds; out-of-range values are skipped with a warning and the code default stays in force. `AUTH_TOKEN_REQUIRED` remains a valid legacy boolean override outside the schema. `GROUND_ITEM_CAP` (default 200) and `GROUND_ITEM_TTL_SECONDS` (default 21600) bound the ground piles in persistent rooms: excess or expired drops become gold on that room's floor, so their value is not destroyed. `GROUND_GOLD_CAP` (default 100000) caps each floor pile; overflow is banked in the GM treasury. Freight poster and hauler names are stored and compared case-insensitively, and a future-version freight backup beside a healthy primary no longer blocks saves. A socket whose outbound writer fails is closed immediately, releasing its room and connection slots.
+`server_config.json` overrides are limited to keys declared in `src/config_schema.py` and must fall inside that file's min/max bounds; out-of-range values are skipped with a warning and the code default stays in force. `AUTH_TOKEN_REQUIRED` remains a valid legacy boolean override outside the schema. `GROUND_ITEM_CAP` (default 200) and `GROUND_ITEM_TTL_SECONDS` (default 21600) bound the ground piles in persistent rooms: excess or expired drops become gold on that room's floor, so their value is not destroyed. `GROUND_GOLD_CAP` (default 100000) caps each floor pile; overflow is banked in the GM treasury. Freight poster and hauler names are stored and compared case-insensitively, and a future-version freight backup beside a healthy primary no longer blocks saves. A socket whose outbound writer fails is closed immediately, releasing its room and connection slots.
 
 ## Docker
 
@@ -130,12 +130,12 @@ The one-download idea started in [#323](https://github.com/killerboyyy777/Machin
 ## Quickstart
 
 ```bash
-python3 server.py                      # terminal 1: world
-python3 ml/ml_client.py                # terminal 2: learning agent
-python3 ml/ml_botfarm.py --bots 4      # or a 4-bot training farm
+python3 src/server.py                      # terminal 1: world
+python3 src/ml/ml_client.py                # terminal 2: learning agent
+python3 src/ml/ml_botfarm.py --bots 4      # or a 4-bot training farm
 # Optional, only for the PyTorch DQN / Torch agents:
 pip install -r requirements-train.txt
-python3 torch_agents/dqn_agent.py --steps 5000   # or the PyTorch DQN
+python3 src/torch_agents/dqn_agent.py --steps 5000   # or the PyTorch DQN
 ```
 
 Trainer CLIs reject out-of-range settings with an argparse error before opening a server connection or a run record: `--steps < 0`, `--save-every 0`, `--epsilon-decay-steps 0`, epsilon endpoints outside `[0, 1]`, `--reward-window < 1`, and `--eval-every <= 0`. Shared farms reserve a step before awaiting the environment step, so `--steps` caps total attempts across all bots; a step that loses its connection still spends its slot. The torch farm stops the remaining runners when one crashes and exits 1 for a failed run; a clean stop, Ctrl+C, and step-limit completion exit 0. Policies pass an integer action index to `TextMMOEnv.step()`; booleans are rejected.
@@ -143,7 +143,7 @@ Trainer CLIs reject out-of-range settings with an argparse error before opening 
 ```bash
 python3 tests/test_server_unit.py   # offline checks
 echo '{}' > scores.json
-TEXTMMO_GM_SEED=700 python3 server.py   # terminal 1 (fresh world)
+TEXTMMO_GM_SEED=700 python3 src/server.py   # terminal 1 (fresh world)
 python3 tests/test_live.py              # terminal 2 (protocol E2E)
 ```
 
@@ -186,7 +186,7 @@ The conductor loads custom agents from Python files in the top-level `plugins/` 
 Start a conductor with a plugin slot. The directory defaults to `<repo>/plugins`; override it with `--plugin-dir`.
 
 ```bash
-python3 ml/conductor/soak.py --agents 4 --slot hello:speed=5
+python3 src/ml/conductor/soak.py --agents 4 --slot hello:speed=5
 ```
 
 A plugin may also implement the optional episode, reward, learning, and checkpoint hooks described in the plugin guide. Plugins run inside the conductor process. Admission validates a plugin before use, but it is not a security sandbox. A blocking or failing policy can still affect the run: with `--policy-timeout` set, a hung call is abandoned on a daemon worker, so it cannot hold the process open at shutdown, though the call itself keeps running until the process exits.
@@ -238,26 +238,26 @@ The conductor's opt-in `arena` scripted role queues eligible agents for 2v2 matc
 Run four agents with the role using the conductor's repeatable slot option.
 
 ```bash
-python3 ml/conductor/soak.py --agents 4 --slot arena
+python3 src/ml/conductor/soak.py --agents 4 --slot arena
 ```
 
 ## Balance measurement
 
-`ml/balance.py` runs a mixed-agent profile against a live server. It samples `/api/state` and the loopback GM stream, scores a scenario matrix against explicit thresholds, writes a report, and exits nonzero when a check fails.
+`src/ml/balance.py` runs a mixed-agent profile against a live server. It samples `/api/state` and the loopback GM stream, scores a scenario matrix against explicit thresholds, writes a report, and exits nonzero when a check fails.
 
 ```bash
-python3 ml/balance.py matrix                 # scenarios, profiles, skips
-TEXTMMO_GM_SEED=700 python3 server.py &     # fresh world
-python3 ml/balance.py run --profile smoke   # 10 min, 10 agents
-python3 ml/balance.py run --profile gate    # 4h x 20 agents x seeds 700/701/702
-python3 ml/balance.py baseline --seed 700 --commit "$(git rev-parse --short HEAD)" \
+python3 src/ml/balance.py matrix                 # scenarios, profiles, skips
+TEXTMMO_GM_SEED=700 python3 src/server.py &     # fresh world
+python3 src/ml/balance.py run --profile smoke   # 10 min, 10 agents
+python3 src/ml/balance.py run --profile gate    # 4h x 20 agents x seeds 700/701/702
+python3 src/ml/balance.py baseline --seed 700 --commit "$(git rev-parse --short HEAD)" \
   --out balance/baseline-08f7453.json
 ```
 
 Every later run is compared with the stored v0.10.0 baseline.
 
 ```bash
-python3 ml/balance.py evaluate --measurements balance/measurements-smoke-700.json \
+python3 src/ml/balance.py evaluate --measurements balance/measurements-smoke-700.json \
   --baseline balance/baseline-08f7453.json
 ```
 
@@ -267,7 +267,7 @@ Thresholds live in `DEFAULT_THRESHOLDS`. `--thresholds FILE` deep-merges a JSON 
 
 ## Generalist doctrine pilot
 
-`ml/generalist.py` supplies a generalist whose TRAINING reward is one signal summed across four archetype rewards, plus purist specialists trained on one archetype each. Registering the plugins is an explicit opt-in; the module has no runtime, gate, or reward-default hook. Its same-frame curves and pilot report are informational and never gate a run.
+`src/ml/generalist.py` supplies a generalist whose TRAINING reward is one signal summed across four archetype rewards, plus purist specialists trained on one archetype each. Registering the plugins is an explicit opt-in; the module has no runtime, gate, or reward-default hook. Its same-frame curves and pilot report are informational and never gate a run.
 
 Training reward is not an evaluation score. Because the generalist reward adds all four archetype rewards while a purist uses one, comparing those sums head-to-head makes the generalist lead whenever several axes are positive, even though no generalist policy acted or learned. `same_frame_curve` records those same-frame training-reward curves only; it cannot by itself establish that a generalist outperforms a purist.
 
@@ -279,8 +279,8 @@ The same-frame training-reward comparison is provisional: it carries no honest p
 
 Three measurement surfaces exist, all off by default. A normal server or soak run writes none of them.
 
-- **`/metrics`.** The dashboard port serves Prometheus text with aggregate gauges only, such as players online, live connections, rooms, living NPCs, and market trades. No per-player data is exposed. Set `TEXTMMO_METRICS=1` or pass `--metrics` to `server.py` to enable the route. The dashboard has no auth, so leave it off unless you need it.
-- **Conductor telemetry.** `ml/conductor/soak.py` writes `telemetry.jsonl` and a summary `telemetry.json` in the run directory. Enable it with `TEXTMMO_TELEMETRY=1` or `--telemetry-dir DIR`. This is a conductor feature, not a server feature.
+- **`/metrics`.** The dashboard port serves Prometheus text with aggregate gauges only, such as players online, live connections, rooms, living NPCs, and market trades. No per-player data is exposed. Set `TEXTMMO_METRICS=1` or pass `--metrics` to `src/server.py` to enable the route. The dashboard has no auth, so leave it off unless you need it.
+- **Conductor telemetry.** `src/ml/conductor/soak.py` writes `telemetry.jsonl` and a summary `telemetry.json` in the run directory. Enable it with `TEXTMMO_TELEMETRY=1` or `--telemetry-dir DIR`. This is a conductor feature, not a server feature.
 - **Structured event log.** The conductor can append `structured.jsonl` records for episodes and run events. Enable it with `TEXTMMO_STRUCTURED_LOG=1` or `--structured-log-dir DIR`.
 
 CI covers these with `tests/test_metrics_route.py`, `tests/test_telemetry.py`, and `tests/test_structured_log.py`.

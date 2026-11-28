@@ -3,8 +3,8 @@
 area:server:
   - changed-files:
       - any-glob-to-any-file:
-          - server.py
-          - world.json
+          - src/server.py
+          - src/world.json
           - Dockerfile
           - compose.yaml
           - .dockerignore
@@ -13,13 +13,13 @@ area:server:
 area:ml-env:
   - changed-files:
       - any-glob-to-any-file:
-          - ml/**/*
+          - src/ml/**/*
 
 # area:torch-agents — PyTorch DQN agent and farm
 area:torch-agents:
   - changed-files:
       - any-glob-to-any-file:
-          - torch_agents/**/*
+          - src/torch_agents/**/*
 
 # area:tests — unit, live, grind, persistence suites
 area:tests:
@@ -45,10 +45,10 @@ area:docs:
 area:dashboard:
   - changed-files:
       - any-glob-to-any-file:
-          - dashboard.html
+          - src/dashboard.html
 
 # area:market, area:quests, balance: intentionally NOT path-mapped.
-# server.py/world.json touch every market/quest/balance change but also
+# src/server.py/src/world.json touch every market/quest/balance change but also
 # everything else, so auto-tagging them here mistagged most PRs (seen on
 # #220, #259). Humans add these labels per-PR when relevant.
 
@@ -56,7 +56,7 @@ area:dashboard:
 area:conductor:
   - changed-files:
       - any-glob-to-any-file:
-          - ml/conductor/**/*
+          - src/ml/conductor/**/*
 
 # balance: intentionally not path-mapped (see area:market note above).
 

@@ -86,7 +86,7 @@ assert [a for a in args if a.startswith("ws://")] == [
     "ws://127.0.0.1:8765",
     "ws://127.0.0.1:8767",
 ], "soak URLs must use loopback"
-assert "ml/conductor/soak.py" in args, "soak command changed"
+assert "src/ml/conductor/soak.py" in args, "soak command changed"
 assert not any("ws://server:" in a for a in args), "service-name URL remains"
 
 server_active = _active("\n".join(_service("server")))
@@ -129,15 +129,14 @@ print("COMPOSE_COMMAND_OK")
 
 # #816: the image must ship the top-level trees imported by probes, the
 # conductor and the botfarm entry point.
-for package in ("harness", "plugins"):
-    assert (
-        f"COPY {package}/ ./{package}/" in docker_lines
-    ), f"Dockerfile lost COPY {package}/"
-    assert (ROOT / package).is_dir(), f"{package}/ missing from repo"
+assert "COPY src/ ./src/" in docker_lines, "Dockerfile lost COPY src/"
+assert "COPY plugins/ ./src/plugins/" in docker_lines, "Dockerfile lost COPY plugins/"
+assert (ROOT / "src" / "harness").is_dir(), "src/harness/ missing from repo"
+assert (ROOT / "plugins").is_dir(), "plugins/ missing from repo"
 
 botfarm_args = _command(_service("botfarm"))
-assert "ml/ml_botfarm.py" in botfarm_args, "botfarm entry point changed"
-entry = ROOT / "ml" / "ml_botfarm.py"
+assert "src/ml/ml_botfarm.py" in botfarm_args, "botfarm entry point changed"
+entry = ROOT / "src" / "ml" / "ml_botfarm.py"
 assert entry.is_file(), "botfarm entry point missing"
 botfarm_source = entry.read_text(encoding="utf-8")
 assert re.search(
@@ -145,13 +144,13 @@ assert re.search(
 ), "botfarm no longer uses the plugins.scripted fallback"
 
 for name in ("arena_probe.py", "guild_probe.py"):
-    probe_source = (ROOT / "ml" / name).read_text(encoding="utf-8")
+    probe_source = (ROOT / "src" / "ml" / name).read_text(encoding="utf-8")
     assert re.search(
         r"^from harness\.bridge import", probe_source, re.M
     ), f"{name} no longer uses harness.bridge"
 
 for relative in ("harness/bridge.py", "ml/plugins/scripted.py"):
-    assert (ROOT / relative).is_file(), f"{relative} missing from repo"
+    assert (ROOT / "src" / relative).is_file(), f"{relative} missing from repo"
 print("DOCKERFILE_HARNESS_PLUGINS_OK")
 
 print("ALL_COMPOSE_PACKAGING_OK")

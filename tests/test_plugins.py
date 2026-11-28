@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
 
 from ml.conductor.conductor import Conductor
 from ml.conductor.registry import Registry
@@ -643,7 +645,9 @@ def _admission_68():
         # Fresh process: startup imports the built-ins before it snapshots, so
         # `admitted` names the drop-in only. In this process discover() already
         # ran at import, which would hide a regression to the buggy order.
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+        )
         probe = (
             "import sys\n"
             f"sys.path.insert(0, {root!r})\n"

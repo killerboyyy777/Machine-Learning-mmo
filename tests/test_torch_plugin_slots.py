@@ -5,7 +5,7 @@ import sys
 from types import ModuleType
 from unittest.mock import patch
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 from ml.plugins import torch_plugin  # noqa: E402

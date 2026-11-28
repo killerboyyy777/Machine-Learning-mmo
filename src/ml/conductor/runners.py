@@ -7,7 +7,7 @@ Thin compatibility layer over ml.plugins: prefer
 
     sup = Supervisor(registry, mixer=mixer)
     await sup.start_agent("a0", make_env_factory(url, reward_mode="econ"),
-                          make_linear_policy("ml/ml_best.json"))
+                          make_linear_policy("src/ml/ml_best.json"))
 
 Policies take the env's structured obs dict (what reset()/step() return)
 and an optional valid-action mask -- the supervisor passes the mask when
