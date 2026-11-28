@@ -63,6 +63,7 @@ def _apply_type(value, kind):
 
     A schema may declare any callable, and isinstance() only accepts a type.
     A converter function is therefore called rather than tested for a match.
+    Converter functions run on every non-None value, including already-coerced ones.
     """
     try:
         matched = isinstance(value, kind)

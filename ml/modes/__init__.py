@@ -40,6 +40,20 @@ def _freeze(value):
     return value
 
 
+def _apply_type(value, kind):
+    """Apply a schema type or converter to one config value.
+
+    A schema may declare any callable, and isinstance() only accepts a type.
+    A converter function is therefore called rather than tested for a match.
+    Converter functions run on every non-None value, including already-coerced ones.
+    """
+    try:
+        matched = isinstance(value, kind)
+    except TypeError:
+        matched = False
+    return value if matched else kind(value)
+
+
 @dataclass(frozen=True)
 class ModeContext:
     """What a mode may see and touch during a hook call.
@@ -115,13 +129,9 @@ class BaseMode:
                     f"bad config {key}=None for mode {self.name!r}: "
                     f"None not allowed when default is {default!r}"
                 )
-            if (
-                coerce is not None
-                and not isinstance(value, coerce)
-                and not (value is None and default is None)
-            ):
+            if coerce is not None and not (value is None and default is None):
                 try:
-                    value = coerce(value)
+                    value = _apply_type(value, coerce)
                 except (TypeError, ValueError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for mode {self.name!r}: {e}"
