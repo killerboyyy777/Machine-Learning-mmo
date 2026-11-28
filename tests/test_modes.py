@@ -214,6 +214,42 @@ rejects(
 assert instantiate("arena", staging_room="arena_foyer").staging_room == "arena_foyer"
 print("CONFIG_TYPES_OK")
 
+
+# --- function converters work in modes too (#1087) ---
+def parse_percent_mode(value):
+    return float(str(value).rstrip("%")) / 100
+
+
+class PercentMode1087(BaseMode):
+    name = "percent_mode_1087"
+
+    @classmethod
+    def config_schema(cls):
+        return {"rate": {"type": parse_percent_mode, "default": None}}
+
+
+class RequiredPercentMode1087(BaseMode):
+    name = "required_percent_mode_1087"
+
+    @classmethod
+    def config_schema(cls):
+        return {"rate": {"type": parse_percent_mode, "default": 0.25}}
+
+
+assert PercentMode1087().rate is None
+assert PercentMode1087(rate="25%").rate == 0.25
+rejects(
+    ValueError,
+    lambda: PercentMode1087(rate="nope"),
+    "bad converter input accepted by a mode",
+)
+rejects(
+    ValueError,
+    lambda: RequiredPercentMode1087(rate=None),
+    "None accepted for a converter knob with a non-None default",
+)
+print("MODE_CONVERTERS_OK")
+
 # --- arena config: kill value is tunable, ledger follows it ---
 rich = instantiate("arena", kill_points=25.0)
 rich_ctx = ModeContext(mode_state=rich.initial_state())

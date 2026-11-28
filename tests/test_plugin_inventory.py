@@ -193,4 +193,80 @@ assert not local.get("error"), local.get("error")
 assert "plugins" in local and "rejected" in local
 print("PLUGINS_PAYLOAD_OK")
 
+
+# --- the dashboard sees a drop-in added after the first read (#1088) -------
+def _dashboard_names():
+    return {row["name"] for row in server._inventory(ROOT)["plugins"]}
+
+
+# The server imports this helper as a top-level module after adding ml/ to
+# sys.path, a different object from the ml.plugin_inventory imported above.
+server._inventory(ROOT)
+dashboard_inventory = sys.modules["plugin_inventory"]
+
+with tempfile.TemporaryDirectory() as tmp:
+    saved_dir = dashboard_inventory.PLUGIN_DIR
+    dashboard_inventory.PLUGIN_DIR = tmp
+    try:
+        assert "freshdropin1088" not in _dashboard_names()
+        body = (
+            "from ml.plugins import AgentPlugin, register\n"
+            "@register\n"
+            "class FreshDropin1088(AgentPlugin):\n"
+            "    name = 'freshdropin1088'\n"
+            "    agent_type = 'custom'\n"
+            "    @classmethod\n"
+            "    def config_schema(cls):\n"
+            "        return {'speed': {'type': int, 'default': 3, 'help': 'pace'}}\n"
+            "    def act(self, obs, aid, mask=None):\n"
+            "        return 0\n"
+        )
+        path = os.path.join(tmp, "freshdropin1088.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        # A plain read still honours the cache taken before the file was added.
+        stale = dashboard_inventory.inventory(tmp)
+        assert "freshdropin1088" not in {p["name"] for p in stale["plugins"]}
+        assert "freshdropin1088" in _dashboard_names()
+        local = server._plugins_payload("127.0.0.1")
+        assert "freshdropin1088" in {row["name"] for row in local["plugins"]}
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(body.replace("'help': 'pace'", "'help': 'new pace'"))
+        rows = server._inventory(ROOT)["plugins"]
+        row = next(r for r in rows if r["name"] == "freshdropin1088")
+        assert row["config_schema"]["speed"]["help"] == "new pace", row
+
+        class FakePopen1088:
+            def __init__(self, argv, **kwargs):
+                self.pid = 4242
+                self.argv = argv
+
+            def poll(self):
+                return None
+
+        saved_proc, saved_meta = server._agent_proc, server._agent_meta
+        real_popen = server.subprocess.Popen
+        spawned = []
+
+        def fake_popen(argv, **kwargs):
+            proc = FakePopen1088(argv, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        server.subprocess.Popen = fake_popen
+        try:
+            status, payload = server._agents_start(
+                {"plugin": "freshdropin1088", "agents": 1, "duration": 2}
+            )
+            assert status == 200 and payload["ok"] is True, (status, payload)
+            assert spawned and spawned[0].argv[-1] == "freshdropin1088", spawned
+        finally:
+            server.subprocess.Popen = real_popen
+            server._agent_proc, server._agent_meta = saved_proc, saved_meta
+    finally:
+        dashboard_inventory.PLUGIN_DIR = saved_dir
+        dashboard_inventory.reset_cache()
+        plugin_inventory.reset_cache()
+print("INVENTORY_REFRESH_OK")
+
 print("ALL_PLUGIN_INVENTORY_OK")

@@ -24,6 +24,8 @@ against ml_env by tests/test_config_editor.py, which fails if the module
 moves.
 """
 
+from decimal import Decimal
+
 # ---------------------------------------------------------------------------
 # Bounds + help. type is "int" or "float"; "list" keys take a bracketed
 # list of numbers and are validated elementwise.
@@ -419,7 +421,9 @@ def validate(file_id, section, key, raw):
         text = str(raw).strip()
         if text.startswith("[") and text.endswith("]"):
             text = text[1:-1]
-        parts = [p.strip() for p in text.split(",") if p.strip()]
+        parts = [p.strip() for p in text.split(",")]
+        if text and any(not part for part in parts):
+            return None, f"{key}: empty element in list"
         if "min_count" in spec:
             if not spec["min_count"] <= len(parts) <= spec["count"]:
                 return None, f"{key} needs {spec['min_count']}-{spec['count']} numbers"
@@ -458,25 +462,34 @@ def validate(file_id, section, key, raw):
     return value, None
 
 
+def _float_text(value):
+    """Float spelling that json.load reads back as the same value.
+
+    repr supplies the shortest round-trip form. Negative exponents expand
+    to plain decimal so small values read like a hand-edited config, while
+    larger exponents stay compact.
+    """
+    text = repr(float(value))
+    if "e-" in text:
+        text = format(Decimal(text), "f")
+    return text
+
+
 def format_value(spec, value):
     """Render a value the way the file should spell it.
 
-    Floats keep a decimal point (2.0, not 2) because the loader coerces with
-    `type(default)(value)` and an int-typed default given 2.0 stays 2.0, but a
-    float-typed default given a bare 2 would round-trip through JSON as an int
-    and make the file disagree with its own type.
+    Floats keep a decimal point (2.0, not 2) and use a spelling that
+    round-trips through json.load. The writer compares the parsed value
+    with the submitted one before it writes.
     """
     if spec["type"] == "list":
         return (
             "["
-            + ", ".join((f"{v:g}" if isinstance(v, float) else str(v)) for v in value)
+            + ", ".join(
+                (_float_text(v) if isinstance(v, float) else str(v)) for v in value
+            )
             + "]"
         )
     if spec["type"] == "float":
-        # %g rather than repr: repr(2.0) is "2.0" but repr(1e-07) is
-        # "1e-07", which json.load reads back fine and json.dump would not
-        # have written. %g keeps small values in the 0.0000001 spelling a
-        # human editing the file would use, and json.load accepts either.
-        text = f"{float(value):g}"
-        return text if ("." in text or "e" in text) else text + ".0"
+        return _float_text(value)
     return str(int(value))

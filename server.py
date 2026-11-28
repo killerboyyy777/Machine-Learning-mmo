@@ -15132,13 +15132,17 @@ def _agent_payload():
 
 
 def _inventory(root):
-    """Admitted plugins, refused ones with reasons, and the folder scanned."""
+    """Admitted plugins, refused ones with reasons, and the folder scanned.
+
+    Both the read and the launch route come through here, so a drop-in added
+    after the first request is visible to both.
+    """
     ml_root = os.path.join(root, "ml")
     if ml_root not in sys.path:
         sys.path.insert(0, ml_root)
     import plugin_inventory
 
-    return plugin_inventory.inventory()
+    return plugin_inventory.inventory(refresh=True)
 
 
 def _plugins_payload(peer):

@@ -850,6 +850,69 @@ def _manifest_edges_68():
     print("PLUGIN_MANIFEST_EDGES_OK")
 
 
+def _config_converters_1087():
+    """A callable schema type is a converter, not an isinstance argument."""
+    from ml.plugins import AgentPlugin, load_plugins, manifest_problems
+
+    def parse_percent(value):
+        return float(str(value).rstrip("%")) / 100
+
+    class PercentPlugin1087(AgentPlugin):
+        name = "percent1087"
+        agent_type = "custom"
+
+        @classmethod
+        def config_schema(cls):
+            return {
+                "rate": {
+                    "type": parse_percent,
+                    "default": None,
+                    "help": "percentage such as 25%",
+                }
+            }
+
+        def act(self, obs, agent_id, mask=None):
+            return 0
+
+    assert manifest_problems(PercentPlugin1087) == []
+    assert PercentPlugin1087().rate is None
+    assert PercentPlugin1087(rate="25%").rate == 0.25
+    try:
+        PercentPlugin1087(rate="nope")
+    except ValueError as exc:
+        assert "bad config rate" in str(exc), exc
+    else:
+        raise AssertionError("a bad converter input was accepted")
+
+    source = (
+        "def parse_pct(value):\n"
+        "    return float(str(value).rstrip('%')) / 100\n"
+        "\n"
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class ConverterBot1087(AgentPlugin):\n"
+        "    name = 'converterbot1087'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    @classmethod\n"
+        "    def config_schema(cls):\n"
+        "        return {'rate': {'type': parse_pct, 'default': None}}\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "converter1087.py"), "w", encoding="utf-8") as fh:
+            fh.write(source)
+        admitted, rejected = load_plugins(tmp)
+        assert "converterbot1087" in admitted, (admitted, rejected)
+        assert get("converterbot1087")(rate="25%").rate == 0.25
+        REGISTRY.pop("converterbot1087", None)
+        sys.modules.pop("converter1087", None)
+    print("CONFIG_CONVERTERS_OK")
+
+
 def _slot_escapes_177():
     """Dashboard config values may contain the slot grammar's delimiters."""
     encoded = r"linear:msg=hello\, world,eq=a\=b,path=C:\\tmp\\new"
@@ -869,4 +932,5 @@ def _slot_escapes_177():
 
 _slot_escapes_177()
 _manifest_edges_68()
+_config_converters_1087()
 print("ALL_PLUGINS_OK")
