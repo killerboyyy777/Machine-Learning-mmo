@@ -1,0 +1,489 @@
+"""Offline tests for the v0.44.0 agent comparison gate.
+
+The eval provider and checkpoint loader are fakes, so no server, no torch
+checkpoint and no 600 second sleep is needed.
+"""
+
+import asyncio
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+from ml import agent_compare as ac  # noqa: E402
+from ml import runlog  # noqa: E402
+
+
+def _healthy():
+    return {
+        "provenance": {"ok": True, "detail": "version hashes match current build"},
+        "finite_weights": {"bad": 0, "detail": "all recorded weights finite"},
+        "loss_finite": {"bad": 0, "detail": "2 loss reading(s) finite"},
+    }
+
+
+def _entry(
+    seed,
+    champ_actions,
+    base_actions,
+    calls,
+    reward_c=100.0,
+    reward_b=100.0,
+    skew=0.0,
+    over_cap=False,
+):
+    return {
+        "seed": seed,
+        "champion": {
+            "reward": reward_c,
+            "score": reward_c,
+            "calls": calls,
+            "actions": list(champ_actions),
+            "elapsed_raw": 1.0,
+            "elapsed": 1.0,
+        },
+        "baseline": {
+            "reward": reward_b,
+            "score": reward_b,
+            "calls": calls,
+            "actions": list(base_actions),
+            "elapsed_raw": 1.0,
+            "elapsed": 1.0,
+        },
+        "skew": skew,
+        "over_cap": over_cap,
+        "incomplete": over_cap,
+    }
+
+
+def _measurement(
+    n=10,
+    steps=500,
+    champ_reward=100.0,
+    base_reward=100.0,
+    champ_actions=None,
+    base_actions=None,
+    calls=None,
+    skew=0.0,
+    over_cap=False,
+):
+    spread = [index % 10 for index in range(100)]
+    champ = spread if champ_actions is None else champ_actions
+    base = spread if base_actions is None else base_actions
+    full = steps if calls is None else calls
+    return {
+        "meta": {
+            "evaluation_id": "probe",
+            "seeds": list(range(n)),
+            "steps": steps,
+            "wall_clock_cap_s": 600.0,
+            "policy": "torch",
+            "checkpoint": "champ.pt",
+            "baseline": "base.pt",
+        },
+        "seeds": [
+            _entry(
+                seed,
+                champ,
+                base,
+                full,
+                reward_c=champ_reward,
+                reward_b=base_reward,
+                skew=skew,
+                over_cap=over_cap,
+            )
+            for seed in range(n)
+        ],
+        "health": _healthy(),
+    }
+
+
+def _rows(report):
+    return {row["id"]: row for row in report["checks"]}
+
+
+def _provider(clock, durations, rewards, calls):
+    state = {"index": 0, "seen": []}
+
+    async def provider(
+        act_fn,
+        url,
+        seed,
+        steps,
+        reward_mode,
+        tag="",
+        reward_formula=None,
+        run_id=None,
+    ):
+        index = state["index"]
+        state["index"] += 1
+        seen = {"fn": act_fn, "tag": tag, "seed": seed, "calls": 0}
+        state["seen"].append(seen)
+        clock.tick(durations[index])
+        for _ in range(calls[index]):
+            act_fn([0.0], [True])
+        seen["calls"] = calls[index]
+        return {"score": float(seed), "reward": rewards[index]}
+
+    provider.state = state
+    return provider
+
+
+def test_collect_wraps_actions_and_pads_clock():
+    clock = ac.WallClock(fast=True)
+
+    def raw(feats, mask):
+        return 3
+
+    def load(policy, checkpoint):
+        return raw
+
+    provider = _provider(
+        clock,
+        durations=[2.0, 5.0],
+        rewards=[105.0, 100.0],
+        calls=[5, 5],
+    )
+    started = time.monotonic()
+    measurement = asyncio.run(
+        ac.collect(
+            "champ.pt",
+            "base.pt",
+            "torch",
+            [0],
+            5,
+            "score",
+            evaluation_id="fixed-id",
+            clock=clock,
+            provider=provider,
+            load=load,
+        )
+    )
+    assert time.monotonic() - started < 1.0
+
+    entry = measurement["seeds"][0]
+    champ, base = entry["champion"], entry["baseline"]
+    assert champ["calls"] == base["calls"] == 5
+    assert champ["actions"] == base["actions"] == [3] * 5
+    assert champ["reward"] == 105.0 and base["reward"] == 100.0
+    assert champ["elapsed_raw"] == 2.0 and base["elapsed_raw"] == 5.0
+    assert champ["elapsed"] == base["elapsed"] == 5.0
+    assert entry["skew"] == 3.0 and entry["incomplete"] is False
+    assert measurement["meta"]["evaluation_id"] == "fixed-id"
+
+    seen = provider.state["seen"]
+    assert len(seen) == 2 and seen[0]["fn"] is not raw
+    assert seen[0]["tag"] != seen[1]["tag"]
+    assert seen[0]["seed"] == seen[1]["seed"] == 0
+    print("COLLECT_WRAP_PAD_OK")
+
+
+def test_collect_marks_incomplete_and_over_cap_seeds():
+    clock = ac.WallClock(fast=True)
+    provider = _provider(
+        clock,
+        durations=[2.0, 1.0],
+        rewards=[1.0, 1.0],
+        calls=[499, 500],
+    )
+    measurement = asyncio.run(
+        ac.collect(
+            "champ.pt",
+            "base.pt",
+            "torch",
+            [0],
+            500,
+            "score",
+            wall_clock_cap_s=1.5,
+            clock=clock,
+            provider=provider,
+            load=lambda policy, checkpoint: lambda feats, mask: 0,
+        )
+    )
+    entry = measurement["seeds"][0]
+    assert entry["incomplete"] is True
+    assert entry["over_cap"] is True
+    assert entry["champion"]["calls"] == 499
+    print("COLLECT_INCOMPLETE_OK")
+
+
+def test_reward_band_and_coverage():
+    passing = ac.evaluate(_measurement(champ_reward=91.0, base_reward=100.0))
+    row = _rows(passing)["reward.non_regression"]
+    assert row["value"] == -9.0 and row["limit"] == -10.0
+    assert row["status"] == "pass" and row["provisional"] is True
+    assert passing["verdict"] == "PASS", passing["summary"]
+
+    failing = ac.evaluate(_measurement(champ_reward=89.0, base_reward=100.0))
+    assert _rows(failing)["reward.non_regression"]["status"] == "fail"
+    assert failing["verdict"] == "FAIL"
+
+    thin = ac.evaluate(_measurement(n=9, champ_reward=91.0, base_reward=100.0))
+    assert _rows(thin)["reward.non_regression"]["status"] == "skip"
+    assert _rows(thin)["coverage.reward"]["status"] == "fail"
+    assert thin["verdict"] == "FAIL"
+    print("REWARD_BAND_OK")
+
+
+def test_survival_completion_thresholds():
+    measurement = _measurement()
+    for entry in measurement["seeds"][8:]:
+        entry["champion"]["calls"] = 499
+        entry["baseline"]["calls"] = 499
+    passing = ac.evaluate(measurement)
+    row = _rows(passing)["survival.completion"]
+    assert row["value"] == 0.8 and row["status"] == "pass"
+    assert _rows(passing)["survival.completion_delta"]["value"] == 0.0
+
+    for entry in measurement["seeds"][7:9]:
+        entry["champion"]["calls"] = 499
+    low = ac.evaluate(measurement)
+    assert _rows(low)["survival.completion"]["status"] == "fail"
+
+    delta_case = _measurement()
+    for entry in delta_case["seeds"][8:]:
+        entry["champion"]["calls"] = 499
+    delta_case["seeds"][9]["baseline"]["calls"] = 499
+    delta = ac.evaluate(delta_case)
+    row = _rows(delta)["survival.completion_delta"]
+    assert row["value"] == -0.1 and row["status"] == "fail"
+    print("SURVIVAL_COMPLETION_OK")
+
+
+def test_diversity_collapse_and_deltas():
+    spread = [index % 10 for index in range(100)]
+    flat = [0] * 100
+    report = ac.evaluate(_measurement(champ_actions=flat, base_actions=spread))
+    assert _rows(report)["diversity.mode_collapse"]["value"] is True
+    assert _rows(report)["diversity.mode_collapse"]["status"] == "fail"
+    assert _rows(report)["diversity.top_action_share"]["status"] == "fail"
+    assert _rows(report)["diversity.entropy_norm"]["status"] == "fail"
+    assert report["verdict"] == "FAIL"
+
+    even = ac.evaluate(_measurement(champ_actions=spread, base_actions=spread))
+    assert _rows(even)["diversity.mode_collapse"]["value"] is False
+    assert _rows(even)["diversity.mode_collapse"]["status"] == "pass"
+    assert _rows(even)["diversity.top_action_share"]["value"] == 0.0
+    assert _rows(even)["diversity.entropy_norm"]["value"] == 0.0
+    print("DIVERSITY_COLLAPSE_OK")
+
+
+def test_provenance_matches_mismatch_and_linear_skip():
+    version = {"config_hash": "a" * 16, "world_hash": "b" * 16}
+    ckpt = {
+        "version": dict(version),
+        "obs_size": 4,
+        "n_actions": 2,
+        "q_state_dict": {},
+        "target_state_dict": {},
+        "rnd_mean": 0.0,
+        "rnd_var": 1.0,
+    }
+
+    def version_fn(obs_size, n_actions, root=None):
+        return dict(version)
+
+    good = _measurement()
+    ac.add_policy_health(
+        good, "champ.pt", checkpoint_loader=lambda path: ckpt, version_fn=version_fn
+    )
+    assert _rows(ac.evaluate(good))["policy_health.provenance"]["status"] == "pass"
+
+    bad = _measurement()
+    drifted = {**ckpt, "version": {**version, "config_hash": "c" * 16}}
+    ac.add_policy_health(
+        bad, "champ.pt", checkpoint_loader=lambda path: drifted, version_fn=version_fn
+    )
+    row = _rows(ac.evaluate(bad))["policy_health.provenance"]
+    assert row["status"] == "fail" and "differs" in row["detail"]
+
+    missing = _measurement()
+    ac.add_policy_health(
+        missing,
+        "champ.pt",
+        checkpoint_loader=lambda path: {"q_state_dict": {}},
+        version_fn=version_fn,
+    )
+    row = _rows(ac.evaluate(missing))["policy_health.provenance"]
+    assert row["status"] == "fail" and "no version dict" in row["detail"]
+
+    linear = _measurement()
+    linear["meta"]["policy"] = "linear"
+    ac.add_policy_health(linear, "champ.json")
+    assert "ok" not in linear["health"]["provenance"]
+    assert "bad" not in linear["health"]["finite_weights"]
+    linear["health"] = {"loss_finite": {"bad": 0, "detail": "1 loss reading(s) finite"}}
+    report = ac.evaluate(linear)
+    row = _rows(report)["policy_health.provenance"]
+    assert row["value"] is None and row["status"] == "skip"
+    assert "coverage.policy_health" not in _rows(report)
+    print("PROVENANCE_OK")
+
+
+def test_finite_weights():
+    valid = {
+        "q_state_dict": {"w": [0.1, -0.2]},
+        "target_state_dict": {"w": [0.1, -0.2]},
+        "rnd_mean": 0.0,
+        "rnd_var": 1.0,
+    }
+    good = _measurement()
+    ac.add_policy_health(
+        good,
+        "champ.pt",
+        checkpoint_loader=lambda path: valid,
+        version_fn=lambda *a, **k: {},
+    )
+    assert _rows(ac.evaluate(good))["policy_health.finite_weights"]["status"] == "pass"
+
+    broken = {
+        **valid,
+        "q_state_dict": {"w": [0.1, float("nan")]},
+        "rnd_var": float("inf"),
+    }
+    bad = _measurement()
+    ac.add_policy_health(
+        bad,
+        "champ.pt",
+        checkpoint_loader=lambda path: broken,
+        version_fn=lambda *a, **k: {},
+    )
+    row = _rows(ac.evaluate(bad))["policy_health.finite_weights"]
+    assert row["value"] == 2 and row["status"] == "fail"
+    assert "q_state_dict.w" in row["detail"] and "rnd_var" in row["detail"]
+
+    def unreadable(path):
+        raise OSError("checkpoint missing")
+
+    missing_file = _measurement()
+    ac.add_policy_health(missing_file, "champ.pt", checkpoint_loader=unreadable)
+    row = _rows(ac.evaluate(missing_file))["policy_health.finite_weights"]
+    assert row["status"] == "fail"
+    print("FINITE_WEIGHTS_OK")
+
+
+def _write_run(root, run_id, samples):
+    folder = os.path.join(root, run_id)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, runlog.SAMPLES_NAME), "w", encoding="utf-8") as fh:
+        for sample in samples:
+            fh.write(json.dumps(sample) + "\n")
+
+
+def test_loss_finite_reads_runlog():
+    run_id = "20261128-120000"
+    with tempfile.TemporaryDirectory() as root:
+        _write_run(
+            root,
+            run_id,
+            [
+                {"td_loss": 1.0, "rnd_loss": 0.5},
+                {"td_loss": float("inf"), "rnd_loss": 0.5},
+            ],
+        )
+        samples = runlog.read_samples(root, run_id)
+        assert len(samples) == 2 and not math.isfinite(samples[1]["td_loss"])
+
+        measurement = _measurement()
+        measurement["meta"]["policy"] = "linear"
+        ac.add_policy_health(measurement, "champ.json", run_id=run_id, run_root=root)
+        row = _rows(ac.evaluate(measurement))["policy_health.loss_finite"]
+        assert row["value"] == 1 and row["status"] == "fail"
+
+        _write_run(
+            root,
+            run_id,
+            [
+                {"td_loss": 1.0, "rnd_loss": None},
+                {"td_loss": 0.2, "rnd_loss": 0.5},
+            ],
+        )
+        clean = _measurement()
+        clean["meta"]["policy"] = "linear"
+        ac.add_policy_health(clean, "champ.json", run_id=run_id, run_root=root)
+        row = _rows(ac.evaluate(clean))["policy_health.loss_finite"]
+        assert row["value"] == 0 and row["status"] == "pass"
+
+        empty = _measurement()
+        empty["meta"]["policy"] = "linear"
+        ac.add_policy_health(
+            empty, "champ.json", run_id="20261128-120001", run_root=root
+        )
+        row = _rows(ac.evaluate(empty))["policy_health.loss_finite"]
+        assert row["status"] == "fail" and "no td_loss" in row["detail"]
+    print("LOSS_FINITE_OK")
+
+
+def test_timing_skew_and_cap():
+    skewed = ac.evaluate(_measurement(skew=40.0, over_cap=True))
+    assert _rows(skewed)["timing.clock_skew"]["status"] == "fail"
+    assert _rows(skewed)["timing.wall_clock_cap"]["value"] == 10
+    assert _rows(skewed)["timing.wall_clock_cap"]["status"] == "fail"
+
+    steady = ac.evaluate(_measurement(skew=10.0, over_cap=False))
+    assert _rows(steady)["timing.clock_skew"]["status"] == "pass"
+    assert _rows(steady)["timing.wall_clock_cap"]["status"] == "pass"
+    print("TIMING_OK")
+
+
+def test_report_shape_and_score_command():
+    measurement = _measurement(champ_reward=91.0, base_reward=100.0)
+    report = ac.evaluate(measurement)
+    assert report["schema"] == "agent_compare_report/v1"
+    assert report["evaluation_id"] == "probe"
+    assert report["seeds"] == list(range(10))
+    assert report["steps"] == 500 and report["wall_clock_cap_s"] == 600.0
+    assert len(report["rewards"]["champion"]) == 10
+    assert len(report["elapsed"]["baseline"]) == 10
+    assert set(report["summary"]) == {
+        "pass",
+        "fail",
+        "skip",
+        "blocking_fail",
+        "failing",
+        "skipped",
+    }
+    for row in report["checks"]:
+        assert set(row) == {
+            "id",
+            "scenario",
+            "metric",
+            "op",
+            "value",
+            "limit",
+            "blocking",
+            "provisional",
+            "status",
+            "detail",
+        }
+
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "captures.json")
+        target = os.path.join(folder, "report.json")
+        with open(source, "w", encoding="utf-8") as fh:
+            json.dump(measurement, fh)
+        code = ac.main(["score", "--measurements", source, "--out", target])
+        assert code == 0
+        with open(target, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        assert saved == report
+    print("REPORT_SHAPE_OK")
+
+
+if __name__ == "__main__":
+    test_collect_wraps_actions_and_pads_clock()
+    test_collect_marks_incomplete_and_over_cap_seeds()
+    test_reward_band_and_coverage()
+    test_survival_completion_thresholds()
+    test_diversity_collapse_and_deltas()
+    test_provenance_matches_mismatch_and_linear_skip()
+    test_finite_weights()
+    test_loss_finite_reads_runlog()
+    test_timing_skew_and_cap()
+    test_report_shape_and_score_command()
+    print("ALL_AGENT_COMPARE_OK")
