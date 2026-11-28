@@ -58,6 +58,19 @@ __all__ = [
 ]
 
 
+def _apply_type(value, kind):
+    """Apply a schema type or converter to one config value.
+
+    A schema may declare any callable, and isinstance() only accepts a type.
+    A converter function is therefore called rather than tested for a match.
+    """
+    try:
+        matched = isinstance(value, kind)
+    except TypeError:
+        matched = False
+    return value if matched else kind(value)
+
+
 class AgentPlugin:
     """One agent kind. Subclass + :func:`register` to add a new one."""
 
@@ -80,13 +93,9 @@ class AgentPlugin:
         for key, spec in schema.items():
             value = config.get(key, spec.get("default"))
             coerce = spec.get("type")
-            if (
-                value is not None
-                and coerce is not None
-                and not isinstance(value, coerce)
-            ):
+            if value is not None and coerce is not None:
                 try:
-                    value = coerce(value)
+                    value = _apply_type(value, coerce)
                 except (TypeError, ValueError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for plugin " f"{self.name!r}: {e}"
@@ -286,9 +295,8 @@ def manifest_problems(plugin_cls):
                 if not isinstance(spec, dict) or "type" not in spec:
                     problems.append(f"config_schema() entry {key!r} needs a 'type'")
                 elif not callable(spec["type"]):
-                    # __init__ coerces with isinstance(), which raises TypeError
-                    # for a string type -- only on the first config that sets the
-                    # value, so an omitted default hides it until an agent starts.
+                    # A string type only fails when a config sets the value, so
+                    # a None default hides it until an agent starts.
                     problems.append(
                         f"config_schema() entry {key!r} needs a callable 'type' "
                         f"(got {spec['type']!r})"
