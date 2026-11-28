@@ -11,7 +11,9 @@ back. `load_plugins` probes each file in a child but then imports the
 survivors again for real, so calling it here would execute drop-in
 top-level code inside the HTTP server. A module that hangs or mutates
 state on its second import must not be able to do that to the dashboard.
-The result is cached per folder: a re-scan is an explicit cache reset.
+The result is cached per folder. The dashboard passes `refresh=True` to
+rescan when the folder's Python files change; an ordinary read keeps using
+the cached answer until `reset_cache()`.
 """
 
 import json
@@ -61,6 +63,31 @@ print(plugin_inventory._END)
 _TYPE_NAMES = {int: "int", float: "float", bool: "bool", str: "str"}
 
 _cache = {}
+_fingerprints = {}
+
+
+def _fingerprint(folder):
+    """Names, sizes and mtimes of the drop-in files in `folder`.
+
+    Cheap enough to compute on every dashboard read. A change here means the
+    cached admission may no longer describe the folder.
+    """
+    if not os.path.isdir(folder):
+        return ()
+    rows = []
+    for name in sorted(os.listdir(folder)):
+        if not name.endswith(".py"):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if not os.path.isfile(path):
+                continue
+            st = os.stat(path)
+        except OSError:
+            rows.append((name, None, None))
+            continue
+        rows.append((name, st.st_size, st.st_mtime_ns))
+    return tuple(rows)
 
 
 def _type_name(kind):
@@ -112,8 +139,13 @@ def _failure(message):
     return {"error": message}
 
 
-def _admit(plugin_dir):
+def _admit(plugin_dir, refresh=False):
     folder = os.path.abspath(plugin_dir or PLUGIN_DIR)
+    if refresh:
+        current = _fingerprint(folder)
+        if _fingerprints.get(folder) != current:
+            _cache.pop(folder, None)
+        _fingerprints[folder] = current
     if folder not in _cache:
         try:
             proc = subprocess.run(
@@ -144,17 +176,18 @@ def _admit(plugin_dir):
     return _cache[folder]
 
 
-def inventory(plugin_dir=None):
+def inventory(plugin_dir=None, refresh=False):
     """Every selectable plugin, its config schema, and every refusal.
 
     `plugin_dir` defaults to the top-level `plugins/` folder the conductor
     scans by default. A missing folder is not an error: container images
     copy `ml/` and not `plugins/`, so the answer is simply the built-ins.
     A child-side failure becomes an `error` key, not an exception that
-    would blank the whole panel.
+    would blank the whole panel. `refresh=True` rescans when the folder's
+    Python files changed since the cached answer was taken.
     """
     folder = os.path.abspath(plugin_dir or PLUGIN_DIR)
-    payload = _admit(folder)
+    payload = _admit(folder, refresh=refresh)
     if "error" in payload:
         result = _failure(payload["error"])
         result.update(
@@ -173,3 +206,4 @@ def inventory(plugin_dir=None):
 def reset_cache():
     """Forget the admission results (tests, and a manual re-scan)."""
     _cache.clear()
+    _fingerprints.clear()
