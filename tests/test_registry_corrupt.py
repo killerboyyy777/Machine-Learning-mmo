@@ -115,9 +115,46 @@ def test_unexpected_shape_and_bad_rows_are_skipped():
     print("REGISTRY_BAD_ROWS_OK")
 
 
+def test_string_numeric_fields_are_skipped():
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = {
+            "agents": [
+                {
+                    "agent_id": "bad-episodes",
+                    "agent_type": "linear",
+                    "episodes": "5",
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "bad-reward",
+                    "agent_type": "linear",
+                    "episodes": 2,
+                    "total_reward": "1.0",
+                },
+                {
+                    "agent_id": "ok",
+                    "agent_type": "linear",
+                    "episodes": 3,
+                    "total_reward": 2.0,
+                },
+            ]
+        }
+        path = _write(tmp, json.dumps(payload))
+        reg = Registry(os.path.join(tmp, "reg"), max_agents=5)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            reg.load(path=path)
+        assert "skipping malformed agent entry" in out.getvalue(), out.getvalue()
+        snap = reg.snapshot()
+        assert snap["total"] == 1, snap
+        assert [a["agent_id"] for a in snap["agents"]] == ["ok"], snap
+        assert snap["agents"][0]["mean_reward"] == round(2.0 / 3, 4), snap
+    print("REGISTRY_FIELD_TYPES_OK")
+
+
 if __name__ == "__main__":
     test_valid_registry_restores_entries_exactly()
     test_missing_registry_is_a_silent_noop()
     test_corrupt_json_starts_an_empty_conductor()
     test_unexpected_shape_and_bad_rows_are_skipped()
+    test_string_numeric_fields_are_skipped()
     print("ALL_REGISTRY_CORRUPT_OK")

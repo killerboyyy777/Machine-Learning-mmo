@@ -261,6 +261,16 @@ def config_editor_check(folder):
         "ml", "curriculum", "CURRICULUM_THRESHOLDS", "[0,5,15,30]"
     )
     assert value == [0, 5, 15, 30] and error is None, (value, error)
+    # Empty slots must not be dropped before the count check (#1084).
+    for bad in ("[2,,1]", "[2,1,]", "2,,1"):
+        value, error = config_schema.validate(
+            "server", "economy", "BANK_INTEREST_RATES", bad
+        )
+        assert value is None and "empty element" in error, (bad, value, error)
+    value, error = config_schema.validate(
+        "server", "economy", "BANK_INTEREST_RATES", "[2, 1]"
+    )
+    assert value == [2, 1] and error is None, (value, error)
 
     tax = config_schema.field_spec("server", "economy", "TAX_RATE")
     cap = config_schema.field_spec("server", "economy", "INVENTORY_CAP")
@@ -271,6 +281,18 @@ def config_editor_check(folder):
     assert config_schema.format_value(tax, 2) == "2.0"
     assert config_schema.format_value(cap, 40) == "40"
     assert config_schema.format_value(thr, [0, 5, 15, 30]) == "[0, 5, 15, 30]"
+    # A submitted float must survive the writer's round-trip check (#1083).
+    precise = 0.123456789
+    assert config_schema.format_value(tax, precise) == "0.123456789"
+    assert config_schema.format_value(thr, [precise, 5, 15, 30]) == (
+        "[0.123456789, 5, 15, 30]"
+    )
+    path = sandbox("server_config.json", "server_config.json")
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"economy": {"TAX_RATE": precise}}
+    )
+    assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+    assert json.loads(read_text(path))["economy"]["TAX_RATE"] == precise
 
     # --- the writer is byte-stable, which is the whole point ----------------
     path = sandbox("server_config.json", "server_config.json")

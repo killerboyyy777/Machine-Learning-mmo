@@ -28,6 +28,10 @@ RESET_MODES = ("none", "lineage", "cell", "all")
 REGISTRY_HISTORY_CAP = 512
 
 
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class AgentEntry:
     """One agent in the registry."""
 
@@ -380,8 +384,24 @@ class Registry:
         with self._lock:
             for a in agents:
                 try:
+                    agent_id = a["agent_id"]
+                    if not isinstance(agent_id, str):
+                        raise TypeError("agent_id must be a string")
+                    episodes = a.get("episodes", 0)
+                    if not _is_number(episodes):
+                        raise TypeError("episodes must be a number")
+                    if "total_reward" in a:
+                        total_reward = a["total_reward"]
+                        if not _is_number(total_reward):
+                            raise TypeError("total_reward must be a number")
+                    else:
+                        # Pre-#46 snapshots only stored the rounded mean.
+                        mean_reward = a.get("mean_reward", 0)
+                        if not _is_number(mean_reward):
+                            raise TypeError("mean_reward must be a number")
+                        total_reward = mean_reward * episodes
                     entry = AgentEntry(
-                        a["agent_id"],
+                        agent_id,
                         a["agent_type"],
                         a.get("branch", "experimental"),
                         a.get("checkpoint", ""),
@@ -389,12 +409,8 @@ class Registry:
                         character=a.get("character"),
                         parent_id=a.get("parent_id"),
                     )
-                    entry.episodes = a.get("episodes", 0)
-                    if "total_reward" in a:
-                        entry.total_reward = a["total_reward"]
-                    else:
-                        # Pre-#46 snapshots only stored the rounded mean.
-                        entry.total_reward = a.get("mean_reward", 0) * entry.episodes
+                    entry.episodes = episodes
+                    entry.total_reward = total_reward
                     entry.alive = a.get("alive", True)
                 except (AttributeError, KeyError, TypeError, ValueError) as e:
                     # One torn row must not keep the rest of the population

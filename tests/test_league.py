@@ -115,6 +115,19 @@ def test_pfsp_weighted_win_rate_uniform_fallback():
     print("PFSP_WINRATE_UNIFORM_FALLBACK_OK")
 
 
+def test_unhashable_outcomes_are_draws():
+    book = OpponentBook()
+    for outcome in ([], {}, ["win"], {"win": 1}, None):
+        book.record("champ", "rival", outcome)
+    assert book.stats("champ", "rival") == {
+        "games": 5,
+        "wins": 0,
+        "losses": 0,
+        "draws": 5,
+    }
+    print("LEAGUE_OUTCOME_TYPES_OK")
+
+
 def test_ingest_arena_history():
     book = OpponentBook()
     rows = [
@@ -172,6 +185,7 @@ def main():
     test_pfsp_samples_toward_losses_with_a_floor()
     test_pfsp_weighted_win_rate()
     test_pfsp_weighted_win_rate_uniform_fallback()
+    test_unhashable_outcomes_are_draws()
     test_ingest_arena_history()
     test_expected_score_matches_server_formula()
     test_paired_seed_summary()

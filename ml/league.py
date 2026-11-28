@@ -30,13 +30,17 @@ def _outcome(value):
     """Normalize a bout outcome to a 'wins' / 'losses' / 'draws' row key.
 
     Accepts the words and the 1/0/0.5 numbers used by arena history so a
-    recorded bout can be fed straight in. Unknown values are a draw rather
-    than a crash: a malformed row must not poison the sampling table.
+    recorded bout can be fed straight in. Unknown values, including JSON
+    lists and objects, are a draw rather than a crash: a malformed row must
+    not poison the sampling table.
     """
-    if value in _WIN:
-        return "wins"
-    if value in _LOSS:
-        return "losses"
+    try:
+        if value in _WIN:
+            return "wins"
+        if value in _LOSS:
+            return "losses"
+    except TypeError:
+        pass
     return "draws"
 
 
