@@ -76,7 +76,6 @@ from ml_env import (
     quest_charm_cost,
     quest_charm_net,
     reset_with_retry,
-    sample_goal,
 )
 from gcrl import (
     GOAL_DIM,
@@ -87,6 +86,7 @@ from gcrl import (
     her_candidates,
     her_relabel,
     policy_input_size,
+    sample_goal,
     sample_her_goal,
     sparse_reward,
 )
@@ -344,9 +344,9 @@ class TorchDQNAgent:
         return self.epsilon_start + (self.epsilon_end - self.epsilon_start) * progress
 
     def set_goal(self, goal=None) -> None:
-        """Adopt a goal from env info (or sample one when none is given)."""
-        if self.her:
-            self.goal = goal_vector(goal) if goal else goal_vector(sample_goal())
+        """Adopt a goal from env info; a missing goal keeps this episode's."""
+        if self.her and goal:
+            self.goal = goal_vector(goal)
 
     def policy_features(self, features: list[float]) -> list[float]:
         return list(features) + list(self.goal) if self.her else list(features)

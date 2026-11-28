@@ -44,9 +44,15 @@ from ml_env import (
     quest_charm_net,
     reset_with_retry,
     safe_spread_rooms,
-    sample_goal,
 )
-from gcrl import GOAL_DIM, add_vectors, flows_vector, sparse_reward
+from gcrl import (
+    GOAL_DIM,
+    add_vectors,
+    flows_vector,
+    goal_vector,
+    sample_goal,
+    sparse_reward,
+)
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
 
@@ -186,12 +192,14 @@ class Runner:
         self.index = index
         self.name = f"{farm.args.name_prefix}{index}"
         self.spawn_room = farm.spawn_room_for(index)
+        self.goal = sample_goal() if getattr(farm.args, "her", False) else None
+        self.goal_vec = goal_vector(self.goal) if self.goal else []
         self.env = TextMMOEnv(
             self.name,
             url=farm.args.url,
             spawn_room=self.spawn_room,
             reward_formula=farm.args.reward_formula,
-            goal=sample_goal() if getattr(farm.args, "her", False) else None,
+            goal=self.goal,
         )
         self.achieved = [0.0] * GOAL_DIM
         self.episode_count = 0
@@ -238,9 +246,9 @@ class Runner:
         self.episode = f"{self.index}:{self.episode_count}"
         self.step_in_episode = 0
         if getattr(self.farm.args, "her", False):
-            goal = sample_goal()
-            self.env.goal = goal
-            self.farm.agent.set_goal(goal)
+            self.goal = sample_goal()
+            self.goal_vec = goal_vector(self.goal)
+            self.env.goal = self.goal
         self.achieved = [0.0] * GOAL_DIM
 
     def transition_targets(self, next_obs, next_features, info, action_name):
@@ -313,6 +321,8 @@ class Runner:
             await self.reset()
             while self.farm.reserve_step():
                 epsilon = self.farm.agent._epsilon()
+                if getattr(self.farm.args, "her", False):
+                    self.farm.agent.set_goal(self.goal)
                 action_index = self.farm.agent.act(
                     self.features, epsilon, self.env.valid_action_mask()
                 )
@@ -353,7 +363,7 @@ class Runner:
                     next_achieved = add_vectors(
                         self.achieved, flows_vector(info.get("reward_vector"))
                     )
-                    train_reward = sparse_reward(next_achieved, self.farm.agent.goal)
+                    train_reward = sparse_reward(next_achieved, self.goal_vec)
                 transition = {
                     "state": self.features,
                     "action": action_index,
@@ -370,7 +380,7 @@ class Runner:
                 }
                 if getattr(self.farm.args, "her", False):
                     transition.update(
-                        goal=list(self.farm.agent.goal),
+                        goal=list(self.goal_vec),
                         achieved=list(self.achieved),
                         next_achieved=list(next_achieved),
                         score_reward=reward,

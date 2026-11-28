@@ -7,9 +7,11 @@ without it; instantiating this plugin without torch raises a clear error.
 from . import AgentPlugin, register
 
 try:
-    from ..ml_env import GOAL_AXES, flatten_obs, sample_goal
+    from ..ml_env import GOAL_AXES, flatten_obs
 except ImportError:
-    from ml_env import GOAL_AXES, flatten_obs, sample_goal
+    from ml_env import GOAL_AXES, flatten_obs
+
+from torch_agents.gcrl import goal_vector, has_positive_goal, sample_goal
 
 GOAL_DIM = len(GOAL_AXES)
 
@@ -74,6 +76,12 @@ class TorchPlugin(AgentPlugin):
         state["id"] = f"{key}:{state['episode']}"
         self._episodes[key] = state
         self._achieved[key] = [0.0] * GOAL_DIM
+        if getattr(self, "her", False) and not has_positive_goal(
+            goal_vector(getattr(env, "goal", None))
+        ):
+            goal = sample_goal()
+            env.goal = goal
+            self._agent.set_goal(goal)
 
     def _wrap_env(self, env):
         original_step = env.step
@@ -102,7 +110,9 @@ class TorchPlugin(AgentPlugin):
 
         def policy(obs, agent_id, mask=None, env=None):
             if env is not None:
-                self._agent.set_goal(getattr(env, "goal", None))
+                goal = getattr(env, "goal", None)
+                if has_positive_goal(goal_vector(goal)):
+                    self._agent.set_goal(goal)
                 # The supervisor's learn hook does not carry step info, so
                 # capture it here for the reward vector HER needs.
                 if not getattr(env, "_gcrl_wrapped", False):
@@ -128,13 +138,7 @@ class TorchPlugin(AgentPlugin):
         if next_mask is not None:
             transition["next_mask"] = next_mask
         if getattr(self, "her", False):
-            from torch_agents.gcrl import (
-                add_vectors,
-                flows_vector,
-                goal_vector,
-                has_positive_goal,
-                sparse_reward,
-            )
+            from torch_agents.gcrl import add_vectors, flows_vector, sparse_reward
 
             context = self._step_context
             env, info = context if context else (None, None)
@@ -147,7 +151,7 @@ class TorchPlugin(AgentPlugin):
             achieved = self._achieved.get(key) or [0.0] * GOAL_DIM
             goal = goal_vector(getattr(env, "goal", None))
             if not has_positive_goal(goal):
-                goal = self._agent.goal or goal_vector(sample_goal())
+                goal = self._agent.goal
             if info is not None:
                 achieved = add_vectors(
                     achieved, flows_vector(info.get("reward_vector"))
