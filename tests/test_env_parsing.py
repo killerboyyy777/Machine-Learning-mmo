@@ -16,7 +16,13 @@ import sys
 import tempfile
 
 sys.path.insert(
-    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ml")
+    0,
+    os.path.join(
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+        ),
+        "ml",
+    ),
 )
 
 import ml_env
@@ -757,7 +763,9 @@ def test_ammo_effect_contracts():
     assert flatten_obs(obs)[-len(ml_env.AMMO_EFFECT_KINDS) :] == (
         obs["ammo_effect_flags"]
     )
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+    )
     if root not in sys.path:
         sys.path.insert(0, root)
     from ml.plugins.linear import LinearPlugin
@@ -783,7 +791,9 @@ def test_ammo_effect_contracts():
             )
         # A 225-input checkpoint is refused with a warning, not reshaped.
         assert LinearQAgent(OBS_SIZE, N_ACTIONS).load(old) is False
-    with open(os.path.join(root, "README.md"), encoding="utf-8") as readme:
+    with open(
+        os.path.join(os.path.dirname(root), "README.md"), encoding="utf-8"
+    ) as readme:
         docs = readme.read()
     assert f"({OBS_SIZE} obs dims, {N_ACTIONS} actions)" in docs, docs[:200]
     for token in (

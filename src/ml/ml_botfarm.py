@@ -20,7 +20,7 @@ single-run ml_client prints). The evaluation task periodically looks at the
 most-fit bot; if it beats the stored best, the current weights are promoted.
 
 Run:
-    python3 server.py                      # terminal 1
+    python3 src/server.py                      # terminal 1
     python3 ml_botfarm.py --bots 4         # terminal 2, until Ctrl+C
 
 Options:
@@ -60,7 +60,7 @@ try:
     )
     from .runlog import seed_everything, start_run
 except ImportError:
-    # Running as a script (python ml/ml_botfarm.py): no parent package.
+    # Running as a script (python src/ml/ml_botfarm.py): no parent package.
     from ml_client import LinearQAgent
     from ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
     from plugins.scripted import (  # noqa: F401
@@ -575,4 +575,4 @@ if __name__ == "__main__":
         asyncio.run(main())
     except (OSError, ConnectionError) as e:
         print(f"Could not reach the server: {e}")
-        print("Start the engine first: python server.py")
+        print("Start the engine first: python src/server.py")

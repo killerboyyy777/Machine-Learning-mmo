@@ -4,8 +4,8 @@ running both checkpoints on identical seeds.
 
 Live (needs the server)::
 
-    python server.py                                  # terminal 1
-    python -m torch_agents.eval --checkpoint torch_agents/ml_best.json --seeds 10
+    python src/server.py                                  # terminal 1
+    python -m torch_agents.eval --checkpoint src/torch_agents/ml_best.json --seeds 10
     python -m torch_agents.eval --checkpoint A.pt --baseline B.pt --seeds 10
 
 Seeds control agent-side RNG only (action sampling is off at epsilon=0,
@@ -428,4 +428,4 @@ if __name__ == "__main__":
         main()
     except (OSError, ConnectionError) as e:
         print(f"Could not reach the server: {e}")
-        print("Start the engine first: python server.py")
+        print("Start the engine first: python src/server.py")

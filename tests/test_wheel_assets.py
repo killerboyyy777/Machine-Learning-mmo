@@ -21,8 +21,17 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
 PYPROJECT = ROOT / "pyproject.toml"
 MANIFEST = ROOT / "MANIFEST.in"
+
+# Drop-in plugins stay at the checkout root; shipped code and inputs live in src/.
+ROOT_ASSETS = frozenset({"plugins/README.md", "plugins/redteam.py"})
+
+
+def asset_path(rel):
+    return (ROOT if rel in ROOT_ASSETS else SRC) / rel
+
 
 ASSETS = (
     "dashboard.html",
@@ -38,16 +47,23 @@ ASSETS = (
 
 def test_assets_exist():
     for rel in ASSETS:
-        assert (ROOT / rel).is_file(), rel
+        assert asset_path(rel).is_file(), rel
     print("ASSETS_EXIST_OK")
 
 
 def test_package_data_covers_assets():
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    patterns = data["tool"]["setuptools"]["package-data"]["ml"]
-    package_dir = (ROOT / "ml").resolve()
+    tools = data["tool"]["setuptools"]
     for rel in ASSETS:
-        target = str((ROOT / rel).resolve()).replace("\\", "/")
+        package = "plugins" if rel.startswith("plugins/") else "ml"
+        target = str(asset_path(rel).resolve()).replace("\\", "/")
+        if rel.endswith(".py") and package in tools["packages"]:
+            continue
+        patterns = tools["package-data"][package]
+        if package in tools["package-dir"]:
+            package_dir = (ROOT / tools["package-dir"][package]).resolve()
+        else:
+            package_dir = (ROOT / tools["package-dir"][""] / package).resolve()
         matched = any(
             fnmatch.fnmatch(
                 target, str((package_dir / pat).resolve()).replace("\\", "/")
@@ -61,9 +77,9 @@ def test_package_data_covers_assets():
 def test_manifest_includes_assets():
     text = MANIFEST.read_text(encoding="utf-8")
     for name in ("dashboard.html", "uplot.min.js", "world.json", "server_config.json"):
-        assert f"include {name}" in text, name
-    assert "recursive-include plugins *" in text
-    assert "recursive-include ml *.json" in text
+        assert f"include src/{name}" in text, name
+    assert "recursive-include plugins *.py" in text
+    assert "recursive-include src/ml *.json" in text
     print("MANIFEST_OK")
 
 

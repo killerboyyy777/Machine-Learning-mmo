@@ -15,7 +15,7 @@ import random
 import sys
 import types
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 import npc_tick_fixture  # noqa: E402
 from npc_tick_fixture import GOLDEN  # noqa: E402

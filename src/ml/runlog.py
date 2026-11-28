@@ -16,7 +16,7 @@ so it sorts chronologically as a string and reads well in a table.  Writers
 append samples while training; the dashboard reads the index fresh, which is
 what makes a finished run comparable to the one that is still going.
 
-Stdlib only, and a flat module in ml/ like versioning.py, so server.py and
+Stdlib only, and a flat module in src/ml/ like versioning.py, so server.py and
 both trainers can import it without torch.
 """
 
@@ -27,6 +27,11 @@ import re
 import time
 import uuid
 from urllib.parse import parse_qsl
+
+try:
+    from .root_paths import repo_root as _find_repo_root
+except ImportError:  # flat import from server and trainers
+    from root_paths import repo_root as _find_repo_root
 
 RUNS_DIRNAME = "runs"
 MANIFEST_NAME = "run.json"
@@ -71,7 +76,7 @@ MAX_QUERY_CHARS = 4096
 
 
 def repo_root():
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return _find_repo_root()
 
 
 def default_root():

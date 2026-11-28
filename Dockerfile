@@ -21,21 +21,16 @@ RUN if [ "$INSTALL_TORCH" = "1" ]; then \
       pip install --no-cache-dir -r requirements-train.txt; \
     fi
 
-# Runtime code: server (game + dashboard + GM stream), TUI + launcher,
-# configs, world, ML env + botfarm + conductor, torch agents.
-COPY server.py dashboard.html world.json server_config.json uplot.min.js config_schema.py config_write.py ./
-COPY start.py ./
-COPY tui/ ./tui/
-COPY ml/ ./ml/
-COPY torch_agents/ ./torch_agents/
-COPY harness/ ./harness/
-COPY plugins/ ./plugins/
+# Runtime code: the src tree (game + dashboard + configs + world, TUI and
+# launcher, ML env + botfarm + conductor, torch agents, harness).
+COPY src/ ./src/
+COPY plugins/ ./src/plugins/
 
 # Docker turns a non-existent volume target into a directory; seed the file
 # so the opt-in server-scores mount lands on scores.json and saves still rotate.
 RUN printf '{}\n' > scores.json
 
-RUN python -c "import rich, start, tui.app; print('DOCKER_TUI_IMPORT_OK')"
+RUN PYTHONPATH=/app/src python -c "import rich, start, tui.app; print('DOCKER_TUI_IMPORT_OK')"
 
 EXPOSE 8765 8766 8767
 
@@ -43,4 +38,4 @@ EXPOSE 8765 8766 8767
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=5 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8766/health').read()"
 
-CMD ["python", "server.py"]
+CMD ["python", "src/server.py"]

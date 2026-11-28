@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, os.path.join(ROOT, "ml"))
 
 from market_equilibrium import (  # noqa: E402

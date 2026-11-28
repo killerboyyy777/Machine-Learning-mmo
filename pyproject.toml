@@ -20,8 +20,10 @@ Homepage = "https://github.com/killerboyyy777/Machine-Learning-mmo"
 Repository = "https://github.com/killerboyyy777/Machine-Learning-mmo"
 
 [tool.setuptools]
+package-dir = {"" = "src", plugins = "plugins"}
 py-modules = ["server", "start", "config_schema", "config_write"]
-packages = ["ml", "ml.conductor", "ml.modes", "ml.plugins", "torch_agents", "tui", "harness"]
+packages = ["ml", "ml.conductor", "ml.modes", "ml.plugins", "torch_agents", "tui", "harness", "plugins"]
 
 [tool.setuptools.package-data]
-ml = ["*.json", "conductor/*.json", "../dashboard.html", "../uplot.min.js", "../world.json", "../server_config.json", "../plugins/*.py", "../plugins/README.md"]
+ml = ["*.json", "conductor/*.json", "../dashboard.html", "../uplot.min.js", "../world.json", "../server_config.json"]
+plugins = ["README.md"]

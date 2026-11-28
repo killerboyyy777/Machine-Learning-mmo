@@ -14,10 +14,12 @@ import tempfile
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
 import server as srv
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 
 
 def dashboard_post_json_check():
@@ -2987,7 +2989,12 @@ async def main():
     # --- Commercial tax rounding + 1g payouts (#195.8) ---
     sys.path.insert(
         0,
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ml"),
+        os.path.join(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+            ),
+            "ml",
+        ),
     )
     from ml_env import market_tax as _env_tax
 
@@ -4652,6 +4659,7 @@ async def main():
 
     overlay = _os2.path.join(
         _os2.path.dirname(_os2.path.dirname(_os2.path.abspath(__file__))),
+        "src",
         "ml",
         "conductor",
         "soak_server_config.json",

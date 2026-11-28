@@ -6,7 +6,7 @@ Run from the repo root with python tests/test_balance_profile_scope.py.
 import os
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 import ml.balance as bal  # noqa: E402

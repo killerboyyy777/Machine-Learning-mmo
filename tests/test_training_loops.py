@@ -15,9 +15,17 @@ import tempfile
 import types
 
 sys.path.insert(
-    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ml")
+    0,
+    os.path.join(
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+        ),
+        "ml",
+    ),
 )
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
 
 from ml_client import LinearQAgent
 from ml_env import N_ACTIONS, OBS_SIZE
@@ -114,7 +122,10 @@ try:
     sys.path.insert(
         0,
         os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "torch_agents"
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
+            ),
+            "torch_agents",
         ),
     )
     from dqn_agent import TorchDQNAgent

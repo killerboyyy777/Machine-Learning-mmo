@@ -11,7 +11,7 @@ swapping LinearQAgent for a small PyTorch MLP is a drop-in change: it only
 needs to expose the same act()/update() shape.
 
 Run:
-    python3 server.py                       # in one terminal
+    python3 src/server.py                       # in one terminal
     python3 ml_client.py                    # in another
     python3 ml_client.py --name MLAgent --steps 5000   # longer run, same character
 
@@ -34,7 +34,7 @@ try:
     from .runlog import seed_everything, start_run
     from .versioning import checkpoint_version, version_notes
 except ImportError:
-    # Running as a script (python ml/ml_client.py) or imported as a
+    # Running as a script (python src/ml/ml_client.py) or imported as a
     # top-level module (tests/test_persistence.py): no parent package.
     from ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
     from runlog import seed_everything, start_run

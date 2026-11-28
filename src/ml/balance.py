@@ -11,20 +11,20 @@ job or the release checklist can gate on it. The nightly soak is untouched.
 Usage::
 
     # Offline: the matrix, what each scenario needs, what is skipped and why
-    python ml/balance.py matrix
+    python src/ml/balance.py matrix
 
     # PR smoke (10 min, 10 agents; server must already be up, see README)
-    python ml/balance.py run --profile smoke
+    python src/ml/balance.py run --profile smoke
 
     # Release gate (4h x 20 agents x seeds 700/701/702)
-    python ml/balance.py run --profile gate
+    python src/ml/balance.py run --profile gate
 
     # Re-score stored measurements, comparing against the v0.10.0 baseline
-    python ml/balance.py evaluate --measurements balance/measurements-gate-700.json \
+    python src/ml/balance.py evaluate --measurements balance/measurements-gate-700.json \
         --baseline balance/baseline-08f7453.json
 
     # Capture a baseline (default: 08f7453, seed 700, 1h, 20 agents)
-    python ml/balance.py baseline --seed 700 --commit 8f7453 \
+    python src/ml/balance.py baseline --seed 700 --commit 8f7453 \
         --out balance/baseline-08f7453.json
 
 Override the thresholds without editing code with ``--thresholds FILE``, a
@@ -52,7 +52,7 @@ import urllib.error
 import urllib.request
 from itertools import pairwise
 
-# ``python ml/balance.py`` puts ml/ on sys.path, not the repo root; the
+# ``python src/ml/balance.py`` puts src/ml/ on sys.path, not the repo root; the
 # conductor/plugins imports below expect the root (same as soak.py).
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:

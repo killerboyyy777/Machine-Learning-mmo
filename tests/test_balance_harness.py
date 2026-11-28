@@ -19,7 +19,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 import ml.balance as bal  # noqa: E402
@@ -1283,7 +1283,7 @@ def test_matrix_catalog():
 
 
 def test_committed_baseline_is_readable():
-    path = os.path.join(ROOT, "balance", "baseline-08f7453.json")
+    path = os.path.join(os.path.dirname(ROOT), "balance", "baseline-08f7453.json")
     assert os.path.isfile(path), "the reference baseline must stay committed"
     with open(path, encoding="utf-8") as fh:
         baseline = json.load(fh)

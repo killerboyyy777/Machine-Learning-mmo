@@ -11,7 +11,7 @@ the swap; its blocks were removed, not ported.
 import os
 import re
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 # --- canonical dashboard contract (#207 swap of the #205 revamp) ---
 html = open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 tabs = re.findall(r'data-tab="([\w-]+)"', html)
@@ -130,7 +130,9 @@ assert "ctx.setLineDash(outdoor ? [5, 4] : []);" in html
 import json as _json  # noqa: E402
 import os as _os  # noqa: E402
 
-_world = _json.load(open(_os.path.join(_os.path.dirname(__file__), "..", "world.json")))
+_world = _json.load(
+    open(_os.path.join(_os.path.dirname(__file__), "..", "src", "world.json"))
+)
 assert (
     len(_world["rooms"]) == 43
 )  # 32 map rooms + guild_hall + 6 wilds (#336) + 4 wild-interior chain rooms (#423)
@@ -155,7 +157,7 @@ assert '"cmd-"' in html and "function cmdClass" in html
 assert "a.seq ?? -1" in html and "localeCompare" in html
 assert "No scores recorded yet." in html
 # Server lane: seq field, fan-out registry, SSE route, start timestamp.
-_srv = open(_os.path.join(_os.path.dirname(__file__), "..", "server.py")).read()
+_srv = open(_os.path.join(_os.path.dirname(__file__), "..", "src", "server.py")).read()
 for tok in (
     '"seq": activity_seq',
     "activity_subscribers",
@@ -845,7 +847,7 @@ assert (
 print("A11Y_OK")
 
 # Issue 1072 requires the README ammo claim to match the dashboard render.
-readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+readme = open(os.path.join(os.path.dirname(ROOT), "README.md"), encoding="utf-8").read()
 _old_ammo_claim = (
     "including zero counts, and the dashboard Players table and "
     "character tracker show the same view"

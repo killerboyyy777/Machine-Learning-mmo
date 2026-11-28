@@ -13,6 +13,11 @@ import math
 import os
 import statistics
 
+try:
+    from .root_paths import asset_root
+except ImportError:  # flat import
+    from root_paths import asset_root
+
 # The market records item display names, while world.json is keyed by id.
 # A missing value is dropped rather than guessed, so a reference band is
 # only as complete as the world data that produced it.
@@ -217,8 +222,7 @@ def write_equilibrium(measurement_path, world_path=None, out_path=None):
     """
     measurement_path = os.path.abspath(measurement_path)
     base = os.path.basename(measurement_path)
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    world_path = world_path or os.path.join(root, "world.json")
+    world_path = world_path or os.path.join(asset_root(), "world.json")
     with open(world_path, encoding="utf-8") as handle:
         world = json.load(handle)
     with open(measurement_path, encoding="utf-8") as handle:

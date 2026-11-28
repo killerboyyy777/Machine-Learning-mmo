@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
 
 from ml.conductor.conductor import Conductor  # noqa: E402
@@ -20,7 +20,7 @@ from ml.conductor.supervisor import Supervisor  # noqa: E402
 from ml.structured_log import StructuredLog, build_row  # noqa: E402
 
 SOAK_SRC = os.path.join(ROOT, "ml", "conductor", "soak.py")
-WORKFLOW = os.path.join(ROOT, ".github", "workflows", "tests.yml")
+WORKFLOW = os.path.join(os.path.dirname(ROOT), ".github", "workflows", "tests.yml")
 
 
 def _rows(path):

@@ -1,6 +1,6 @@
 """Surgical config-file writer for the dashboard editor (#63).
 
-json.dump round-trips are unusable here. `ml/versioning.py` hashes the raw
+json.dump round-trips are unusable here. `src/ml/versioning.py` hashes the raw
 bytes of server_config.json and ml/ml_config.json into every checkpoint's
 config_hash, and `version_notes` reports "config differs" when it moves. A
 rewrite that reorders keys, drops the blank lines between sections, or spells

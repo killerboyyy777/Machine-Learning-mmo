@@ -1,7 +1,7 @@
 """Declarative schema for the two operator-editable config files (#63).
 
-Neither loader declares a schema: `server.py::_apply_config` and
-`ml/ml_env.py::_apply_ml_config` both coerce with `type(default)(value)`
+Neither loader declares a schema: `src/server.py::_apply_config` and
+`src/ml/ml_env.py::_apply_ml_config` both coerce with `type(default)(value)`
 and validate nothing else, so a negative tax rate or a 99999 dungeon floor
 loads silently. The dashboard editor needs bounds and help text to render
 and validate a form, and this is the only place those can live without
