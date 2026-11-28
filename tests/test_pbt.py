@@ -192,7 +192,7 @@ print("PBT_DOC_CLAIM_OK")
 # --- #39: goal-conditioned Q learning with hindsight replay -------------------
 import contextlib  # noqa: E402
 import io  # noqa: E402
-from types import ModuleType  # noqa: E402
+from types import ModuleType, SimpleNamespace  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
 from torch_agents import gcrl  # noqa: E402
@@ -283,6 +283,15 @@ def test_gcrl_her_relabeling():
     assert relabeled["relabeled"] is True
     assert transition["reward"] == 0.0 and transition["goal"] == desired
     assert gcrl.sample_her_goal([transition], rng=_FixedRng()) == achieved
+
+    earlier = dict(transition, episode="e", step=0, done=False)
+    later = dict(transition, episode="e", step=1, done=False)
+    other = dict(transition, episode="f", step=2, done=False)
+    terminal = dict(transition, episode="e", step=3, done=True)
+    batch = [earlier, later, other, terminal]
+    assert gcrl.her_candidates(batch, earlier) == [later]
+    assert gcrl.her_candidates(batch, later) == []
+    assert gcrl.her_candidates(batch, terminal) == []
     print("GCRL_HER_RELABEL_OK")
 
 
@@ -349,15 +358,79 @@ def test_gcrl_plugin_captures_step_info():
     print("GCRL_PLUGIN_HER_OK")
 
 
+def test_gcrl_plugin_reset_and_goal_fallback():
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.goal = []
+            self.stored = []
+
+        def set_goal(self, goal=None):
+            self.goal = gcrl.goal_vector(goal) if goal else []
+
+        def act(self, features, epsilon, mask=None):
+            return 1
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+    fake = ModuleType("torch_agents.dqn_agent")
+    fake.TorchDQNAgent = Recorder
+
+    class Env:
+        def __init__(self):
+            self.goal = None
+            self.reset_calls = 0
+
+        async def reset(self):
+            self.reset_calls += 1
+            return {}
+
+        async def step(self, action):
+            return (
+                {},
+                1.0,
+                False,
+                {
+                    "goal": {},
+                    "reward_vector": {"score": 3.0},
+                },
+            )
+
+    sampled = {"w_score": 1.0}
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            with patch.object(torch_plugin, "sample_goal", return_value=sampled):
+                plugin = torch_plugin.TorchPlugin(her=True)
+                env = Env()
+                plugin.make_policy()({}, "a", None, env)
+                asyncio.run(env.step(0))
+                plugin.learn({}, 0, 1.0, {}, False)
+                stored = plugin._agent.stored[0]
+                assert gcrl.has_positive_goal(stored["goal"]), stored
+                assert stored["goal"][gcrl.GOAL_AXES.index("score")] == 1.0
+                assert stored["reward"] == 1.0, stored
+                assert plugin._achieved[id(env)][gcrl.GOAL_AXES.index("score")] == 3.0
+                asyncio.run(env.reset())
+                assert env.reset_calls == 1
+                assert plugin._achieved[id(env)] == [0.0] * gcrl.GOAL_DIM
+                assert plugin._episodes[id(env)]["step"] == 0
+    print("GCRL_PLUGIN_RESET_GOAL_OK")
+
+
 def test_gcrl_agent_learn_with_torch():
     import importlib.util
 
     if importlib.util.find_spec("torch") is None:
         return
+    import torch_agents.dqn_agent as dqn_module
     from torch_agents.dqn_agent import TorchDQNAgent
     from ml_env import N_ACTIONS
 
-    plain = TorchDQNAgent()
+    plain = TorchDQNAgent(replay_size=8, batch_size=4)
     assert plain.q.trunk[0].in_features == gcrl.OBS_SIZE
     her = TorchDQNAgent(her=True, replay_size=8, batch_size=4)
     assert her.q.trunk[0].in_features == gcrl.policy_input_size(True)
@@ -368,24 +441,101 @@ def test_gcrl_agent_learn_with_torch():
         with contextlib.redirect_stdout(out):
             assert her.load_weights(plain_path) is False
         assert "Refusing checkpoint" in out.getvalue(), out.getvalue()
-    goal = [1.0] + [0.0] * (gcrl.GOAL_DIM - 1)
-    achieved = [0.0, 2.0] + [0.0] * (gcrl.GOAL_DIM - 2)
-    for i in range(4):
-        her.store(
-            {
-                "state": [0.1] * gcrl.OBS_SIZE,
-                "action": i % N_ACTIONS,
-                "reward": 0.0,
-                "next_state": [0.1] * gcrl.OBS_SIZE,
-                "next_mask": [1] * N_ACTIONS,
-                "done": False,
-                "goal": list(goal),
-                "next_achieved": list(achieved),
-            }
+        her_path = os.path.join(tmp, "her.pt")
+        her.save_weights(her_path)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert plain.load_weights(her_path) is False
+        message = out.getvalue()
+        assert "policy_input_size" in message and "her=False" in message, message
+
+    def base_transition(step):
+        return {
+            "state": [0.1] * gcrl.OBS_SIZE,
+            "action": step % N_ACTIONS,
+            "reward": 0.0,
+            "next_state": [0.1] * gcrl.OBS_SIZE,
+            "next_mask": [1] * N_ACTIONS,
+            "done": False,
+        }
+
+    widths = []
+    real_plain_q = plain.q.get_q
+
+    def plain_q(x):
+        widths.append(int(x.shape[1]))
+        return real_plain_q(x)
+
+    with patch.object(plain.q, "get_q", side_effect=plain_q):
+        for step in range(4):
+            plain.store(base_transition(step))
+        plain.learn()
+    assert widths and set(widths) == {gcrl.OBS_SIZE}, widths
+
+    goal = [5.0] + [0.0] * (gcrl.GOAL_DIM - 1)
+    her_widths = []
+    real_her_q = her.q.get_q
+
+    def her_q(x):
+        her_widths.append(int(x.shape[1]))
+        return real_her_q(x)
+
+    for step, score in enumerate((0.0, 0.5, 1.0, 2.0)):
+        transition = base_transition(step)
+        achieved = [score] + [0.0] * (gcrl.GOAL_DIM - 1)
+        transition.update(
+            goal=list(goal),
+            next_achieved=achieved,
+            episode="e",
+            step=step,
         )
-    losses = her.learn()
+        her.store(transition)
+    relabeled = []
+    real_relabel = dqn_module.her_relabel
+
+    def spy_relabel(transition, achieved=None):
+        result = real_relabel(transition, achieved)
+        relabeled.append(result)
+        return result
+
+    with patch.object(dqn_module, "her_relabel", side_effect=spy_relabel):
+        with patch.object(her.q, "get_q", side_effect=her_q):
+            losses = her.learn()
     assert all(v is not None for v in losses.values()), losses
+    assert len(relabeled) >= 2
+    for copy in relabeled:
+        assert copy["goal"] != goal, copy["goal"]
+        assert copy["reward"] == gcrl.sparse_reward(copy["next_achieved"], copy["goal"])
+    assert set(her_widths) == {gcrl.policy_input_size(True)}, her_widths
     print("GCRL_TORCH_LEARN_OK")
+
+
+def test_gcrl_farm_legacy_args():
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        return
+    sys.path.insert(0, os.path.join(_ROOT, "src", "torch_agents"))
+    from torch_farm import Runner
+
+    args = SimpleNamespace(
+        name_prefix="T", url="ws://x", spawn_spread=False, reward_formula=None
+    )
+    farm = SimpleNamespace(
+        args=args,
+        agent=SimpleNamespace(
+            intrinsic_accept=1.0,
+            intrinsic_progress=2.0,
+            _rnd_weight=lambda: 0.0,
+        ),
+        spawn_rooms=[],
+        spawn_room_for=lambda index: None,
+    )
+    runner = Runner(0, farm)
+    assert getattr(args, "her", False) is False
+    assert runner.achieved == [0.0] * gcrl.GOAL_DIM
+    assert runner.transition_targets({"gold_raw": 0}, [], {}, "attack")[3] == 0.0
+    print("GCRL_LEGACY_ARGS_OK")
 
 
 test_gcrl_opt_in_flag()
@@ -394,6 +544,8 @@ test_gcrl_goal_and_flow_vectors()
 test_gcrl_her_relabeling()
 test_gcrl_checkpoint_refusal()
 test_gcrl_plugin_captures_step_info()
+test_gcrl_plugin_reset_and_goal_fallback()
 test_gcrl_agent_learn_with_torch()
+test_gcrl_farm_legacy_args()
 
 print("ALL_PBT_OK")

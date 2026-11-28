@@ -84,6 +84,7 @@ from gcrl import (
     checkpoint_refusal,
     flows_vector,
     goal_vector,
+    her_candidates,
     her_relabel,
     policy_input_size,
     sample_her_goal,
@@ -316,6 +317,7 @@ class TorchDQNAgent:
         self.replay_idx = 0
 
         self.t_step = 0
+        self.episode_count = 0
         # Set by the CLI so a directly-constructed agent (tests) opens no run
         # directory; the run log is opt-in from the command line (#65).
         self.run = None
@@ -447,16 +449,19 @@ class TorchDQNAgent:
         batch = [self.replay[i] for i in indices if self.replay[i] is not None]
 
         # HER is additive: the sampled transitions stay in the batch, and a
-        # failed one gains a copy whose desired goal is an achieved goal from
-        # the same batch. The copy has a reachable goal, so the sparse reward
-        # teaches something instead of leaving the episode all zeros.
+        # failed one gains a copy whose desired goal was reached later in the
+        # same episode. Earlier steps and terminal steps cannot supply a goal
+        # this transition could have reached, so they never relabel it.
         if self.her:
             relabeled = []
             for t in batch:
-                if float(t.get("reward", 0.0)) == 0.0 and t.get("next_achieved"):
-                    achieved = sample_her_goal(batch)
-                    if achieved is not None:
-                        relabeled.append(her_relabel(t, achieved))
+                if t.get("done") or float(t.get("reward", 0.0)) != 0.0:
+                    continue
+                if not t.get("next_achieved"):
+                    continue
+                achieved = sample_her_goal(her_candidates(batch, t))
+                if achieved is not None:
+                    relabeled.append(her_relabel(t, achieved))
             batch = batch + relabeled
 
         if len(batch) < self.batch_size:
@@ -736,6 +741,14 @@ class TorchDQNAgent:
         try:
             ckpt = torch.load(path, weights_only=True)
             refusal = checkpoint_refusal(ckpt, self.her)
+            saved_width = ckpt.get("policy_input_size")
+            if not refusal and not self.her and saved_width is not None:
+                if int(saved_width) > OBS_SIZE:
+                    refusal = (
+                        f"checkpoint was saved with goal-conditioned "
+                        f"policy_input_size={int(saved_width)}, this run has "
+                        f"her=False and input width {OBS_SIZE}"
+                    )
             if refusal:
                 print(f"Refusing checkpoint {path}: {refusal}; starting fresh.")
                 return False
@@ -825,6 +838,7 @@ class TorchDQNAgent:
         end the whole training run with no log line naming the character.
         """
         obs = await reset_with_retry(env, name=self.name, on_retry=self.log_reset_retry)
+        self.episode_count += 1
         if self.her:
             goal = sample_goal()
             env.goal = goal
@@ -856,6 +870,7 @@ class TorchDQNAgent:
         quest2_accepts = 0
         intrinsic_total = 0.0
         achieved = [0.0] * GOAL_DIM
+        step_in_episode = 0
 
         start_step = self.t_step
         for offset in range(total_steps):
@@ -879,6 +894,8 @@ class TorchDQNAgent:
                 )
                 obs = await self.reset_env(env)
                 features = flatten_obs(obs)
+                achieved = [0.0] * GOAL_DIM
+                step_in_episode = 0
                 continue
             next_features = flatten_obs(next_obs)
 
@@ -1000,9 +1017,12 @@ class TorchDQNAgent:
                     achieved=list(achieved),
                     next_achieved=list(next_achieved),
                     score_reward=reward,
+                    episode=self.episode_count,
+                    step=step_in_episode,
                 )
             self.store(transition)
             achieved = next_achieved
+            step_in_episode += 1
 
             total_reward += reward
             recent_rewards.append(reward)
@@ -1056,6 +1076,7 @@ class TorchDQNAgent:
                 features = flatten_obs(obs)
                 epsilon = self._epsilon()
                 achieved = [0.0] * GOAL_DIM
+                step_in_episode = 0
 
         self.save_weights()
         print(f"\nTraining finished after {self.t_step} steps.")
@@ -1212,7 +1233,7 @@ def main():
         rnd_decay_steps=args.rnd_decay_steps,
         rnd_lr=args.rnd_lr,
         spawn_room=args.spawn_room,
-        her=args.her,
+        her=getattr(args, "her", False),
     )
     agent.load_weights()
     if args.run_record:

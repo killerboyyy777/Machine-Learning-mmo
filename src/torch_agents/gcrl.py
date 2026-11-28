@@ -98,10 +98,34 @@ def checkpoint_refusal(checkpoint, her=False):
     return None
 
 
-def sample_her_goal(batch, rng=None):
-    """Pick an achieved goal from a replay batch for hindsight relabeling."""
-    candidates = [t["next_achieved"] for t in batch if t.get("next_achieved")]
-    if not candidates:
+def has_positive_goal(vector):
+    """True when at least one axis carries a usable target."""
+    return any(float(value) > 0.0 for value in vector or [])
+
+
+def her_candidates(batch, transition):
+    """Later, non-terminal transitions from the same episode.
+
+    A goal reached after the transition is the only honest hindsight goal:
+    an earlier step has not reached it yet, and a terminal step cannot lead
+    anywhere. Replay batches mix episodes, so identity filters first.
+    """
+    episode = transition.get("episode")
+    step = transition.get("step", -1)
+    return [
+        t
+        for t in batch
+        if t.get("episode") == episode
+        and not t.get("done", False)
+        and t.get("step", -1) > step
+        and t.get("next_achieved")
+    ]
+
+
+def sample_her_goal(candidates, rng=None):
+    """Pick one achieved goal from a list of eligible transitions."""
+    goals = [t["next_achieved"] for t in candidates if t.get("next_achieved")]
+    if not goals:
         return None
     r = rng or random
-    return list(r.choice(candidates))
+    return list(r.choice(goals))

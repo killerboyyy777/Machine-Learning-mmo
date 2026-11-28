@@ -83,7 +83,7 @@ class TorchFarm:
             rnd_lr=args.rnd_lr,
             td_norm=args.td_norm,
             td_clip=args.td_clip,
-            her=args.her,
+            her=getattr(args, "her", False),
         )
         loaded = self.agent.load_weights(args.weights)
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
@@ -191,9 +191,12 @@ class Runner:
             url=farm.args.url,
             spawn_room=self.spawn_room,
             reward_formula=farm.args.reward_formula,
-            goal=sample_goal() if farm.args.her else None,
+            goal=sample_goal() if getattr(farm.args, "her", False) else None,
         )
         self.achieved = [0.0] * GOAL_DIM
+        self.episode_count = 0
+        self.episode = ""
+        self.step_in_episode = 0
         self.features = None
         self.obs = None
         self.prev_gold = 0.0
@@ -231,7 +234,10 @@ class Runner:
         self.prev_gold = float(self.obs.get("gold_raw", 0.0))
         self.prev_inventory = set(self.obs.get("inv_names", []) or [])
         self.prev_orders = []
-        if self.farm.args.her:
+        self.episode_count += 1
+        self.episode = f"{self.index}:{self.episode_count}"
+        self.step_in_episode = 0
+        if getattr(self.farm.args, "her", False):
             goal = sample_goal()
             self.env.goal = goal
             self.farm.agent.set_goal(goal)
@@ -343,7 +349,7 @@ class Runner:
 
                 next_achieved = self.achieved
                 train_reward = reward
-                if self.farm.args.her:
+                if getattr(self.farm.args, "her", False):
                     next_achieved = add_vectors(
                         self.achieved, flows_vector(info.get("reward_vector"))
                     )
@@ -362,15 +368,18 @@ class Runner:
                     "quest_intrinsic": quest_intrinsic,
                     "rnd_bonus": rnd_bonus,
                 }
-                if self.farm.args.her:
+                if getattr(self.farm.args, "her", False):
                     transition.update(
                         goal=list(self.farm.agent.goal),
                         achieved=list(self.achieved),
                         next_achieved=list(next_achieved),
                         score_reward=reward,
+                        episode=self.episode,
+                        step=self.step_in_episode,
                     )
                 self.farm.agent.store(transition)
                 self.achieved = next_achieved
+                self.step_in_episode += 1
                 self.farm.agent.t_step += 1
                 # learn() self-gates on minibatch fill (#222).
                 self.farm.agent.learn()
