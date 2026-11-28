@@ -129,9 +129,18 @@ async def test_non_string_args():
         "market_post": "item",
         "party_invite": "target",
     }
-    payloads = [b'{"cmd":"login","name":"ArgTypeBot"}'] + [
-        json.dumps({"cmd": cmd, field: 123}).encode() for cmd, field in fields.items()
+    numeric = [
+        {"cmd": "take", "item": "gold", "amount": 5},
+        {"cmd": "market_post", "item": "sword", "price": 99},
     ]
+    payloads = (
+        [b'{"cmd":"login","name":"ArgTypeBot"}']
+        + [
+            json.dumps({"cmd": cmd, field: 123}).encode()
+            for cmd, field in fields.items()
+        ]
+        + [json.dumps(msg).encode() for msg in numeric]
+    )
     calls = []
 
     async def spy(player, msg):
@@ -154,7 +163,7 @@ async def test_non_string_args():
         drop_entry("ArgTypeBot")
     replies = [m.get("text", "") for m in INBOX if isinstance(m, dict)]
     assert sum("must be a string" in text for text in replies) == len(fields), replies
-    assert calls == [], calls
+    assert calls == [msg["cmd"] for msg in numeric], calls
 
 
 async def main():

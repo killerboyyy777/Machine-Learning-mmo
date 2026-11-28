@@ -16287,8 +16287,7 @@ async def handle_connection(ws):
                 continue
             # Top guard (#190): malformed input must error, never drop the
             # connection. Non-dict JSON dies on .get(); non-string cmd dies
-            # on startswith()/dict lookup (unhashable); wrong-type fields
-            # die inside handlers (.strip() on 123 etc.).
+            # on startswith()/dict lookup (unhashable).
             if not isinstance(msg, dict):
                 await send(
                     player, {"type": "error", "text": "message must be a JSON object"}

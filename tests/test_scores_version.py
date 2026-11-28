@@ -31,6 +31,21 @@ try:
         srv.SCORES_FILE = path
         srv.SCORES = {}
 
+        # Manual edits can differ only by case. The later entry still wins,
+        # but the collapse must not be silent (#1098).
+        _write(
+            path,
+            {
+                "version": srv.SCORES_VERSION,
+                "scores": {"Alice": {"level": 1}, "alice": {"level": 2}},
+            },
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert srv.load_scores() == {"alice": {"level": 2}}
+        assert "duplicate score key 'alice'" in out.getvalue(), out.getvalue()
+        print("SCORES_CASE_DUPLICATE_OK")
+
         # A future version is left on disk and blocks writes, as the other
         # versioned state files do.
         raw = {"version": srv.SCORES_VERSION + 1, "scores": {"future": {}}}
@@ -93,21 +108,6 @@ try:
         _write(path, {})
         assert srv.load_scores() == {}
         print("SCORES_LEGACY_OK")
-
-        # Manual edits can differ only by case. The later entry still wins,
-        # but the collapse must not be silent (#1098).
-        _write(
-            path,
-            {
-                "version": srv.SCORES_VERSION,
-                "scores": {"Alice": {"level": 1}, "alice": {"level": 2}},
-            },
-        )
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            assert srv.load_scores() == {"alice": {"level": 2}}
-        assert "duplicate score key 'alice'" in out.getvalue(), out.getvalue()
-        print("SCORES_CASE_DUPLICATE_OK")
 finally:
     srv.SCORES_FILE = _saved_file
     srv.SCORES.clear()
