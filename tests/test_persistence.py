@@ -105,6 +105,25 @@ def torch_check(folder):
     print("TORCH_PERSISTENCE_OK")
 
 
+def version_root_check(folder):
+    import dqn_agent
+
+    seen = {}
+
+    def spy(obs_size, n_actions, root=None):
+        seen["root"] = root
+        return {"git_sha": "probe", "config_hash": "0" * 16, "saved_at": "now"}
+
+    real = dqn_agent.checkpoint_version
+    dqn_agent.checkpoint_version = spy
+    try:
+        TorchDQNAgent().save_weights(os.path.join(folder, "torch-root.pt"))
+    finally:
+        dqn_agent.checkpoint_version = real
+    assert seen.get("root") == ROOT, (seen, ROOT)
+    print("TORCH_ROOT_OK")
+
+
 def _same_torch_value(left, right):
     if isinstance(left, dict):
         return set(left) == set(right) and all(
@@ -811,6 +830,7 @@ with tempfile.TemporaryDirectory() as folder:
     linear_check(folder)
     linear_bad_checkpoint_check(folder)
     torch_check(folder)
+    version_root_check(folder)
     torch_transactional_load_check(folder)
     runlog_check(folder)
     runlog_sendback_check(folder)

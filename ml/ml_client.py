@@ -41,6 +41,7 @@ except ImportError:
     from versioning import checkpoint_version, version_notes
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
 WEIGHTS_FILE = os.path.join(_HERE, "ml_weights.json")
 
 
@@ -113,7 +114,9 @@ class LinearQAgent:
                     "training_steps": self.training_steps,
                     "obs_size": self.obs_size,
                     "n_actions": self.n_actions,
-                    "version": checkpoint_version(self.obs_size, self.n_actions),
+                    "version": checkpoint_version(
+                        self.obs_size, self.n_actions, root=_ROOT
+                    ),
                 },
                 f,
             )

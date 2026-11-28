@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
     db = os.path.join(tmp, "scores.json")
     old_file = srv.SCORES_FILE
     saved_scores = copy.deepcopy(srv.SCORES)
+    saved_rotation = getattr(srv, "_last_scores_backup_rotation", 0.0)
     # Fresh dict, not the live one: mutating module state would leak test
     # keys into the real table under any in-process runner.
     srv.SCORES_FILE = db
@@ -34,32 +35,56 @@ with tempfile.TemporaryDirectory() as tmp:
         assert srv.load_scores() == {}
         print("LOAD_EMPTY_OK")
 
-        # two saves -> primary + one rotated generation with older content
         def payload(*names):
             return {
                 "version": srv.SCORES_VERSION,
                 "scores": {n: srv.SCORES[n] for n in names},
             }
 
+        # The first save rotates once. Saves inside the interval leave backups
+        # alone, so a burst of bad writes cannot push out the last good copy
+        # within seconds (#1091).
         srv.SCORES["a"] = {"level": 1}
         srv.save_scores()
         assert _read(db) == payload("a")
         assert not os.path.exists(db + ".1")
+        srv._last_scores_backup_rotation = 0.0
         srv.SCORES["b"] = {"level": 2}
         srv.save_scores()
         assert _read(db) == payload("a", "b")
         assert _read(db + ".1") == payload("a")
-        # third save rolls generations: .2 appears, .1 holds latest-old
-        srv.SCORES["c"] = {"level": 3}
-        srv.save_scores()
-        assert _read(db + ".1") == payload("a", "b")
-        assert _read(db + ".2") == payload("a")
-        print("ROTATE_OK")
+        for n in range(3, 40):
+            srv.SCORES[f"p{n}"] = {"level": n}
+            assert srv.save_scores() is True
+        assert _read(db + ".1") == payload("a"), "backup lost within minutes"
+        assert not os.path.exists(db + ".2")
+        print("ROTATE_WINDOW_OK")
 
-        # corrupt primary -> recovers from backup
+        # Past the interval the generations advance; the snapshot held for
+        # the whole window moves into .2. Further rotations stay bounded.
+        srv._last_scores_backup_rotation -= srv.SCORES_BACKUP_ROTATE_SECONDS
+        srv.SCORES["z"] = {"level": 99}
+        srv.save_scores()
+        assert _read(db + ".2") == payload("a")
+        for _ in range(10):
+            srv._last_scores_backup_rotation -= srv.SCORES_BACKUP_ROTATE_SECONDS
+            assert srv.save_scores() is True
+        backups = sorted(
+            name
+            for name in os.listdir(tmp)
+            if name.startswith("scores.json.") and not name.endswith(".tmp")
+        )
+        assert backups == [
+            f"scores.json.{i}" for i in range(1, srv.SCORES_BACKUP_GENERATIONS + 1)
+        ], backups
+        print("ROTATE_BOUNDED_OK")
+
+        # corrupt primary -> recovers from the newest backup
+        with open(db + ".1") as f:
+            expected = json.load(f)
         with open(db, "w") as f:
             f.write("{not json")
-        assert srv.load_scores() == {"a": {"level": 1}, "b": {"level": 2}}
+        assert srv.load_scores() == expected["scores"]
         print("RECOVER_OK")
 
         # A failed final replace must not leave the live path absent (#810):
@@ -87,6 +112,7 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES_FILE = old_file
         srv.SCORES.clear()
         srv.SCORES.update(saved_scores)
+        srv._last_scores_backup_rotation = saved_rotation
 
 # --- #173 flag parsing (defaults preserve current behavior) ---
 d = srv.parse_args([])

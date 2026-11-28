@@ -43,10 +43,14 @@ def _world_hash(path):
 
 
 def checkpoint_version(obs_size, n_actions, root=None):
+    root = os.path.abspath(
+        root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
     sha = "unknown"
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"],
+            cwd=root,
             capture_output=True,
             text=True,
             timeout=5,

@@ -6,6 +6,7 @@ A fixture tree keeps the test away from the checkout's own config files.
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -100,8 +101,67 @@ def test_missing_world_and_legacy_checkpoint():
     print("WORLD_LEGACY_OK")
 
 
+def test_git_sha_uses_root_not_cwd():
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = _fixture(tmp)
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Probe",
+            GIT_AUTHOR_EMAIL="probe@example.com",
+            GIT_COMMITTER_NAME="Probe",
+            GIT_COMMITTER_EMAIL="probe@example.com",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(
+            ["git", "commit", "--allow-empty", "-qm", "fixture"],
+            cwd=root,
+            check=True,
+            env=env,
+        )
+        expected = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        elsewhere = os.path.join(tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(elsewhere)
+            got = versioning.checkpoint_version(4, 2, root=root)["git_sha"]
+        finally:
+            os.chdir(old_cwd)
+        assert got == expected, (got, expected)
+    print("GIT_ROOT_OK")
+
+
+def test_linear_agent_passes_root():
+    from ml import ml_client
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(ml_client.__file__)))
+    seen = {}
+
+    def spy(obs_size, n_actions, root=None):
+        seen["root"] = root
+        return {"git_sha": "probe", "config_hash": "0" * 16, "saved_at": "now"}
+
+    real = ml_client.checkpoint_version
+    ml_client.checkpoint_version = spy
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            ml_client.LinearQAgent(3, 2).save(os.path.join(tmp, "linear.json"))
+    finally:
+        ml_client.checkpoint_version = real
+    assert seen.get("root") == root, (seen, root)
+    print("LINEAR_ROOT_OK")
+
+
 if __name__ == "__main__":
     test_world_change_is_reported()
     test_world_hash_is_canonical()
     test_missing_world_and_legacy_checkpoint()
+    test_git_sha_uses_root_not_cwd()
+    test_linear_agent_passes_root()
     print("ALL_VERSIONING_OK")

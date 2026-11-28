@@ -99,6 +99,64 @@ async def test_json_hardening():
     assert "Traceback" not in output.getvalue(), output.getvalue()
 
 
+async def test_non_string_args():
+    class ArgWS:
+        remote_address = ("127.0.0.1", 1234)
+
+        def __init__(self, payloads):
+            self.payloads = payloads
+
+        def __aiter__(self):
+            async def frames():
+                for raw in self.payloads:
+                    yield raw
+
+            return frames()
+
+        async def send(self, payload):
+            raise AssertionError("outbound writer must stay disabled")
+
+    async def noop_writer(player):
+        return None
+
+    fields = {
+        "move": "dir",
+        "attack": "target",
+        "take": "item",
+        "equip": "item",
+        "use": "item",
+        "sell": "item",
+        "market_post": "item",
+        "party_invite": "target",
+    }
+    payloads = [b'{"cmd":"login","name":"ArgTypeBot"}'] + [
+        json.dumps({"cmd": cmd, field: 123}).encode() for cmd, field in fields.items()
+    ]
+    calls = []
+
+    async def spy(player, msg):
+        calls.append(msg["cmd"])
+
+    real_writer = srv._outbound_writer
+    real_handlers = {cmd: srv.HANDLERS[cmd] for cmd in fields}
+    for cmd in fields:
+        srv.HANDLERS[cmd] = spy
+    INBOX.clear()
+    drop_entry("ArgTypeBot")
+    try:
+        srv._outbound_writer = noop_writer
+        with contextlib.redirect_stdout(io.StringIO()):
+            await srv.handle_connection(ArgWS(payloads))
+    finally:
+        srv._outbound_writer = real_writer
+        for cmd, handler in real_handlers.items():
+            srv.HANDLERS[cmd] = handler
+        drop_entry("ArgTypeBot")
+    replies = [m.get("text", "") for m in INBOX if isinstance(m, dict)]
+    assert sum("must be a string" in text for text in replies) == len(fields), replies
+    assert calls == [], calls
+
+
 async def main():
     real_send = srv.send
     srv.send = fake_send
@@ -277,6 +335,7 @@ async def main():
             srv.name_owners.pop("legacyowner", None)
             drop_entry("LegacyOwner")
 
+        await test_non_string_args()
         await test_json_hardening()
         print("SECURITY_NAME_BOUNDS_OK")
     finally:
