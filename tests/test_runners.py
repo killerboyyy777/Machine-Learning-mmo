@@ -18,7 +18,7 @@ sys.path.insert(
 
 from ml.conductor.runners import make_env_factory, make_linear_policy, make_torch_policy
 from ml.conductor.supervisor import AgentTask
-from ml.ml_env import N_ACTIONS, QUESTS, TextMMOEnv
+from ml.ml_env import GOAL_AXES, N_ACTIONS, QUESTS, TextMMOEnv
 
 # --- env_factory: configured env per agent id, no connection yet ---
 factory = make_env_factory(url="ws://x:1", reward_mode="econ", max_steps=7)
@@ -116,6 +116,11 @@ _farm = types.SimpleNamespace(
     spawn_room_for=lambda index: None,
 )
 _tr = TorchRunner(0, _farm)
+# A legacy args object has no her flag; construction and a step must keep
+# the flag-off behavior instead of raising AttributeError (#39).
+assert getattr(_farm.args, "her", False) is False
+assert _tr.achieved == [0.0] * len(GOAL_AXES)
+assert _tr.transition_targets({"gold_raw": 0}, [], {}, "attack")[3] == 0.0
 _info_all = {
     "quest": {
         "by_quest": {

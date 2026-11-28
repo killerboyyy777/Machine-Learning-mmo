@@ -138,6 +138,8 @@ pip install -r requirements-train.txt
 python3 src/torch_agents/dqn_agent.py --steps 5000   # or the PyTorch DQN
 ```
 
+Both torch trainers accept `--her` for goal-conditioned Q learning with hindsight replay (#39). Each episode samples goal weights over the `GOAL_AXES` reward flows from `ml_env.sample_goal`. The policy sees those weights concatenated with the observation. The sparse reward is 1.0 when every axis with a positive goal weight has reached at least that weight of cumulative flow, and 0.0 otherwise. Hindsight relabeling gives a failed transition a goal reached elsewhere in the same minibatch and recomputes its reward. The flag widens the policy input, so a checkpoint saved without it is refused on load. The `torch` plugin enables the same path with `her=True` in its slot config.
+
 Trainer CLIs reject out-of-range settings with an argparse error before opening a server connection or a run record: `--steps < 0`, `--save-every 0`, `--epsilon-decay-steps 0`, epsilon endpoints outside `[0, 1]`, `--reward-window < 1`, and `--eval-every <= 0`. Shared farms reserve a step before awaiting the environment step, so `--steps` caps total attempts across all bots; a step that loses its connection still spends its slot. The torch farm stops the remaining runners when one crashes and exits 1 for a failed run; a clean stop, Ctrl+C, and step-limit completion exit 0. Policies pass an integer action index to `TextMMOEnv.step()`; booleans are rejected.
 
 ```bash

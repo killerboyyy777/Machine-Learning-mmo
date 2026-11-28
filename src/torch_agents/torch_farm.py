@@ -44,7 +44,9 @@ from ml_env import (
     quest_charm_net,
     reset_with_retry,
     safe_spread_rooms,
+    sample_goal,
 )
+from gcrl import GOAL_DIM, add_vectors, flows_vector, sparse_reward
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
 
@@ -81,6 +83,7 @@ class TorchFarm:
             rnd_lr=args.rnd_lr,
             td_norm=args.td_norm,
             td_clip=args.td_clip,
+            her=getattr(args, "her", False),
         )
         loaded = self.agent.load_weights(args.weights)
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
@@ -188,7 +191,12 @@ class Runner:
             url=farm.args.url,
             spawn_room=self.spawn_room,
             reward_formula=farm.args.reward_formula,
+            goal=sample_goal() if getattr(farm.args, "her", False) else None,
         )
+        self.achieved = [0.0] * GOAL_DIM
+        self.episode_count = 0
+        self.episode = ""
+        self.step_in_episode = 0
         self.features = None
         self.obs = None
         self.prev_gold = 0.0
@@ -226,6 +234,14 @@ class Runner:
         self.prev_gold = float(self.obs.get("gold_raw", 0.0))
         self.prev_inventory = set(self.obs.get("inv_names", []) or [])
         self.prev_orders = []
+        self.episode_count += 1
+        self.episode = f"{self.index}:{self.episode_count}"
+        self.step_in_episode = 0
+        if getattr(self.farm.args, "her", False):
+            goal = sample_goal()
+            self.env.goal = goal
+            self.farm.agent.set_goal(goal)
+        self.achieved = [0.0] * GOAL_DIM
 
     def transition_targets(self, next_obs, next_features, info, action_name):
         """Auxiliary targets mirroring single-agent train() (#234): the
@@ -331,22 +347,39 @@ class Runner:
                     rnd_bonus,
                 ) = self.transition_targets(next_obs, next_features, info, action_name)
 
-                self.farm.agent.store(
-                    {
-                        "state": self.features,
-                        "action": action_index,
-                        "reward": reward,
-                        "next_state": next_features,
-                        "next_mask": next_mask,
-                        "done": done,
-                        "gold_delta": gold_delta,
-                        "loot_delta": loot_delta,
-                        "market_pnl": market_pnl,
-                        "quest_reward": quest_reward,
-                        "quest_intrinsic": quest_intrinsic,
-                        "rnd_bonus": rnd_bonus,
-                    }
-                )
+                next_achieved = self.achieved
+                train_reward = reward
+                if getattr(self.farm.args, "her", False):
+                    next_achieved = add_vectors(
+                        self.achieved, flows_vector(info.get("reward_vector"))
+                    )
+                    train_reward = sparse_reward(next_achieved, self.farm.agent.goal)
+                transition = {
+                    "state": self.features,
+                    "action": action_index,
+                    "reward": train_reward,
+                    "next_state": next_features,
+                    "next_mask": next_mask,
+                    "done": done,
+                    "gold_delta": gold_delta,
+                    "loot_delta": loot_delta,
+                    "market_pnl": market_pnl,
+                    "quest_reward": quest_reward,
+                    "quest_intrinsic": quest_intrinsic,
+                    "rnd_bonus": rnd_bonus,
+                }
+                if getattr(self.farm.args, "her", False):
+                    transition.update(
+                        goal=list(self.farm.agent.goal),
+                        achieved=list(self.achieved),
+                        next_achieved=list(next_achieved),
+                        score_reward=reward,
+                        episode=self.episode,
+                        step=self.step_in_episode,
+                    )
+                self.farm.agent.store(transition)
+                self.achieved = next_achieved
+                self.step_in_episode += 1
                 self.farm.agent.t_step += 1
                 # learn() self-gates on minibatch fill (#222).
                 self.farm.agent.learn()
@@ -565,6 +598,12 @@ def parse_args():
         type=float,
         default=5.0,
         help="clip bound on the normalized advantage (#416b)",
+    )
+    parser.add_argument(
+        "--her",
+        action="store_true",
+        default=False,
+        help="goal-conditioned Q learning with hindsight replay (#39)",
     )
     parser.add_argument(
         "--reward-formula",

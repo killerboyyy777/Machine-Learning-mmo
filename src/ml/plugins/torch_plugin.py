@@ -4,12 +4,14 @@ Torch stays a lazy import so the plugin package (and discovery) works
 without it; instantiating this plugin without torch raises a clear error.
 """
 
-try:
-    from ..ml_env import flatten_obs
-except ImportError:
-    from ml_env import flatten_obs
-
 from . import AgentPlugin, register
+
+try:
+    from ..ml_env import GOAL_AXES, flatten_obs, sample_goal
+except ImportError:
+    from ml_env import GOAL_AXES, flatten_obs, sample_goal
+
+GOAL_DIM = len(GOAL_AXES)
 
 
 @register
@@ -33,6 +35,11 @@ class TorchPlugin(AgentPlugin):
                 "default": 4,
                 "help": "shared env steps between DQN learn() calls",
             },
+            "her": {
+                "type": bool,
+                "default": False,
+                "help": "goal-conditioned Q learning with hindsight replay (#39)",
+            },
         }
 
     def __init__(self, **config):
@@ -41,13 +48,68 @@ class TorchPlugin(AgentPlugin):
         # Keep the throttle on that instance so independent slots do not
         # advance each other's cadence or starve one another of learning.
         self._shared_learn_steps = 0
+        self._achieved = {}
+        self._episodes = {}
+        self._step_context = None
         try:
             from torch_agents.dqn_agent import TorchDQNAgent
         except ImportError as e:
             raise ImportError(f"torch plugin needs torch + torch_agents: {e}")
-        self._agent = TorchDQNAgent()
+        self._agent = (
+            TorchDQNAgent(her=True) if getattr(self, "her", False) else TorchDQNAgent()
+        )
         if self.checkpoint:
             self._agent.load_weights(self.checkpoint)
+
+    def reset_episode(self, env):
+        """Drop per-episode HER state when an env starts a new life.
+
+        Timeouts and connection loss end an episode without a done step, so
+        the reset path cannot rely on learn() seeing done=True.
+        """
+        key = id(env)
+        state = self._episodes.get(key) or {"episode": 0, "step": 0, "id": ""}
+        state["episode"] += 1
+        state["step"] = 0
+        state["id"] = f"{key}:{state['episode']}"
+        self._episodes[key] = state
+        self._achieved[key] = [0.0] * GOAL_DIM
+
+    def _wrap_env(self, env):
+        original_step = env.step
+        original_reset = getattr(env, "reset", None)
+
+        async def step(action):
+            result = await original_step(action)
+            self._step_context = (env, result[3])
+            return result
+
+        env.step = step
+        if original_reset is not None:
+
+            async def reset(*args, **kwargs):
+                result = await original_reset(*args, **kwargs)
+                self.reset_episode(env)
+                return result
+
+            env.reset = reset
+        env._gcrl_wrapped = True
+        self.reset_episode(env)
+
+    def make_policy(self):
+        if not getattr(self, "her", False):
+            return super().make_policy()
+
+        def policy(obs, agent_id, mask=None, env=None):
+            if env is not None:
+                self._agent.set_goal(getattr(env, "goal", None))
+                # The supervisor's learn hook does not carry step info, so
+                # capture it here for the reward vector HER needs.
+                if not getattr(env, "_gcrl_wrapped", False):
+                    self._wrap_env(env)
+            return self._agent.act(flatten_obs(obs), self.epsilon, mask)
+
+        return policy
 
     def act(self, obs, agent_id, mask=None):
         return self._agent.act(flatten_obs(obs), self.epsilon, mask)
@@ -65,6 +127,48 @@ class TorchPlugin(AgentPlugin):
         # None value cannot become a tensor in the DQN batch conversion.
         if next_mask is not None:
             transition["next_mask"] = next_mask
+        if getattr(self, "her", False):
+            from torch_agents.gcrl import (
+                add_vectors,
+                flows_vector,
+                goal_vector,
+                has_positive_goal,
+                sparse_reward,
+            )
+
+            context = self._step_context
+            env, info = context if context else (None, None)
+            key = id(env)
+            state = self._episodes.get(key) or {
+                "episode": 0,
+                "step": 0,
+                "id": f"{key}:0",
+            }
+            achieved = self._achieved.get(key) or [0.0] * GOAL_DIM
+            goal = goal_vector(getattr(env, "goal", None))
+            if not has_positive_goal(goal):
+                goal = self._agent.goal or goal_vector(sample_goal())
+            if info is not None:
+                achieved = add_vectors(
+                    achieved, flows_vector(info.get("reward_vector"))
+                )
+                info_goal = goal_vector(info.get("goal"))
+                if has_positive_goal(info_goal):
+                    goal = info_goal
+                transition["reward"] = sparse_reward(achieved, goal)
+            transition.update(
+                goal=list(goal),
+                achieved=list(self._achieved.get(key) or [0.0] * GOAL_DIM),
+                next_achieved=list(achieved),
+                score_reward=reward,
+                episode=state["id"],
+                step=state["step"],
+            )
+            self._achieved[key] = achieved
+            state["step"] += 1
+            self._episodes[key] = state
+            if done:
+                self.reset_episode(env)
         self._agent.store(transition)
         self._shared_learn_steps += 1
         if self._shared_learn_steps % max(1, self.learn_every) == 0:
