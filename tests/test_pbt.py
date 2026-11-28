@@ -421,6 +421,54 @@ def test_gcrl_plugin_reset_and_goal_fallback():
     print("GCRL_PLUGIN_RESET_GOAL_OK")
 
 
+def test_gcrl_plugin_episode_identity():
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.goal = []
+            self.stored = []
+
+        def set_goal(self, goal=None):
+            self.goal = gcrl.goal_vector(goal)
+
+        def act(self, features, epsilon, mask=None):
+            return 1
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+    fake = ModuleType("torch_agents.dqn_agent")
+    fake.TorchDQNAgent = Recorder
+
+    class Env:
+        def __init__(self, score):
+            self.goal = {"w_score": 1.0}
+            self.score = score
+
+        async def step(self, action):
+            info = {"goal": self.goal, "reward_vector": {"score": self.score}}
+            return {}, 1.0, False, info
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(her=True)
+            envs = (Env(1.0), Env(2.0))
+            for env in envs:
+                plugin.make_policy()({}, "a", None, env)
+                asyncio.run(env.step(0))
+                plugin.learn({}, 0, 1.0, {}, False)
+
+    first, second = plugin._agent.stored
+    assert first["episode"] != second["episode"], (first["episode"], second["episode"])
+    assert first["episode"].startswith(f"{id(envs[0])}:"), first["episode"]
+    assert second["episode"].startswith(f"{id(envs[1])}:"), second["episode"]
+    assert gcrl.her_candidates([first, second], first) == []
+    assert gcrl.her_candidates([first, second], second) == []
+    print("GCRL_PLUGIN_EPISODE_ID_OK")
+
+
 def test_gcrl_agent_learn_with_torch():
     import importlib.util
 
@@ -545,6 +593,7 @@ test_gcrl_her_relabeling()
 test_gcrl_checkpoint_refusal()
 test_gcrl_plugin_captures_step_info()
 test_gcrl_plugin_reset_and_goal_fallback()
+test_gcrl_plugin_episode_identity()
 test_gcrl_agent_learn_with_torch()
 test_gcrl_farm_legacy_args()
 

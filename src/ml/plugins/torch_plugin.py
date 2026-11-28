@@ -68,9 +68,10 @@ class TorchPlugin(AgentPlugin):
         the reset path cannot rely on learn() seeing done=True.
         """
         key = id(env)
-        state = self._episodes.get(key) or {"episode": 0, "step": 0}
+        state = self._episodes.get(key) or {"episode": 0, "step": 0, "id": ""}
         state["episode"] += 1
         state["step"] = 0
+        state["id"] = f"{key}:{state['episode']}"
         self._episodes[key] = state
         self._achieved[key] = [0.0] * GOAL_DIM
 
@@ -156,7 +157,7 @@ class TorchPlugin(AgentPlugin):
                 achieved=list(self._achieved.get(key) or [0.0] * GOAL_DIM),
                 next_achieved=list(achieved),
                 score_reward=reward,
-                episode=state["episode"],
+                episode=state["id"],
                 step=state["step"],
             )
             self._achieved[key] = achieved
