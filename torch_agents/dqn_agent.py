@@ -79,6 +79,8 @@ from runlog import seed_everything, start_run
 from torch import nn, optim
 from versioning import checkpoint_version, version_notes
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
 
 def _fmt_loss(v) -> str:
     """Format a loss component that is None while the replay buffer warms up."""
@@ -608,7 +610,9 @@ class TorchDQNAgent:
                 "best_score": self.best_score,
                 "obs_size": OBS_SIZE,
                 "n_actions": N_ACTIONS,
-                "version": checkpoint_version(OBS_SIZE, N_ACTIONS),
+                "version": checkpoint_version(
+                    OBS_SIZE, N_ACTIONS, root=str(_REPO_ROOT)
+                ),
                 # #416b provenance: the conditioning is part of the
                 # objective these weights were fit under, so it has to
                 # travel with the weights or a resume cannot tell that

@@ -3,7 +3,9 @@
 Run from the repo root:  python tests/test_scores_version.py
 """
 
+import contextlib
 import copy
+import io
 import json
 import os
 import sys
@@ -22,20 +24,52 @@ def _write(path, payload):
 _saved_scores = copy.deepcopy(srv.SCORES)
 _saved_file = srv.SCORES_FILE
 _saved_blocked = srv.SCORES_FILE_BLOCKED
+_saved_warning_at = getattr(srv, "_scores_blocked_warning_at", 0.0)
 try:
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "scores.json")
         srv.SCORES_FILE = path
         srv.SCORES = {}
 
+        # Manual edits can differ only by case. The later entry still wins,
+        # but the collapse must not be silent (#1098).
+        _write(
+            path,
+            {
+                "version": srv.SCORES_VERSION,
+                "scores": {"Alice": {"level": 1}, "alice": {"level": 2}},
+            },
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert srv.load_scores() == {"alice": {"level": 2}}
+        assert "duplicate score key 'alice'" in out.getvalue(), out.getvalue()
+        print("SCORES_CASE_DUPLICATE_OK")
+
         # A future version is left on disk and blocks writes, as the other
         # versioned state files do.
         raw = {"version": srv.SCORES_VERSION + 1, "scores": {"future": {}}}
         _write(path, raw)
         srv.SCORES_FILE_BLOCKED = False
+        srv._scores_blocked_warning_at = 0.0
         assert srv.load_scores() == {}, "future scores were loaded"
         assert srv.SCORES_FILE_BLOCKED is True
-        assert srv.save_scores() is False
+        assert srv.world_snapshot()["server"]["scores_save_blocked"] is True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for _ in range(5):
+                assert srv.save_scores() is False
+        lines = [line for line in out.getvalue().splitlines() if "blocked" in line]
+        assert len(lines) == 1, out.getvalue()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert srv.save_scores() is False
+        assert out.getvalue() == "", out.getvalue()
+        srv._scores_blocked_warning_at -= srv.SCORES_BLOCKED_WARNING_SECONDS
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert srv.save_scores() is False
+        assert "blocked" in out.getvalue(), out.getvalue()
         with open(path) as f:
             assert json.load(f) == raw, "future file was overwritten"
         print("SCORES_FUTURE_UNTOUCHED_OK")
@@ -79,6 +113,7 @@ finally:
     srv.SCORES.clear()
     srv.SCORES.update(_saved_scores)
     srv.SCORES_FILE_BLOCKED = _saved_blocked
+    srv._scores_blocked_warning_at = _saved_warning_at
 
 # --- companion rows are clamped and finite on load -------------------------
 base = {"species": "wolf", "name": "Wolf", "hp": 20, "xp": 5, "acquired_at": 1.0}

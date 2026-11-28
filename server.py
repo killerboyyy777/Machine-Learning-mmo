@@ -1537,7 +1537,13 @@ def _room_is_risk(room_id):
 
 SCORES_VERSION = 1
 SCORES_FILE_BLOCKED = False
-SCORES_BACKUP_GENERATIONS = 2  # rotated copies kept: scores.json.1 (+ .2)
+SCORES_BLOCKED_WARNING_SECONDS = 3600
+_scores_blocked_warning_at = 0.0
+# Backups rotate on an interval, not on every save: a burst of failed writes
+# must not push every known-good copy out of the retention window (#1091).
+SCORES_BACKUP_GENERATIONS = 3
+SCORES_BACKUP_ROTATE_SECONDS = 300
+_last_scores_backup_rotation = 0.0
 
 
 def _atomic_json_write(path, payload, generations=1):
@@ -1570,7 +1576,7 @@ def _atomic_json_write(path, payload, generations=1):
 
 
 def load_scores():
-    global SCORES_FILE_BLOCKED
+    global SCORES_FILE_BLOCKED, _scores_blocked_warning_at
     # Prefer the primary file; fall back to rotated backups so one torn
     # write or corrupt save never loses the whole world (#166).
     candidates = [SCORES_FILE] + [
@@ -1608,28 +1614,51 @@ def load_scores():
                     f"Warning: {os.path.basename(path)} skipped invalid entry {key!r}"
                 )
                 continue
-            loaded[key.lower()] = entry
+            folded = key.lower()
+            if folded in loaded:
+                print(
+                    f"Warning: {os.path.basename(path)} duplicate score key "
+                    f"{folded!r} from {key!r}; last entry wins"
+                )
+            loaded[folded] = entry
         if path != SCORES_FILE:
             print(
                 f"Warning: {os.path.basename(SCORES_FILE)} missing/corrupt, "
                 f"recovered from {os.path.basename(path)}"
             )
         SCORES_FILE_BLOCKED = False
+        _scores_blocked_warning_at = 0.0
         return loaded
     return {}
 
 
 def save_scores():
-    global SCORES_FILE_BLOCKED
+    global SCORES_FILE_BLOCKED, _scores_blocked_warning_at
+    global _last_scores_backup_rotation
     if SCORES_FILE_BLOCKED:
+        now = time.time()
+        if now - _scores_blocked_warning_at >= SCORES_BLOCKED_WARNING_SECONDS:
+            _scores_blocked_warning_at = now
+            print(
+                "Warning: scores.json is blocked by an unsupported version; "
+                "score saves are disabled",
+                flush=True,
+            )
         return False
+    now = time.time()
+    rotate = 0
+    if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
+        rotate = SCORES_BACKUP_GENERATIONS
     # Serialization failures report False like I/O errors; callers must not
     # clear-dirty on failure (#373).
-    return _atomic_json_write(
+    ok = _atomic_json_write(
         SCORES_FILE,
         {"version": SCORES_VERSION, "scores": SCORES},
-        SCORES_BACKUP_GENERATIONS,
+        rotate,
     )
+    if ok and rotate:
+        _last_scores_backup_rotation = now
+    return ok
 
 
 SCORES = load_scores()
@@ -14014,6 +14043,26 @@ SCORE_ARG_EXTRACTORS = {
     "commission_cancel": lambda msg: str(msg.get("commission_id", "")).lower(),
 }
 
+# Fields these handlers read as strings. Numeric fields such as take.amount
+# and market_post.price stay out so legal input keeps working.
+STRING_COMMAND_ARGS = {
+    "move": ("dir",),
+    "attack": ("target",),
+    "take": ("item",),
+    "equip": ("item",),
+    "use": ("item",),
+    "sell": ("item",),
+    "market_post": ("item",),
+    "party_invite": ("target",),
+}
+
+
+def bad_string_arg(cmd, msg):
+    for key in STRING_COMMAND_ARGS.get(cmd, ()):
+        if key in msg and not isinstance(msg[key], str):
+            return key
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Telemetry + live dashboard
@@ -14399,6 +14448,7 @@ def world_snapshot():
             "start_ts": START_TIME,
             "players_online": len(online_players),
             "connections": len(players),
+            "scores_save_blocked": SCORES_FILE_BLOCKED,
         },
         "rooms": rooms,
         "players": online_players,
@@ -16241,8 +16291,7 @@ async def handle_connection(ws):
                 continue
             # Top guard (#190): malformed input must error, never drop the
             # connection. Non-dict JSON dies on .get(); non-string cmd dies
-            # on startswith()/dict lookup (unhashable); wrong-type fields
-            # die inside handlers (.strip() on 123 etc.).
+            # on startswith()/dict lookup (unhashable).
             if not isinstance(msg, dict):
                 await send(
                     player, {"type": "error", "text": "message must be a JSON object"}
@@ -16287,6 +16336,13 @@ async def handle_connection(ws):
                         "type": "error",
                         "text": "You are watching a match; 'arena unwatch' first.",
                     },
+                )
+                continue
+            bad_arg = bad_string_arg(cmd, msg)
+            if bad_arg is not None:
+                await send(
+                    player,
+                    {"type": "error", "text": f"'{bad_arg}' must be a string"},
                 )
                 continue
             try:
