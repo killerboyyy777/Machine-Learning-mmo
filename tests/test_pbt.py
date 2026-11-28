@@ -189,4 +189,211 @@ assert any(
 ), "README must say the soak CLI has no PBT rounds"
 print("PBT_DOC_CLAIM_OK")
 
+# --- #39: goal-conditioned Q learning with hindsight replay -------------------
+import contextlib  # noqa: E402
+import io  # noqa: E402
+from types import ModuleType  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from torch_agents import gcrl  # noqa: E402
+from ml.plugins import torch_plugin  # noqa: E402
+
+
+def test_gcrl_opt_in_flag():
+    assert torch_plugin.TorchPlugin.config_schema()["her"]["default"] is False
+    assert gcrl.policy_input_size(False) == gcrl.OBS_SIZE
+    assert gcrl.policy_input_size(True) == gcrl.OBS_SIZE + gcrl.GOAL_DIM
+    assert gcrl.GOAL_DIM == len(gcrl.GOAL_AXES)
+
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.seen = []
+            self.stored = []
+
+        def act(self, features, epsilon, mask=None):
+            self.seen.append(features)
+            return 0
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+    fake = ModuleType("torch_agents.dqn_agent")
+    fake.TorchDQNAgent = Recorder
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
+        plugin = torch_plugin.TorchPlugin()
+        assert plugin.her is False
+        assert plugin._agent.kwargs == {}, plugin._agent.kwargs
+        assert plugin.goal_dim is None
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin.act({"room": 1}, "a")
+            plugin.learn({"p": 1}, 2, 3.0, {"n": 1}, False)
+    assert plugin._agent.seen == [{"room": 1}], plugin._agent.seen
+    stored = plugin._agent.stored[0]
+    assert stored["reward"] == 3.0
+    assert "goal" not in stored and "next_achieved" not in stored, stored
+    print("GCRL_FLAG_OFF_OK")
+
+
+def test_gcrl_sparse_reward_rule():
+    two = [0.5, 0.5] + [0.0] * (gcrl.GOAL_DIM - 2)
+    assert gcrl.sparse_reward([0.5, 0.5], two) == 1.0
+    assert gcrl.sparse_reward([0.5, 0.49], two) == 0.0
+    assert gcrl.sparse_reward([0.5, 0.5], two, threshold=1.2) == 0.0
+    assert gcrl.sparse_reward([0.6, 0.6], two, threshold=1.2) == 1.0
+    assert gcrl.sparse_reward([0.0, 9.0], [0.5, 0.0]) == 0.0
+    assert gcrl.sparse_reward([9.0, 9.0], [0.0, 0.0]) == 0.0
+    print("GCRL_SPARSE_REWARD_OK")
+
+
+def test_gcrl_goal_and_flow_vectors():
+    goal = {"w_gold": 0.5, "w_xp": 0.25}
+    vector = gcrl.goal_vector(goal)
+    assert vector[gcrl.GOAL_AXES.index("gold")] == 0.5
+    assert vector[gcrl.GOAL_AXES.index("xp")] == 0.25
+    assert sum(vector) == 0.75
+    flows = gcrl.flows_vector({"gold": 2.0, "score": -1.0})
+    assert flows[gcrl.GOAL_AXES.index("gold")] == 2.0
+    assert flows[gcrl.GOAL_AXES.index("score")] == -1.0
+    assert gcrl.add_vectors(flows, flows)[gcrl.GOAL_AXES.index("gold")] == 4.0
+    print("GCRL_VECTORS_OK")
+
+
+class _FixedRng:
+    def choice(self, values):
+        return values[-1]
+
+
+def test_gcrl_her_relabeling():
+    desired = [1.0] + [0.0] * (gcrl.GOAL_DIM - 1)
+    achieved = [0.0, 2.0] + [0.0] * (gcrl.GOAL_DIM - 2)
+    transition = {
+        "state": [1.0],
+        "action": 3,
+        "reward": 0.0,
+        "next_achieved": list(achieved),
+        "goal": list(desired),
+    }
+    relabeled = gcrl.her_relabel(transition, achieved)
+    assert relabeled["reward"] == 1.0
+    assert relabeled["goal"] == achieved
+    assert relabeled["relabeled"] is True
+    assert transition["reward"] == 0.0 and transition["goal"] == desired
+    assert gcrl.sample_her_goal([transition], rng=_FixedRng()) == achieved
+    print("GCRL_HER_RELABEL_OK")
+
+
+def test_gcrl_checkpoint_refusal():
+    old = {"obs_size": gcrl.OBS_SIZE, "n_actions": 7}
+    assert gcrl.checkpoint_refusal(old, False) is None
+    reason = gcrl.checkpoint_refusal(old, True)
+    assert reason and "policy_input_size" in reason and "her=True" in reason
+    wider = {"policy_input_size": gcrl.policy_input_size(True)}
+    assert gcrl.checkpoint_refusal(wider, True) is None
+    narrow = {"policy_input_size": gcrl.OBS_SIZE}
+    assert "policy_input_size" in gcrl.checkpoint_refusal(narrow, True)
+    print("GCRL_CHECKPOINT_OK")
+
+
+def test_gcrl_plugin_captures_step_info():
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.goal = []
+            self.stored = []
+
+        def set_goal(self, goal=None):
+            self.goal = gcrl.goal_vector(goal)
+
+        def act(self, features, epsilon, mask=None):
+            return 1
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+    fake = ModuleType("torch_agents.dqn_agent")
+    fake.TorchDQNAgent = Recorder
+
+    class Env:
+        def __init__(self):
+            self.goal = {"w_score": 1.0}
+
+        async def step(self, action):
+            info = {
+                "goal": {"w_score": 1.0},
+                "reward_vector": {"score": 2.0},
+            }
+            return {}, 4.0, False, info
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(her=True)
+            assert plugin._agent.kwargs == {"her": True}
+            env = Env()
+            policy = plugin.make_policy()
+            assert policy({}, "a", None, env) == 1
+            info = asyncio.run(env.step(0))[3]
+            assert plugin._step_context == (env, info)
+            plugin.learn({}, 0, 4.0, {}, False)
+    stored = plugin._agent.stored[0]
+    assert stored["reward"] == 1.0, stored
+    assert stored["score_reward"] == 4.0
+    assert stored["goal"][gcrl.GOAL_AXES.index("score")] == 1.0
+    assert stored["next_achieved"][gcrl.GOAL_AXES.index("score")] == 2.0
+    print("GCRL_PLUGIN_HER_OK")
+
+
+def test_gcrl_agent_learn_with_torch():
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        return
+    from torch_agents.dqn_agent import TorchDQNAgent
+    from ml_env import N_ACTIONS
+
+    plain = TorchDQNAgent()
+    assert plain.q.trunk[0].in_features == gcrl.OBS_SIZE
+    her = TorchDQNAgent(her=True, replay_size=8, batch_size=4)
+    assert her.q.trunk[0].in_features == gcrl.policy_input_size(True)
+    with tempfile.TemporaryDirectory() as tmp:
+        plain_path = os.path.join(tmp, "plain.pt")
+        plain.save_weights(plain_path)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert her.load_weights(plain_path) is False
+        assert "Refusing checkpoint" in out.getvalue(), out.getvalue()
+    goal = [1.0] + [0.0] * (gcrl.GOAL_DIM - 1)
+    achieved = [0.0, 2.0] + [0.0] * (gcrl.GOAL_DIM - 2)
+    for i in range(4):
+        her.store(
+            {
+                "state": [0.1] * gcrl.OBS_SIZE,
+                "action": i % N_ACTIONS,
+                "reward": 0.0,
+                "next_state": [0.1] * gcrl.OBS_SIZE,
+                "next_mask": [1] * N_ACTIONS,
+                "done": False,
+                "goal": list(goal),
+                "next_achieved": list(achieved),
+            }
+        )
+    losses = her.learn()
+    assert all(v is not None for v in losses.values()), losses
+    print("GCRL_TORCH_LEARN_OK")
+
+
+test_gcrl_opt_in_flag()
+test_gcrl_sparse_reward_rule()
+test_gcrl_goal_and_flow_vectors()
+test_gcrl_her_relabeling()
+test_gcrl_checkpoint_refusal()
+test_gcrl_plugin_captures_step_info()
+test_gcrl_agent_learn_with_torch()
+
 print("ALL_PBT_OK")

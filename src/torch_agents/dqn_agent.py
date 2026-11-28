@@ -57,6 +57,7 @@ from pathlib import Path
 # Allow running as `python src/torch_agents/dqn_agent.py` from the repo root
 # without extra PYTHONPATH setup: the Gym-style env lives in the sibling ml/
 # folder.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
 from root_paths import asset_root  # noqa: E402
 
@@ -75,6 +76,18 @@ from ml_env import (
     quest_charm_cost,
     quest_charm_net,
     reset_with_retry,
+    sample_goal,
+)
+from gcrl import (
+    GOAL_DIM,
+    add_vectors,
+    checkpoint_refusal,
+    flows_vector,
+    goal_vector,
+    her_relabel,
+    policy_input_size,
+    sample_her_goal,
+    sparse_reward,
 )
 from runlog import seed_everything, start_run
 from torch import nn, optim
@@ -225,13 +238,19 @@ class TorchDQNAgent:
         td_norm: bool = False,  # per-batch advantage normalization (#416b)
         td_clip: float = 5.0,  # clip bound on the normalized advantage
         spawn_room: str | None = None,  # walk here after login (#417)
+        her: bool = False,  # goal-conditioned Q + hindsight replay (#39)
     ):
         self.name = name
         self.url = url
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        self.q = DQN(OBS_SIZE, N_ACTIONS, hidden=hidden).to(self.device)
-        self.target = DQN(OBS_SIZE, N_ACTIONS, hidden=hidden).to(self.device)
+        self.her = bool(her)
+        self.policy_input_size = policy_input_size(self.her)
+        self.goal = goal_vector(sample_goal()) if self.her else []
+        self.q = DQN(self.policy_input_size, N_ACTIONS, hidden=hidden).to(self.device)
+        self.target = DQN(self.policy_input_size, N_ACTIONS, hidden=hidden).to(
+            self.device
+        )
         self.target.load_state_dict(self.q.state_dict())
         self.target.eval()
 
@@ -322,6 +341,14 @@ class TorchDQNAgent:
         progress = min(1.0, self.t_step / max(1, self.epsilon_decay_steps))
         return self.epsilon_start + (self.epsilon_end - self.epsilon_start) * progress
 
+    def set_goal(self, goal=None) -> None:
+        """Adopt a goal from env info (or sample one when none is given)."""
+        if self.her:
+            self.goal = goal_vector(goal) if goal else goal_vector(sample_goal())
+
+    def policy_features(self, features: list[float]) -> list[float]:
+        return list(features) + list(self.goal) if self.her else list(features)
+
     def act(
         self,
         features: list[float],
@@ -336,7 +363,11 @@ class TorchDQNAgent:
         if random.random() < epsilon:
             return random.choice(valid)
         with torch.no_grad():
-            x = torch.tensor([features], dtype=torch.float32, device=self.device)
+            x = torch.tensor(
+                [self.policy_features(features)],
+                dtype=torch.float32,
+                device=self.device,
+            )
             q_vals = self.q.get_q(x).squeeze(0)
             best = max(valid, key=lambda a: float(q_vals[a].item()))
         return int(best)
@@ -415,6 +446,19 @@ class TorchDQNAgent:
         indices = random.sample(available, self.batch_size)
         batch = [self.replay[i] for i in indices if self.replay[i] is not None]
 
+        # HER is additive: the sampled transitions stay in the batch, and a
+        # failed one gains a copy whose desired goal is an achieved goal from
+        # the same batch. The copy has a reachable goal, so the sparse reward
+        # teaches something instead of leaving the episode all zeros.
+        if self.her:
+            relabeled = []
+            for t in batch:
+                if float(t.get("reward", 0.0)) == 0.0 and t.get("next_achieved"):
+                    achieved = sample_her_goal(batch)
+                    if achieved is not None:
+                        relabeled.append(her_relabel(t, achieved))
+            batch = batch + relabeled
+
         if len(batch) < self.batch_size:
             return {
                 "td": None,
@@ -428,7 +472,16 @@ class TorchDQNAgent:
             }
 
         states = torch.tensor(
-            [b["state"] for b in batch], dtype=torch.float32, device=self.device
+            [
+                (
+                    list(b["state"]) + list(b.get("goal", self.goal))
+                    if self.her
+                    else b["state"]
+                )
+                for b in batch
+            ],
+            dtype=torch.float32,
+            device=self.device,
         )
         actions = torch.tensor(
             [b["action"] for b in batch], dtype=torch.int64, device=self.device
@@ -437,7 +490,16 @@ class TorchDQNAgent:
             [b["reward"] for b in batch], dtype=torch.float32, device=self.device
         )
         next_states = torch.tensor(
-            [b["next_state"] for b in batch], dtype=torch.float32, device=self.device
+            [
+                (
+                    list(b["next_state"]) + list(b.get("goal", self.goal))
+                    if self.her
+                    else b["next_state"]
+                )
+                for b in batch
+            ],
+            dtype=torch.float32,
+            device=self.device,
         )
         dones = torch.tensor(
             [b["done"] for b in batch], dtype=torch.float32, device=self.device
@@ -575,7 +637,10 @@ class TorchDQNAgent:
         # RND predictor chase: fit visited states toward the frozen target
         # (own optimizer -- curiosity representation stays independent of
         # the Q-value trunk). Skipped when curiosity is disabled.
-        rnd_loss = self.update_rnd(states) if self._rnd_weight() > 0 else 0.0
+        obs_states = torch.tensor(
+            [b["state"] for b in batch], dtype=torch.float32, device=self.device
+        )
+        rnd_loss = self.update_rnd(obs_states) if self._rnd_weight() > 0 else 0.0
 
         self.learn_step += 1
         if self.learn_step % 100 == 0:
@@ -611,6 +676,8 @@ class TorchDQNAgent:
                 "best_score": self.best_score,
                 "obs_size": OBS_SIZE,
                 "n_actions": N_ACTIONS,
+                "policy_input_size": self.policy_input_size,
+                "her": bool(self.her),
                 "version": checkpoint_version(
                     OBS_SIZE, N_ACTIONS, root=str(_REPO_ROOT)
                 ),
@@ -668,6 +735,10 @@ class TorchDQNAgent:
         snapshot = self._load_snapshot()
         try:
             ckpt = torch.load(path, weights_only=True)
+            refusal = checkpoint_refusal(ckpt, self.her)
+            if refusal:
+                print(f"Refusing checkpoint {path}: {refusal}; starting fresh.")
+                return False
             self.q.load_state_dict(ckpt["q_state_dict"])
             if "target_state_dict" in ckpt:
                 self.target.load_state_dict(ckpt["target_state_dict"])
@@ -754,6 +825,10 @@ class TorchDQNAgent:
         end the whole training run with no log line naming the character.
         """
         obs = await reset_with_retry(env, name=self.name, on_retry=self.log_reset_retry)
+        if self.her:
+            goal = sample_goal()
+            env.goal = goal
+            self.set_goal(goal)
         self._prev_gold = float(obs.get("gold_raw", 0.0))
         self._prev_inventory_ids = set(obs.get("inv_names", []) or [])
         self._bought_items = 0
@@ -780,6 +855,7 @@ class TorchDQNAgent:
         quest2_turnins = 0
         quest2_accepts = 0
         intrinsic_total = 0.0
+        achieved = [0.0] * GOAL_DIM
 
         start_step = self.t_step
         for offset in range(total_steps):
@@ -805,6 +881,14 @@ class TorchDQNAgent:
                 features = flatten_obs(obs)
                 continue
             next_features = flatten_obs(next_obs)
+
+            next_achieved = achieved
+            train_reward = reward
+            if self.her:
+                next_achieved = add_vectors(
+                    achieved, flows_vector(info.get("reward_vector"))
+                )
+                train_reward = sparse_reward(next_achieved, self.goal)
 
             cur_gold = float(next_obs.get("gold_raw", self._prev_gold))
             gold_delta = cur_gold - self._prev_gold
@@ -896,22 +980,29 @@ class TorchDQNAgent:
             # more; the predictor fit in learn() makes them familiar).
             rnd_bonus = self.rnd_bonus(next_features) if self._rnd_weight() > 0 else 0.0
 
-            self.store(
-                {
-                    "state": features,
-                    "action": action,
-                    "reward": reward,
-                    "next_state": next_features,
-                    "next_mask": env.valid_action_mask(),
-                    "done": done,
-                    "gold_delta": gold_delta,
-                    "loot_delta": loot_delta,
-                    "market_pnl": market_pnl,
-                    "quest_reward": quest_reward,
-                    "quest_intrinsic": quest_intrinsic,
-                    "rnd_bonus": rnd_bonus,
-                }
-            )
+            transition = {
+                "state": features,
+                "action": action,
+                "reward": train_reward,
+                "next_state": next_features,
+                "next_mask": env.valid_action_mask(),
+                "done": done,
+                "gold_delta": gold_delta,
+                "loot_delta": loot_delta,
+                "market_pnl": market_pnl,
+                "quest_reward": quest_reward,
+                "quest_intrinsic": quest_intrinsic,
+                "rnd_bonus": rnd_bonus,
+            }
+            if self.her:
+                transition.update(
+                    goal=list(self.goal),
+                    achieved=list(achieved),
+                    next_achieved=list(next_achieved),
+                    score_reward=reward,
+                )
+            self.store(transition)
+            achieved = next_achieved
 
             total_reward += reward
             recent_rewards.append(reward)
@@ -964,6 +1055,7 @@ class TorchDQNAgent:
                 obs = await self.reset_env(env)
                 features = flatten_obs(obs)
                 epsilon = self._epsilon()
+                achieved = [0.0] * GOAL_DIM
 
         self.save_weights()
         print(f"\nTraining finished after {self.t_step} steps.")
@@ -1077,6 +1169,13 @@ def main():
         "use safe_spread_rooms() in ml_env to pick from the safe pool",
     )
     parser.add_argument(
+        "--her",
+        action="store_true",
+        default=False,
+        help="goal-conditioned Q learning with hindsight replay (#39); "
+        "widens the policy input and refuses plain checkpoints",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=None,
@@ -1113,6 +1212,7 @@ def main():
         rnd_decay_steps=args.rnd_decay_steps,
         rnd_lr=args.rnd_lr,
         spawn_room=args.spawn_room,
+        her=args.her,
     )
     agent.load_weights()
     if args.run_record:
