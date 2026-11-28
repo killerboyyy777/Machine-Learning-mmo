@@ -385,8 +385,26 @@ class Registry:
             for a in agents:
                 try:
                     agent_id = a["agent_id"]
+                    agent_type = a["agent_type"]
+                    branch = a.get("branch", "experimental")
+                    checkpoint = a.get("checkpoint", "")
+                    character = a.get("character")
+                    parent_id = a.get("parent_id")
+                    goal = a.get("goal")
                     if not isinstance(agent_id, str):
                         raise TypeError("agent_id must be a string")
+                    if not isinstance(agent_type, str):
+                        raise TypeError("agent_type must be a string")
+                    if not isinstance(branch, str):
+                        raise TypeError("branch must be a string")
+                    for name, value in (
+                        ("character", character),
+                        ("parent_id", parent_id),
+                    ):
+                        if value is not None and not isinstance(value, str):
+                            raise TypeError(f"{name} must be a string or null")
+                    if goal is not None and not isinstance(goal, dict):
+                        raise TypeError("goal must be an object or null")
                     episodes = a.get("episodes", 0)
                     if not _is_number(episodes):
                         raise TypeError("episodes must be a number")
@@ -402,16 +420,17 @@ class Registry:
                         total_reward = mean_reward * episodes
                     entry = AgentEntry(
                         agent_id,
-                        a["agent_type"],
-                        a.get("branch", "experimental"),
-                        a.get("checkpoint", ""),
-                        goal=a.get("goal"),
-                        character=a.get("character"),
-                        parent_id=a.get("parent_id"),
+                        agent_type,
+                        branch,
+                        checkpoint,
+                        goal=goal,
+                        character=character,
+                        parent_id=parent_id,
                     )
                     entry.episodes = episodes
                     entry.total_reward = total_reward
                     entry.alive = a.get("alive", True)
+                    self._agents[entry.agent_id] = entry
                 except (AttributeError, KeyError, TypeError, ValueError) as e:
                     # One torn row must not keep the rest of the population
                     # (or the whole run) from starting.
@@ -420,4 +439,3 @@ class Registry:
                         f"agent entry ({e})"
                     )
                     continue
-                self._agents[entry.agent_id] = entry

@@ -463,10 +463,11 @@ def validate(file_id, section, key, raw):
 
 
 def _float_text(value):
-    """Shortest float spelling that json.load reads back unchanged.
+    """Float spelling that json.load reads back as the same value.
 
-    Exponents below 1 are written in plain decimal so they read like a
-    hand-edited config, while larger exponents stay compact.
+    repr supplies the shortest round-trip form. Negative exponents expand
+    to plain decimal so small values read like a hand-edited config, while
+    larger exponents stay compact.
     """
     text = repr(float(value))
     if "e-" in text:
@@ -477,8 +478,8 @@ def _float_text(value):
 def format_value(spec, value):
     """Render a value the way the file should spell it.
 
-    Floats keep a decimal point (2.0, not 2) and use the shortest spelling
-    that round-trips through json.load. The writer compares the parsed value
+    Floats keep a decimal point (2.0, not 2) and use a spelling that
+    round-trips through json.load. The writer compares the parsed value
     with the submitted one before it writes.
     """
     if spec["type"] == "list":

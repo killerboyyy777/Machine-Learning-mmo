@@ -151,10 +151,83 @@ def test_string_numeric_fields_are_skipped():
     print("REGISTRY_FIELD_TYPES_OK")
 
 
+def test_unhashable_identity_fields_are_skipped():
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = {
+            "agents": [
+                {
+                    "agent_id": [],
+                    "agent_type": "linear",
+                    "episodes": 1,
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "bad-type",
+                    "agent_type": [],
+                    "episodes": 1,
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "bad-branch",
+                    "agent_type": "linear",
+                    "branch": [],
+                    "episodes": 1,
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "bad-character",
+                    "agent_type": "linear",
+                    "character": ["role_0"],
+                    "episodes": 1,
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "bad-parent",
+                    "agent_type": "linear",
+                    "parent_id": ["root"],
+                    "episodes": 1,
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "bad-goal",
+                    "agent_type": "linear",
+                    "goal": [["w_score", 1.0]],
+                    "episodes": 1,
+                    "total_reward": 1.0,
+                },
+                {
+                    "agent_id": "ok",
+                    "agent_type": "custom_slot",
+                    "branch": "stable",
+                    "goal": {"w_score": 1.0},
+                    "character": "role_1",
+                    "parent_id": "root",
+                    "episodes": 2,
+                    "total_reward": 4.0,
+                },
+            ]
+        }
+        path = _write(tmp, json.dumps(payload))
+        reg = Registry(os.path.join(tmp, "reg"), max_agents=5)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            reg.load(path=path)
+        message = out.getvalue()
+        assert message.count("skipping malformed agent entry") == 6, message
+        snap = reg.snapshot()
+        assert snap["total"] == 1, snap
+        assert snap["agents"][0]["agent_type"] == "custom_slot", snap
+        assert reg.alloc_character() == "role_0"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cond = Conductor(tmp, max_agents=5, resume=True)
+        assert "custom_slot" in cond.status()["by_type"]
+    print("REGISTRY_IDENTITY_TYPES_OK")
+
+
 if __name__ == "__main__":
     test_valid_registry_restores_entries_exactly()
     test_missing_registry_is_a_silent_noop()
     test_corrupt_json_starts_an_empty_conductor()
     test_unexpected_shape_and_bad_rows_are_skipped()
     test_string_numeric_fields_are_skipped()
+    test_unhashable_identity_fields_are_skipped()
     print("ALL_REGISTRY_CORRUPT_OK")
