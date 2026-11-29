@@ -91,6 +91,7 @@ class TorchFarm:
             rnd_lr=args.rnd_lr,
             td_norm=args.td_norm,
             td_clip=args.td_clip,
+            noop_penalty=getattr(args, "noop_penalty", 0.0),
             her=getattr(args, "her", False),
             her_social=getattr(args, "her_social", False),
         )
@@ -613,6 +614,13 @@ def parse_args():
         type=float,
         default=5.0,
         help="clip bound on the normalized advantage (#416b)",
+    )
+    parser.add_argument(
+        "--noop-penalty",
+        type=float,
+        default=0.0,
+        help="TD cost for a transition that leaves the observation unchanged "
+        "(#1144); 0 keeps the old objective",
     )
     parser.add_argument(
         "--her",
