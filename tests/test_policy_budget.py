@@ -433,6 +433,32 @@ def test_a_raising_policy_is_retired_after_the_fault_limit():
     print("POLICY_FAULT_LIMIT_OK")
 
 
+def test_aclose_retires_plugin_state_for_its_env():
+    """A shared plugin learns about a retired env even when close is bare."""
+
+    class RetiringPlugin:
+        def __init__(self):
+            self.retired = []
+
+        def retire_env(self, env):
+            self.retired.append(env)
+
+        def learn(self, *args):
+            pass
+
+    async def main():
+        env = FakeEnv()
+        plugin = RetiringPlugin()
+        task = AgentTask("retire", env, lambda obs, aid: 0, learn_hook=plugin.learn)
+        assert plugin.retired == []
+        await task.aclose()
+        return plugin.retired, env
+
+    retired, env = asyncio.run(main())
+    assert retired == [env], retired
+    print("POLICY_ACLOSE_RETIRE_OK")
+
+
 def test_a_completed_episode_resets_the_fault_count():
     """An occasional fault is survivable: only consecutive faults retire."""
 
@@ -485,6 +511,7 @@ test_restart_retires_unused_policy_executors()
 test_unhashable_policy_retires_its_own_executor()
 test_wedged_plugins_do_not_starve_healthy_ones()
 test_policy_raising_timeout_is_not_a_budget_expiry()
+test_aclose_retires_plugin_state_for_its_env()
 test_a_raising_policy_is_retired_after_the_fault_limit()
 test_a_completed_episode_resets_the_fault_count()
 print("ALL_POLICY_BUDGET_OK")

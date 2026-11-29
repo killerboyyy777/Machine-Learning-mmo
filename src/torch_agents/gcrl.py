@@ -4,7 +4,7 @@ The goal stays trainer-side. TextMMOEnv keeps its observation and action
 spaces; the policy input is the flattened observation concatenated with a
 goal vector built here. Achieved goals come from ``info["reward_vector"]``
 and desired goals from this module's sampler, which excludes novelty because
-the env never reports a novelty flow.
+the env reports no novelty flow and excludes social unless group play opts in.
 
 Sparse reward rule: an axis has a target when its desired weight is
 positive. The achieved value is the running sum of that axis's reward
@@ -25,20 +25,27 @@ GOAL_DIM = len(GOAL_AXES)
 GOAL_THRESHOLD = 1.0
 POLICY_INPUT_KEY = "policy_input_size"
 NOVELTY_AXIS = "novelty"
-USABLE_AXES = tuple(axis for axis in GOAL_AXES if axis != NOVELTY_AXIS)
+SOCIAL_AXIS = "social"
+SOLO_AXES = tuple(axis for axis in GOAL_AXES if axis not in (NOVELTY_AXIS, SOCIAL_AXIS))
+GROUP_AXES = tuple(axis for axis in GOAL_AXES if axis != NOVELTY_AXIS)
+# A trainer has no second player by default, so social must be opt-in: a
+# Dirichlet draw assigns every chosen axis a positive target, and solo runs
+# report zero social flow forever.
+USABLE_AXES = SOLO_AXES
 
 
-def sample_goal(rng=None):
-    """Dirichlet weights over the achievable axes, novelty pinned to 0.0.
+def sample_goal(rng=None, axes=None):
+    """Dirichlet weights over achievable axes, all goal keys present.
 
-    The env reports no novelty flow, so a novelty target can never be met.
-    Sampling only the usable axes keeps sparse rewards reachable while the
-    goal keeps all seven keys for the widened policy input.
+    Novelty is never sampled because the env reports no novelty flow. Social
+    is left at zero unless the caller supplies ``GROUP_AXES``: a solo run
+    cannot produce that flow, so a positive target would be impossible.
     """
+    usable = tuple(axes) if axes is not None else USABLE_AXES
     r = rng or random
-    draws = [r.gammavariate(1.0, 1.0) for _ in USABLE_AXES]
+    draws = [r.gammavariate(1.0, 1.0) for _ in usable]
     total = sum(draws) or 1.0
-    weights = dict(zip(USABLE_AXES, (draw / total for draw in draws)))
+    weights = dict(zip(usable, (draw / total for draw in draws)))
     return {"w_" + axis: float(weights.get(axis, 0.0)) for axis in GOAL_AXES}
 
 
@@ -146,10 +153,44 @@ def her_candidates(batch, transition):
     ]
 
 
-def sample_her_goal(candidates, rng=None):
-    """Pick one achieved goal from a list of eligible transitions."""
-    goals = [t["next_achieved"] for t in candidates if t.get("next_achieved")]
-    if not goals:
+def sample_her_candidate(candidates, rng=None):
+    """Pick one eligible later transition; None when there is no candidate."""
+    eligible = [t for t in candidates if t.get("next_achieved")]
+    if not eligible:
         return None
     r = rng or random
-    return list(r.choice(goals))
+    return r.choice(eligible)
+
+
+def sample_her_goal(candidates, rng=None):
+    """Pick one achieved goal from a list of eligible transitions."""
+    candidate = sample_her_candidate(candidates, rng)
+    return list(candidate["next_achieved"]) if candidate is not None else None
+
+
+def her_segment(replay, transition, achieved):
+    """Transitions from ``transition`` through the first one reaching a goal.
+
+    The goal comes from a later transition, so only relabelling that suffix
+    gives the step that actually reached the goal a hindsight success reward.
+    Replay order is not episode order, so step numbers decide the segment.
+    An empty result means no transition in the episode reaches the goal.
+    """
+    episode = transition.get("episode")
+    start = transition.get("step", -1)
+    later = sorted(
+        (
+            t
+            for t in replay
+            if t is not None
+            and t.get("episode") == episode
+            and t.get("step", -1) > start
+        ),
+        key=lambda t: t.get("step", -1),
+    )
+    segment = [transition]
+    for candidate in later:
+        segment.append(candidate)
+        if sparse_reward(candidate.get("next_achieved", []), achieved) == 1.0:
+            return segment
+    return []

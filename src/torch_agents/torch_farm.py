@@ -19,6 +19,7 @@ Run from the repository root:
 import argparse
 import asyncio
 import json
+import math
 import os
 import signal
 import sys
@@ -47,6 +48,7 @@ from ml_env import (
 )
 from gcrl import (
     GOAL_DIM,
+    GROUP_AXES,
     add_vectors,
     flows_vector,
     goal_vector,
@@ -90,6 +92,7 @@ class TorchFarm:
             td_norm=args.td_norm,
             td_clip=args.td_clip,
             her=getattr(args, "her", False),
+            her_social=getattr(args, "her_social", False),
         )
         loaded = self.agent.load_weights(args.weights)
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
@@ -192,7 +195,8 @@ class Runner:
         self.index = index
         self.name = f"{farm.args.name_prefix}{index}"
         self.spawn_room = farm.spawn_room_for(index)
-        self.goal = sample_goal() if getattr(farm.args, "her", False) else None
+        axes = GROUP_AXES if getattr(farm.args, "her_social", False) else None
+        self.goal = sample_goal(axes=axes) if getattr(farm.args, "her", False) else None
         self.goal_vec = goal_vector(self.goal) if self.goal else []
         self.env = TextMMOEnv(
             self.name,
@@ -246,7 +250,8 @@ class Runner:
         self.episode = f"{self.index}:{self.episode_count}"
         self.step_in_episode = 0
         if getattr(self.farm.args, "her", False):
-            self.goal = sample_goal()
+            axes = GROUP_AXES if getattr(self.farm.args, "her_social", False) else None
+            self.goal = sample_goal(axes=axes)
             self.goal_vec = goal_vector(self.goal)
             self.env.goal = self.goal
         self.achieved = [0.0] * GOAL_DIM
@@ -616,6 +621,12 @@ def parse_args():
         help="goal-conditioned Q learning with hindsight replay (#39)",
     )
     parser.add_argument(
+        "--her-social",
+        action="store_true",
+        default=False,
+        help="include social goals with her=True; the run needs an actual party",
+    )
+    parser.add_argument(
         "--reward-formula",
         default=None,
         metavar="EXPR",
@@ -647,8 +658,12 @@ def parse_args():
         parser.error("--agents must be >= 1")
     if args.steps < 0 or args.save_every < 1:
         parser.error("--steps must be >= 0 and --save-every must be >= 1")
-    if args.td_clip <= 0:
-        parser.error("--td-clip must be > 0")
+    if not math.isfinite(args.td_clip) or args.td_clip <= 0:
+        parser.error("--td-clip must be finite and > 0")
+    for name in ("rnd_lambda", "rnd_lambda_min"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and >= 0")
     if args.reward_formula:
         try:
             compile_formula(args.reward_formula)
