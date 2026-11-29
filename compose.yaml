@@ -27,6 +27,7 @@ services:
       # - "8767:8767" # GM stream -- trusted hosts only (no auth, loopback-only upstream)
     environment:
       TEXTMMO_GM_HOST: "0.0.0.0"   # GM bind; soak reaches it via shared netns loopback
+      TEXTMMO_HTTP_HOST: "0.0.0.0"  # dashboard port is published to the host
       TEXTMMO_GM_SEED: "${TEXTMMO_GM_SEED:-700}"
       TEXTMMO_VERBOSE: "${TEXTMMO_VERBOSE:-}"
     # Ephemeral world state by default (fresh scores.json each `up`).
