@@ -3,8 +3,8 @@
 The goal stays trainer-side. TextMMOEnv keeps its observation and action
 spaces; the policy input is the flattened observation concatenated with a
 goal vector built here. Achieved goals come from ``info["reward_vector"]``
-and desired goals from ``env.sample_goal``'s weight distribution, both of
-which the env already exposes.
+and desired goals from this module's sampler, which excludes novelty because
+the env never reports a novelty flow.
 
 Sparse reward rule: an axis has a target when its desired weight is
 positive. The achieved value is the running sum of that axis's reward
@@ -24,11 +24,35 @@ from ml_env import GOAL_AXES, OBS_SIZE  # noqa: E402
 GOAL_DIM = len(GOAL_AXES)
 GOAL_THRESHOLD = 1.0
 POLICY_INPUT_KEY = "policy_input_size"
+NOVELTY_AXIS = "novelty"
+USABLE_AXES = tuple(axis for axis in GOAL_AXES if axis != NOVELTY_AXIS)
+
+
+def sample_goal(rng=None):
+    """Dirichlet weights over the achievable axes, novelty pinned to 0.0.
+
+    The env reports no novelty flow, so a novelty target can never be met.
+    Sampling only the usable axes keeps sparse rewards reachable while the
+    goal keeps all seven keys for the widened policy input.
+    """
+    r = rng or random
+    draws = [r.gammavariate(1.0, 1.0) for _ in USABLE_AXES]
+    total = sum(draws) or 1.0
+    weights = dict(zip(USABLE_AXES, (draw / total for draw in draws)))
+    return {"w_" + axis: float(weights.get(axis, 0.0)) for axis in GOAL_AXES}
 
 
 def goal_vector(goal):
-    """Goal dict ``{"w_<axis>": weight}`` to a fixed-order float list."""
-    return [float((goal or {}).get("w_" + axis, 0.0)) for axis in GOAL_AXES]
+    """Goal dict ``{"w_<axis>": weight}`` to a fixed-order float list.
+
+    Novelty is forced to zero even when a registry or PBT goal carries a
+    weight for it: the env reports no novelty flow, so such a target is
+    unreachable.
+    """
+    return [
+        float((goal or {}).get("w_" + axis, 0.0)) if axis != NOVELTY_AXIS else 0.0
+        for axis in GOAL_AXES
+    ]
 
 
 def flows_vector(vector):

@@ -614,6 +614,179 @@ def test_gcrl_farm_legacy_args():
     print("GCRL_LEGACY_ARGS_OK")
 
 
+def test_gcrl_sampler_reaches_sparse_reward():
+    assert "novelty" not in gcrl.USABLE_AXES
+    assert len(gcrl.USABLE_AXES) == gcrl.GOAL_DIM - 1
+    for _ in range(8):
+        goal = gcrl.sample_goal()
+        assert set(goal) == {"w_" + axis for axis in gcrl.GOAL_AXES}, goal
+        assert goal["w_novelty"] == 0.0, goal
+        assert abs(sum(goal.values()) - 1.0) < 1e-9, goal
+    # A registry or PBT goal cannot reintroduce the unreachable target.
+    assert gcrl.goal_vector({"w_novelty": 1.0}) == [0.0] * gcrl.GOAL_DIM
+    achieved = gcrl.goal_vector(gcrl.sample_goal())
+    assert achieved[gcrl.GOAL_AXES.index("novelty")] == 0.0
+    assert gcrl.sparse_reward(achieved, achieved) == 1.0
+    print("GCRL_SAMPLER_REACHABLE_OK")
+
+
+def test_gcrl_plugin_keeps_episode_goal():
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.goal = []
+            self.goal_sets = []
+            self.stored = []
+
+        def set_goal(self, goal=None):
+            self.goal_sets.append(goal)
+            if goal:
+                self.goal = gcrl.goal_vector(goal)
+
+        def act(self, features, epsilon, mask=None):
+            return 1
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+    fake = ModuleType("torch_agents.dqn_agent")
+    fake.TorchDQNAgent = Recorder
+
+    class Env:
+        def __init__(self):
+            self.goal = None
+
+        async def step(self, action):
+            return {}, 1.0, False, {"reward_vector": {"gold": 2.0}}
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(her=True)
+            env = Env()
+            policy = plugin.make_policy()
+            goals = []
+            for _ in range(4):
+                policy({}, "a", None, env)
+                asyncio.run(env.step(0))
+                plugin.learn({}, 0, 1.0, {}, False)
+                goals.append(list(plugin._agent.goal))
+    assert gcrl.has_positive_goal(goals[0]), goals[0]
+    assert all(goal == goals[0] for goal in goals), goals
+    assert all(goal is not None for goal in plugin._agent.goal_sets)
+    assert [t["goal"] for t in plugin._agent.stored] == [goals[0]] * 4
+    print("GCRL_PLUGIN_EPISODE_GOAL_OK")
+
+
+def test_gcrl_farm_goals_stay_with_runner():
+    sys.path.insert(0, os.path.join(_ROOT, "src", "torch_agents"))
+
+    class Recorder:
+        def __init__(self):
+            self.goal = []
+            self.act_goals = []
+            self.set_calls = []
+            self.stored = []
+            self.t_step = 0
+            self.best_score = float("-inf")
+            self.intrinsic_accept = 0.0
+            self.intrinsic_progress = 0.0
+
+        def set_goal(self, goal=None):
+            self.set_calls.append(gcrl.goal_vector(goal))
+            if goal:
+                self.goal = gcrl.goal_vector(goal)
+
+        def _rnd_weight(self):
+            return 0.0
+
+        def _epsilon(self):
+            return 0.0
+
+        def act(self, features, epsilon, mask=None):
+            self.act_goals.append(list(self.goal))
+            return 0
+
+        def store(self, transition):
+            self.stored.append(transition)
+
+        def learn(self):
+            pass
+
+        def save_weights(self, path):
+            pass
+
+    fake = ModuleType("dqn_agent")
+    fake.TorchDQNAgent = Recorder
+    with patch.dict(sys.modules, {"dqn_agent": fake}):
+        import torch_farm
+
+    agent = Recorder()
+    args = SimpleNamespace(
+        name_prefix="T",
+        url="ws://x",
+        spawn_spread=False,
+        reward_formula=None,
+        her=True,
+        weights="weights.json",
+        best_weights="best.json",
+    )
+    farm = SimpleNamespace(
+        args=args,
+        agent=agent,
+        spawn_rooms=[],
+        spawn_room_for=lambda index: None,
+        stop=asyncio.Event(),
+        steps=0,
+        last_best_score=float("-inf"),
+        reserve_step=None,
+        checkpoint=None,
+    )
+
+    def reserve_step():
+        farm.steps += 1
+        return farm.steps <= 2
+
+    async def checkpoint(force=False):
+        return None
+
+    farm.reserve_step = reserve_step
+    farm.checkpoint = checkpoint
+
+    runners = [torch_farm.Runner(i, farm) for i in (0, 1)]
+    obs = torch_farm.TextMMOEnv("stub")._build_obs()
+    obs.update(gold_raw=0.0, inv_names=[], own_orders=[], score_raw=1.0)
+
+    async def fake_reset(env, **kwargs):
+        await asyncio.sleep(0)
+        return dict(obs)
+
+    async def fake_step(self, action):
+        await asyncio.sleep(0)
+        return dict(obs), 1.0, False, {"reward_vector": {"gold": 2.0}}
+
+    with (
+        patch.object(torch_farm, "reset_with_retry", fake_reset),
+        patch.object(torch_farm.TextMMOEnv, "step", fake_step),
+    ):
+
+        async def both():
+            await asyncio.gather(runners[0].run(), runners[1].run())
+
+        asyncio.run(both())
+
+    first, second = runners
+    first_goal = gcrl.goal_vector(first.env.goal)
+    second_goal = gcrl.goal_vector(second.env.goal)
+    assert first_goal != second_goal, (first_goal, second_goal)
+    assert [t["goal"] for t in agent.stored] == [first_goal, second_goal], agent.stored
+    assert agent.act_goals == [first_goal, second_goal], agent.act_goals
+    assert agent.set_calls == [first_goal, second_goal], agent.set_calls
+    print("GCRL_FARM_PER_RUNNER_GOAL_OK")
+
+
 test_gcrl_opt_in_flag()
 test_gcrl_sparse_reward_rule()
 test_gcrl_goal_and_flow_vectors()
@@ -625,5 +798,8 @@ test_gcrl_plugin_episode_identity()
 test_gcrl_plugin_learn_without_reset()
 test_gcrl_agent_learn_with_torch()
 test_gcrl_farm_legacy_args()
+test_gcrl_sampler_reaches_sparse_reward()
+test_gcrl_plugin_keeps_episode_goal()
+test_gcrl_farm_goals_stay_with_runner()
 
 print("ALL_PBT_OK")
