@@ -475,6 +475,88 @@ def test_report_shape_and_score_command():
     print("REPORT_SHAPE_OK")
 
 
+def _fake_dqn_module():
+    import types
+
+    fake = types.ModuleType("torch_agents.dqn_agent")
+
+    class FakeDQN:
+        created = []
+        load_result = False
+
+        def __init__(self, her=False):
+            self.her = her
+            FakeDQN.created.append(self)
+
+        def load_weights(self, checkpoint):
+            return FakeDQN.load_result
+
+        def act(self, feats, mask):
+            return 0
+
+    fake.TorchDQNAgent = FakeDQN
+    saved = sys.modules.get("torch_agents.dqn_agent")
+    sys.modules["torch_agents.dqn_agent"] = fake
+    return saved, FakeDQN
+
+
+def _restore_dqn_module(saved):
+    if saved is None:
+        sys.modules.pop("torch_agents.dqn_agent", None)
+    else:
+        sys.modules["torch_agents.dqn_agent"] = saved
+
+
+def test_default_loader_refuses_unloaded_and_honors_her():
+    saved, fake = _fake_dqn_module()
+    try:
+        loader = ac._load_eval_agent(her=True)
+        try:
+            loader("torch", "champ.pt")
+        except ValueError as exc:
+            assert "did not load" in str(exc)
+            assert "her=True" in str(exc)
+        else:
+            raise AssertionError("unloaded checkpoint must be refused")
+        assert fake.created[-1].her is True
+
+        fake.load_result = True
+        act = loader("torch", "champ.pt")
+        assert callable(act) and fake.created[-1].her is True
+    finally:
+        _restore_dqn_module(saved)
+    print("LOADER_GUARD_OK")
+
+
+def test_collect_fails_closed_on_unloaded_weights():
+    saved, _fake = _fake_dqn_module()
+    clock = ac.WallClock(fast=True)
+    provider = _provider(clock, durations=[1.0], rewards=[100.0], calls=[5])
+    try:
+        try:
+            asyncio.run(
+                ac.collect(
+                    "champ.pt",
+                    "base.pt",
+                    "torch",
+                    [0],
+                    5,
+                    "score",
+                    clock=clock,
+                    provider=provider,
+                    her=True,
+                )
+            )
+        except ValueError as exc:
+            assert "did not load" in str(exc)
+        else:
+            raise AssertionError("collect must fail when weights did not load")
+        assert provider.state["seen"] == []
+    finally:
+        _restore_dqn_module(saved)
+    print("COLLECT_GUARD_OK")
+
+
 if __name__ == "__main__":
     test_collect_wraps_actions_and_pads_clock()
     test_collect_marks_incomplete_and_over_cap_seeds()
@@ -486,4 +568,6 @@ if __name__ == "__main__":
     test_loss_finite_reads_runlog()
     test_timing_skew_and_cap()
     test_report_shape_and_score_command()
+    test_default_loader_refuses_unloaded_and_honors_her()
+    test_collect_fails_closed_on_unloaded_weights()
     print("ALL_AGENT_COMPARE_OK")

@@ -178,6 +178,36 @@ def _eval_module():
     return _EVAL
 
 
+def _load_eval_agent(her=False):
+    """Return a checkpoint loader that refuses to score unloaded weights.
+
+    A refused checkpoint leaves a freshly initialized policy behind. Scoring
+    that policy as a champion would certify an agent that was never trained,
+    so a failed load stops the gate instead of producing a passing report.
+    """
+
+    def load(policy, checkpoint):
+        if policy == "linear":
+            from ml.ml_client import LinearQAgent
+            from ml.ml_env import N_ACTIONS, OBS_SIZE
+
+            agent = LinearQAgent(OBS_SIZE, N_ACTIONS)
+            loaded = agent.load(checkpoint)
+        else:
+            from torch_agents.dqn_agent import TorchDQNAgent
+
+            agent = TorchDQNAgent(her=her)
+            loaded = agent.load_weights(checkpoint)
+        if not loaded:
+            raise ValueError(
+                f"checkpoint {checkpoint} did not load for policy={policy} "
+                f"her={her}; refusing to evaluate random weights"
+            )
+        return lambda feats, mask: agent.act(feats, 0.0, mask)
+
+    return load
+
+
 class WallClock:
     """Monotonic clock, or a stepped clock when `fast` is set."""
 
@@ -287,13 +317,13 @@ async def collect(
     clock=None,
     provider=None,
     load=None,
+    her=False,
 ):
     """Evaluate both policies on the same seeds and capture per-step actions."""
-    if provider is None or load is None:
-        ev = _eval_module()
+    if provider is None:
+        provider = _eval_module().eval_seed
     clock = clock or WallClock()
-    provider = provider or ev.eval_seed
-    load = load or ev._load_agent
+    load = load or _load_eval_agent(her)
     evaluation_id = evaluation_id or uuid.uuid4().hex[:12]
     champ_tag = _tag(checkpoint, "champ")
     base_tag = _tag(baseline, "base")
@@ -357,6 +387,7 @@ async def collect(
             "reward_formula": reward_formula,
             "wall_clock_cap_s": wall_clock_cap_s,
             "policy": policy,
+            "her": her,
             "checkpoint": checkpoint,
             "baseline": baseline,
         },
@@ -622,6 +653,7 @@ def evaluate(measurement):
         "steps": meta.get("steps"),
         "wall_clock_cap_s": meta.get("wall_clock_cap_s"),
         "policy": meta.get("policy"),
+        "her": meta.get("her", False),
         "checkpoint": meta.get("checkpoint"),
         "baseline": meta.get("baseline"),
         "rewards": {
@@ -664,6 +696,9 @@ def main(argv=None):
     run_p.add_argument("--checkpoint", required=True, help="champion weights")
     run_p.add_argument("--baseline", required=True, help="baseline weights")
     run_p.add_argument("--policy", default="torch", choices=("torch", "linear"))
+    run_p.add_argument(
+        "--her", action="store_true", help="checkpoint uses goal-conditioned input"
+    )
     run_p.add_argument("--url", default="ws://localhost:8765")
     run_p.add_argument("--seeds", type=int, default=10)
     run_p.add_argument("--steps", type=int, default=500)
@@ -702,6 +737,7 @@ def main(argv=None):
                 reward_formula=args.reward_formula,
                 wall_clock_cap_s=args.wall_clock_cap,
                 clock=WallClock(fast=args.fast_clock),
+                her=args.her,
             )
         )
         add_policy_health(
