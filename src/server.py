@@ -14248,7 +14248,10 @@ def bad_string_arg(cmd, msg):
 # Telemetry + live dashboard
 # ---------------------------------------------------------------------------
 
-HTTP_HOST = "0.0.0.0"
+# The dashboard has no auth, so it binds loopback unless the operator opts
+# into LAN exposure with TEXTMMO_HTTP_HOST or --http-host (#1146). The game
+# and GM listeners keep their own bind settings.
+HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST", "127.0.0.1")
 HTTP_PORT = 8766
 ACTIVITY_LOG_SIZE = 100
 TRACK_LOG_SIZE = 30
@@ -14261,8 +14264,9 @@ VERBOSE = os.environ.get("TEXTMMO_VERBOSE", "").strip().lower() in (
     "on",
 )
 
-# The dashboard binds 0.0.0.0 and its GET routes have no auth, so the
-# metrics surface stays opt-in (#21).
+# Metrics stay opt-in on top of the dashboard bind. Publishing aggregate
+# gauges beyond this machine requires both TEXTMMO_METRICS and a wildcard
+# dashboard bind (#21, #1146).
 METRICS_ENABLED = os.environ.get("TEXTMMO_METRICS", "").strip().lower() in (
     "1",
     "true",
@@ -14291,11 +14295,14 @@ activity_seq = 0
 # game loop. 2-3 viewers + bot growth: trivial.
 ACTIVITY_STREAM_SIZE = 500
 ACTIVITY_STREAM_MAX_SUBSCRIBERS = 16
+# A single peer cannot reserve the whole pool (#1146).
+ACTIVITY_STREAM_MAX_PER_CLIENT = 4
 ACTIVITY_STREAM_MAX_SECONDS = 300
 activity_subscribers = []
 # HTTP threads append and remove concurrently, so the cap is a reservation
 # under this lock rather than a racy len() check.
 _activity_subscribers_lock = threading.Lock()
+_activity_peer_counts = {}
 _score_history = {}
 # [{ts, players_online, top_scores, market_orders, treasury, trades}]
 _dashboard_history = []
@@ -15742,10 +15749,17 @@ def start_dashboard():
             except (ValueError, TypeError):
                 pass
             sub = queue.Queue(ACTIVITY_STREAM_SIZE)
+            address = getattr(self, "client_address", None)
+            peer = address[0] if address else ""
             with _activity_subscribers_lock:
-                full = len(activity_subscribers) >= ACTIVITY_STREAM_MAX_SUBSCRIBERS
+                used = _activity_peer_counts.get(peer, 0)
+                full = (
+                    len(activity_subscribers) >= ACTIVITY_STREAM_MAX_SUBSCRIBERS
+                    or used >= ACTIVITY_STREAM_MAX_PER_CLIENT
+                )
                 if not full:
                     activity_subscribers.append(sub)
+                    _activity_peer_counts[peer] = used + 1
             if full:
                 self.send_error(503)
                 return
@@ -15794,6 +15808,11 @@ def start_dashboard():
                         activity_subscribers.remove(sub)
                     except ValueError:
                         pass
+                    left = _activity_peer_counts.get(peer, 1) - 1
+                    if left > 0:
+                        _activity_peer_counts[peer] = left
+                    else:
+                        _activity_peer_counts.pop(peer, None)
 
     try:
         refresh_snapshot_json()
@@ -16721,8 +16740,9 @@ async def main():
 
 
 def parse_args(argv=None):
-    """CLI flags (#173). Host covers the game port and the dashboard HTTP
-    server together; the GM stream stays loopback-only by default
+    """CLI flags (#173). --host covers the game port. --http-host covers the
+    dashboard, because exposing an unauthenticated dashboard takes its own
+    choice (#1146). The GM stream stays loopback-only by default
     (TEXTMMO_GM_HOST=0.0.0.0 opts into docker-network reachability, #71)."""
     import argparse
 
@@ -16730,11 +16750,12 @@ def parse_args(argv=None):
     ap.add_argument(
         "--host",
         default=HOST,
-        help="bind address for game + dashboard "
+        help="bind address for the game WebSocket "
         "(default 0.0.0.0; use 127.0.0.1 for "
         "localhost-only training without firewall prompts)",
     )
     ap.add_argument("--port", type=int, default=PORT, help="game port")
+    ap.add_argument("--http-host", default=HTTP_HOST, help="dashboard bind address")
     ap.add_argument("--http-port", type=int, default=HTTP_PORT, help="dashboard port")
     ap.add_argument("--gm-port", type=int, default=GM_PORT, help="GM port")
     ap.add_argument(
@@ -16757,7 +16778,7 @@ def parse_args(argv=None):
 if __name__ == "__main__":
     _args = parse_args()
     HOST, PORT = _args.host, _args.port
-    HTTP_HOST, HTTP_PORT = _args.host, _args.http_port
+    HTTP_HOST, HTTP_PORT = _args.http_host, _args.http_port
     GM_PORT = _args.gm_port
     METRICS_ENABLED = _args.metrics
     if _args.config:

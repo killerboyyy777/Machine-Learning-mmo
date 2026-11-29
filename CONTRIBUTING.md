@@ -37,7 +37,7 @@ No code required.
 
 These surfaces are off by default, so a normal test run does not exercise them. Check them when you change the server, dashboard, or conductor:
 
-- `TEXTMMO_METRICS=1` or `python src/server.py --metrics` exposes `/metrics` on the dashboard port. The route has no auth and serves aggregate gauges only.
+- `TEXTMMO_METRICS=1` or `python src/server.py --metrics` exposes `/metrics` on the dashboard port. The route has no auth and serves aggregate gauges only. A scraper off the machine also needs `TEXTMMO_HTTP_HOST=0.0.0.0` or `--http-host 0.0.0.0`; the dashboard binds loopback otherwise.
 - `TEXTMMO_TELEMETRY=1` or `python src/ml/conductor/soak.py --telemetry-dir DIR` writes `telemetry.jsonl` and `telemetry.json` for a soak run.
 - `TEXTMMO_STRUCTURED_LOG=1` or `--structured-log-dir DIR` writes the conductor's `structured.jsonl` event log.
 

@@ -40,6 +40,7 @@ Environment variables are read at startup. A boolean option is enabled by `1`, `
 | `TEXTMMO_GM_SEED` | `0` | World RNG seed and starting GM treasury. Set it for reproducible runs and the live tests. |
 | `TEXTMMO_DATA_DIR` | current directory | Directory for mutable state files and their backups (`scores.json`, `arena.json`, `guilds.json`, `freight.json`, `companions.json`, `intel.json`, `market.json`, `commissions.json`). Bundled inputs (`world.json`, `server_config.json`, `ml/ml_config.json`) stay with the installed package. |
 | `TEXTMMO_GM_HOST` | `127.0.0.1` | Bind address for the GM stream on port 8767. That stream has no auth, so `0.0.0.0` opts into Docker-network reachability only; keep the port unpublished (see [SECURITY.md](SECURITY.md)). |
+| `TEXTMMO_HTTP_HOST` | `127.0.0.1` | Bind address for the dashboard on port 8766. The dashboard has no auth, so `0.0.0.0` opts into LAN exposure. Passing `--http-host` to `src/server.py` does the same (see [SECURITY.md](SECURITY.md)). |
 | `TEXTMMO_REQUIRE_TOKEN` | off | Security-sensitive: require a login token for every account. Unset leaves the server-wide gate off, but a name with existing progress still needs a token. |
 | `TEXTMMO_ALLOW_LEGACY_TOKEN_CLAIM` | off | Security-sensitive: let an account with no stored token hash claim a token at login. Off by default; only a server that never issued tokens should enable it. |
 | `TEXTMMO_MAX_CONNECTIONS` | `1000` | Cap on total connections. |
@@ -84,7 +85,7 @@ docker compose --profile soak up soak        # one-shot conductor soak
 docker compose --profile torch up --build    # torch farm (builds CPU torch)
 ```
 
-`compose.yaml` builds one small image from `python:3.14-slim` and `requirements.txt`. Torch is only in the `torch` profile. The `soak` service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 is not published to the host, and GM has no authentication, so leave it that way; publishing it does not bypass the gate (see [SECURITY.md](SECURITY.md)). The server uses protocol v2 (`PROTOCOL_VERSION = 2`; see the [Protocol](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Protocol) page).
+`compose.yaml` builds one small image from `python:3.14-slim` and `requirements.txt`. Torch is only in the `torch` profile. The published dashboard needs `TEXTMMO_HTTP_HOST=0.0.0.0` inside the container; a standalone server binds 127.0.0.1 until you pass `--http-host` or set that variable. The `soak` service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 is not published to the host, and GM has no authentication, so leave it that way; publishing it does not bypass the gate (see [SECURITY.md](SECURITY.md)). The server uses protocol v2 (`PROTOCOL_VERSION = 2`; see the [Protocol](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Protocol) page).
 
 ### Prebuilt images
 
@@ -93,9 +94,12 @@ Images are published to GitHub Container Registry, so a server needs only Docker
 ```bash
 docker run --detach --publish 8765:8765 --publish 8766:8766 \
   --env TEXTMMO_GM_SEED=700 \
+  --env TEXTMMO_HTTP_HOST=0.0.0.0 \
   ghcr.io/killerboyyy777/machine-learning-mmo:edge
 # open http://localhost:8766/ (game on ws://localhost:8765)
 ```
+
+The extra `TEXTMMO_HTTP_HOST` env var is what binds the dashboard to the container's wildcard address, so the published port answers. Leave it out when the dashboard does not need to leave the machine it runs on.
 
 The publishing workflow builds images for `linux/amd64` and `linux/arm64` and pushes these tags to GHCR:
 
@@ -283,7 +287,7 @@ The same-frame training-reward comparison is provisional: it carries no honest p
 
 Three measurement surfaces exist, all off by default. A normal server or soak run writes none of them.
 
-- **`/metrics`.** The dashboard port serves Prometheus text with aggregate gauges only, such as players online, live connections, rooms, living NPCs, and market trades. No per-player data is exposed. Set `TEXTMMO_METRICS=1` or pass `--metrics` to `src/server.py` to enable the route. The dashboard has no auth, so leave it off unless you need it.
+- **`/metrics`.** The dashboard port serves Prometheus text with aggregate gauges only, such as players online, live connections, rooms, living NPCs, and market trades. No per-player data is exposed. Set `TEXTMMO_METRICS=1` or pass `--metrics` to `src/server.py` to enable the route. A Prometheus instance on another machine also needs the dashboard exposed with `TEXTMMO_HTTP_HOST=0.0.0.0` or `--http-host 0.0.0.0`. Both settings are needed for LAN scraping.
 - **Conductor telemetry.** `src/ml/conductor/soak.py` writes `telemetry.jsonl` and a summary `telemetry.json` in the run directory. Enable it with `TEXTMMO_TELEMETRY=1` or `--telemetry-dir DIR`. This is a conductor feature, not a server feature.
 - **Structured event log.** The conductor can append `structured.jsonl` records for episodes and run events. Enable it with `TEXTMMO_STRUCTURED_LOG=1` or `--structured-log-dir DIR`.
 
