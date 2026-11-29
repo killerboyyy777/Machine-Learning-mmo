@@ -36,6 +36,7 @@ def _entry(
     reward_b=100.0,
     skew=0.0,
     over_cap=False,
+    incomplete=None,
 ):
     return {
         "seed": seed,
@@ -57,7 +58,7 @@ def _entry(
         },
         "skew": skew,
         "over_cap": over_cap,
-        "incomplete": over_cap,
+        "incomplete": over_cap if incomplete is None else incomplete,
     }
 
 
@@ -83,6 +84,7 @@ def _measurement(
             "steps": steps,
             "wall_clock_cap_s": 600.0,
             "policy": "torch",
+            "isolated": True,
             "checkpoint": "champ.pt",
             "baseline": "base.pt",
         },
@@ -230,6 +232,26 @@ def test_reward_band_and_coverage():
     print("REWARD_BAND_OK")
 
 
+def test_partial_reward_pair_cannot_change_reward_verdict():
+    for champ_reward, partial, expected_diff, expected in (
+        (91.0, 1.0, -9.0, "pass"),
+        (85.0, 1000.0, -15.0, "fail"),
+    ):
+        measurement = _measurement(n=11, champ_reward=champ_reward, base_reward=100.0)
+        entry = measurement["seeds"][0]
+        entry["champion"]["reward"] = partial
+        entry["champion"]["calls"] = 1
+        entry["baseline"]["calls"] = 1
+        entry["incomplete"] = True
+        report = ac.evaluate(measurement)
+        row = _rows(report)["reward.non_regression"]
+        assert row["value"] == expected_diff, row
+        assert row["status"] == expected, row
+        assert _rows(report)["survival.completion"]["value"] == round(10 / 11, 6)
+        assert report["verdict"] == ("PASS" if expected == "pass" else "FAIL")
+    print("COMPLETE_PAIRS_OK")
+
+
 def test_survival_completion_thresholds():
     measurement = _measurement()
     for entry in measurement["seeds"][8:]:
@@ -273,7 +295,25 @@ def test_diversity_collapse_and_deltas():
     print("DIVERSITY_COLLAPSE_OK")
 
 
-def test_provenance_matches_mismatch_and_linear_skip():
+def _linear_ckpt(version, weights=None):
+    return {
+        "weights": [[0.1, -0.2], [0.3, 0.4]] if weights is None else weights,
+        "bias": [0.0, 0.1],
+        "training_steps": 500,
+        "obs_size": 2,
+        "n_actions": 2,
+        "version": dict(version),
+    }
+
+
+def _fixed_version_fn(expected):
+    def version_fn(obs_size, n_actions, root=None):
+        return dict(expected)
+
+    return version_fn
+
+
+def test_provenance_matches_mismatch_and_linear_health():
     version = {"config_hash": "a" * 16, "world_hash": "b" * 16}
     ckpt = {
         "version": dict(version),
@@ -284,9 +324,7 @@ def test_provenance_matches_mismatch_and_linear_skip():
         "rnd_mean": 0.0,
         "rnd_var": 1.0,
     }
-
-    def version_fn(obs_size, n_actions, root=None):
-        return dict(version)
+    version_fn = _fixed_version_fn(version)
 
     good = _measurement()
     ac.add_policy_health(
@@ -314,15 +352,79 @@ def test_provenance_matches_mismatch_and_linear_skip():
 
     linear = _measurement()
     linear["meta"]["policy"] = "linear"
-    ac.add_policy_health(linear, "champ.json")
-    assert "ok" not in linear["health"]["provenance"]
-    assert "bad" not in linear["health"]["finite_weights"]
-    linear["health"] = {"loss_finite": {"bad": 0, "detail": "1 loss reading(s) finite"}}
-    report = ac.evaluate(linear)
-    row = _rows(report)["policy_health.provenance"]
-    assert row["value"] is None and row["status"] == "skip"
-    assert "coverage.policy_health" not in _rows(report)
+    ac.add_policy_health(
+        linear,
+        "champ.json",
+        checkpoint_loader=lambda path: _linear_ckpt(version),
+        version_fn=version_fn,
+    )
+    rows = _rows(ac.evaluate(linear))
+    assert rows["policy_health.provenance"]["status"] == "pass"
+    assert rows["policy_health.finite_weights"]["status"] == "pass"
+    assert rows["policy_health.loss_finite"]["status"] == "skip"
+
+    linear_bad = _measurement()
+    linear_bad["meta"]["policy"] = "linear"
+    ac.add_policy_health(
+        linear_bad,
+        "champ.json",
+        checkpoint_loader=lambda path: _linear_ckpt(
+            version, weights=[[float("nan"), -0.2], [0.3, 0.4]]
+        ),
+        version_fn=version_fn,
+    )
+    row = _rows(ac.evaluate(linear_bad))["policy_health.finite_weights"]
+    assert row["status"] == "fail" and "weights[0][0]" in row["detail"]
+
+    linear_drift = _measurement()
+    linear_drift["meta"]["policy"] = "linear"
+    drifted_linear = _linear_ckpt(version)
+    drifted_linear["version"] = {**version, "world_hash": "c" * 16}
+    ac.add_policy_health(
+        linear_drift,
+        "champ.json",
+        checkpoint_loader=lambda path: drifted_linear,
+        version_fn=version_fn,
+    )
+    row = _rows(ac.evaluate(linear_drift))["policy_health.provenance"]
+    assert row["status"] == "fail" and "differs" in row["detail"]
     print("PROVENANCE_OK")
+
+
+def test_linear_policy_gate_passes_with_ml_client_run_log():
+    version = {"config_hash": "a" * 16, "world_hash": "b" * 16}
+    run_id = "20261128-120001"
+    samples = [
+        {
+            "steps": 50 * index,
+            "total_steps": 50 * index,
+            "score": float(index),
+            "avg_reward": 0.25,
+            "epsilon": 0.5,
+        }
+        for index in (1, 2)
+    ]
+    with tempfile.TemporaryDirectory() as root:
+        _write_run(root, run_id, samples)
+        measurement = _measurement(champ_reward=91.0, base_reward=100.0)
+        measurement["meta"]["policy"] = "linear"
+        ac.add_policy_health(
+            measurement,
+            "champ.json",
+            checkpoint_loader=lambda path: _linear_ckpt(version),
+            version_fn=_fixed_version_fn(version),
+            run_id=run_id,
+            run_root=root,
+        )
+        report = ac.evaluate(measurement)
+        rows = _rows(report)
+        assert rows["policy_health.provenance"]["status"] == "pass"
+        assert rows["policy_health.finite_weights"]["status"] == "pass"
+        assert rows["policy_health.loss_finite"]["status"] == "skip"
+        assert "no loss samples" in rows["policy_health.loss_finite"]["detail"]
+        assert "coverage.policy_health" not in rows
+        assert report["verdict"] == "PASS", report["summary"]
+    print("LINEAR_GATE_OK")
 
 
 def test_finite_weights():
@@ -365,6 +467,60 @@ def test_finite_weights():
     row = _rows(ac.evaluate(missing_file))["policy_health.finite_weights"]
     assert row["status"] == "fail"
     print("FINITE_WEIGHTS_OK")
+
+
+def test_finite_weights_covers_rnd_and_optimizer_sections():
+    def ckpt_for(section, value):
+        ckpt = {
+            "q_state_dict": {"w": [0.1]},
+            "target_state_dict": {"w": [0.1]},
+            "rnd_mean": 0.0,
+            "rnd_var": 1.0,
+            "rnd_pred_state_dict": {"p": [0.2]},
+            "optimizer_state_dict": {
+                "state": {0: {"exp_avg": [0.3]}},
+                "param_groups": [{"lr": 0.1}],
+            },
+            "rnd_opt_state_dict": {
+                "state": {0: {"exp_avg": [0.4]}},
+                "param_groups": [{"lr": 0.1}],
+            },
+        }
+        if section == "rnd_pred_state_dict":
+            ckpt[section]["p"] = [value]
+        else:
+            ckpt[section]["state"][0]["exp_avg"] = [value]
+        return ckpt
+
+    for section, value in (
+        ("rnd_pred_state_dict", float("nan")),
+        ("optimizer_state_dict", float("inf")),
+        ("rnd_opt_state_dict", float("nan")),
+    ):
+        measurement = _measurement()
+        ac.add_policy_health(
+            measurement,
+            "champ.pt",
+            checkpoint_loader=lambda path, ckpt=ckpt_for(section, value): ckpt,
+            version_fn=lambda *a, **k: {},
+        )
+        row = _rows(ac.evaluate(measurement))["policy_health.finite_weights"]
+        assert row["value"] == 1 and row["status"] == "fail", (section, row)
+        assert section in row["detail"], row
+        if section == "rnd_pred_state_dict":
+            assert "rnd_pred_state_dict.p" in row["detail"], row
+        else:
+            assert "exp_avg" in row["detail"], row
+
+    clean = _measurement()
+    ac.add_policy_health(
+        clean,
+        "champ.pt",
+        checkpoint_loader=lambda path: ckpt_for("rnd_pred_state_dict", 0.2),
+        version_fn=lambda *a, **k: {},
+    )
+    assert _rows(ac.evaluate(clean))["policy_health.finite_weights"]["status"] == "pass"
+    print("FINITE_RND_OPT_OK")
 
 
 def test_non_dict_checkpoint_root_fails_closed():
@@ -435,7 +591,7 @@ def test_loss_finite_reads_runlog():
             empty, "champ.json", run_id="20261128-120001", run_root=root
         )
         row = _rows(ac.evaluate(empty))["policy_health.loss_finite"]
-        assert row["status"] == "fail" and "no td_loss" in row["detail"]
+        assert row["status"] == "skip" and "no loss samples" in row["detail"]
     print("LOSS_FINITE_OK")
 
 
@@ -506,12 +662,16 @@ def _fake_dqn_module():
 
         def __init__(self, her=False):
             self.her = her
+            self.goal = []
             FakeDQN.created.append(self)
 
         def load_weights(self, checkpoint):
             return FakeDQN.load_result
 
-        def act(self, feats, mask):
+        def set_goal(self, goal):
+            self.goal = list(goal.values()) if goal else []
+
+        def act(self, feats, epsilon, mask):
             return 0
 
     fake.TorchDQNAgent = FakeDQN
@@ -577,18 +737,192 @@ def test_collect_fails_closed_on_unloaded_weights():
     print("COLLECT_GUARD_OK")
 
 
+def _world_provider(worlds, seen):
+    async def provider(act_fn, url, seed, steps, reward_mode, **kwargs):
+        before = dict(worlds[url])
+        seen.append((url, before))
+        worlds[url]["npc_alive"] = False
+        for _ in range(steps):
+            act_fn([0.0], [True])
+        return {"score": 1.0, "reward": 1.0}
+
+    return provider
+
+
+def test_isolated_pair_starts_from_the_same_world_state():
+    worlds = {"ws://champ": {"npc_alive": True}, "ws://base": {"npc_alive": True}}
+    seen = []
+    measurement = asyncio.run(
+        ac.collect(
+            "champ.pt",
+            "base.pt",
+            "torch",
+            [0],
+            2,
+            "score",
+            url="ws://champ",
+            baseline_url="ws://base",
+            clock=ac.WallClock(fast=True),
+            provider=_world_provider(worlds, seen),
+            load=lambda policy, checkpoint: lambda feats, mask: 0,
+        )
+    )
+    assert measurement["meta"]["isolated"] is True
+    assert [url for url, _ in seen] == ["ws://champ", "ws://base"]
+    assert seen[0][1]["npc_alive"] is seen[1][1]["npc_alive"] is True
+    assert worlds["ws://champ"]["npc_alive"] is False
+    print("ISOLATED_WORLD_OK")
+
+
+def test_collect_without_baseline_url_stays_non_isolated():
+    seen = []
+    measurement = asyncio.run(
+        ac.collect(
+            "champ.pt",
+            "base.pt",
+            "torch",
+            [0],
+            2,
+            "score",
+            url="ws://shared",
+            clock=ac.WallClock(fast=True),
+            provider=_world_provider({"ws://shared": {"npc_alive": True}}, seen),
+            load=lambda policy, checkpoint: lambda feats, mask: 0,
+        )
+    )
+    assert measurement["meta"]["isolated"] is False
+    assert measurement["meta"]["baseline_url"] == "ws://shared"
+    assert [url for url, _ in seen] == ["ws://shared", "ws://shared"]
+    assert seen[1][1]["npc_alive"] is False
+    print("SHARED_WORLD_OK")
+
+
+def test_non_isolated_report_marks_reward_and_survival_non_blocking():
+    measurement = _measurement(n=13, champ_reward=50.0, base_reward=100.0)
+    measurement["meta"]["isolated"] = False
+    for entry in measurement["seeds"][10:]:
+        entry["champion"]["calls"] = 1
+        entry["incomplete"] = True
+    rows = _rows(ac.evaluate(measurement))
+    for check_id in (
+        "reward.non_regression",
+        "survival.completion",
+        "survival.completion_delta",
+    ):
+        assert rows[check_id]["status"] == "fail", check_id
+        assert rows[check_id]["blocking"] is False, check_id
+        assert "non-isolated" in rows[check_id]["detail"], check_id
+    assert ac.evaluate(measurement)["verdict"] == "PASS"
+
+    measurement["meta"]["isolated"] = True
+    blocking = ac.evaluate(measurement)
+    assert blocking["isolated"] is True
+    assert _rows(blocking)["reward.non_regression"]["blocking"] is True
+    assert blocking["verdict"] == "FAIL"
+    print("NON_ISOLATED_NON_BLOCKING_OK")
+
+
+def test_collect_timeout_bounds_hung_provider():
+    calls = {"n": 0}
+
+    async def provider(act_fn, url, seed, steps, reward_mode, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await asyncio.sleep(3600)
+        for _ in range(steps):
+            act_fn([0.0], [True])
+        return {"score": 1.0, "reward": 1.0}
+
+    started = time.monotonic()
+    measurement = asyncio.run(
+        ac.collect(
+            "champ.pt",
+            "base.pt",
+            "torch",
+            [0],
+            2,
+            "score",
+            wall_clock_cap_s=0.05,
+            provider=provider,
+            load=lambda policy, checkpoint: lambda feats, mask: 0,
+        )
+    )
+    assert time.monotonic() - started < 1.0
+    entry = measurement["seeds"][0]
+    assert entry["timeout"] is True
+    assert entry["over_cap"] is True and entry["incomplete"] is True
+    assert entry["champion"]["calls"] == 0
+    assert entry["baseline"]["calls"] == 2
+    print("TIMEOUT_OK")
+
+
+def test_collect_shares_goal_pair_and_repeats():
+    saved, fake = _fake_dqn_module()
+    fake.load_result = True
+
+    def provider_factory(seen):
+        async def provider(act_fn, url, seed, steps, reward_mode, **kwargs):
+            seen.append((seed, url, list(act_fn.act_fn.goal)))
+            for _ in range(steps):
+                act_fn([0.0], [True])
+            return {"score": 1.0, "reward": 1.0}
+
+        return provider
+
+    def run():
+        seen = []
+        fake.created.clear()
+        measurement = asyncio.run(
+            ac.collect(
+                "champ.pt",
+                "base.pt",
+                "torch",
+                [0, 1],
+                2,
+                "score",
+                her=True,
+                clock=ac.WallClock(fast=True),
+                provider=provider_factory(seen),
+                load=ac._load_eval_agent(her=True),
+            )
+        )
+        return seen, measurement
+
+    try:
+        seen, measurement = run()
+        again, repeated = run()
+    finally:
+        _restore_dqn_module(saved)
+
+    assert len(seen) == 4
+    assert seen[0][2] == seen[1][2] and seen[0][2]
+    assert seen[2][2] == seen[3][2] and seen[2][2]
+    assert seen == again
+    assert measurement["seeds"][0]["goal"] == seen[0][2]
+    assert repeated["seeds"][0]["goal"] == seen[0][2]
+    print("COLLECT_GOAL_PAIR_OK")
+
+
 if __name__ == "__main__":
     test_collect_wraps_actions_and_pads_clock()
     test_collect_marks_incomplete_and_over_cap_seeds()
     test_reward_band_and_coverage()
+    test_partial_reward_pair_cannot_change_reward_verdict()
     test_survival_completion_thresholds()
     test_diversity_collapse_and_deltas()
-    test_provenance_matches_mismatch_and_linear_skip()
+    test_provenance_matches_mismatch_and_linear_health()
+    test_linear_policy_gate_passes_with_ml_client_run_log()
     test_finite_weights()
+    test_finite_weights_covers_rnd_and_optimizer_sections()
     test_non_dict_checkpoint_root_fails_closed()
     test_loss_finite_reads_runlog()
     test_timing_skew_and_cap()
     test_report_shape_and_score_command()
     test_default_loader_refuses_unloaded_and_honors_her()
     test_collect_fails_closed_on_unloaded_weights()
+    test_isolated_pair_starts_from_the_same_world_state()
+    test_collect_without_baseline_url_stays_non_isolated()
+    test_non_isolated_report_marks_reward_and_survival_non_blocking()
+    test_collect_timeout_bounds_hung_provider()
+    test_collect_shares_goal_pair_and_repeats()
     print("ALL_AGENT_COMPARE_OK")

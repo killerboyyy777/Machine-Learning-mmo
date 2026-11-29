@@ -300,6 +300,62 @@ def test_main_threads_her_to_evaluate():
     print("EVAL_HER_THREAD_OK")
 
 
+class _GoalAct:
+    def __init__(self):
+        self.goal = []
+
+    def __call__(self, feats, mask):
+        return 0
+
+    def set_goal(self, goal):
+        self.goal = list(goal.values()) if goal else []
+        return self.goal
+
+
+def _goal_seed(seen):
+    async def seed(
+        act_fn,
+        url,
+        seed,
+        steps,
+        reward_mode,
+        tag="",
+        reward_formula=None,
+        run_id=None,
+        goal=None,
+    ):
+        setter = getattr(act_fn, "set_goal", None)
+        if goal is not None and setter is not None:
+            setter(goal)
+        seen.append((seed, list(act_fn.goal)))
+        return {"score": 1.0, "reward": 1.0}
+
+    return seed
+
+
+def test_evaluate_pairs_identical_goal_per_seed():
+    saved_load, saved_seed = ev._load_agent, ev.eval_seed
+    seen_champ, seen_base = [], []
+    try:
+        ev._load_agent = lambda policy, checkpoint, her=False: _GoalAct()
+        ev.eval_seed = _goal_seed(seen_champ)
+        champ = asyncio.run(
+            ev.evaluate("A.pt", "torch", "ws://x", [0, 1], 2, "score", her=True)
+        )
+        ev.eval_seed = _goal_seed(seen_base)
+        base = asyncio.run(
+            ev.evaluate("B.pt", "torch", "ws://x", [0, 1], 2, "score", her=True)
+        )
+    finally:
+        ev._load_agent, ev.eval_seed = saved_load, saved_seed
+
+    assert len(seen_champ) == len(seen_base) == 2
+    assert seen_champ == seen_base
+    assert champ["goals"] == base["goals"] == [goal for _, goal in seen_champ]
+    assert all(goal for _, goal in seen_champ)
+    print("EVAL_GOAL_PAIR_OK")
+
+
 if __name__ == "__main__":
     test_eval_seed_reports_reward_distinct_from_score()
     test_main_rejects_non_positive_seed_count()
@@ -308,4 +364,5 @@ if __name__ == "__main__":
     test_main_writes_rewards_and_formula_to_run_record()
     test_load_agent_refuses_unloaded_and_honors_her()
     test_main_threads_her_to_evaluate()
+    test_evaluate_pairs_identical_goal_per_seed()
     print("ALL_EVAL_REWARDS_OK")

@@ -49,6 +49,15 @@ def sample_goal(rng=None, axes=None):
     return {"w_" + axis: float(weights.get(axis, 0.0)) for axis in GOAL_AXES}
 
 
+def goal_for_seed(seed, axes=None):
+    """Goal dict derived only from a seed, for paired evaluation.
+
+    Paired runs call this before either policy acts, so load order cannot
+    give the champion and baseline different goal-conditioned inputs.
+    """
+    return sample_goal(rng=random.Random(seed), axes=axes)
+
+
 def goal_vector(goal):
     """Goal dict ``{"w_<axis>": weight}`` to a fixed-order float list.
 

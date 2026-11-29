@@ -244,6 +244,7 @@ class TorchDQNAgent:
         spawn_room: str | None = None,  # walk here after login (#417)
         her: bool = False,  # goal-conditioned Q + hindsight replay (#39)
         her_social: bool = False,  # add social goals; needs a real party
+        goal=None,  # explicit goal dict; paired eval shares one per seed
     ):
         self.name = name
         self.url = url
@@ -252,7 +253,11 @@ class TorchDQNAgent:
         self.her = bool(her)
         self.her_axes = GROUP_AXES if her_social else None
         self.policy_input_size = policy_input_size(self.her)
-        self.goal = goal_vector(sample_goal(axes=self.her_axes)) if self.her else []
+        self.goal = (
+            goal_vector(goal if goal else sample_goal(axes=self.her_axes))
+            if self.her
+            else []
+        )
         self.q = DQN(self.policy_input_size, N_ACTIONS, hidden=hidden).to(self.device)
         self.target = DQN(self.policy_input_size, N_ACTIONS, hidden=hidden).to(
             self.device

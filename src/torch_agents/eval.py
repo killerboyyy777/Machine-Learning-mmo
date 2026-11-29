@@ -38,6 +38,34 @@ import torch
 from ml.ml_env import TextMMOEnv, flatten_obs
 
 
+def _paired_goal(seed):
+    """Goal dict and vector derived only from the seed."""
+    try:
+        from torch_agents.gcrl import goal_for_seed, goal_vector
+    except ImportError:
+        from gcrl import goal_for_seed, goal_vector
+    goal = goal_for_seed(seed)
+    return goal, goal_vector(goal)
+
+
+class _EvalAct:
+    """Act callback that carries the paired goal into the agent."""
+
+    def __init__(self, agent, her):
+        self.agent = agent
+        self.her = her
+        self.goal = list(getattr(agent, "goal", []))
+
+    def __call__(self, feats, mask):
+        return self.agent.act(feats, 0.0, mask)
+
+    def set_goal(self, goal):
+        if self.her and hasattr(self.agent, "set_goal"):
+            self.agent.set_goal(goal)
+            self.goal = list(self.agent.goal)
+        return self.goal
+
+
 def _load_agent(policy, checkpoint, her=False):
     """Build an agent from a checkpoint, or raise if the weights refuse.
 
@@ -53,14 +81,14 @@ def _load_agent(policy, checkpoint, her=False):
         loaded = agent.load(checkpoint)
         if not loaded:
             raise ValueError(f"checkpoint {checkpoint} did not load")
-        return lambda feats, mask: agent.act(feats, 0.0, mask)
+        return _EvalAct(agent, False)
     from torch_agents.dqn_agent import TorchDQNAgent
 
     agent = TorchDQNAgent(her=her)
     loaded = agent.load_weights(checkpoint)
     if not loaded:
         raise ValueError(f"checkpoint {checkpoint} did not load with her={her}")
-    return lambda feats, mask: agent.act(feats, 0.0, mask)
+    return _EvalAct(agent, her)
 
 
 def _eval_character_name(tag, run_id, seed):
@@ -74,7 +102,15 @@ def _eval_character_name(tag, run_id, seed):
 
 
 async def eval_seed(
-    act_fn, url, seed, steps, reward_mode, tag="", reward_formula=None, run_id=None
+    act_fn,
+    url,
+    seed,
+    steps,
+    reward_mode,
+    tag="",
+    reward_formula=None,
+    run_id=None,
+    goal=None,
 ):
     """Run one fresh, run-scoped character and report score plus paid reward.
 
@@ -87,6 +123,10 @@ async def eval_seed(
     """
     random.seed(seed)
     torch.manual_seed(seed)
+    if goal is not None:
+        setter = getattr(act_fn, "set_goal", None)
+        if setter is not None:
+            setter(goal)
     run_id = run_id or uuid.uuid4().hex[:12]
     env = TextMMOEnv(
         _eval_character_name(tag, run_id, seed),
@@ -95,18 +135,20 @@ async def eval_seed(
         reward_mode=reward_mode,
         reward_formula=reward_formula,
     )
-    obs = await env.reset()
-    feats = flatten_obs(obs)
-    done = False
-    episode_reward = 0.0
-    while not done:
-        action = act_fn(feats, env.valid_action_mask())
-        obs, reward, done, _info = await env.step(action)
-        episode_reward += float(reward)
+    try:
+        obs = await env.reset()
         feats = flatten_obs(obs)
-    score = float(obs["score_raw"])
-    await env.close()
-    return {"score": score, "reward": episode_reward}
+        done = False
+        episode_reward = 0.0
+        while not done:
+            action = act_fn(feats, env.valid_action_mask())
+            obs, reward, done, _info = await env.step(action)
+            episode_reward += float(reward)
+            feats = flatten_obs(obs)
+        score = float(obs["score_raw"])
+        return {"score": score, "reward": episode_reward}
+    finally:
+        await env.close()
 
 
 def _run_tag(checkpoint):
@@ -135,25 +177,42 @@ async def evaluate(
 ):
     """Evaluate a checkpoint on fixed seeds.
 
-    Returns parallel `scores` and `rewards` lists plus the evaluation id.
-    The id is shared by all seeds in this invocation; character names also
-    include the checkpoint tag so challenger and baseline accounts stay apart.
-    report() and compare() keep consuming `scores`.
+    Returns parallel `scores`, `rewards` and `goals` lists plus the
+    evaluation id. The id is shared by all seeds in this invocation;
+    character names also include the checkpoint tag so challenger and
+    baseline accounts stay apart. report() and compare() keep consuming
+    `scores`.
     """
     run_id = run_id or uuid.uuid4().hex[:12]
     act_fn = _load_agent(policy, checkpoint, her)
     scores = []
     rewards = []
+    goals = []
     for s in seeds:
+        goal, vector = _paired_goal(s) if her else (None, [])
+        goals.append(vector)
         result = await eval_seed(
-            act_fn, url, s, steps, reward_mode, tag, reward_formula, run_id
+            act_fn,
+            url,
+            s,
+            steps,
+            reward_mode,
+            tag,
+            reward_formula,
+            run_id,
+            goal=goal,
         )
         scores.append(result["score"])
         rewards.append(result["reward"])
         print(
             f"  seed {s}: score={result['score']:.2f} " f"reward={result['reward']:.2f}"
         )
-    return {"scores": scores, "rewards": rewards, "evaluation_id": run_id}
+    return {
+        "scores": scores,
+        "rewards": rewards,
+        "goals": goals,
+        "evaluation_id": run_id,
+    }
 
 
 def report(name, scores):
@@ -387,6 +446,7 @@ def main():
         "reward_formula": args.reward_formula,
         "challenger": champ,
         "challenger_rewards": champ_rewards,
+        "goals": champ_res.get("goals", []),
         "comparison": None,
     }
     if args.baseline:
@@ -412,6 +472,7 @@ def main():
         print(f"delta (challenger - baseline): {m - mb:+.2f}")
         record["baseline_scores"] = base
         record["baseline_rewards"] = base_rewards
+        record["baseline_goals"] = base_res.get("goals", [])
         if args.test == "ttest":
             # Live eval runs on the shared persistent server, where seeds
             # don't isolate the world: comparative-only, no SIGNIFICANT
