@@ -1575,6 +1575,203 @@ def _atomic_json_write(path, payload, generations=1):
     return True
 
 
+def _finite_number(value):
+    """Oversized integers and non-finite doubles are not usable persisted numbers."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite_int(value, minimum=None, maximum=None):
+    """Bounded integer from a persisted field, or None when it is unusable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    else:
+        number = _finite_number(value)
+        if number is None:
+            return None
+        number = int(number)
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
+
+
+# No character reaches level 1000 on the XP curve, and xp_to_next overflows
+# a float not long after it, so a higher stored level is corrupt data (#1130).
+SCORE_LEVEL_MAX = 1000
+SCORE_INT_FIELDS = {
+    "level": (1, SCORE_LEVEL_MAX),
+    "gold_bank": (0, None),
+    "kills": (0, None),
+    "deaths": (0, None),
+    "trades_completed": (0, None),
+    "craft_job_seq": (0, None),
+    "dungeon_floors_cleared": (0, None),
+    "dungeon_death_streak": (0, None),
+    "quest_delver_baseline": (0, None),
+    "quest_guard_completions": (0, None),
+    "quest_delver_completions": (0, None),
+    "quest_remedy_completions": (0, None),
+    "quest_tonic_completions": (0, None),
+    "crafts_total": (0, None),
+    "market_slots": (0, None),
+    "wild_deaths": (0, None),
+    "civ_deaths": (0, None),
+}
+SCORE_FLOAT_FIELDS = ("xp", "score", "tax_paid", "dungeon_reenter_delay")
+SCORE_TIMESTAMP_FIELDS = ("last_seen", "dungeon_left_ts")
+SCORE_BOOL_FIELDS = (
+    "quest_guard_active",
+    "guard_charm_crafted",
+    "quest_delver_active",
+    "quest_remedy_active",
+    "quest_tonic_active",
+    "starting_purse_claimed",
+)
+SCORE_STRING_FIELDS = ("display_name", "auth_token")
+SCORE_STRING_LIST_FIELDS = ("rooms_visited", "item_bank", "craft_discoveries")
+SCORE_COUNT_MAPPINGS = (
+    "crafts_by_recipe",
+    "crafts_tier",
+    "collab_fills",
+    "gathered_units",
+)
+
+
+def _normalize_score_counts(mapping):
+    clean = {}
+    for key, value in mapping.items():
+        count = _finite_int(value, minimum=0)
+        if count is not None:
+            clean[str(key)] = count
+    return clean
+
+
+def _normalize_score_job(job):
+    row = dict(job)
+    ticks = _finite_int(row.get("ticks_total"), minimum=1)
+    row["ticks_total"] = 1 if ticks is None else ticks
+    started = _finite_number(row.get("started_at"))
+    row["started_at"] = 0.0 if started is None else started
+    qty = _finite_int(row.get("output_qty"), minimum=1)
+    row["output_qty"] = 1 if qty is None else qty
+    for key in ("inputs", "gathered_inputs"):
+        raw = row.get(key)
+        if not isinstance(raw, dict):
+            row.pop(key, None)
+            continue
+        row[key] = _normalize_score_counts(raw)
+    return row
+
+
+def _normalize_score_pending(item):
+    row = dict(item)
+    for key, minimum in (("qty", 1), ("gathered", 0)):
+        value = _finite_int(row.get(key), minimum=minimum)
+        if value is None:
+            row.pop(key, None)
+        else:
+            row[key] = value
+    return row
+
+
+def _normalize_score_entry(entry):
+    """Keep usable fields and drop the ones that would break a game path."""
+    if not isinstance(entry, dict):
+        return None
+    norm = dict(entry)
+    norm.pop("xp_to_next", None)
+    for key, (minimum, maximum) in SCORE_INT_FIELDS.items():
+        if key in norm:
+            value = _finite_int(norm[key], minimum=minimum, maximum=maximum)
+            if value is None:
+                norm.pop(key)
+            else:
+                norm[key] = value
+    for key in SCORE_FLOAT_FIELDS:
+        if key in norm:
+            value = _finite_number(norm[key])
+            if value is None:
+                norm.pop(key)
+            else:
+                norm[key] = max(0.0, value)
+    for key in SCORE_TIMESTAMP_FIELDS:
+        if key in norm:
+            value = _finite_number(norm[key])
+            if value is None:
+                norm.pop(key)
+            else:
+                norm[key] = value
+    for key in SCORE_BOOL_FIELDS:
+        if key in norm and not isinstance(norm[key], bool):
+            norm.pop(key)
+    for key in SCORE_STRING_FIELDS:
+        if key in norm and not isinstance(norm[key], str):
+            norm.pop(key)
+    for key in SCORE_STRING_LIST_FIELDS:
+        if key in norm:
+            value = norm[key]
+            norm[key] = (
+                [item for item in value if isinstance(item, str)]
+                if isinstance(value, list)
+                else []
+            )
+    if "history" in norm:
+        history = norm["history"]
+        norm["history"] = (
+            [list(sig) for sig in history if isinstance(sig, (list, tuple))]
+            if isinstance(history, list)
+            else []
+        )
+    for key, normalizer in (
+        ("craft_jobs", _normalize_score_job),
+        ("craft_pending", _normalize_score_pending),
+    ):
+        if key in norm:
+            value = norm[key]
+            norm[key] = (
+                [normalizer(row) for row in value if isinstance(row, dict)]
+                if isinstance(value, list)
+                else []
+            )
+    for key in SCORE_COUNT_MAPPINGS:
+        if key in norm:
+            value = norm[key]
+            norm[key] = (
+                _normalize_score_counts(value) if isinstance(value, dict) else {}
+            )
+    if "craft_profitability" in norm:
+        profit = norm["craft_profitability"]
+        norm["craft_profitability"] = (
+            {
+                str(name): number
+                for name, raw in profit.items()
+                if (number := _finite_number(raw)) is not None
+            }
+            if isinstance(profit, dict)
+            else {}
+        )
+    if "kills_by_npc" in norm:
+        kills = norm["kills_by_npc"]
+        if isinstance(kills, dict):
+            clean = {}
+            for name, times in kills.items():
+                if isinstance(times, list):
+                    clean[str(name)] = [
+                        ts for ts in times if _finite_number(ts) is not None
+                    ]
+            norm["kills_by_npc"] = clean
+        else:
+            norm["kills_by_npc"] = {}
+    return norm
+
+
 def load_scores():
     global SCORES_FILE_BLOCKED, _scores_blocked_warning_at
     # Prefer the primary file; fall back to rotated backups so one torn
@@ -1586,7 +1783,7 @@ def load_scores():
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
             continue
         # An unversioned file is the pre-v1 flat layout; "{}" is how a fresh
         # server is seeded. A foreign version is left untouched (#980).
@@ -1620,7 +1817,9 @@ def load_scores():
                     f"Warning: {os.path.basename(path)} duplicate score key "
                     f"{folded!r} from {key!r}; last entry wins"
                 )
-            loaded[folded] = entry
+            normal = _normalize_score_entry(entry)
+            if normal is not None:
+                loaded[folded] = normal
         if path != SCORES_FILE:
             print(
                 f"Warning: {os.path.basename(SCORES_FILE)} missing/corrupt, "
@@ -1793,7 +1992,7 @@ def load_companions(path=None):
             data = json.load(f)
     except FileNotFoundError:
         return {}
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         print(f"Warning: could not load {os.path.basename(path)}: {e}")
         return {}
     if not isinstance(data, dict) or data.get("version") != COMPANION_VERSION:
@@ -1956,9 +2155,8 @@ def _normalize_guild_record(guild_id, rec):
     name = str(rec.get("name") or "").strip()
     if not name:
         return None
-    try:
-        created_ts = float(rec.get("created_ts", 0) or 0)
-    except (TypeError, ValueError):
+    created_ts = _finite_number(rec.get("created_ts", 0) or 0)
+    if created_ts is None:
         created_ts = 0.0
     members = {}
     raw_members = rec.get("members")
@@ -1969,27 +2167,23 @@ def _normalize_guild_record(guild_id, rec):
             rank = str(row.get("rank") or "member")
             if rank not in GUILD_RANKS:
                 rank = "member"
-            try:
-                joined_ts = float(row.get("joined_ts", 0) or 0)
-            except (TypeError, ValueError):
+            joined_ts = _finite_number(row.get("joined_ts", 0) or 0)
+            if joined_ts is None:
                 joined_ts = 0.0
             members[str(key).lower()] = {"rank": rank, "joined_ts": joined_ts}
-    try:
-        vault_gold = max(0, int(rec.get("vault_gold", 0) or 0))
-    except (TypeError, ValueError):
+    vault_gold = _finite_int(rec.get("vault_gold", 0) or 0, minimum=0)
+    if vault_gold is None:
         vault_gold = 0
     vault_items = [i for i in rec.get("vault_items") or [] if isinstance(i, str)]
     audit = _guild_audit_trim(rec.get("audit"))
     withdrawn = rec.get("withdrawn_today")
     if not isinstance(withdrawn, dict):
         withdrawn = {}
-    try:
-        withdrawn_gold = max(0, int(withdrawn.get("gold", 0) or 0))
-    except (TypeError, ValueError):
+    withdrawn_gold = _finite_int(withdrawn.get("gold", 0) or 0, minimum=0)
+    if withdrawn_gold is None:
         withdrawn_gold = 0
-    try:
-        withdrawn_items = max(0, int(withdrawn.get("items", 0) or 0))
-    except (TypeError, ValueError):
+    withdrawn_items = _finite_int(withdrawn.get("items", 0) or 0, minimum=0)
+    if withdrawn_items is None:
         withdrawn_items = 0
     return {
         "id": int(guild_id),
@@ -2080,21 +2274,19 @@ def _normalize_freight_record(row):
     # Station consignments have no player wallet behind them, so the kind has
     # to survive a save/load or a restart would refund them to nobody.
     rec["poster_kind"] = "station" if row.get("poster_kind") == "station" else "player"
-    try:
-        rec["id"] = int(rec.get("id") or 0)
-        rec["fee"] = max(0, int(rec.get("fee") or 0))
-        rec["deposit"] = max(0, int(rec.get("deposit") or 0))
-        rec["bonus"] = max(0, int(rec.get("bonus") or 0))
-        rec["bonus_until"] = float(rec.get("bonus_until") or 0)
-        rec["refund"] = max(0, int(rec.get("refund") or 0))
-        rec["posted_at"] = float(rec.get("posted_at") or 0)
-        rec["expires_at"] = float(rec.get("expires_at") or 0)
-        rec["delivered_at"] = float(rec.get("delivered_at") or 0)
-        rec["lost_at"] = float(rec.get("lost_at") or 0)
-    except (TypeError, ValueError):
+    rec["id"] = _finite_int(rec.get("id") or 0)
+    if rec["id"] is None or rec["id"] <= 0:
         return None
-    if rec["id"] <= 0:
-        return None
+    for key in ("fee", "deposit", "bonus", "refund"):
+        value = _finite_int(rec.get(key) or 0, minimum=0)
+        if value is None:
+            return None
+        rec[key] = value
+    for key in ("bonus_until", "posted_at", "expires_at", "delivered_at", "lost_at"):
+        value = _finite_number(rec.get(key) or 0)
+        if value is None:
+            return None
+        rec[key] = value
     items = rec.get("items")
     if not isinstance(items, list):
         return None
@@ -2142,7 +2334,7 @@ def load_freight(path=None):
             break
         except FileNotFoundError:
             continue
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
             continue
     if data is None:
@@ -2234,7 +2426,9 @@ def _valid_guild_transfer(row, tid):
         return False
     ts = row.get("ts")
     return (
-        isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+        isinstance(ts, (int, float))
+        and not isinstance(ts, bool)
+        and _finite_number(ts) is not None
     )
 
 
@@ -2255,7 +2449,7 @@ def load_guilds(path=None):
                 data = json.load(f)
         except FileNotFoundError:
             continue
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
             continue
         if not isinstance(data, dict) or data.get("version") != GUILD_VERSION:
@@ -2484,10 +2678,9 @@ def _normalize_intel_row(rec):
     if not isinstance(rec, dict):
         return None
     now = time.time()
-    try:
-        seq = int(rec.get("seq"))
-        ts = float(rec.get("ts"))
-    except (TypeError, ValueError):
+    seq = _finite_int(rec.get("seq"))
+    ts = _finite_number(rec.get("ts"))
+    if seq is None or ts is None:
         return None
     # A NaN timestamp fails the chained compare, so it is dropped like a
     # future one instead of sorting into every age gauge as zero.
@@ -2511,11 +2704,8 @@ def _normalize_intel_row(rec):
             return None
     else:
         subject = None  # these kinds carry no subject, so a name cannot leak
-    try:
-        guild = int(rec.get("guild"))
-    except (TypeError, ValueError):
-        return None
-    if guild <= 0:
+    guild = _finite_int(rec.get("guild"))
+    if guild is None or guild <= 0:
         return None
     observer = str(rec.get("observer") or "").strip().lower()
     if not observer:
@@ -2523,18 +2713,12 @@ def _normalize_intel_row(rec):
     source = str(rec.get("source") or "")
     if source not in INTEL_SOURCES:
         return None
-    try:
-        confidence = max(0, min(100, int(rec.get("confidence", 0))))
-    except (TypeError, ValueError):
-        confidence = 0
-    try:
-        repeats = max(1, int(rec.get("repeats", 1)))
-    except (TypeError, ValueError):
-        repeats = 1
-    try:
-        first_ts = float(rec.get("first_ts", ts))
-    except (TypeError, ValueError):
-        first_ts = ts
+    confidence = _finite_int(rec.get("confidence", 0), minimum=0)
+    confidence = 0 if confidence is None else min(100, confidence)
+    repeats = _finite_int(rec.get("repeats", 1), minimum=1)
+    repeats = 1 if repeats is None else repeats
+    first_ts = _finite_number(rec.get("first_ts", ts))
+    first_ts = ts if first_ts is None else first_ts
     if not 0 < first_ts <= ts:
         first_ts = ts
     return {
@@ -2722,7 +2906,7 @@ def load_intel(path=None):
                 data = json.load(f)
         except FileNotFoundError:
             continue
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
             continue
         if not isinstance(data, dict) or data.get("version") != INTEL_VERSION:
@@ -2748,9 +2932,8 @@ def load_intel(path=None):
                     continue
                 seen.add(row["seq"])
                 rows.append(row)
-        try:
-            file_seq = max(0, int(data.get("seq", 0)))
-        except (TypeError, ValueError):
+        file_seq = _finite_int(data.get("seq", 0), minimum=0)
+        if file_seq is None:
             file_seq = 0
         seq = max([file_seq] + [row["seq"] for row in rows])
         # Load-time trimming moves no counters: a restart must not read as a
@@ -3809,11 +3992,8 @@ def _valid_market_row(row, owner_key, seen):
     price = row.get("price")
     if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
         return False
-    try:
-        ts = float(row.get("ts"))
-    except (TypeError, ValueError):
-        return False
-    if not math.isfinite(ts):
+    ts = _finite_number(row.get("ts"))
+    if ts is None:
         return False
     row["ts"] = ts
     return True
@@ -3908,7 +4088,9 @@ def _valid_commission_row(row, cid):
         return False
     ts = row.get("created_ts")
     return (
-        isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+        isinstance(ts, (int, float))
+        and not isinstance(ts, bool)
+        and _finite_number(ts) is not None
     )
 
 
@@ -12969,11 +13151,8 @@ def _arena_num(value, default=0.0):
     winning every comparison forever, so non-finite input is a failed read
     rather than a value.
     """
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
+    number = _finite_number(value)
+    return default if number is None else number
 
 
 def _arena_count(value):
@@ -13015,7 +13194,7 @@ def load_arena(path=None):
                 data = json.load(f)
         except FileNotFoundError:
             continue
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
             continue
         if not isinstance(data, dict) or data.get("version") != ARENA_VERSION:

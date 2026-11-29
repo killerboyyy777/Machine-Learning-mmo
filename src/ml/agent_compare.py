@@ -424,6 +424,10 @@ def add_policy_health(
             load_error = str(exc)
         else:
             load_error = ""
+        if not isinstance(ckpt, dict):
+            root_type = type(ckpt).__name__
+            ckpt = {}
+            load_error = load_error or f"checkpoint root is {root_type}, not a dict"
         saved = ckpt.get("version")
         try:
             current = (version_fn or versioning.checkpoint_version)(
