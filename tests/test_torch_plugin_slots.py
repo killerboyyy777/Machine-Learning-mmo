@@ -213,12 +213,94 @@ def test_inference_and_learning_never_overlap():
     print("TORCH_PLUGIN_NO_INFERENCE_LEARN_OVERLAP_OK")
 
 
+def test_wedged_worker_does_not_block_event_loop():
+    started = threading.Event()
+    release = threading.Event()
+
+    class WedgeAgent(_FakeDQNAgent):
+        def act(self, features, epsilon, mask=None):
+            started.set()
+            release.wait(2.0)
+            return 0
+
+    class Env:
+        async def reset(self):
+            return {}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return {}, 0.0, False, {}
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module(WedgeAgent)}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(her=True, learn_every=1)
+            task = AgentTask("wedge", Env(), plugin.make_policy(), policy_timeout=0.1)
+
+            async def interleave():
+                ticks = {"count": 0}
+
+                async def ticker():
+                    for _ in range(30):
+                        await asyncio.sleep(0.01)
+                        ticks["count"] += 1
+
+                pending = asyncio.create_task(task._call_policy(({}, "wedge")))
+                seen = await asyncio.to_thread(started.wait, 2.0)
+                assert seen, "the policy never reached the worker thread"
+                ticking = asyncio.create_task(ticker())
+                started_at = time.perf_counter()
+                reasons = []
+                for call in (
+                    lambda: plugin.learn({}, 0, 0.0, {}, False),
+                    lambda: plugin.save("wedge.pt"),
+                    lambda: plugin.load("wedge.pt"),
+                    lambda: plugin.retire_env(object()),
+                ):
+                    try:
+                        call()
+                    except torch_plugin.PluginBusy as exc:
+                        reasons.append(str(exc))
+                    else:
+                        reasons.append("no refusal")
+                elapsed = time.perf_counter() - started_at
+                release.set()
+                await asyncio.gather(pending, ticking, return_exceptions=True)
+                return elapsed, ticks["count"], reasons
+
+            elapsed, ticks, reasons = asyncio.run(interleave())
+
+    assert elapsed < 0.5, elapsed
+    assert ticks >= 10, ticks
+    assert len(reasons) == 4, reasons
+    assert all("shared torch agent lock" in reason for reason in reasons), reasons
+    print("TORCH_PLUGIN_WEDGED_WORKER_BOUNDED_OK")
+
+
+def test_social_goal_opt_in():
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
+        default = torch_plugin.TorchPlugin(her=True)
+        opted = torch_plugin.TorchPlugin(her=True, her_social=True)
+        solo_env = SimpleNamespace(goal=None)
+        group_env = SimpleNamespace(goal=None)
+        default.reset_episode(solo_env)
+        opted.reset_episode(group_env)
+
+    assert solo_env.goal["w_social"] == 0.0, solo_env.goal
+    assert group_env.goal["w_social"] > 0.0, group_env.goal
+    assert default._agent.kwargs == {"her": True, "her_social": False}
+    assert opted._agent.kwargs == {"her": True, "her_social": True}
+    assert opted._agent.goal_sets[-1]["w_social"] > 0.0
+    print("TORCH_PLUGIN_SOCIAL_GOAL_OPT_IN_OK")
+
+
 def main():
     test_independent_slot_cadences()
     test_checkpoint_refusal_fails_closed()
     test_each_episode_gets_a_fresh_goal()
     test_closing_envs_releases_per_env_state()
     test_inference_and_learning_never_overlap()
+    test_wedged_worker_does_not_block_event_loop()
+    test_social_goal_opt_in()
 
 
 if __name__ == "__main__":

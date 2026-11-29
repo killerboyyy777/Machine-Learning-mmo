@@ -343,7 +343,7 @@ def test_gcrl_plugin_captures_step_info():
     with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
         with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
             plugin = torch_plugin.TorchPlugin(her=True)
-            assert plugin._agent.kwargs == {"her": True}
+            assert plugin._agent.kwargs == {"her": True, "her_social": False}
             env = Env()
             policy = plugin.make_policy()
             assert policy({}, "a", None, env) == 1
@@ -641,6 +641,54 @@ def test_gcrl_sampler_reaches_sparse_reward():
     print("GCRL_SAMPLER_REACHABLE_OK")
 
 
+def test_social_goal_opt_in_trainers():
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        return
+    from torch_agents.dqn_agent import TorchDQNAgent
+
+    base = dict(hidden=8, replay_size=4, batch_size=2, rnd_hidden=8, rnd_dim=4)
+    solo = TorchDQNAgent(her=True, **base)
+    group = TorchDQNAgent(her=True, her_social=True, **base)
+    social = gcrl.GOAL_AXES.index("social")
+    assert solo.goal[social] == 0.0, solo.goal
+    assert group.goal[social] > 0.0, group.goal
+    assert solo.her_axes is None and tuple(group.her_axes) == tuple(gcrl.GROUP_AXES)
+
+    sys.path.insert(0, os.path.join(_ROOT, "src", "torch_agents"))
+    import torch_farm
+
+    seen = []
+
+    def fake_goal(axes=None):
+        seen.append(axes)
+        return {"w_social": 1.0}
+
+    args = SimpleNamespace(
+        name_prefix="T", url="ws://x", her=True, her_social=True, reward_formula=None
+    )
+    farm = SimpleNamespace(
+        args=args, spawn_room_for=lambda index: None, stop=asyncio.Event()
+    )
+    with patch.object(torch_farm, "sample_goal", side_effect=fake_goal):
+        runner = torch_farm.Runner(0, farm)
+
+    obs = torch_farm.TextMMOEnv("stub")._build_obs()
+    obs.update(gold_raw=0.0, inv_names=[], own_orders=[], score_raw=1.0)
+
+    async def fake_reset(env, **kwargs):
+        return dict(obs)
+
+    with (
+        patch.object(torch_farm, "reset_with_retry", fake_reset),
+        patch.object(torch_farm, "sample_goal", side_effect=fake_goal),
+    ):
+        asyncio.run(runner.reset())
+    assert seen == [gcrl.GROUP_AXES, gcrl.GROUP_AXES], seen
+    print("SOCIAL_GOAL_OPT_IN_TRAINERS_OK")
+
+
 def test_gcrl_her_reaching_transition_gets_credit():
     def step(index, score):
         return {
@@ -867,6 +915,7 @@ test_gcrl_plugin_learn_without_reset()
 test_gcrl_agent_learn_with_torch()
 test_gcrl_farm_legacy_args()
 test_gcrl_sampler_reaches_sparse_reward()
+test_social_goal_opt_in_trainers()
 test_gcrl_her_reaching_transition_gets_credit()
 test_trainer_numeric_boundaries()
 test_gcrl_plugin_keeps_episode_goal()

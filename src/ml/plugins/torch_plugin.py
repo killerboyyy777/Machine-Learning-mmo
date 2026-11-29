@@ -5,6 +5,7 @@ without it; instantiating this plugin without torch raises a clear error.
 """
 
 import threading
+from contextlib import contextmanager
 
 from . import AgentPlugin, register
 
@@ -13,9 +14,23 @@ try:
 except ImportError:
     from ml_env import GOAL_AXES, flatten_obs
 
-from torch_agents.gcrl import goal_vector, has_positive_goal, sample_goal
+from torch_agents.gcrl import GROUP_AXES, goal_vector, has_positive_goal, sample_goal
 
 GOAL_DIM = len(GOAL_AXES)
+# The policy worker may hold the lock until its timeout abandons the call.
+# Event-loop callers must never wait on that worker: a wedged act would
+# otherwise block learn, close and the whole conductor.
+_LOCK_BUDGET_S = 0.05
+
+
+class PluginBusy(RuntimeError):
+    """The shared agent lock is held past the event-loop budget."""
+
+    def __init__(self, operation):
+        super().__init__(
+            f"{operation} skipped: shared torch agent lock held by a policy "
+            f"worker for more than {_LOCK_BUDGET_S}s"
+        )
 
 
 @register
@@ -44,6 +59,11 @@ class TorchPlugin(AgentPlugin):
                 "default": False,
                 "help": "goal-conditioned Q learning with hindsight replay (#39)",
             },
+            "her_social": {
+                "type": bool,
+                "default": False,
+                "help": "include social HER goals when her is on; needs a party",
+            },
         }
 
     def __init__(self, **config):
@@ -60,13 +80,17 @@ class TorchPlugin(AgentPlugin):
         # shared HER state here. The lock is per plugin, so slots stay
         # independent.
         self._lock = threading.RLock()
+        self._busy_warned = False
         try:
             from torch_agents.dqn_agent import TorchDQNAgent
         except ImportError as e:
             raise ImportError(f"torch plugin needs torch + torch_agents: {e}")
-        self._agent = (
-            TorchDQNAgent(her=True) if getattr(self, "her", False) else TorchDQNAgent()
-        )
+        if getattr(self, "her", False):
+            self._agent = TorchDQNAgent(
+                her=True, her_social=bool(getattr(self, "her_social", False))
+            )
+        else:
+            self._agent = TorchDQNAgent()
         if self.checkpoint and not self._agent.load_weights(self.checkpoint):
             raise RuntimeError(
                 f"refused checkpoint {self.checkpoint} with "
@@ -74,13 +98,39 @@ class TorchPlugin(AgentPlugin):
                 "starting with random weights is not allowed"
             )
 
+    @contextmanager
+    def _held(self, operation, bounded=True):
+        """Hold the agent lock, with a budget for event-loop callers.
+
+        Policy calls run on the slot worker and keep their unbounded wait:
+        the supervisor's policy timeout already bounds that path. Every
+        caller on the event loop gets a short budget so a stuck worker can
+        never freeze the loop.
+        """
+        if bounded:
+            acquired = self._lock.acquire(timeout=_LOCK_BUDGET_S)
+        else:
+            self._lock.acquire()
+            acquired = True
+        if not acquired:
+            reason = str(PluginBusy(operation))
+            if not getattr(self, "_busy_warned", False):
+                print(f"[torch plugin] {reason}", flush=True)
+                self._busy_warned = True
+            raise PluginBusy(operation)
+        self._busy_warned = False
+        try:
+            yield
+        finally:
+            self._lock.release()
+
     def reset_episode(self, env):
         """Drop per-episode HER state and draw a fresh goal for the new life.
 
         Timeouts and connection loss end an episode without a done step, so
         the reset path cannot rely on learn() seeing done=True.
         """
-        with self._lock:
+        with self._held("reset_episode"):
             key = id(env)
             state = self._episodes.get(key) or {"episode": 0, "step": 0, "id": ""}
             state["episode"] += 1
@@ -89,13 +139,14 @@ class TorchPlugin(AgentPlugin):
             self._episodes[key] = state
             self._achieved[key] = [0.0] * GOAL_DIM
             if getattr(self, "her", False):
-                goal = sample_goal()
+                axes = GROUP_AXES if getattr(self, "her_social", False) else None
+                goal = sample_goal(axes=axes)
                 env.goal = goal
                 self._agent.set_goal(goal)
 
     def retire_env(self, env):
         """Release the per-env HER state when an agent env is retired."""
-        with self._lock:
+        with self._held("retire_env"):
             key = id(env)
             self._episodes.pop(key, None)
             self._achieved.pop(key, None)
@@ -137,7 +188,7 @@ class TorchPlugin(AgentPlugin):
             return super().make_policy()
 
         def policy(obs, agent_id, mask=None, env=None):
-            with self._lock:
+            with self._held("policy", bounded=False):
                 if env is not None:
                     goal = getattr(env, "goal", None)
                     if has_positive_goal(goal_vector(goal)):
@@ -151,12 +202,12 @@ class TorchPlugin(AgentPlugin):
         return policy
 
     def act(self, obs, agent_id, mask=None):
-        with self._lock:
+        with self._held("act"):
             return self._agent.act(flatten_obs(obs), self.epsilon, mask)
 
     def learn(self, prev_obs, action, reward, next_obs, done, next_mask=None):
         """Store every transition; learn every K shared slot steps."""
-        with self._lock:
+        with self._held("learn"):
             transition = {
                 "state": flatten_obs(prev_obs),
                 "action": action,
@@ -210,10 +261,10 @@ class TorchPlugin(AgentPlugin):
                 self._agent.learn()
 
     def save(self, path):
-        with self._lock:
+        with self._held("save"):
             self._agent.save_weights(path)
         return True
 
     def load(self, path):
-        with self._lock:
+        with self._held("load"):
             return bool(self._agent.load_weights(path))

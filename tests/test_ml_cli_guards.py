@@ -453,9 +453,10 @@ if HAVE_TORCH:
 
     class _FakeDQNAgent:
         seen = None
+        seen_kwargs = None
 
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, **kwargs):
+            type(self).seen_kwargs = kwargs
 
         def load_weights(self):
             return False
@@ -493,6 +494,20 @@ if HAVE_TORCH:
         _dqn_cli_error(_argv, _option)
     _dqn_main(["--steps", "0", "--save-every", "1", "--no-run-record"])
     assert _FakeDQNAgent.seen == (0, 1), _FakeDQNAgent.seen
+    assert _FakeDQNAgent.seen_kwargs.get("her_social") is False
+    _dqn_main(
+        [
+            "--her",
+            "--her-social",
+            "--steps",
+            "0",
+            "--save-every",
+            "1",
+            "--no-run-record",
+        ]
+    )
+    assert _FakeDQNAgent.seen_kwargs["her"] is True
+    assert _FakeDQNAgent.seen_kwargs["her_social"] is True
     print("DQN_CLI_GUARDS_OK")
 
     for _argv, _option in (
@@ -526,6 +541,12 @@ if HAVE_TORCH:
         0.0,
         0.0,
     )
+    with patch.object(sys, "argv", ["torch_farm.py"]):
+        _solo_args = torch_farm.parse_args()
+    assert _solo_args.her_social is False
+    with patch.object(sys, "argv", ["torch_farm.py", "--her", "--her-social"]):
+        _group_args = torch_farm.parse_args()
+    assert _group_args.her is True and _group_args.her_social is True
     print("TORCH_NUMERIC_CLI_GUARDS_OK")
 
 print("ALL_ML_CLI_GUARDS_OK")

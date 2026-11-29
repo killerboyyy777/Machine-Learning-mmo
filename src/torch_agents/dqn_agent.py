@@ -80,6 +80,7 @@ from ml_env import (
 )
 from gcrl import (
     GOAL_DIM,
+    GROUP_AXES,
     add_vectors,
     checkpoint_refusal,
     flows_vector,
@@ -242,14 +243,16 @@ class TorchDQNAgent:
         td_clip: float = 5.0,  # clip bound on the normalized advantage
         spawn_room: str | None = None,  # walk here after login (#417)
         her: bool = False,  # goal-conditioned Q + hindsight replay (#39)
+        her_social: bool = False,  # add social goals; needs a real party
     ):
         self.name = name
         self.url = url
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         self.her = bool(her)
+        self.her_axes = GROUP_AXES if her_social else None
         self.policy_input_size = policy_input_size(self.her)
-        self.goal = goal_vector(sample_goal()) if self.her else []
+        self.goal = goal_vector(sample_goal(axes=self.her_axes)) if self.her else []
         self.q = DQN(self.policy_input_size, N_ACTIONS, hidden=hidden).to(self.device)
         self.target = DQN(self.policy_input_size, N_ACTIONS, hidden=hidden).to(
             self.device
@@ -857,7 +860,7 @@ class TorchDQNAgent:
         obs = await reset_with_retry(env, name=self.name, on_retry=self.log_reset_retry)
         self.episode_count += 1
         if self.her:
-            goal = sample_goal()
+            goal = sample_goal(axes=self.her_axes)
             env.goal = goal
             self.set_goal(goal)
         self._prev_gold = float(obs.get("gold_raw", 0.0))
@@ -1214,6 +1217,12 @@ def main():
         "widens the policy input and refuses plain checkpoints",
     )
     parser.add_argument(
+        "--her-social",
+        action="store_true",
+        default=False,
+        help="include social goals with her=True; the run needs an actual party",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=None,
@@ -1255,6 +1264,7 @@ def main():
         rnd_lr=args.rnd_lr,
         spawn_room=args.spawn_room,
         her=getattr(args, "her", False),
+        her_social=getattr(args, "her_social", False),
     )
     agent.load_weights()
     if args.run_record:
