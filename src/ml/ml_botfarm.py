@@ -47,14 +47,51 @@ try:
     from .ml_client import LinearQAgent
     from .ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
 
-    from .plugins.scripted import SCRIPTED_NAMES, SCRIPTED_POLICIES
+    # Scripted baselines live in ml/plugins now; re-exported here so the farm
+    # CLI, --scripted roles and existing import sites keep working.
+    from .plugins.scripted import (
+        SCRIPTED_NAMES,
+        SCRIPTED_POLICIES,
+        CommissionerPolicy,
+        DungeonClearerPolicy,
+        GatherSellPolicy,
+        MarketFlipperPolicy,
+        ScriptedPolicy,
+    )
     from .runlog import seed_everything, start_run
 except ImportError:
     # Running as a script (python src/ml/ml_botfarm.py): no parent package.
     from ml_client import LinearQAgent
     from ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
-    from plugins.scripted import SCRIPTED_NAMES, SCRIPTED_POLICIES
+    from plugins.scripted import (
+        SCRIPTED_NAMES,
+        SCRIPTED_POLICIES,
+        CommissionerPolicy,
+        DungeonClearerPolicy,
+        GatherSellPolicy,
+        MarketFlipperPolicy,
+        ScriptedPolicy,
+    )
     from runlog import seed_everything, start_run
+
+__all__ = [
+    "BEST_FILE",
+    "BotRunner",
+    "CommissionerPolicy",
+    "DungeonClearerPolicy",
+    "Farm",
+    "GatherSellPolicy",
+    "MarketFlipperPolicy",
+    "SCRIPTED_NAMES",
+    "SCRIPTED_POLICIES",
+    "ScriptedPolicy",
+    "WEIGHTS_FILE",
+    "build_role_list",
+    "load_json",
+    "parse_args",
+    "parse_roles",
+    "save_json",
+]
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 WEIGHTS_FILE = os.path.join(_HERE, "ml_weights.json")
