@@ -604,7 +604,11 @@ class TorchDQNAgent:
                 masked_q.max(dim=1).values,
                 torch.zeros_like(next_q[:, 0]),
             )
-            td_targets = shaped + self.gamma * target_q * (1.0 - dones)
+            # A no-op keeps next_states equal to states, so the max bootstrap
+            # feeds V(s) back into the no-op's own target and swallows the
+            # penalty. Only cut the bootstrap when a penalty is set.
+            cut = noop * float(self.noop_penalty > 0.0)
+            td_targets = shaped + self.gamma * target_q * (1.0 - dones) * (1.0 - cut)
 
         # #416b: fit q toward its own value plus a per-batch normalized,
         # clipped advantage. Normalizing the residual (not the target)

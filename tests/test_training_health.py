@@ -813,4 +813,63 @@ else:
     assert TorchFarm(farm_args).agent.noop_penalty == p
     print("TORCH_NOOP_PENALTY_OK")
 
+    # #1144 send-back: a reward-only penalty is swallowed by the max
+    # bootstrap because a no-op's next_state is its own state. With other
+    # actions holding large Q, greedy argmax just switches no-ops. The
+    # bootstrap itself must be cut on no-op rows.
+    def _inflated_noop_probe(penalty):
+        torch.manual_seed(3)
+        agent = TorchDQNAgent(
+            replay_size=8,
+            batch_size=8,
+            hidden=8,
+            rnd_dim=4,
+            rnd_lambda=0.0,
+            noop_penalty=penalty,
+            td_norm=False,
+            alpha=0.2,
+            gamma=0.9,
+        )
+        # Flatten the trunk to zero features so Q(s, a) is exactly the head
+        # bias. Set every action to a large value, then train one of them on
+        # a self-loop. The isolated bias is the action the test moves.
+        with torch.no_grad():
+            for net in (agent.q, agent.target):
+                for param in net.trunk.parameters():
+                    param.zero_()
+                net.q_head.weight.zero_()
+                net.q_head.bias.fill_(10.0)
+        state = [0.0] * OBS_SIZE
+        state[0] = 1.0
+        x = torch.tensor([state], dtype=torch.float32)
+        with torch.no_grad():
+            noop_action = int(agent.q.get_q(x)[0].argmax())
+        for _ in range(8):
+            agent.store(
+                {
+                    "state": state,
+                    "action": noop_action,
+                    "reward": 0.0,
+                    "next_state": list(state),
+                    "done": 0.0,
+                    "gold": 0.0,
+                    "loot": 0.0,
+                    "market": 0.0,
+                    "quest_reward": 0.0,
+                    "quest_intrinsic": 0.0,
+                    "rnd_bonus": 0.0,
+                }
+            )
+        for _ in range(80):
+            agent.learn()
+        with torch.no_grad():
+            q = agent.q.get_q(x)[0]
+        return float(q[noop_action]), float(q.max()), int(q.argmax()), noop_action
+
+    q_noop, q_max, argmax, noop_action = _inflated_noop_probe(1.0)
+    assert q_noop < -0.5, f"no-op Q must collapse to -penalty, got {q_noop}"
+    assert q_max >= 9.5, f"inflated actions must stay high, got {q_max}"
+    assert argmax != noop_action, "greedy policy must leave the no-op"
+    print("TORCH_NOOP_BOOTSTRAP_OK")
+
 print("ALL_TRAINING_HEALTH_OK")
