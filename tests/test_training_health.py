@@ -465,6 +465,10 @@ else:
         sys.argv = ["torch_farm.py", "--no-td-norm", "--td-clip", "3"]
         assert parse_args().td_norm is False
         assert parse_args().td_clip == 3.0
+        sys.argv = ["torch_farm.py", "--agents", "2", "--noop-penalty", "0.25"]
+        assert parse_args().noop_penalty == 0.25
+        sys.argv = ["torch_farm.py", "--agents", "2"]
+        assert parse_args().noop_penalty == 0.0
         sys.argv = ["torch_farm.py", "--td-clip", "0"]
         try:
             parse_args()
@@ -693,5 +697,120 @@ else:
             "predates td_norm provenance" in buf.getvalue()
         ), f"pre-#416b checkpoint must announce itself: {buf.getvalue()}"
     print("TORCH_TD_NORM_OK")
+
+    # #1144: a contextually invalid command leaves the observation alone, so
+    # it earns no score and no intrinsic bonus. Without a cost on that
+    # transition a greedy policy settles on it forever. The penalty is opt-in,
+    # touches only the TD target, and must not alter any auxiliary head.
+    p = 0.5
+    discount = 0.5
+
+    def _self_loop_agent(penalty, moving=False, curious=False, aux=False):
+        torch.manual_seed(0)
+        agent = TorchDQNAgent(
+            replay_size=4,
+            batch_size=4,
+            hidden=8,
+            rnd_dim=4,
+            rnd_lambda=0.1 if curious else 0.0,
+            noop_penalty=penalty,
+            td_norm=False,
+            alpha=0.1,
+            gamma=discount,
+        )
+        state = [0.0] * OBS_SIZE
+        state[0] = 1.0
+        other = [0.0] * OBS_SIZE
+        if not moving:
+            other = list(state)
+        else:
+            other[1] = 1.0
+        x = torch.tensor([state], dtype=torch.float32)
+        with torch.no_grad():
+            action = int(agent.q.get_q(x)[0].argmax())
+        for _ in range(4):
+            agent.store(
+                {
+                    "state": state,
+                    "action": action,
+                    "reward": 0.0,
+                    "next_state": other,
+                    "done": 0.0,
+                    "gold": 1.0 if aux else 0.0,
+                    "loot": 2.0 if aux else 0.0,
+                    "market": -1.5 if aux else 0.0,
+                    "quest_reward": 3.0 if aux else 0.0,
+                    "quest_intrinsic": 0.0,
+                    "rnd_bonus": 2.0 if aux else 0.0,
+                }
+            )
+        return agent, x, action
+
+    def _q(agent, x, action):
+        with torch.no_grad():
+            return float(agent.q.get_q(x)[0, action])
+
+    stuck, x, action = _self_loop_agent(p)
+    free, _, _ = _self_loop_agent(0.0)
+    moving, xm, action_m = _self_loop_agent(p, moving=True)
+    moving_free, _, _ = _self_loop_agent(0.0, moving=True)
+    for _ in range(30):
+        stuck.learn()
+        free.learn()
+        moving.learn()
+        moving_free.learn()
+    bound = -p / (1.0 - discount)
+    q_stuck = _q(stuck, x, action)
+    q_free = _q(free, x, action)
+    assert bound <= q_stuck < -0.1, f"no-op Q must turn negative: {q_stuck}"
+    assert q_free > 0.1, f"unpenalized control stayed positive: {q_free}"
+    q_moving = _q(moving, xm, action_m)
+    assert q_moving > 0.1, f"state-changing transition got penalized: {q_moving}"
+    assert (
+        abs(q_moving - _q(moving_free, xm, action_m)) < 1e-5
+    ), "penalty must be inert when the observation changes"
+
+    # The same two agents, seeded identically and given nonzero auxiliary
+    # targets: only the TD loss may differ. One learn step so the shared
+    # trunk has not carried the TD gradient into the heads yet.
+    aux_on, _, _ = _self_loop_agent(p, curious=True, aux=True)
+    aux_off, _, _ = _self_loop_agent(0.0, curious=True, aux=True)
+    l_on = aux_on.learn()
+    l_off = aux_off.learn()
+    assert l_on["td"] != l_off["td"], "penalty must move the TD loss"
+    for head in ("gold", "loot", "market", "quest", "rnd"):
+        assert l_on[head] == l_off[head], f"{head} target changed with the penalty"
+
+    with tempfile.TemporaryDirectory() as tmp3:
+        w = os.path.join(tmp3, "noop.pt")
+        stuck.save_weights(w)
+        blob = torch.load(w, weights_only=True)
+        assert blob["noop_penalty"] == p, "penalty must travel with the weights"
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert _self_loop_agent(p)[0].load_weights(w) is True
+        assert "noop_penalty=" not in buf.getvalue(), buf.getvalue()
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert _self_loop_agent(0.0)[0].load_weights(w) is True
+        assert (
+            f"noop_penalty={p}" in buf.getvalue() and "uses 0.0" in buf.getvalue()
+        ), f"penalty switch must warn: {buf.getvalue()}"
+
+        old = os.path.join(tmp3, "old-noop.pt")
+        torch.save({k: v for k, v in blob.items() if k != "noop_penalty"}, old)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert _self_loop_agent(p)[0].load_weights(old) is True
+        assert (
+            "predates noop penalty provenance" in buf.getvalue()
+        ), f"old checkpoint must announce itself: {buf.getvalue()}"
+
+    farm_args = _Args()
+    farm_args.noop_penalty = p
+    assert TorchFarm(farm_args).agent.noop_penalty == p
+    print("TORCH_NOOP_PENALTY_OK")
 
 print("ALL_TRAINING_HEALTH_OK")

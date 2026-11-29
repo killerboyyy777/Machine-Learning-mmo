@@ -241,6 +241,10 @@ class TorchDQNAgent:
         # so keep it opt-in until an ablation shows it wins end-of-run score.
         td_norm: bool = False,  # per-batch advantage normalization (#416b)
         td_clip: float = 5.0,  # clip bound on the normalized advantage
+        # A transition that leaves the observation unchanged pays nothing on
+        # its own. Without a cost the greedy policy settles on a no-progress
+        # command and stops learning (#1144). Zero keeps the old objective.
+        noop_penalty: float = 0.0,
         spawn_room: str | None = None,  # walk here after login (#417)
         her: bool = False,  # goal-conditioned Q + hindsight replay (#39)
         her_social: bool = False,  # add social goals; needs a real party
@@ -328,6 +332,7 @@ class TorchDQNAgent:
             raise ValueError(f"td_clip must be finite and > 0, got {td_clip!r}")
         self.td_norm = td_norm
         self.td_clip = float(td_clip)
+        self.noop_penalty = float(noop_penalty)
 
         self.replay: list = [None] * replay_size
         self.replay_idx = 0
@@ -436,13 +441,14 @@ class TorchDQNAgent:
         a TD update with auxiliary gold/loot/market/quest prediction heads.
 
         TD target uses shaped reward r = r_score + lambda_i * r_intrinsic
-        + lambda_r * r_rnd, where r_intrinsic is the quest-gated exploration
-        bonus stored per transition. Turn-in points are NOT a separate TD
-        term: they arrive inside r_score (score-delta), so adding them
-        again double-counts quest chains (#378); quest_reward supervises
-        the aux quest head only. Checkpoints saved before #378 learned Q
-        with score+quest and read biased high -- retrain, or expect
-        downward drift as the new target takes over.
+        + lambda_r * r_rnd - noop_penalty * (state == next_state), where
+        r_intrinsic is the quest-gated exploration bonus stored per
+        transition. Turn-in points are NOT a separate TD term: they arrive
+        inside r_score (score-delta), so adding them again double-counts quest
+        chains (#378); quest_reward supervises the aux quest head only.
+        Checkpoints saved before #378 learned Q with score+quest and read
+        biased high -- retrain, or expect downward drift as the new target
+        takes over.
         Loss = L_TD + alpha * (L_gold + L_loot) + beta * L_market
         + gamma_q * L_quest, with alpha/beta/gamma_q = aux/market/quest lambdas.
         Returns a dict of loss components for logging."""
@@ -531,6 +537,7 @@ class TorchDQNAgent:
             dtype=torch.float32,
             device=self.device,
         )
+        noop = torch.all(states == next_states, dim=1).float()
         dones = torch.tensor(
             [b["done"] for b in batch], dtype=torch.float32, device=self.device
         )
@@ -583,6 +590,7 @@ class TorchDQNAgent:
             rewards
             + self.intrinsic_lambda * intrinsic_targets
             + self._rnd_weight() * rnd_targets
+            - self.noop_penalty * noop
         )
         with torch.no_grad():
             next_q = self.target.get_q(next_states)
@@ -718,6 +726,7 @@ class TorchDQNAgent:
                 # shape. Per-batch statistics deliberately stay out.
                 "td_norm": bool(self.td_norm),
                 "td_clip": float(self.td_clip),
+                "noop_penalty": float(self.noop_penalty),
             },
             tmp,
         )
@@ -833,6 +842,21 @@ class TorchDQNAgent:
                 print(
                     f"Checkpoint {path} used td_clip={float(saved_clip)}, this run "
                     f"uses {self.td_clip}."
+                )
+            saved_noop = ckpt.get("noop_penalty")
+            if saved_noop is None:
+                if self.noop_penalty:
+                    print(
+                        f"Checkpoint {path} predates noop penalty provenance; it "
+                        f"was fit unpenalized, this run uses "
+                        f"noop_penalty={self.noop_penalty}."
+                    )
+            elif float(saved_noop) != float(self.noop_penalty):
+                print(
+                    f"Checkpoint {path} was saved with "
+                    f"noop_penalty={float(saved_noop)}, this run uses "
+                    f"{self.noop_penalty}; the loaded weights were fit under a "
+                    f"different TD target."
                 )
         except Exception as e:
             # Checkpoint bytes are untrusted: a shape mismatch, a truncated
