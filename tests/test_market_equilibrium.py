@@ -1,6 +1,7 @@
 """Standalone checks for the read-only market price-discovery helper (#628)."""
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -9,6 +10,7 @@ ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 sys.path.insert(0, os.path.join(ROOT, "ml"))
 
 from market_equilibrium import (  # noqa: E402
+    _finite,
     gold_gini,
     mid_deviation_pct,
     observed_mids,
@@ -212,6 +214,47 @@ def test_write_equilibrium_keeps_source_without_measurements_prefix():
     print("WRITE_EQUILIBRIUM_KEEPS_SOURCE_OK")
 
 
+def test_write_equilibrium_skips_oversized_numbers():
+    # #1135: a malformed price or gold value must not abort the report.
+    assert _finite(10**400) is None
+    with tempfile.TemporaryDirectory() as tmp:
+        world_path = os.path.join(tmp, "world.json")
+        with open(world_path, "w", encoding="utf-8") as handle:
+            json.dump(WORLD, handle)
+        measurement = {
+            "samples": [
+                {
+                    "state": {
+                        "market": {
+                            "orders": [{"item": "Arrow", "price": 10**400}],
+                            "bids": [],
+                        },
+                        "players": [{"gold": 10**400}, {"gold": 5}],
+                    }
+                },
+                {
+                    "state": {
+                        "market": {
+                            "orders": [{"item": "Arrow", "price": 2}],
+                            "bids": [],
+                        },
+                        "players": [{"gold": 5}, {"gold": 5}],
+                    }
+                },
+            ]
+        }
+        measure_path = os.path.join(tmp, "measurements-gate-702.json")
+        with open(measure_path, "w", encoding="utf-8") as handle:
+            json.dump(measurement, handle)
+        out = write_equilibrium(measure_path, world_path=world_path)
+        with open(out, encoding="utf-8") as handle:
+            report = json.load(handle)
+        assert report["items"]["Arrow"]["samples"] == 1, report
+        assert report["items"]["Arrow"]["last_mid"] == 2.0, report
+        assert math.isfinite(report["gold_gini_latest"]), report
+    print("MARKET_OVERSIZED_OK")
+
+
 def main():
     test_vendor_bounds_and_recipe_costs()
     test_reference_band_raised_to_recipe_cost()
@@ -220,6 +263,7 @@ def main():
     test_observed_mids_bid_only_uses_best_bid()
     test_deviation_volatility_and_gini()
     test_write_equilibrium_from_measurement()
+    test_write_equilibrium_skips_oversized_numbers()
     test_write_equilibrium_explicit_out_path()
     test_write_equilibrium_keeps_source_without_measurements_prefix()
     print("ALL_MARKET_EQUILIBRIUM_OK")

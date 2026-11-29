@@ -10,6 +10,7 @@ if ROOT not in sys.path:
 
 from ml.open_mode import (  # noqa: E402
     SharedReward,
+    _num,
     emergence_verdict,
     read_report,
     specialisation_report,
@@ -184,9 +185,30 @@ def test_report_edges_and_io():
     print("OPEN_IO_OK")
 
 
+def test_oversized_signals_are_bad_samples():
+    # #1135: an oversized telemetry value falls back to zero instead of
+    # aborting reward collection or report binning.
+    assert _num(10**400) == 0.0
+    shared = SharedReward(weights={"score_gain": 1.0})
+    shared.begin_frame()
+    shared.observe("a", {"score_gain": 10**400})
+    shared.observe("b", {"score_gain": 2.0})
+    assert shared.shared_value() == 1.0, shared.snapshot()
+    rows = [
+        {"agent_id": "a", "action": 1, "elapsed_s": 10**400},
+        {"agent_id": "a", "action": 2, "elapsed_s": 0.0},
+    ]
+    report = specialisation_report(
+        rows, throughput=[{"elapsed_s": 10**400, "kills": 10**400}]
+    )
+    assert report["bins"][0]["throughput"]["kills"] == 0.0, report
+    print("OPEN_OVERSIZED_OK")
+
+
 def main():
     test_shared_reward_is_equal_and_frame_scoped()
     test_shared_reward_per_capita_and_bad_values()
+    test_oversized_signals_are_bad_samples()
     test_report_bins_and_entropy()
     test_verdict_pairs_entropy_with_throughput()
     test_verdict_requires_sustained_measured_throughput()

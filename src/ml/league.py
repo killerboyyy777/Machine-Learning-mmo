@@ -21,6 +21,7 @@ import random
 DEFAULT_PRIOR = 0.1
 DEFAULT_ALPHA = 1.0
 ELO_SCALE = 400.0
+ELO_EXPONENT_LIMIT = 300.0
 
 _WIN = frozenset(("win", "w", 1, 1.0, True))
 _LOSS = frozenset(("loss", "lose", "l", 0, 0.0, False))
@@ -57,14 +58,39 @@ def expected_score(rating, opponent):
 
     The formula is the server's (#653) so a rating gap from the authoritative
     ladder can be read as an expected win rate without storing a local copy.
+    The power saturates before it can overflow on a large finite gap.
     """
     try:
-        exponent = (float(opponent) - float(rating)) / ELO_SCALE
-    except (TypeError, ValueError):
+        own = float(rating)
+        other = float(opponent)
+    except (TypeError, ValueError, OverflowError):
         return 0.5
-    if not math.isfinite(exponent):
+    if not math.isfinite(own) or not math.isfinite(other):
         return 0.5
+    gap = other - own
+    if math.isinf(gap):
+        return 0.0 if gap > 0 else 1.0
+    exponent = gap / ELO_SCALE
+    if exponent >= ELO_EXPONENT_LIMIT:
+        return 0.0
+    if exponent <= -ELO_EXPONENT_LIMIT:
+        return 1.0
     return 1.0 / (1.0 + 10.0**exponent)
+
+
+def _valid_counts(counts):
+    """Return a trusted counter row, or None for a corrupt one."""
+    if not isinstance(counts, dict):
+        return None
+    row = {}
+    for key in ("games", "wins", "losses", "draws"):
+        value = counts.get(key, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        row[key] = value
+    if sum(row[key] for key in ("wins", "losses", "draws")) != row["games"]:
+        return None
+    return row
 
 
 class OpponentBook:
@@ -91,14 +117,13 @@ class OpponentBook:
             for entrant, opponents in rows.items():
                 if not isinstance(opponents, dict):
                     continue
-                clean[str(entrant)] = {
-                    str(other): {
-                        key: int(counts.get(key, 0))
-                        for key in ("games", "wins", "losses", "draws")
-                    }
-                    for other, counts in opponents.items()
-                    if isinstance(counts, dict)
-                }
+                valid = {}
+                for other, counts in opponents.items():
+                    row = _valid_counts(counts)
+                    if row is not None:
+                        valid[str(other)] = row
+                if valid:
+                    clean[str(entrant)] = valid
             self._rows = clean
         except (OSError, ValueError, TypeError):
             # A missing or corrupt ledger must never stop a run; start clean.
@@ -159,7 +184,7 @@ class PFSPMatcher:
             stats = self.book.stats(entrant, opponent)
             games = stats["games"]
             loss_rate = stats["losses"] / games if games else 0.0
-            weights.append(self.prior + self.alpha * loss_rate)
+            weights.append(max(0.0, self.prior + self.alpha * loss_rate))
         return weights
 
     def sample(self, entrant, candidates, k=1, rng=None):

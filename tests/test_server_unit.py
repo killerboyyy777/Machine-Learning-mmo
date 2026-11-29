@@ -808,6 +808,19 @@ def training_launch_check(folder):
     print("TRAINING_LAUNCH_OK")
 
 
+def arena_expected_large_gap_check():
+    # #1117: the live arena shares the offline module's stable Elo helper.
+    import math
+
+    for rating, opponent in ((0, 200_000), (0, -200_000)):
+        score = srv._arena_expected(rating, opponent)
+        assert math.isfinite(score), (rating, opponent, score)
+        assert 0.0 <= score <= 1.0, (rating, opponent, score)
+    assert srv._arena_expected(0, 200_000) < 1e-12
+    assert srv._arena_expected(0, -200_000) > 1.0 - 1e-12
+    print("ARENA_EXPECTED_STABLE_OK")
+
+
 async def main():
     def read_bytes(path):
         with open(path, "rb") as fh:
@@ -832,6 +845,7 @@ async def main():
     ):
         assert token not in server_src, token
     print("DEAD_CODE_ABSENT_OK")
+    arena_expected_large_gap_check()
 
     dashboard_post_json_check()
     activity_stream_close_check()

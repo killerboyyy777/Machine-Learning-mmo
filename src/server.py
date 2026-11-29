@@ -29,6 +29,7 @@ from os.path import abspath, dirname, join
 import websockets
 
 import config_schema
+from ml.league import expected_score
 from ml.modes import BaseMode, ModeContext, isolate
 
 # Mutable state must not land in site-packages for a wheel install. Bundled
@@ -13262,7 +13263,7 @@ def _arena_rating(name):
 
 
 def _arena_expected(rating, opponent):
-    return 1.0 / (1.0 + 10.0 ** ((opponent - rating) / 400.0))
+    return expected_score(rating, opponent)
 
 
 def _arena_side_mean(names):

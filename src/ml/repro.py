@@ -23,7 +23,7 @@ def _finite(value):
     """Return a finite float, or None for anything else (never raises)."""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if number != number or number in (float("inf"), float("-inf")):
         return None

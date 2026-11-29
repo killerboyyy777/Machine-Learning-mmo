@@ -16,11 +16,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(ROOT), "plugins"))
 
 from ml.repro import (  # noqa: E402
     SCHEMA_VERSION,
+    _finite,
     compact_repro,
     read_repro,
     repro_fingerprint,
     write_repro,
 )
+from ml.transcript import read_transcript  # noqa: E402
 from ml.plugins import REGISTRY  # noqa: E402
 from ml import runlog  # noqa: E402
 import redteam  # noqa: E402
@@ -298,8 +300,93 @@ def test_runlog_list_runs_skips_invalid_started():
     print("RUNLOG_BAD_STARTED_OK")
 
 
+def test_repro_ignores_oversized_numeric_fields():
+    # #1116/#1135: JSON accepts integers far past the float range. They must
+    # become None at the helper, then be ignored for ordering and reporting.
+    assert _finite(10**400) is None
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "transcript.jsonl")
+        rows = [
+            {
+                "agent_id": "a1",
+                "incarnation": 10**400,
+                "episode": 1,
+                "step": 2,
+                "elapsed_s": 10**400,
+                "reward": 1.5,
+                "action": 1,
+            },
+            {
+                "agent_id": "a1",
+                "incarnation": 0,
+                "episode": 10**400,
+                "step": 1,
+                "elapsed_s": 1.0,
+                "reward": 2.5,
+                "action": 2,
+            },
+            {
+                "agent_id": "a1",
+                "incarnation": 0,
+                "episode": 1,
+                "step": 0,
+                "elapsed_s": 2.0,
+                "reward": 10**400,
+                "action": 3,
+            },
+        ]
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row) + "\n")
+        repro = compact_repro(read_transcript(path))
+        assert repro["n_steps"] == 3, repro
+        assert [step["step"] for step in repro["steps"]] == [1, 0, 2], repro
+        assert repro["steps"][1]["reward"] is None, repro
+        assert repro["steps"][2]["elapsed_s"] is None, repro
+    print("REPRO_OVERSIZED_OK")
+
+
+def test_runlog_list_runs_survives_malformed_metrics():
+    # #1134: one run with a list where metrics belongs must not hide the
+    # valid run from the dashboard's Runs payload.
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, metrics, started in (
+            ("20260103-000000", ["score"], round(time.time() - 20, 3)),
+            ("20260104-000000", {"score": 3}, round(time.time() - 10, 3)),
+            ("20260105-000000", "oops", round(time.time() - 5, 3)),
+        ):
+            folder = os.path.join(tmp, name)
+            os.makedirs(folder)
+            with open(
+                os.path.join(folder, runlog.MANIFEST_NAME), "w", encoding="utf-8"
+            ) as fh:
+                json.dump(
+                    {
+                        "run_id": name,
+                        "kind": "dqn",
+                        "started": started,
+                        "ended": 0.0,
+                        "metrics": metrics,
+                    },
+                    fh,
+                )
+        payload = runlog.runs_payload(tmp)
+        assert [r["run_id"] for r in payload["runs"]] == [
+            "20260105-000000",
+            "20260104-000000",
+            "20260103-000000",
+        ], payload["runs"]
+        assert payload["runs"][1]["metrics"] == {"score": 3}, payload["runs"]
+        assert payload["runs"][0]["metrics"] == {}, payload["runs"]
+        assert payload["runs"][2]["metrics"] == {}, payload["runs"]
+        assert any(f["name"] == "score" for f in payload["fields"]), payload["fields"]
+    print("RUNLOG_BAD_METRICS_OK")
+
+
 def main():
     test_runlog_list_runs_skips_invalid_started()
+    test_repro_ignores_oversized_numeric_fields()
+    test_runlog_list_runs_survives_malformed_metrics()
     test_compact_repro_filters_sorts_and_diffs()
     test_compact_repro_incarnation_and_max_steps()
     test_compact_repro_orders_episodes_before_steps()
