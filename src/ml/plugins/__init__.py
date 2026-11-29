@@ -105,7 +105,7 @@ class AgentPlugin:
                 except (TypeError, ValueError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for plugin " f"{self.name!r}: {e}"
-                    )
+                    ) from e
             setattr(self, key, value)
 
     def on_episode_end(self, info):
@@ -372,7 +372,7 @@ def get(name):
     except KeyError:
         raise KeyError(
             f"unknown agent plugin {name!r} " f"(available: {sorted(REGISTRY)})"
-        )
+        ) from None
 
 
 def instantiate(name, **config):

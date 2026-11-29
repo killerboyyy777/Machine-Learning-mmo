@@ -324,7 +324,7 @@ def test_unhashable_policy_retires_its_own_executor():
     try:
         executor.submit(lambda: None).result()
     except RuntimeError:
-        raise AssertionError("executor should be alive before release")
+        raise AssertionError("executor should be alive before release") from None
     sup._release_policy(task)
     try:
         executor.submit(lambda: None)

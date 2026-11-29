@@ -84,7 +84,7 @@ class TorchPlugin(AgentPlugin):
         try:
             from torch_agents.dqn_agent import TorchDQNAgent
         except ImportError as e:
-            raise ImportError(f"torch plugin needs torch + torch_agents: {e}")
+            raise ImportError(f"torch plugin needs torch + torch_agents: {e}") from e
         if getattr(self, "her", False):
             self._agent = TorchDQNAgent(
                 her=True, her_social=bool(getattr(self, "her_social", False))

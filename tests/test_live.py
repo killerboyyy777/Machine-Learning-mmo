@@ -267,7 +267,7 @@ def config_editor_http_check():
             return json.load(fh)
 
     def cfg_restore():
-        for path, blob in zip(CFG_PATHS, ORIGINALS):
+        for path, blob in zip(CFG_PATHS, ORIGINALS, strict=False):
             with open(path, "wb") as fh:
                 fh.write(blob)
 

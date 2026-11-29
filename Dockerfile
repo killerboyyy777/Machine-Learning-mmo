@@ -32,6 +32,15 @@ RUN printf '{}\n' > scores.json
 
 RUN PYTHONPATH=/app/src python -c "import rich, start, tui.app; print('DOCKER_TUI_IMPORT_OK')"
 
+# Scores, guilds, ML weights and checkpoints all write under /app. A dedicated
+# unprivileged user owns that tree. The base image leaves /tmp world-writable
+# for soak artifacts.
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --home-dir /home/app --create-home app \
+    && chown --recursive app:app /app
+
+USER app
+
 EXPOSE 8765 8766 8767
 
 # Liveness probe for compose `depends_on: condition: service_healthy` (#56).

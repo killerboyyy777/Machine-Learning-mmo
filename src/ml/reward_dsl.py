@@ -349,7 +349,7 @@ def _closest(name, candidates):
         if ratio > best_ratio:
             best_ratio, ratio_best = ratio, candidate
         shared = 0
-        for a, b in zip(name, candidate):
+        for a, b in zip(name, candidate, strict=False):
             if a != b:
                 break
             shared += 1

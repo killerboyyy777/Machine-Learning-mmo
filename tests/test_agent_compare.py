@@ -501,7 +501,9 @@ def test_finite_weights_covers_rnd_and_optimizer_sections():
         ac.add_policy_health(
             measurement,
             "champ.pt",
-            checkpoint_loader=lambda path, ckpt=ckpt_for(section, value): ckpt,
+            checkpoint_loader=lambda path, section=section, value=value: ckpt_for(
+                section, value
+            ),
             version_fn=lambda *a, **k: {},
         )
         row = _rows(ac.evaluate(measurement))["policy_health.finite_weights"]

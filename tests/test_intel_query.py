@@ -331,7 +331,7 @@ async def main():
                 "recent",
                 "old",
             ], [r["bucket"] for r in rows]
-            for got, want in zip(rows, (10, 120, 900, 5000)):
+            for got, want in zip(rows, (10, 120, 900, 5000), strict=False):
                 assert abs(got["age_s"] - want) <= 2, (got["age_s"], want)
                 assert got["age_label"].endswith(" ago"), got
             assert rows[0]["age_label"] == f"{rows[0]['age_s']}s ago", rows[0]

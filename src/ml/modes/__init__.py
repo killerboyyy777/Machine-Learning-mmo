@@ -135,7 +135,7 @@ class BaseMode:
                 except (TypeError, ValueError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for mode {self.name!r}: {e}"
-                    )
+                    ) from e
             setattr(self, key, value)
 
     def initial_state(self):
@@ -224,7 +224,9 @@ def get(name):
     try:
         return REGISTRY[name]
     except KeyError:
-        raise KeyError(f"unknown mode {name!r} (available: {sorted(REGISTRY)})")
+        raise KeyError(
+            f"unknown mode {name!r} (available: {sorted(REGISTRY)})"
+        ) from None
 
 
 def instantiate(name, **config):

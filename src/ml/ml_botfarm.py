@@ -47,31 +47,13 @@ try:
     from .ml_client import LinearQAgent
     from .ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
 
-    # Scripted baselines live in ml/plugins now; imported here so the
-    # farm CLI, --scripted roles, and existing import sites keep working.
-    from .plugins.scripted import (
-        SCRIPTED_NAMES,
-        SCRIPTED_POLICIES,
-        CommissionerPolicy,
-        DungeonClearerPolicy,
-        GatherSellPolicy,
-        MarketFlipperPolicy,
-        ScriptedPolicy,
-    )
+    from .plugins.scripted import SCRIPTED_NAMES, SCRIPTED_POLICIES
     from .runlog import seed_everything, start_run
 except ImportError:
     # Running as a script (python src/ml/ml_botfarm.py): no parent package.
     from ml_client import LinearQAgent
     from ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
-    from plugins.scripted import (  # noqa: F401
-        SCRIPTED_NAMES,
-        SCRIPTED_POLICIES,
-        CommissionerPolicy,
-        DungeonClearerPolicy,
-        GatherSellPolicy,
-        MarketFlipperPolicy,
-        ScriptedPolicy,
-    )
+    from plugins.scripted import SCRIPTED_NAMES, SCRIPTED_POLICIES
     from runlog import seed_everything, start_run
 
 _HERE = os.path.dirname(os.path.abspath(__file__))

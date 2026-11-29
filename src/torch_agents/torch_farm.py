@@ -514,7 +514,7 @@ async def main_async(args):
             f"runners_alive={len(farm.runners) - len(crashed)} "
             f"crashed={len(crashed)} stopped={stopped}"
         )
-        for runner, result in zip(farm.runners, results):
+        for runner, result in zip(farm.runners, results, strict=False):
             line = (
                 f"  {runner.name}: steps={runner.steps} "
                 f"score={runner.score:.2f} "

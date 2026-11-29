@@ -131,7 +131,7 @@ def _same_torch_value(left, right):
         )
     if isinstance(left, (list, tuple)):
         return len(left) == len(right) and all(
-            _same_torch_value(a, b) for a, b in zip(left, right)
+            _same_torch_value(a, b) for a, b in zip(left, right, strict=False)
         )
     if isinstance(left, torch.Tensor):
         return torch.equal(left, right)

@@ -218,7 +218,7 @@ class PFSPMatcher:
             weights = [1.0] * len(candidates)
             total = float(len(candidates))
         rate = 0.0
-        for opponent, weight in zip(candidates, weights):
+        for opponent, weight in zip(candidates, weights, strict=False):
             stats = self.book.stats(entrant, opponent)
             games = stats["games"]
             win_rate = stats["wins"] / games if games else 0.0
@@ -299,7 +299,7 @@ def paired_seed_summary(champion, baseline):
             "std_diff": 0.0,
             "seeds_won": 0,
         }
-    diffs = [c - b for c, b in zip(champion, baseline)]
+    diffs = [c - b for c, b in zip(champion, baseline, strict=False)]
     mean_diff = sum(diffs) / n
     var = sum((d - mean_diff) ** 2 for d in diffs) / n
     return {
