@@ -682,7 +682,6 @@ def test_gcrl_plugin_keeps_episode_goal():
 
 def test_gcrl_farm_goals_stay_with_runner():
     sys.path.insert(0, os.path.join(_ROOT, "src", "torch_agents"))
-    import torch_farm
 
     class Recorder:
         def __init__(self):
@@ -718,6 +717,11 @@ def test_gcrl_farm_goals_stay_with_runner():
 
         def save_weights(self, path):
             pass
+
+    fake = ModuleType("dqn_agent")
+    fake.TorchDQNAgent = Recorder
+    with patch.dict(sys.modules, {"dqn_agent": fake}):
+        import torch_farm
 
     agent = Recorder()
     args = SimpleNamespace(
