@@ -7,6 +7,7 @@ Live (needs the server)::
     python src/server.py                                  # terminal 1
     python -m torch_agents.eval --checkpoint src/torch_agents/ml_best.json --seeds 10
     python -m torch_agents.eval --checkpoint A.pt --baseline B.pt --seeds 10
+    python -m torch_agents.eval --checkpoint goal.pt --her --seeds 10
 
 Seeds control agent-side RNG only (action sampling is off at epsilon=0,
 but torch/linear tie-breaks and env timing still vary); the world itself
@@ -37,18 +38,28 @@ import torch
 from ml.ml_env import TextMMOEnv, flatten_obs
 
 
-def _load_agent(policy, checkpoint):
+def _load_agent(policy, checkpoint, her=False):
+    """Build an agent from a checkpoint, or raise if the weights refuse.
+
+    A refused load leaves a freshly initialized policy behind. Reporting its
+    scores as the checkpoint's would describe an agent that was never trained,
+    so the caller stops instead of evaluating random weights.
+    """
     if policy == "linear":
         from ml.ml_client import LinearQAgent
         from ml.ml_env import N_ACTIONS, OBS_SIZE
 
         agent = LinearQAgent(OBS_SIZE, N_ACTIONS)
-        agent.load(checkpoint)
+        loaded = agent.load(checkpoint)
+        if not loaded:
+            raise ValueError(f"checkpoint {checkpoint} did not load")
         return lambda feats, mask: agent.act(feats, 0.0, mask)
     from torch_agents.dqn_agent import TorchDQNAgent
 
-    agent = TorchDQNAgent()
-    agent.load_weights(checkpoint)
+    agent = TorchDQNAgent(her=her)
+    loaded = agent.load_weights(checkpoint)
+    if not loaded:
+        raise ValueError(f"checkpoint {checkpoint} did not load with her={her}")
     return lambda feats, mask: agent.act(feats, 0.0, mask)
 
 
@@ -120,6 +131,7 @@ async def evaluate(
     tag="",
     reward_formula=None,
     run_id=None,
+    her=False,
 ):
     """Evaluate a checkpoint on fixed seeds.
 
@@ -129,7 +141,7 @@ async def evaluate(
     report() and compare() keep consuming `scores`.
     """
     run_id = run_id or uuid.uuid4().hex[:12]
-    act_fn = _load_agent(policy, checkpoint)
+    act_fn = _load_agent(policy, checkpoint, her)
     scores = []
     rewards = []
     for s in seeds:
@@ -312,6 +324,9 @@ def main():
     p.add_argument("--checkpoint", required=True, help="weights to evaluate")
     p.add_argument("--baseline", default=None, help="second weights, same seeds")
     p.add_argument("--policy", default="torch", choices=("torch", "linear"))
+    p.add_argument(
+        "--her", action="store_true", help="checkpoint uses goal-conditioned input"
+    )
     p.add_argument("--url", default="ws://localhost:8765")
     p.add_argument("--seeds", type=int, default=10)
     p.add_argument("--steps", type=int, default=500, help="env steps per seed")
@@ -353,6 +368,7 @@ def main():
             _run_tag(args.checkpoint),
             reward_formula=args.reward_formula,
             run_id=evaluation_id,
+            her=args.her,
         )
     )
     champ = champ_res["scores"]
@@ -364,6 +380,7 @@ def main():
         "checkpoint": args.checkpoint,
         "baseline": args.baseline,
         "policy": args.policy,
+        "her": args.her,
         "seeds": seeds,
         "steps": args.steps,
         "reward_mode": args.reward_mode,
@@ -385,6 +402,7 @@ def main():
                 _run_tag(args.baseline),
                 reward_formula=args.reward_formula,
                 run_id=evaluation_id,
+                her=args.her,
             )
         )
         base = base_res["scores"]
