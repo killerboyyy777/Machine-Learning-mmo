@@ -854,6 +854,19 @@ def safe_spread_rooms(start=None):
     )
 
 
+def reset_backoff_delay(
+    attempt, backoff_base=RETRY_BASE_DELAY, backoff_max=RETRY_MAX_DELAY, jitter=0.0
+):
+    """Capped exponential delay without an unbounded integer exponent.
+
+    ``2 ** (attempt - 1)`` overflows as a float after about 1025 attempts,
+    which used to end an otherwise indefinite retry loop. Once the exponent
+    reaches the cap no larger power can change the result, so stop growing it.
+    """
+    exponent = max(0, min(attempt - 1, 64))
+    return min(backoff_max, backoff_base * (2**exponent) + jitter)
+
+
 async def reset_with_retry(
     env,
     name="",
@@ -879,9 +892,9 @@ async def reset_with_retry(
             return await env.reset()
         except CONNECTION_ERRORS as error:
             attempt += 1
-            # Jitter goes inside the cap: a fleet stagger that can push past
-            # backoff_max is not a capped backoff.
-            delay = min(backoff_max, backoff_base * (2 ** (attempt - 1)) + jitter)
+            # Jitter goes inside the cap and the exponent never grows past
+            # the point where the cap has already been reached.
+            delay = reset_backoff_delay(attempt, backoff_base, backoff_max, jitter)
             if on_retry is not None:
                 on_retry(attempt, delay, error)
             else:

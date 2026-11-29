@@ -50,6 +50,7 @@ Key design:
 
 import asyncio
 import copy
+import math
 import random
 import sys
 from pathlib import Path
@@ -85,9 +86,10 @@ from gcrl import (
     goal_vector,
     her_candidates,
     her_relabel,
+    her_segment,
     policy_input_size,
     sample_goal,
-    sample_her_goal,
+    sample_her_candidate,
     sparse_reward,
 )
 from runlog import seed_everything, start_run
@@ -282,6 +284,12 @@ class TorchDQNAgent:
         # and decays as they become familiar -- a pure exploration bonus
         # that complements the quest-gated bonus above. Normalized by a
         # running error std so the scale stays stable through training.
+        for name, value in (
+            ("rnd_lambda", rnd_lambda),
+            ("rnd_lambda_min", rnd_lambda_min),
+        ):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
         self.rnd_lambda = rnd_lambda
         self.rnd_lambda_min = rnd_lambda_min
         self.rnd_decay_steps = rnd_decay_steps
@@ -308,8 +316,8 @@ class TorchDQNAgent:
         # A non-positive clip is rejected here rather than at the CLI alone:
         # this is the only guard between a bad argument and a silently
         # disabled bound (clamp(x, -0, 0) zeroes every update).
-        if td_clip <= 0:
-            raise ValueError(f"td_clip must be > 0, got {td_clip!r}")
+        if not math.isfinite(td_clip) or td_clip <= 0:
+            raise ValueError(f"td_clip must be finite and > 0, got {td_clip!r}")
         self.td_norm = td_norm
         self.td_clip = float(td_clip)
 
@@ -449,19 +457,28 @@ class TorchDQNAgent:
         batch = [self.replay[i] for i in indices if self.replay[i] is not None]
 
         # HER is additive: the sampled transitions stay in the batch, and a
-        # failed one gains a copy whose desired goal was reached later in the
-        # same episode. Earlier steps and terminal steps cannot supply a goal
-        # this transition could have reached, so they never relabel it.
+        # failed transition gains copies of the suffix that reaches a goal it
+        # observed later. Relabelling only the earlier transition leaves the
+        # step that satisfied the goal without a hindsight success reward.
         if self.her:
             relabeled = []
+            seen = set()
+            live = [t for t in self.replay if t is not None]
             for t in batch:
                 if t.get("done") or float(t.get("reward", 0.0)) != 0.0:
                     continue
                 if not t.get("next_achieved"):
                     continue
-                achieved = sample_her_goal(her_candidates(batch, t))
-                if achieved is not None:
-                    relabeled.append(her_relabel(t, achieved))
+                future = sample_her_candidate(her_candidates(batch, t))
+                if future is None:
+                    continue
+                achieved = list(future["next_achieved"])
+                for original in her_segment(live, t, achieved):
+                    marker = (id(original), tuple(float(v) for v in achieved))
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    relabeled.append(her_relabel(original, achieved))
             batch = batch + relabeled
 
         if len(batch) < self.batch_size:
@@ -1219,6 +1236,10 @@ def main():
         parser.error("--steps must be >= 0")
     if args.save_every < 1:
         parser.error("--save-every must be >= 1")
+    for name in ("rnd_lambda", "rnd_lambda_min"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and >= 0")
 
     if args.demo:
         asyncio.run(_demo())

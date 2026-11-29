@@ -11,6 +11,7 @@ import io
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -283,7 +284,7 @@ if HAVE_TORCH:
             self.t_step = 0
             self.best_score = 0.0
 
-        def load_weights(self, _path):
+        def load_weights(self, _path=None):
             return False
 
         def _epsilon(self):
@@ -471,13 +472,60 @@ if HAVE_TORCH:
         ):
             dqn_agent.main()
 
+    def _dqn_cli_error(argv, option):
+        # Patch the backend so a value the guard misses fails fast instead
+        # of opening a server connection inside main().
+        record = SimpleNamespace(run_id="probe", path="probe")
+        with (
+            patch.object(dqn_agent, "TorchDQNAgent", _FakeDQNAgent),
+            patch.object(dqn_agent, "start_run", return_value=record),
+        ):
+            _cli_error(dqn_agent.main, argv, option)
+
     for _argv, _option in (
         (["--save-every", "0"], "--save-every"),
         (["--steps", "-1"], "--steps"),
+        (["--rnd-lambda", "nan"], "--rnd-lambda"),
+        (["--rnd-lambda", "-1"], "--rnd-lambda"),
+        (["--rnd-lambda-min", "inf"], "--rnd-lambda-min"),
+        (["--rnd-lambda-min", "-0.1"], "--rnd-lambda-min"),
     ):
-        _cli_error(dqn_agent.main, _argv, _option)
+        _dqn_cli_error(_argv, _option)
     _dqn_main(["--steps", "0", "--save-every", "1", "--no-run-record"])
     assert _FakeDQNAgent.seen == (0, 1), _FakeDQNAgent.seen
     print("DQN_CLI_GUARDS_OK")
+
+    for _argv, _option in (
+        (["--td-clip", "nan"], "--td-clip"),
+        (["--td-clip", "inf"], "--td-clip"),
+        (["--td-clip", "0"], "--td-clip"),
+        (["--td-clip", "-1"], "--td-clip"),
+        (["--rnd-lambda", "nan"], "--rnd-lambda"),
+        (["--rnd-lambda", "-inf"], "--rnd-lambda"),
+        (["--rnd-lambda", "-1"], "--rnd-lambda"),
+        (["--rnd-lambda-min", "nan"], "--rnd-lambda-min"),
+        (["--rnd-lambda-min", "-0.1"], "--rnd-lambda-min"),
+    ):
+        _cli_error(torch_farm.parse_args, _argv, _option)
+    with patch.object(
+        sys,
+        "argv",
+        [
+            "torch_farm.py",
+            "--td-clip",
+            "0.5",
+            "--rnd-lambda",
+            "0",
+            "--rnd-lambda-min",
+            "0",
+        ],
+    ):
+        _parsed = torch_farm.parse_args()
+    assert (_parsed.td_clip, _parsed.rnd_lambda, _parsed.rnd_lambda_min) == (
+        0.5,
+        0.0,
+        0.0,
+    )
+    print("TORCH_NUMERIC_CLI_GUARDS_OK")
 
 print("ALL_ML_CLI_GUARDS_OK")

@@ -19,6 +19,7 @@ Run from the repository root:
 import argparse
 import asyncio
 import json
+import math
 import os
 import signal
 import sys
@@ -647,8 +648,12 @@ def parse_args():
         parser.error("--agents must be >= 1")
     if args.steps < 0 or args.save_every < 1:
         parser.error("--steps must be >= 0 and --save-every must be >= 1")
-    if args.td_clip <= 0:
-        parser.error("--td-clip must be > 0")
+    if not math.isfinite(args.td_clip) or args.td_clip <= 0:
+        parser.error("--td-clip must be finite and > 0")
+    for name in ("rnd_lambda", "rnd_lambda_min"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and >= 0")
     if args.reward_formula:
         try:
             compile_formula(args.reward_formula)

@@ -421,6 +421,16 @@ class AgentTask:
         socket (and its reader task) stays open server-side: the server
         keeps a live, logged-in ghost that counts as online forever."""
         self.cancel()
+        # A shared slot plugin keeps per-env state keyed by env identity. Give
+        # it the chance to drop that state before the env goes away, whether
+        # or not this env's close() was wrapped by the plugin.
+        owner = getattr(self.learn_hook, "__self__", None)
+        retire = getattr(owner, "retire_env", None)
+        if retire is not None:
+            try:
+                retire(self.env)
+            except Exception:
+                pass
         env_close = getattr(self.env, "close", None)
         if env_close is not None:
             try:

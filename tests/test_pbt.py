@@ -582,6 +582,9 @@ def test_gcrl_agent_learn_with_torch():
     for copy in relabeled:
         assert copy["goal"] != goal, copy["goal"]
         assert copy["reward"] == gcrl.sparse_reward(copy["next_achieved"], copy["goal"])
+    # The suffix includes the step that reached the sampled goal, so at least
+    # one copy pays the hindsight success reward.
+    assert any(copy["reward"] == 1.0 for copy in relabeled), relabeled
     assert set(her_widths) == {gcrl.policy_input_size(True)}, her_widths
     print("GCRL_TORCH_LEARN_OK")
 
@@ -616,18 +619,83 @@ def test_gcrl_farm_legacy_args():
 
 def test_gcrl_sampler_reaches_sparse_reward():
     assert "novelty" not in gcrl.USABLE_AXES
-    assert len(gcrl.USABLE_AXES) == gcrl.GOAL_DIM - 1
+    assert "social" not in gcrl.USABLE_AXES
+    assert len(gcrl.USABLE_AXES) == gcrl.GOAL_DIM - 2
+    assert set(gcrl.GROUP_AXES) == set(gcrl.USABLE_AXES) | {"social"}
     for _ in range(8):
         goal = gcrl.sample_goal()
         assert set(goal) == {"w_" + axis for axis in gcrl.GOAL_AXES}, goal
         assert goal["w_novelty"] == 0.0, goal
+        assert goal["w_social"] == 0.0, goal
         assert abs(sum(goal.values()) - 1.0) < 1e-9, goal
-    # A registry or PBT goal cannot reintroduce the unreachable target.
+    # A registry or PBT goal cannot reintroduce the unreachable novelty axis.
     assert gcrl.goal_vector({"w_novelty": 1.0}) == [0.0] * gcrl.GOAL_DIM
-    achieved = gcrl.goal_vector(gcrl.sample_goal())
-    assert achieved[gcrl.GOAL_AXES.index("novelty")] == 0.0
-    assert gcrl.sparse_reward(achieved, achieved) == 1.0
+    solo = gcrl.goal_vector(gcrl.sample_goal())
+    achieved = list(solo)
+    achieved[gcrl.GOAL_AXES.index("social")] = 0.0
+    assert gcrl.sparse_reward(achieved, solo) == 1.0
+    # Group play opts social back in explicitly.
+    grouped = gcrl.sample_goal(axes=gcrl.GROUP_AXES)
+    assert grouped["w_social"] > 0.0, grouped
+    assert abs(sum(grouped.values()) - 1.0) < 1e-9, grouped
     print("GCRL_SAMPLER_REACHABLE_OK")
+
+
+def test_gcrl_her_reaching_transition_gets_credit():
+    def step(index, score):
+        return {
+            "episode": "e",
+            "step": index,
+            "done": False,
+            "reward": 0.0,
+            "next_achieved": [score] + [0.0] * (gcrl.GOAL_DIM - 1),
+        }
+
+    transitions = [step(0, 0.0), step(1, 1.0), step(2, 2.0)]
+    goal = transitions[-1]["next_achieved"]
+    candidates = gcrl.her_candidates(transitions, transitions[0])
+    assert gcrl.sample_her_goal(candidates, rng=_FixedRng()) == goal
+    segment = gcrl.her_segment(transitions, transitions[0], goal)
+    assert segment == transitions
+    rewards = [gcrl.her_relabel(t, goal)["reward"] for t in segment]
+    assert rewards == [0.0, 0.0, 1.0], rewards
+    # Replay order is random: the segment still follows episode step numbers.
+    shuffled = [transitions[2], transitions[0], transitions[1]]
+    assert gcrl.her_segment(shuffled, transitions[0], goal) == transitions
+    assert gcrl.her_segment(transitions[:2], transitions[0], goal) == []
+    print("GCRL_HER_REACHING_STEP_OK")
+
+
+def test_trainer_numeric_boundaries():
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        return
+    from torch_agents.dqn_agent import TorchDQNAgent
+
+    base = dict(hidden=8, replay_size=4, batch_size=2, rnd_hidden=8, rnd_dim=4)
+    bad = (
+        {"td_clip": float("nan")},
+        {"td_clip": float("inf")},
+        {"td_clip": 0.0},
+        {"td_clip": -1.0},
+        {"rnd_lambda": float("nan")},
+        {"rnd_lambda": float("inf")},
+        {"rnd_lambda": -1.0},
+        {"rnd_lambda_min": float("-inf")},
+        {"rnd_lambda_min": -0.1},
+    )
+    for extra in bad:
+        try:
+            TorchDQNAgent(**base, **extra)
+        except ValueError:
+            pass
+        else:
+            raise SystemExit(f"FAIL: accepted numeric boundary {extra}")
+    valid = TorchDQNAgent(**base, rnd_lambda=0.0, rnd_lambda_min=0.0)
+    assert valid._rnd_weight() == 0.0
+    assert valid.td_clip == 5.0
+    print("TRAINER_NUMERIC_BOUNDARIES_OK")
 
 
 def test_gcrl_plugin_keeps_episode_goal():
@@ -799,6 +867,8 @@ test_gcrl_plugin_learn_without_reset()
 test_gcrl_agent_learn_with_torch()
 test_gcrl_farm_legacy_args()
 test_gcrl_sampler_reaches_sparse_reward()
+test_gcrl_her_reaching_transition_gets_credit()
+test_trainer_numeric_boundaries()
 test_gcrl_plugin_keeps_episode_goal()
 test_gcrl_farm_goals_stay_with_runner()
 

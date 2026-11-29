@@ -15,7 +15,7 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
-from ml.ml_env import TextMMOEnv
+from ml.ml_env import TextMMOEnv, reset_backoff_delay, reset_with_retry
 
 
 class _HungSocket:
@@ -52,5 +52,47 @@ async def _refused_check():
 
 asyncio.run(_refused_check())
 print("CONNECT_RETRIES_OK")
+
+
+def _backoff_check():
+    assert reset_backoff_delay(1, 1.0, 20.0, 0.5) == 1.5
+    assert reset_backoff_delay(7, 1.0, 20.0, 0.5) == 20.0
+    # An unbounded power used to raise OverflowError before the cap applied.
+    for attempt in (1025, 10_000, 10**6):
+        assert reset_backoff_delay(attempt, 1.0, 20.0, 0.5) == 20.0
+
+    class FlakyEnv:
+        def __init__(self):
+            self.attempts = 0
+
+        async def reset(self):
+            self.attempts += 1
+            if self.attempts <= 1030:
+                raise ConnectionError("still down")
+            return "connected"
+
+    async def no_sleep(_delay):
+        pass
+
+    delays = []
+
+    async def retry_past_the_old_overflow():
+        env = FlakyEnv()
+        result = await reset_with_retry(
+            env,
+            on_retry=lambda _attempt, delay, _error: delays.append(delay),
+            backoff_base=1.0,
+            backoff_max=20.0,
+            sleep=no_sleep,
+        )
+        return result, env.attempts
+
+    result, attempts = asyncio.run(retry_past_the_old_overflow())
+    assert result == "connected" and attempts == 1031, (result, attempts)
+    assert len(delays) == 1030 and delays[-1] == 20.0, delays[-1]
+
+
+_backoff_check()
+print("RECONNECT_BACKOFF_OK")
 
 print("ALL_ENV_RESET_OK")

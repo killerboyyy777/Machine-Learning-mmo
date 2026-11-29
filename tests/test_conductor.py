@@ -1111,6 +1111,7 @@ print("LEARN_LINEAR_OK")
 # learn() fires every K=4 shared steps only
 _tp = _TorchPlugin.__new__(_TorchPlugin)
 _tp.learn_every = 4
+_tp._lock = _th.Lock()
 
 
 class _StubDQN:
