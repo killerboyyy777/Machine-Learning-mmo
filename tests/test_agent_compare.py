@@ -367,6 +367,26 @@ def test_finite_weights():
     print("FINITE_WEIGHTS_OK")
 
 
+def test_non_dict_checkpoint_root_fails_closed():
+    for root in ([], "not a checkpoint", 7, None):
+        measurement = _measurement()
+        ac.add_policy_health(
+            measurement,
+            "champ.pt",
+            checkpoint_loader=lambda path, root=root: root,
+            version_fn=lambda *a, **k: {},
+        )
+        provenance = measurement["health"]["provenance"]
+        weights = measurement["health"]["finite_weights"]
+        assert provenance["ok"] is False, root
+        assert "not a dict" in provenance["detail"], provenance
+        assert weights["bad"] >= 1, weights
+        rows = _rows(ac.evaluate(measurement))
+        assert rows["policy_health.provenance"]["status"] == "fail"
+        assert rows["policy_health.finite_weights"]["status"] == "fail"
+    print("CHECKPOINT_ROOT_OK")
+
+
 def _write_run(root, run_id, samples):
     folder = os.path.join(root, run_id)
     os.makedirs(folder, exist_ok=True)
@@ -565,6 +585,7 @@ if __name__ == "__main__":
     test_diversity_collapse_and_deltas()
     test_provenance_matches_mismatch_and_linear_skip()
     test_finite_weights()
+    test_non_dict_checkpoint_root_fails_closed()
     test_loss_finite_reads_runlog()
     test_timing_skew_and_cap()
     test_report_shape_and_score_command()
