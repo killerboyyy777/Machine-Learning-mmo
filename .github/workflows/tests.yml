@@ -189,6 +189,7 @@ jobs:
       - run: python tests/test_runners.py
       - run: python tests/test_eval_stats.py
       - run: python tests/test_eval_rewards.py
+      - run: python tests/test_her_fixes.py
 
   audit:
     name: Dependency audit (pip-audit)

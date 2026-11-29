@@ -82,6 +82,7 @@ from gcrl import (
     GOAL_DIM,
     GROUP_AXES,
     add_vectors,
+    build_episode_index,
     checkpoint_refusal,
     flows_vector,
     goal_vector,
@@ -109,6 +110,15 @@ def _round_or_none(v):
     """Loss components are None until the buffer warms up; a float is rounded
     for the run log so the JSONL stays small and diffable (#65)."""
     return None if v is None else round(float(v), 6)
+
+
+def _noop_mask(states, next_states, dones):
+    """Penalty weight for unchanged, non-terminal transitions.
+
+    A terminal row has no future to penalize, so it is excluded (#1151).
+    """
+    same = torch.all(states == next_states, dim=1).float()
+    return same * (1.0 - dones)
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +487,7 @@ class TorchDQNAgent:
         if self.her:
             relabeled = []
             seen = set()
-            live = [t for t in self.replay if t is not None]
+            index = build_episode_index(self.replay)
             for t in batch:
                 if t.get("done") or float(t.get("reward", 0.0)) != 0.0:
                     continue
@@ -487,7 +497,7 @@ class TorchDQNAgent:
                 if future is None:
                     continue
                 achieved = list(future["next_achieved"])
-                for original in her_segment(live, t, achieved):
+                for original in her_segment(self.replay, t, achieved, index=index):
                     marker = (id(original), tuple(float(v) for v in achieved))
                     if marker in seen:
                         continue
@@ -537,10 +547,10 @@ class TorchDQNAgent:
             dtype=torch.float32,
             device=self.device,
         )
-        noop = torch.all(states == next_states, dim=1).float()
         dones = torch.tensor(
             [b["done"] for b in batch], dtype=torch.float32, device=self.device
         )
+        noop = _noop_mask(states, next_states, dones)
         next_masks = torch.tensor(
             [b.get("next_mask", [1] * N_ACTIONS) for b in batch],
             dtype=torch.float32,
