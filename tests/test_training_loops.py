@@ -62,7 +62,7 @@ print("MASK_BOOTSTRAP_OK")
 # --- linear mini training loop: act/update/save/load round-trip ---
 tmpdir = tempfile.mkdtemp()
 agent = LinearQAgent(OBS_SIZE, N_ACTIONS)
-for step in range(20):
+for _step in range(20):
     f = [random.uniform(-1.0, 1.0) for _ in range(OBS_SIZE)]
     nf = [random.uniform(-1.0, 1.0) for _ in range(OBS_SIZE)]
     a = agent.act(f, 0.0, None)

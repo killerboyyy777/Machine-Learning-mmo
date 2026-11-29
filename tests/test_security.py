@@ -92,7 +92,7 @@ async def test_json_hardening():
         srv._outbound_writer = real_writer
     messages = list(INBOX)
     assert len(messages) == len(payloads), messages
-    for raw, msg in zip(hostile, messages):
+    for raw, msg in zip(hostile, messages, strict=False):
         assert msg.get("type") == "error" and msg.get("text") == "invalid JSON", (
             raw[:60],
             msg,

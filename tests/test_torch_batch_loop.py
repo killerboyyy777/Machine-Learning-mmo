@@ -76,7 +76,7 @@ def _run_loop(rounds, on_sleep):
 
 def test_nonzero_marker_fails_batch():
     def on_sleep(created, seconds):
-        for index, (name, proc, done, log) in enumerate(created):
+        for index, (_name, _proc, done, _log) in enumerate(created):
             with open(done, "w") as marker:
                 marker.write("3" if index == 1 else "0")
 
@@ -92,7 +92,7 @@ def test_nonzero_marker_fails_batch():
 
 def test_all_zero_markers_advance():
     def on_sleep(created, seconds):
-        for name, proc, done, log in created:
+        for _name, proc, done, _log in created:
             with open(done, "w") as marker:
                 marker.write("0")
             proc.returncode = 0

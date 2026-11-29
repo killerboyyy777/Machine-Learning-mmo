@@ -56,12 +56,12 @@ def check_ports(game, http, gm):
     """Fail fast naming the taken service, port, and override flag."""
     taken = [
         (name, flag, port)
-        for (name, flag), port in zip(SERVICES, (game, http, gm))
+        for (name, flag), port in zip(SERVICES, (game, http, gm), strict=False)
         if port_taken(port)
     ]
     if not taken:
         return True
-    for name, flag, port in taken:
+    for name, _flag, port in taken:
         print(f"error: port {port} ({name}) is already in use.", file=sys.stderr)
     print("Stop the other process, or move this server, e.g.:", file=sys.stderr)
     print(

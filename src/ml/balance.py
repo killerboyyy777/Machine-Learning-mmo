@@ -1871,7 +1871,7 @@ def _summarize(checks):
 def _determinism_checks(measurements_by_run, runs):
     """One same-seed fingerprint check per seed (skipped without repeats)."""
     by_seed = {}
-    for entry, run in zip(measurements_by_run, runs):
+    for entry, run in zip(measurements_by_run, runs, strict=False):
         measurements = entry.get("measurements", entry)
         seed = run["seed"]
         by_seed.setdefault(seed, []).append(
@@ -2319,7 +2319,7 @@ async def collect(args, profile, seed):
         raise HarnessError(
             f"dashboard {args.http_url}/api/state unreachable ({exc}); "
             "start the server first (see README, Balance gate)"
-        )
+        ) from exc
 
     seed_everything(seed)
     base_dir = os.path.join(args.run_dir, f"{profile}-{seed}-{int(time.time())}")

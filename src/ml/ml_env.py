@@ -378,7 +378,7 @@ def sample_goal(rng=None):
     r = rng or random
     draws = [r.gammavariate(1.0, 1.0) for _ in GOAL_AXES]
     total = sum(draws) or 1.0
-    return {"w_" + k: d / total for k, d in zip(GOAL_AXES, draws)}
+    return {"w_" + k: d / total for k, d in zip(GOAL_AXES, draws, strict=False)}
 
 
 def mutate_goal(goal, scale=0.2, rng=None):
@@ -394,7 +394,7 @@ def mutate_goal(goal, scale=0.2, rng=None):
     total = sum(vals)
     if total <= 0:
         return {"w_" + a: 1.0 / len(GOAL_AXES) for a in GOAL_AXES}
-    return {"w_" + k: v / total for k, v in zip(GOAL_AXES, vals)}
+    return {"w_" + k: v / total for k, v in zip(GOAL_AXES, vals, strict=False)}
 
 
 # Curriculum stages (progressive action-space unlock, #59): 0 = surface
@@ -3364,7 +3364,7 @@ class TextMMOEnv:
                 "tonic",
             ),
         }
-        for kind, flag in zip(AMMO_EFFECT_KINDS, ammo_effect_flags):
+        for kind, flag in zip(AMMO_EFFECT_KINDS, ammo_effect_flags, strict=False):
             obs["ammo_effect_" + kind] = flag
         # Refresh per-observation caches for the mask below (holdings table
         # is already fresh from the disposition features above).

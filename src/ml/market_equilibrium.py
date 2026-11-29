@@ -176,7 +176,7 @@ def rolling_volatility(values, window=10):
     and expensive deeds.
     """
     changes = []
-    for prev, curr in zip(values, values[1:]):
+    for prev, curr in zip(values, values[1:], strict=False):
         a, b = _finite(prev), _finite(curr)
         if a is None or b is None or a == 0:
             continue

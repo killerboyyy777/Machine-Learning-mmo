@@ -3289,7 +3289,7 @@ async def _apply_level_up(entry, levels):
     for p in players_by_name.get(entry["display_name"].lower(), ()):
         if not p.logged_in:
             continue
-        for new_level in levels:
+        for _new_level in levels:
             p.max_hp += LEVEL_HP_PER_LEVEL
             p.base_attack += LEVEL_ATK_PER_LEVEL
         p.hp = min(p.max_hp, p.hp + LEVEL_HP_PER_LEVEL * len(levels))
@@ -6616,7 +6616,7 @@ async def cmd_attack(player, msg):
             n = max(1, len(present))
             base, rem = divmod(total, n)
             shares = [base + (1 if i < rem else 0) for i in range(n)]
-        for cname, share_each in zip(present, shares):
+        for cname, share_each in zip(present, shares, strict=False):
             for p in players_by_name.get(cname, ()):
                 if p.logged_in and p.room == player.room:
                     p.gold += share_each

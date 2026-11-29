@@ -4230,7 +4230,7 @@ async def main():
     tposter.gold = 100000
     tfill = mkplayer("TreasFiller", 50012, room="guild_hall")
     tfill_gold0 = tfill.gold
-    for round_ in (1, 2):
+    for _ in (1, 2):
         await srv.cmd_commission_post(
             tposter,
             {"target": "rat", "required_kills": 1, "reward_gold": 100, "reward_xp": 0},
@@ -6878,14 +6878,14 @@ async def _test_parse_and_validate(srv):
     # Unknown predicate
     try:
         srv.dronelang_parse("if (unknown_pred) { follow };")
-        assert False, "Should have raised DroneLangError"
+        raise AssertionError("Should have raised DroneLangError")
     except srv.DroneLangError:
         print("DRONE_PARSE_UNKNOWN_PRED_OK")
 
     # Unknown action
     try:
         srv.dronelang_parse("if (always) { unknown_action };")
-        assert False, "Should have raised DroneLangError"
+        raise AssertionError("Should have raised DroneLangError")
     except srv.DroneLangError:
         print("DRONE_PARSE_UNKNOWN_ACTION_OK")
 
@@ -6893,7 +6893,7 @@ async def _test_parse_and_validate(srv):
     long_script = "if (always) { follow }; " * 300  # exceeds 2000 chars
     try:
         srv.dronelang_parse(long_script)
-        assert False, "Should have raised DroneLangError for char limit"
+        raise AssertionError("Should have raised DroneLangError for char limit")
     except srv.DroneLangError as e:
         assert "exceeds" in str(e).lower()
         print("DRONE_PARSE_CHAR_LIMIT_OK")
@@ -6902,7 +6902,7 @@ async def _test_parse_and_validate(srv):
     many_rules = " ".join(["if (always) { follow };"] * 35)
     try:
         srv.dronelang_parse(many_rules)
-        assert False, "Should have raised DroneLangError for rule limit"
+        raise AssertionError("Should have raised DroneLangError for rule limit")
     except srv.DroneLangError as e:
         assert "too many rules" in str(e).lower()
         print("DRONE_PARSE_RULE_LIMIT_OK")
@@ -6917,7 +6917,7 @@ async def _test_parse_and_validate(srv):
     deep_script = " ".join(deep_rules)
     try:
         srv.dronelang_parse(deep_script)
-        assert False, "Should have raised DroneLangError for visit budget"
+        raise AssertionError("Should have raised DroneLangError for visit budget")
     except srv.DroneLangError as e:
         assert "visit budget" in str(e).lower() or "too many rules" in str(e).lower()
         print("DRONE_PARSE_VISIT_BUDGET_OK")
@@ -6929,7 +6929,7 @@ async def _test_parse_and_validate(srv):
     # guard only wrote an unread field, so it is refused at parse time (#910)
     try:
         srv.dronelang_parse('if (always) { guard("town_square") };')
-        assert False, "guard should be rejected at parse time"
+        raise AssertionError("guard should be rejected at parse time")
     except srv.DroneLangError as e:
         assert "not supported" in str(e).lower()
     print("DRONE_PARSE_GUARD_REJECTED_OK")
@@ -6944,7 +6944,7 @@ async def _test_parse_and_validate(srv):
     for bad_script in ("if (tick_mod(0)) { idle };", "if (tick_mod(-1)) { idle };"):
         try:
             srv.dronelang_parse(bad_script)
-            assert False, "tick_mod divisor below 1 should be rejected"
+            raise AssertionError("tick_mod divisor below 1 should be rejected")
         except srv.DroneLangError as e:
             assert "at least 1" in str(e).lower()
     valid_tick = srv.dronelang_parse("if (tick_mod(1)) { idle };")
@@ -7462,7 +7462,7 @@ async def _test_commands(srv):
         await srv.cmd_companion(
             comp_owner, {"action": "script", "sub": "set", "script": invalid_script}
         )
-        assert False, "Invalid script should be rejected"
+        raise AssertionError("Invalid script should be rejected")
     except AssertionError as e:
         assert "unknown" in str(e).lower() or "invalid" in str(e).lower()
         print("DRONE_CMD_SET_INVALID_OK")

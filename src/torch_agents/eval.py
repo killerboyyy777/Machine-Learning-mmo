@@ -328,7 +328,7 @@ def compare(champ_scores, base_scores, alpha=0.05, min_n=5, isolated=True):
     if n < min_n:
         out["reason"] = f"n too small (need >={min_n})"
         return out
-    diffs = [c - b for c, b in zip(champ_scores, base_scores)]
+    diffs = [c - b for c, b in zip(champ_scores, base_scores, strict=False)]
     mean_d = statistics.fmean(diffs)
     sd = statistics.stdev(diffs) if n > 1 else 0.0
     out["mean_diff"] = mean_d

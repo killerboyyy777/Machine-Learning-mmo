@@ -132,7 +132,7 @@ def comment_tokens(path):
                 prefix = source.splitlines()[token.start[0] - 1][: token.start[1]]
                 yield token.string, prefix.strip() == ""
     else:
-        for lineno, line in enumerate(read_text(path).splitlines(), 1):
+        for _lineno, line in enumerate(read_text(path).splitlines(), 1):
             match = re.search(r"#|//|<!--|/\*", line)
             if match:
                 yield line[match.start() :].split("-->", 1)[0].split("*/", 1)[0], line[

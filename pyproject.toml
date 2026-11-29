@@ -27,3 +27,6 @@ packages = ["ml", "ml.conductor", "ml.modes", "ml.plugins", "torch_agents", "tui
 [tool.setuptools.package-data]
 ml = ["*.json", "conductor/*.json", "../dashboard.html", "../uplot.min.js", "../world.json", "../server_config.json"]
 plugins = ["README.md"]
+
+[tool.ruff.lint]
+extend-select = ["B"]

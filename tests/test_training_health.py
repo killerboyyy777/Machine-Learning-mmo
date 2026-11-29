@@ -177,7 +177,7 @@ try:
 
     assert websockets.ConnectionClosed in CONNECTION_ERRORS
 except ImportError:
-    raise SystemExit("FAIL: websockets missing, ConnectionClosed untestable")
+    raise SystemExit("FAIL: websockets missing, ConnectionClosed untestable") from None
 print("CONNECTION_ERRORS_OK")
 
 

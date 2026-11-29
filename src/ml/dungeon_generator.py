@@ -62,7 +62,7 @@ def _as_int(raw, name):
     try:
         candidate = float(raw)
     except (TypeError, ValueError, OverflowError):
-        raise ValueError(f"{name} must be an integer")
+        raise ValueError(f"{name} must be an integer") from None
     if not math.isfinite(candidate) or not candidate.is_integer():
         raise ValueError(f"{name} must be an integer")
     return int(candidate)
@@ -91,7 +91,7 @@ def normalize_config(raw=None):
             try:
                 value = float(raw)
             except (TypeError, ValueError, OverflowError):
-                raise ValueError(f"{key} must be a {kind.__name__}")
+                raise ValueError(f"{key} must be a {kind.__name__}") from None
             if not math.isfinite(value):
                 raise ValueError(f"{key} must be finite")
         if value < low or value > high:

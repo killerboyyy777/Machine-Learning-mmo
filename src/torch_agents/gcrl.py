@@ -46,7 +46,7 @@ def sample_goal(rng=None, axes=None):
     r = rng or random
     draws = [r.gammavariate(1.0, 1.0) for _ in usable]
     total = sum(draws) or 1.0
-    weights = dict(zip(usable, (draw / total for draw in draws)))
+    weights = dict(zip(usable, (draw / total for draw in draws), strict=False))
     return {"w_" + axis: float(weights.get(axis, 0.0)) for axis in GOAL_AXES}
 
 
@@ -94,7 +94,7 @@ def flows_vector(vector):
 
 
 def add_vectors(left, right):
-    return [float(a) + float(b) for a, b in zip(left, right)]
+    return [float(a) + float(b) for a, b in zip(left, right, strict=False)]
 
 
 def sparse_reward(achieved, desired, threshold=GOAL_THRESHOLD):
@@ -106,7 +106,7 @@ def sparse_reward(achieved, desired, threshold=GOAL_THRESHOLD):
     targeted = [float(d) for d in desired if float(d) > 0.0]
     if not targeted:
         return 0.0
-    for got, want in zip(achieved, desired):
+    for got, want in zip(achieved, desired, strict=False):
         if float(want) > 0.0 and float(got) < threshold * float(want):
             return 0.0
     return 1.0

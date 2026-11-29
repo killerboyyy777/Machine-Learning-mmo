@@ -309,7 +309,7 @@ def test_docs_normalization_matches_yaml():
         and not line.lstrip().startswith("#")
     ]
     assert len(normalized) == len(raw), (len(normalized), len(raw))
-    for original, line in zip(raw, normalized):
+    for original, line in zip(raw, normalized, strict=False):
         if original.startswith("- "):
             original = original[2:]
         if ":" not in line:

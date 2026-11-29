@@ -71,7 +71,8 @@ class LinearQAgent:
 
     def q_values(self, features):
         return [
-            sum(w * f for w, f in zip(self.weights[a], features)) + self.bias[a]
+            sum(w * f for w, f in zip(self.weights[a], features, strict=False))
+            + self.bias[a]
             for a in range(self.n_actions)
         ]
 
