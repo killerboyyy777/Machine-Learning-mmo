@@ -32,6 +32,7 @@ jobs:
           docker run --detach --name textmmo-ci \
             --publish 18766:8766 \
             --env TEXTMMO_GM_SEED=700 \
+            --env TEXTMMO_HTTP_HOST=0.0.0.0 \
             textmmo-server:ci
 
       # Wait on the image's own HEALTHCHECK rather than a fixed sleep: the

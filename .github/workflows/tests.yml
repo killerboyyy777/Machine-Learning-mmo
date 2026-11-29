@@ -53,6 +53,7 @@ jobs:
       - run: python tests/test_env_reset.py
       - run: python tests/test_env_parsing.py
       - run: python tests/test_dashboard.py
+      - run: python tests/test_dashboard_exposure.py
       - run: python tests/test_tui.py
       - run: python tests/test_harness.py
       - run: python tests/test_snapshot_contract.py
@@ -189,6 +190,7 @@ jobs:
       - run: python tests/test_runners.py
       - run: python tests/test_eval_stats.py
       - run: python tests/test_eval_rewards.py
+      - run: python tests/test_her_fixes.py
 
   audit:
     name: Dependency audit (pip-audit)
