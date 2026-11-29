@@ -99,7 +99,7 @@ def test_evaluate_collects_parallel_score_and_reward_lists():
     try:
         ev.TextMMOEnv = lambda *a, **k: made.append(FakeEnv(*a, **k)) or made[-1]
         ev.flatten_obs = lambda obs: obs
-        ev._load_agent = lambda policy, cp: lambda feats, mask: 0
+        ev._load_agent = lambda policy, cp, her=False: lambda feats, mask: 0
         result = asyncio.run(
             ev.evaluate(
                 "weights.pt",
@@ -224,10 +224,88 @@ def test_main_rejects_non_positive_seed_count():
     print("EVAL_SEED_COUNT_OK")
 
 
+def _fake_dqn_module():
+    import types
+
+    fake = types.ModuleType("torch_agents.dqn_agent")
+
+    class FakeDQN:
+        created = []
+        load_result = False
+
+        def __init__(self, her=False):
+            self.her = her
+            FakeDQN.created.append(self)
+
+        def load_weights(self, checkpoint):
+            return FakeDQN.load_result
+
+        def act(self, features, epsilon, mask):
+            return 0
+
+    fake.TorchDQNAgent = FakeDQN
+    saved = sys.modules.get("torch_agents.dqn_agent")
+    sys.modules["torch_agents.dqn_agent"] = fake
+    return saved, FakeDQN
+
+
+def _restore_dqn_module(saved):
+    if saved is None:
+        sys.modules.pop("torch_agents.dqn_agent", None)
+    else:
+        sys.modules["torch_agents.dqn_agent"] = saved
+
+
+def test_load_agent_refuses_unloaded_and_honors_her():
+    saved, fake = _fake_dqn_module()
+    try:
+        try:
+            ev._load_agent("torch", "goal.pt", her=True)
+        except ValueError as exc:
+            assert "did not load" in str(exc)
+            assert "her=True" in str(exc)
+        else:
+            raise AssertionError("a refused load must not yield an act function")
+        assert fake.created[-1].her is True
+
+        fake.load_result = True
+        act_fn = ev._load_agent("torch", "goal.pt", her=True)
+        assert callable(act_fn)
+        assert fake.created[-1].her is True
+    finally:
+        _restore_dqn_module(saved)
+    print("EVAL_LOAD_GUARD_OK")
+
+
+def test_main_threads_her_to_evaluate():
+    saved_eval = ev.evaluate
+    saved_report = ev.report
+    saved_argv = sys.argv
+    seen = {}
+
+    async def fake_evaluate(*args, **kwargs):
+        seen["her"] = kwargs.get("her")
+        return {"scores": [1.0], "rewards": [2.0]}
+
+    try:
+        ev.evaluate = fake_evaluate
+        ev.report = lambda name, scores: (0.0, 0.0)
+        sys.argv = ["eval", "--checkpoint", "goal.pt", "--seeds", "2", "--her"]
+        ev.main()
+        assert seen["her"] is True, seen
+    finally:
+        ev.evaluate = saved_eval
+        ev.report = saved_report
+        sys.argv = saved_argv
+    print("EVAL_HER_THREAD_OK")
+
+
 if __name__ == "__main__":
     test_eval_seed_reports_reward_distinct_from_score()
     test_main_rejects_non_positive_seed_count()
     test_eval_names_are_unique_across_runs_and_checkpoint_paths()
     test_evaluate_collects_parallel_score_and_reward_lists()
     test_main_writes_rewards_and_formula_to_run_record()
+    test_load_agent_refuses_unloaded_and_honors_her()
+    test_main_threads_her_to_evaluate()
     print("ALL_EVAL_REWARDS_OK")
