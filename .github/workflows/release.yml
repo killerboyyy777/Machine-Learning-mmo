@@ -15,6 +15,21 @@ permissions:
   contents: write
 
 jobs:
+  # A mismatched tag must fail before anything is published. Every job that
+  # uploads a release asset, creates a release or pushes a package names this
+  # job in needs, so the check cannot be skipped by another edge change.
+  preflight:
+    name: Check tag matches pyproject version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check tag matches pyproject version
+        run: python scripts/check_release_version.py --tag "$GITHUB_REF_NAME"
+
   tests:
     name: Full test suite (v* tag)
     uses: ./.github/workflows/tests.yml
@@ -23,7 +38,7 @@ jobs:
 
   bundle:
     name: Standalone server bundle (${{ matrix.target }})
-    needs: tests
+    needs: [preflight, tests]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -58,7 +73,7 @@ jobs:
 
   release:
     name: Publish GitHub release for tag
-    needs: [tests, bundle]
+    needs: [preflight, tests, bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -96,7 +111,7 @@ jobs:
 
   publish-versioned:
     name: Publish versioned image to GHCR
-    needs: release
+    needs: [preflight, release]
     uses: ./.github/workflows/docker-publish.yml
     permissions:
       contents: read
@@ -104,7 +119,7 @@ jobs:
 
   publish-pypi:
     name: Publish wheel and sdist to PyPI
-    needs: tests
+    needs: [preflight, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:

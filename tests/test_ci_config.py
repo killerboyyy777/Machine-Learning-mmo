@@ -15,7 +15,8 @@ broken links. It normalizes YAML lines, treats quotes inside a plain value as
 text, then probes a mutated docs.yml copy as a subprocess.
 #841 adds a check that the release gate builds and smoke tests a bundle before
 its checksums reach the release. The tag/pyproject version guard from #1021 is
-exercised as a subprocess.
+exercised as a subprocess. #1137 pins the release dependency graph so a shared
+tag/version preflight gates every job that publishes.
 """
 
 import os
@@ -109,6 +110,35 @@ def _docs_jobs(text):
 
 def _lines(block, prefix):
     return [line for line in block if line.startswith(prefix)]
+
+
+def _release_graph(text):
+    graph = {}
+    job = None
+    started = False
+    for line in text.splitlines():
+        if line == "jobs:":
+            started = True
+            continue
+        if not started:
+            continue
+        header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if header:
+            job = header.group(1)
+            graph[job] = set()
+            continue
+        if job is None or not line.startswith("    ") or line.startswith("      "):
+            continue
+        needs = re.match(r"^needs:\s*(.+)$", _normalize(line))
+        if needs:
+            value = needs.group(1).strip()
+            if value.startswith("[") and value.endswith("]"):
+                graph[job].update(
+                    item.strip() for item in value[1:-1].split(",") if item.strip()
+                )
+            else:
+                graph[job].add(value)
+    return graph
 
 
 def _assert_no_suppression(jobs, name):
@@ -460,8 +490,9 @@ def test_docs_guard_rejects_disabled_checks(root=None):
 
 def test_release_version_guard():
     text = _workflow("release.yml")
-    assert 'python scripts/check_release_version.py --tag "$GITHUB_REF_NAME"' in text
-    assert text.index("check_release_version.py") < text.index("python -m build")
+    guard = 'python scripts/check_release_version.py --tag "$GITHUB_REF_NAME"'
+    assert text.count(guard) == 2, text.count(guard)
+    assert text.rindex(guard) < text.index("python -m build")
     assert "id-token: write" in text
     assert "pypa/gh-action-pypi-publish@release/v1" in text
 
@@ -497,10 +528,10 @@ def test_release_version_guard():
 def test_release_bundle_assets():
     text = _workflow("release.yml")
     assert re.search(r"^  bundle:\n", text, re.MULTILINE)
-    assert "needs: tests" in text
+    assert "needs: [preflight, tests]" in text
     assert "scripts/build_bundle.py --target" in text
     assert "scripts/smoke_bundle.py --bundle-dir" in text
-    assert "needs: [tests, bundle]" in text
+    assert "needs: [preflight, tests, bundle]" in text
     assert "files: bundles/*" in text
     assert "*.sha256" in text
     for script in (
@@ -510,6 +541,56 @@ def test_release_bundle_assets():
     ):
         assert (ROOT / script).is_file(), script
     print("RELEASE_BUNDLE_OK")
+
+
+def test_release_preflight_gates_publications(root=None):
+    base = Path(root) if root is not None else ROOT
+    text = (base / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    graph = _release_graph(text)
+    expected = {
+        "preflight",
+        "tests",
+        "bundle",
+        "release",
+        "publish-versioned",
+        "publish-pypi",
+    }
+    assert set(graph) == expected, (sorted(graph), sorted(expected))
+
+    publications = ("bundle", "release", "publish-versioned", "publish-pypi")
+    for job in publications:
+        assert "preflight" in graph[job], (job, sorted(graph[job]))
+
+    for job in publications:
+        seen = set()
+        pending = [job]
+        reached = False
+        while pending:
+            current = pending.pop()
+            if current == "preflight":
+                reached = True
+                break
+            if current in seen:
+                continue
+            seen.add(current)
+            pending.extend(graph.get(current, ()))
+        assert reached, "no path from " + job + " to preflight"
+
+    jobs = _docs_jobs(text)
+    preflight = jobs["preflight"]
+    lines = preflight["body"] + [line for step in preflight["steps"] for line in step]
+    guard = 'run: python scripts/check_release_version.py --tag "$GITHUB_REF_NAME"'
+    assert lines.count(guard) == 1, lines
+    assert not any("secrets." in line for line in lines), lines
+    assert not any(line.startswith("if:") for line in lines), lines
+    assert not any(line.startswith("continue-on-error:") for line in lines), lines
+    assert "timeout-minutes: 5" in preflight["body"], preflight["body"]
+    assert 'tags: ["v*"]' in text and "branches:" not in text
+
+    pypi_steps = [line for step in jobs["publish-pypi"]["steps"] for line in step]
+    assert guard in pypi_steps, "publish-pypi lost its defensive check"
+    assert pypi_steps.index(guard) < pypi_steps.index("python -m build")
+    print("RELEASE_PREFLIGHT_GRAPH_OK")
 
 
 if __name__ == "__main__":
@@ -527,4 +608,5 @@ if __name__ == "__main__":
         test_docs_guard_rejects_disabled_checks()
     test_release_version_guard()
     test_release_bundle_assets()
+    test_release_preflight_gates_publications()
     print("CI_CONFIG_OK")
