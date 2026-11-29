@@ -4,6 +4,8 @@ Runs a champion and a baseline over identical seeds with the deterministic
 eval harness, then scores reward, survival, diversity and policy health
 against explicit limits. The harness is the only live component: every check
 reads records that already exist on disk or captures made during evaluation.
+Pass --baseline-url for a second server with the same world seed; without it
+the reward and survival checks are comparative only and never block.
 
 Usage::
 
@@ -19,6 +21,7 @@ with a mocked eval provider; it advances virtual time instead of sleeping.
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -156,6 +159,45 @@ CHECKS = (
 _EVAL = None
 
 
+def _paired_goal(seed):
+    """Goal dict and vector derived only from the seed."""
+    from torch_agents.gcrl import goal_for_seed, goal_vector
+
+    goal = goal_for_seed(seed)
+    return goal, goal_vector(goal)
+
+
+class _EvalAct:
+    """Act callback that carries the paired goal into the agent."""
+
+    def __init__(self, agent, her):
+        self.agent = agent
+        self.her = her
+        self.goal = list(getattr(agent, "goal", []))
+
+    def __call__(self, feats, mask):
+        return self.agent.act(feats, 0.0, mask)
+
+    def set_goal(self, goal):
+        if self.her and hasattr(self.agent, "set_goal"):
+            self.agent.set_goal(goal)
+            self.goal = list(self.agent.goal)
+        return self.goal
+
+
+def _non_finite_keys(value, prefix):
+    """Yield dotted paths to non-finite leaves in a checkpoint section."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = f"{prefix}.{key}" if prefix else str(key)
+            yield from _non_finite_keys(item, child)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            yield from _non_finite_keys(item, f"{prefix}[{index}]")
+    elif not _finite(value):
+        yield prefix
+
+
 def _tag(path, role):
     """Stable run-scoped role tag so paired accounts never collide."""
     material = f"{role}:{os.path.abspath(str(path))}"
@@ -203,7 +245,7 @@ def _load_eval_agent(her=False):
                 f"checkpoint {checkpoint} did not load for policy={policy} "
                 f"her={her}; refusing to evaluate random weights"
             )
-        return lambda feats, mask: agent.act(feats, 0.0, mask)
+        return _EvalAct(agent, her and policy == "torch")
 
     return load
 
@@ -279,28 +321,60 @@ async def _one_seed(
     run_id,
     clock,
     reward_formula=None,
+    goal=None,
 ):
-    recorder = _Recorder(load(policy, checkpoint))
+    recorder = None
     started = clock.now()
-    result = await provider(
-        recorder,
-        url,
-        seed,
-        steps,
-        reward_mode,
-        tag=tag,
-        reward_formula=reward_formula,
-        run_id=run_id,
-    )
-    elapsed = round(clock.now() - started, 3)
-    return {
-        "reward": float(result["reward"]),
-        "score": float(result["score"]),
-        "calls": recorder.calls,
-        "actions": recorder.actions,
-        "elapsed_raw": elapsed,
-        "elapsed": elapsed,
-    }
+    try:
+        recorder = _Recorder(load(policy, checkpoint))
+        if goal is not None:
+            setter = getattr(recorder.act_fn, "set_goal", None)
+            if setter is not None:
+                setter(goal)
+        result = await provider(
+            recorder,
+            url,
+            seed,
+            steps,
+            reward_mode,
+            tag=tag,
+            reward_formula=reward_formula,
+            run_id=run_id,
+        )
+        elapsed = round(clock.now() - started, 3)
+        return {
+            "reward": float(result["reward"]),
+            "score": float(result["score"]),
+            "calls": recorder.calls,
+            "actions": recorder.actions,
+            "elapsed_raw": elapsed,
+            "elapsed": elapsed,
+        }
+    finally:
+        cleanup = getattr(getattr(recorder, "act_fn", None), "close", None)
+        if cleanup is not None:
+            try:
+                outcome = cleanup()
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception:  # noqa: BLE001 - cleanup cannot mask the result
+                pass
+
+
+async def _timed_one_seed(*args, timeout=None, **kwargs):
+    """Bound one evaluation, returning a timed-out record on cancellation."""
+    try:
+        return await asyncio.wait_for(_one_seed(*args, **kwargs), timeout=timeout)
+    except asyncio.TimeoutError:
+        return {
+            "reward": 0.0,
+            "score": 0.0,
+            "calls": 0,
+            "actions": [],
+            "elapsed_raw": float(timeout),
+            "elapsed": float(timeout),
+            "timeout": True,
+        }
 
 
 async def collect(
@@ -311,6 +385,7 @@ async def collect(
     steps,
     reward_mode,
     url="ws://localhost:8765",
+    baseline_url=None,
     reward_formula=None,
     wall_clock_cap_s=DEFAULT_WALL_CLOCK_CAP_S,
     evaluation_id=None,
@@ -327,9 +402,12 @@ async def collect(
     evaluation_id = evaluation_id or uuid.uuid4().hex[:12]
     champ_tag = _tag(checkpoint, "champ")
     base_tag = _tag(baseline, "base")
+    baseline_url = baseline_url or url
+    isolated = baseline_url != url
     entries = []
     for seed in seeds:
-        champ = await _one_seed(
+        goal, vector = _paired_goal(seed) if her else (None, [])
+        champ = await _timed_one_seed(
             provider,
             load,
             policy,
@@ -341,29 +419,35 @@ async def collect(
             champ_tag,
             evaluation_id,
             clock,
-            reward_formula,
+            reward_formula=reward_formula,
+            goal=goal,
+            timeout=wall_clock_cap_s,
         )
-        base = await _one_seed(
+        base = await _timed_one_seed(
             provider,
             load,
             policy,
             baseline,
-            url,
+            baseline_url,
             seed,
             steps,
             reward_mode,
             base_tag,
             evaluation_id,
             clock,
-            reward_formula,
+            reward_formula=reward_formula,
+            goal=goal,
+            timeout=wall_clock_cap_s,
         )
         skew = abs(champ["elapsed_raw"] - base["elapsed_raw"])
         clock.sleep(skew)
         padded = max(champ["elapsed_raw"], base["elapsed_raw"])
         champ["elapsed"] = padded
         base["elapsed"] = padded
+        timed_out = bool(champ.get("timeout") or base.get("timeout"))
         over_cap = (
-            champ["elapsed_raw"] > wall_clock_cap_s
+            timed_out
+            or champ["elapsed_raw"] > wall_clock_cap_s
             or base["elapsed_raw"] > wall_clock_cap_s
         )
         entries.append(
@@ -371,8 +455,10 @@ async def collect(
                 "seed": seed,
                 "champion": champ,
                 "baseline": base,
+                "goal": vector,
                 "skew": round(skew, 3),
                 "over_cap": over_cap,
+                "timeout": timed_out,
                 "incomplete": (
                     over_cap or champ["calls"] != steps or base["calls"] != steps
                 ),
@@ -390,6 +476,9 @@ async def collect(
             "her": her,
             "checkpoint": checkpoint,
             "baseline": baseline,
+            "url": url,
+            "baseline_url": baseline_url,
+            "isolated": isolated,
         },
         "seeds": entries,
     }
@@ -401,6 +490,71 @@ def _load_checkpoint(path, loader=None):
     import torch
 
     return torch.load(path, weights_only=True)
+
+
+def _load_linear_checkpoint(path, loader=None):
+    if loader is not None:
+        return loader(path)
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _provenance(ckpt, load_error, version_fn, root):
+    saved = ckpt.get("version")
+    try:
+        current = (version_fn or versioning.checkpoint_version)(
+            int(ckpt.get("obs_size") or 0),
+            int(ckpt.get("n_actions") or 0),
+            root=root,
+        )
+        ok = (
+            isinstance(saved, dict)
+            and saved.get("config_hash") == current.get("config_hash")
+            and saved.get("world_hash") == current.get("world_hash")
+        )
+        if load_error:
+            detail = f"checkpoint load failed: {load_error}"
+        elif not isinstance(saved, dict):
+            detail = "checkpoint has no version dict"
+        elif not ok:
+            detail = "config_hash or world_hash differs from current build"
+        else:
+            detail = "version hashes match current build"
+    except Exception as exc:  # noqa: BLE001 - provenance must not crash the gate
+        ok = False
+        detail = f"provenance lookup failed: {exc}"
+    return {"ok": bool(ok), "detail": detail}
+
+
+def _weight_health(ckpt, load_error, sections):
+    bad, fields = 0, []
+    for section in sections:
+        state = ckpt.get(section)
+        if state is None:
+            if section in ("weights", "bias"):
+                bad += 1
+                fields.append(f"{section}: missing")
+            continue
+        if not isinstance(state, (dict, list, tuple)):
+            bad += 1
+            fields.append(section)
+            continue
+        for path in _non_finite_keys(state, section):
+            bad += 1
+            fields.append(path)
+    for field in ("rnd_mean", "rnd_var"):
+        if field in ckpt and not _finite(ckpt[field]):
+            bad += 1
+            fields.append(field)
+    if load_error:
+        bad += 1
+        fields.append("checkpoint")
+    detail = (
+        f"{bad} non-finite value(s): {', '.join(fields)}"
+        if bad
+        else "all recorded weights finite"
+    )
+    return {"bad": bad, "detail": detail}
 
 
 def add_policy_health(
@@ -416,9 +570,10 @@ def add_policy_health(
     meta = measurement.get("meta") or {}
     policy = meta.get("policy")
     health = {}
-    if policy == "torch":
+    if policy in ("torch", "linear"):
+        loader = _load_checkpoint if policy == "torch" else _load_linear_checkpoint
         try:
-            ckpt = _load_checkpoint(checkpoint, checkpoint_loader)
+            ckpt = loader(checkpoint, checkpoint_loader)
         except Exception as exc:  # noqa: BLE001 - a bad checkpoint must fail the gate
             ckpt = {}
             load_error = str(exc)
@@ -428,62 +583,23 @@ def add_policy_health(
             root_type = type(ckpt).__name__
             ckpt = {}
             load_error = load_error or f"checkpoint root is {root_type}, not a dict"
-        saved = ckpt.get("version")
-        try:
-            current = (version_fn or versioning.checkpoint_version)(
-                int(ckpt.get("obs_size") or 0),
-                int(ckpt.get("n_actions") or 0),
-                root=root,
+        health["provenance"] = _provenance(ckpt, load_error, version_fn, root)
+        if policy == "torch":
+            sections = (
+                "q_state_dict",
+                "target_state_dict",
+                "rnd_pred_state_dict",
+                "optimizer_state_dict",
+                "rnd_opt_state_dict",
             )
-            ok = (
-                isinstance(saved, dict)
-                and saved.get("config_hash") == current.get("config_hash")
-                and saved.get("world_hash") == current.get("world_hash")
-            )
-            if load_error:
-                detail = f"checkpoint load failed: {load_error}"
-            elif not isinstance(saved, dict):
-                detail = "checkpoint has no version dict"
-            elif not ok:
-                detail = "config_hash or world_hash differs from current build"
-            else:
-                detail = "version hashes match current build"
-        except Exception as exc:  # noqa: BLE001 - provenance must not crash the gate
-            ok = False
-            detail = f"provenance lookup failed: {exc}"
-        health["provenance"] = {"ok": bool(ok), "detail": detail}
-
-        bad, fields = 0, []
-        for section in ("q_state_dict", "target_state_dict"):
-            state = ckpt.get(section) or {}
-            if not isinstance(state, dict):
-                bad += 1
-                fields.append(section)
-                continue
-            for name, tensor in state.items():
-                if not _finite(tensor):
-                    bad += 1
-                    fields.append(f"{section}.{name}")
-        for field in ("rnd_mean", "rnd_var"):
-            if field in ckpt and not _finite(ckpt[field]):
-                bad += 1
-                fields.append(field)
-        if load_error:
-            bad += 1
-            fields.append("checkpoint")
-        detail = (
-            f"{bad} non-finite tensor(s): {', '.join(fields)}"
-            if bad
-            else "all recorded weights finite"
-        )
-        health["finite_weights"] = {"bad": bad, "detail": detail}
+        else:
+            sections = ("weights", "bias")
+        health["finite_weights"] = _weight_health(ckpt, load_error, sections)
     else:
         health["provenance"] = {
-            "detail": f"{policy} policy has no torch checkpoint provenance"
+            "detail": f"{policy} policy has no checkpoint provenance"
         }
-        health["finite_weights"] = {
-            "detail": f"{policy} policy has no torch state dict"
-        }
+        health["finite_weights"] = {"detail": f"{policy} policy has no weights"}
 
     if run_id:
         samples = runlog.read_samples(run_root or runlog.default_root(), run_id)
@@ -496,15 +612,21 @@ def add_policy_health(
                 if not _finite(sample[field]):
                     bad += 1
         if not count:
-            bad = 1
-            detail = f"no td_loss or rnd_loss sample in champion run {run_id}"
+            if policy == "linear":
+                health["loss_finite"] = {
+                    "detail": "linear trainer emits no loss samples; check skipped"
+                }
+            else:
+                bad = 1
+                detail = f"no td_loss or rnd_loss sample in champion run {run_id}"
+                health["loss_finite"] = {"bad": bad, "detail": detail}
         else:
             detail = (
                 f"{bad} non-finite sample(s) in {count} loss reading(s)"
                 if bad
                 else f"{count} loss reading(s) finite"
             )
-        health["loss_finite"] = {"bad": bad, "detail": detail}
+            health["loss_finite"] = {"bad": bad, "detail": detail}
     else:
         health["loss_finite"] = {"detail": "no champion run id supplied"}
 
@@ -527,13 +649,21 @@ def _derive(measurement):
         for p in pairs
         if p[1].get("reward") is not None and p[2].get("reward") is not None
     ]
+    complete_pairs = [
+        p
+        for p in pairs
+        if not p[0].get("incomplete")
+        and not p[0].get("over_cap")
+        and p[1].get("calls") == steps
+        and p[2].get("calls") == steps
+    ]
 
     values, limits, notes = {}, {}, {}
 
-    if len(pairs) >= MIN_PAIRED_SEEDS and steps >= MIN_STEPS:
-        base_mean = statistics.fmean(float(p[2]["reward"]) for p in pairs)
+    if len(complete_pairs) >= MIN_PAIRED_SEEDS and steps >= MIN_STEPS:
+        base_mean = statistics.fmean(float(p[2]["reward"]) for p in complete_pairs)
         mean_diff = statistics.fmean(
-            float(p[1]["reward"]) - float(p[2]["reward"]) for p in pairs
+            float(p[1]["reward"]) - float(p[2]["reward"]) for p in complete_pairs
         )
         floor = -max(REWARD_FLOOR, REWARD_FLOOR_FRACTION * abs(base_mean))
         values["reward.mean_diff"] = round(mean_diff, 6)
@@ -647,8 +777,18 @@ def evaluate(measurement):
                 ),
             }
         )
-    summary = balance._summarize(rows)
     meta = measurement.get("meta") or {}
+    isolated = bool(meta.get("isolated", False))
+    if not isolated:
+        note = (
+            "non-isolated: both sides share the server world; "
+            "comparison only, not a blocking regression gate"
+        )
+        for row in rows:
+            if row["scenario"] in ("reward", "survival") and row["blocking"]:
+                row["blocking"] = False
+                row["detail"] = f"{row['detail']}; {note}"
+    summary = balance._summarize(rows)
     entries = measurement.get("seeds") or []
     return {
         "schema": REPORT_SCHEMA,
@@ -660,6 +800,16 @@ def evaluate(measurement):
         "her": meta.get("her", False),
         "checkpoint": meta.get("checkpoint"),
         "baseline": meta.get("baseline"),
+        "isolated": isolated,
+        "isolation_detail": (
+            "separate baseline server URL; reward and survival checks are blocking"
+            if isolated
+            else "shared server URL; reward and survival checks are non-blocking"
+        ),
+        "goals": [
+            (entry.get("goal") if isinstance(entry, dict) else None)
+            for entry in entries
+        ],
         "rewards": {
             "champion": [
                 (entry.get("champion") or {}).get("reward") for entry in entries
@@ -704,6 +854,11 @@ def main(argv=None):
         "--her", action="store_true", help="checkpoint uses goal-conditioned input"
     )
     run_p.add_argument("--url", default="ws://localhost:8765")
+    run_p.add_argument(
+        "--baseline-url",
+        default=None,
+        help="separate server for the baseline; enables blocking comparisons",
+    )
     run_p.add_argument("--seeds", type=int, default=10)
     run_p.add_argument("--steps", type=int, default=500)
     run_p.add_argument("--reward-mode", default="score")
@@ -738,6 +893,7 @@ def main(argv=None):
                 args.steps,
                 args.reward_mode,
                 url=args.url,
+                baseline_url=args.baseline_url,
                 reward_formula=args.reward_formula,
                 wall_clock_cap_s=args.wall_clock_cap,
                 clock=WallClock(fast=args.fast_clock),
