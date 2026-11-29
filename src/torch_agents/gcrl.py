@@ -13,6 +13,7 @@ has reached ``threshold * desired[axis]`` and 0.0 otherwise. An axis with
 no target is ignored, and a goal with no targeted axis pays 0.0.
 """
 
+import bisect
 import random
 import sys
 from pathlib import Path
@@ -71,6 +72,22 @@ def goal_vector(goal):
     ]
 
 
+def normalize_goal(vector):
+    """Raw achieved flows on the scale of sampled goal weights.
+
+    Sampled goals are Dirichlet weights, so each axis is at most 1 and the
+    vector sums to 1. Achieved flows are running reward sums that can reach
+    hundreds, and both feed the same policy input. Dividing by the positive
+    total puts relabeled goals in the sampled space. Negative flow cannot be
+    a reachable target and floors at zero.
+    """
+    values = [max(0.0, float(v)) for v in vector or []]
+    total = sum(values)
+    if total <= 0.0:
+        return [0.0] * len(values)
+    return [v / total for v in values]
+
+
 def flows_vector(vector):
     """``info["reward_vector"]`` to a fixed-order float list."""
     return [float((vector or {}).get(axis, 0.0)) for axis in GOAL_AXES]
@@ -105,13 +122,17 @@ def her_relabel(transition, achieved=None):
 
     A failed episode's achieved goal is a goal the agent did reach, so the
     same trajectory can supervise success without another env step. The
-    original transition is left untouched for the replay buffer.
+    original transition is left untouched for the replay buffer. The policy
+    sees the normalized goal while the reward still compares raw flows, so
+    hindsight credit keeps its original meaning.
     """
     out = dict(transition)
-    out["goal"] = list(
+    raw_goal = list(
         achieved if achieved is not None else transition.get("next_achieved", [])
     )
-    out["reward"] = sparse_reward(out.get("next_achieved", []), out["goal"])
+    out["goal"] = normalize_goal(raw_goal)
+    out["achieved_goal"] = raw_goal
+    out["reward"] = sparse_reward(out.get("next_achieved", []), raw_goal)
     out["relabeled"] = True
     return out
 
@@ -177,7 +198,25 @@ def sample_her_goal(candidates, rng=None):
     return list(candidate["next_achieved"]) if candidate is not None else None
 
 
-def her_segment(replay, transition, achieved):
+def build_episode_index(replay):
+    """Index replay by episode for suffix lookups.
+
+    A batch can relabel up to batch_size transitions, so grouping once here
+    removes a full replay scan and sort from each lookup (#1150).
+    """
+    grouped = {}
+    for t in replay:
+        if t is None:
+            continue
+        grouped.setdefault(t.get("episode"), []).append(t)
+    index = {}
+    for episode, items in grouped.items():
+        items.sort(key=lambda t: t.get("step", -1))
+        index[episode] = ([t.get("step", -1) for t in items], items)
+    return index
+
+
+def her_segment(replay, transition, achieved, index=None):
     """Transitions from ``transition`` through the first one reaching a goal.
 
     The goal comes from a later transition, so only relabelling that suffix
@@ -187,16 +226,21 @@ def her_segment(replay, transition, achieved):
     """
     episode = transition.get("episode")
     start = transition.get("step", -1)
-    later = sorted(
-        (
-            t
-            for t in replay
-            if t is not None
-            and t.get("episode") == episode
-            and t.get("step", -1) > start
-        ),
-        key=lambda t: t.get("step", -1),
-    )
+    if index is not None:
+        entry = index.get(episode)
+        steps, items = entry if entry is not None else ([], [])
+        later = items[bisect.bisect_right(steps, start) :]
+    else:
+        later = sorted(
+            (
+                t
+                for t in replay
+                if t is not None
+                and t.get("episode") == episode
+                and t.get("step", -1) > start
+            ),
+            key=lambda t: t.get("step", -1),
+        )
     segment = [transition]
     for candidate in later:
         segment.append(candidate)

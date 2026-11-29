@@ -279,7 +279,8 @@ def test_gcrl_her_relabeling():
     }
     relabeled = gcrl.her_relabel(transition, achieved)
     assert relabeled["reward"] == 1.0
-    assert relabeled["goal"] == achieved
+    assert relabeled["goal"] == gcrl.normalize_goal(achieved)
+    assert relabeled["achieved_goal"] == achieved
     assert relabeled["relabeled"] is True
     assert transition["reward"] == 0.0 and transition["goal"] == desired
     assert gcrl.sample_her_goal([transition], rng=_FixedRng()) == achieved
@@ -581,7 +582,9 @@ def test_gcrl_agent_learn_with_torch():
     assert len(relabeled) >= 2
     for copy in relabeled:
         assert copy["goal"] != goal, copy["goal"]
-        assert copy["reward"] == gcrl.sparse_reward(copy["next_achieved"], copy["goal"])
+        assert copy["reward"] == gcrl.sparse_reward(
+            copy["next_achieved"], copy["achieved_goal"]
+        )
     # The suffix includes the step that reached the sampled goal, so at least
     # one copy pays the hindsight success reward.
     assert any(copy["reward"] == 1.0 for copy in relabeled), relabeled
