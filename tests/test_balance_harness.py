@@ -14,6 +14,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -1299,6 +1300,29 @@ def test_import_has_no_heavy_deps():
     print("NO_HEAVY_DEPS_OK")
 
 
+def test_oversized_numbers_are_bad_samples():
+    # #1135: an oversized JSON integer must be skipped, not abort a report.
+    assert bal._num(10**400) is None
+    samples = make_samples()
+    samples[0]["state"]["market"]["reserve"] = 10**400
+    samples[0]["state"]["players"][0]["gold"] = 10**400
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert math.isfinite(derived["treasury"]["reserve"]), derived["treasury"]
+    assert math.isfinite(derived["treasury"]["tax_effective_pct"])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        measurements = make_measurements()
+        measurements["derived"]["treasury"]["reserve"] = 10**400
+        measurements["derived"]["conservation"]["gold_drift"] = 10**400
+        path = _write_measurements(tmp, measurements)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = bal.main(["evaluate", "--measurements", path])
+        assert code in (0, 1), code
+        assert "Traceback" not in err.getvalue(), err.getvalue()
+    print("BALANCE_OVERSIZED_OK")
+
+
 def main():
     test_conservation_identity()
     test_derive_metrics()
@@ -1330,6 +1354,7 @@ def main():
     test_cli_exit_codes()
     test_evaluate_input_errors()
     test_evaluate_rejects_wrong_field_types()
+    test_oversized_numbers_are_bad_samples()
     test_baseline_comparison()
     test_matrix_catalog()
     test_committed_baseline_is_readable()

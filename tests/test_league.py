@@ -6,6 +6,7 @@ sampling and the fixed-seed metric can be checked in isolation.
 """
 
 import json
+import math
 import os
 import random
 import sys
@@ -160,6 +161,92 @@ def test_expected_score_matches_server_formula():
     print("ELO_EXPECTED_OK")
 
 
+def test_expected_score_saturates_on_large_finite_gaps():
+    # #1117: a finite but huge gap must not overflow the Elo power.
+    for rating, opponent in ((0, 200_000), (0, -200_000), (-1e9, 1e9), (1e9, -1e9)):
+        score = expected_score(rating, opponent)
+        assert math.isfinite(score), (rating, opponent, score)
+        assert 0.0 <= score <= 1.0, (rating, opponent, score)
+    assert expected_score(0, 200_000) < 1e-12
+    assert expected_score(0, -200_000) > 1.0 - 1e-12
+    print("ELO_LARGE_GAP_OK")
+
+
+def test_book_rejects_corrupt_counters_and_matcher_stays_nonnegative():
+    # #1136: a corrupt ledger row must not poison sampling for its neighbours.
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "book.json")
+        data = {
+            "version": 1,
+            "opponents": {
+                "agent": {
+                    "bad_games": {
+                        "games": -10,
+                        "wins": 0,
+                        "losses": 10,
+                        "draws": 0,
+                    },
+                    "bad_losses": {
+                        "games": 5,
+                        "wins": 5,
+                        "losses": -1,
+                        "draws": 1,
+                    },
+                    "fractional": {
+                        "games": 2.5,
+                        "wins": 1,
+                        "losses": 1,
+                        "draws": 0,
+                    },
+                    "boolean": {"games": True, "wins": 0, "losses": 0, "draws": 0},
+                    "inconsistent": {
+                        "games": 4,
+                        "wins": 2,
+                        "losses": 1,
+                        "draws": 0,
+                    },
+                    "good": {"games": 4, "wins": 1, "losses": 2, "draws": 1},
+                },
+                "broken_entrant": {
+                    "rival": {"games": -1, "wins": 0, "losses": 1, "draws": 0}
+                },
+                "not_a_row": [],
+            },
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+        book = OpponentBook(path)
+        assert book.entrants() == ["agent"], book.entrants()
+        assert book.stats("agent", "good") == {
+            "games": 4,
+            "wins": 1,
+            "losses": 2,
+            "draws": 1,
+        }
+        for name in (
+            "bad_games",
+            "bad_losses",
+            "fractional",
+            "boolean",
+            "inconsistent",
+        ):
+            assert book.stats("agent", name)["games"] == 0, name
+        candidates = ["bad_games", "bad_losses", "good"]
+        matcher = PFSPMatcher(book, prior=0.1, alpha=1.0)
+        assert all(w >= 0.0 for w in matcher.weights("agent", candidates))
+        assert matcher.sample("agent", candidates, 50, random.Random(3))
+
+    # Direct in-memory corruption must not produce a negative weight either.
+    book = OpponentBook()
+    book._rows = {
+        "agent": {"rival": {"games": -10, "wins": 0, "losses": 10, "draws": 0}}
+    }
+    matcher = PFSPMatcher(book, prior=0.1, alpha=1.0)
+    assert all(w >= 0.0 for w in matcher.weights("agent", ["rival"]))
+    assert matcher.sample("agent", ["rival"], 2, random.Random(4))
+    print("LEAGUE_COUNTER_VALIDATION_OK")
+
+
 def test_paired_seed_summary():
     result = paired_seed_summary([1, 0, 0.5, 1], [0, 1, 0.5, 0])
     assert result["n"] == 4
@@ -188,6 +275,8 @@ def main():
     test_unhashable_outcomes_are_draws()
     test_ingest_arena_history()
     test_expected_score_matches_server_formula()
+    test_expected_score_saturates_on_large_finite_gaps()
+    test_book_rejects_corrupt_counters_and_matcher_stays_nonnegative()
     test_paired_seed_summary()
     print("ALL_LEAGUE_OK")
 

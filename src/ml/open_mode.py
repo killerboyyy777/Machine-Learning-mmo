@@ -39,7 +39,7 @@ def _num(value):
     """Finite float for a telemetry field, else 0.0 (bad samples never skew)."""
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return value if math.isfinite(value) else 0.0
 

@@ -710,7 +710,10 @@ def _slope(series):
 def _num(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _state(sample):
@@ -1472,17 +1475,27 @@ def _in_band(value, limits):
     return low <= value <= high
 
 
+def _comparable_float(value):
+    """Float for comparisons, saturated when a large integer cannot convert."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
 def _passes(value, op, limit):
     if op == "is":
         return bool(value) is bool(limit)
     if op == "in":
-        return _in_band(float(value), limit)
+        return _in_band(_comparable_float(value), limit)
     if op == "==":
-        return math.isclose(float(value), float(limit), abs_tol=1e-9)
+        return math.isclose(
+            _comparable_float(value), _comparable_float(limit), abs_tol=1e-9
+        )
     if op == "<=":
-        return float(value) <= float(limit)
+        return _comparable_float(value) <= _comparable_float(limit)
     if op == ">=":
-        return float(value) >= float(limit)
+        return _comparable_float(value) >= _comparable_float(limit)
     raise ValueError(f"unknown check op: {op}")
 
 

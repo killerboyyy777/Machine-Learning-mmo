@@ -146,8 +146,26 @@ def test_report_io():
     print("GENERALIST_IO_OK")
 
 
+def test_oversized_signals_are_bad_samples():
+    # #1135: oversized signal values fall back to zero at the reward boundary.
+    assert generalist._num(10**400) == 0.0
+    signals = {
+        "score_delta": 10**400,
+        "profit": 3,
+        "xp_delta": 10**400,
+        "social": 1,
+    }
+    assert generalist.archetype_reward(signals, "fighter") == 0
+    assert generalist.cross_archetype_reward(signals) == 4
+    curves = generalist.same_frame_curve([signals], bin_steps=1)
+    assert curves["generalist"] == [4], curves
+    assert curves["fighter"] == [0], curves
+    print("GENERALIST_OVERSIZED_OK")
+
+
 def main():
     test_archetype_and_cross_rewards()
+    test_oversized_signals_are_bad_samples()
     test_plugins_and_manifest()
     test_same_frame_curve()
     test_pilot_verdict()

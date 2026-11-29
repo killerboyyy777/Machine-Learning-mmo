@@ -389,7 +389,10 @@ def _num(value):
     """Float for a real number, None for bool and everything else."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def list_runs(root=None):
@@ -411,8 +414,10 @@ def list_runs(root=None):
         started = _num(m.get("started"))
         if started is None:
             continue  # a bad start cannot age or sort; skip the whole run
-        m.setdefault("run_id", name)
-        m.setdefault("metrics", {})
+        if not isinstance(m.get("run_id"), str):
+            m["run_id"] = name
+        if not isinstance(m.get("metrics"), dict):
+            m["metrics"] = {}
         # A run that was never closed (killed trainer) still has to age.
         if not m.get("ended"):
             m["elapsed"] = round(time.time() - (started or time.time()), 3)

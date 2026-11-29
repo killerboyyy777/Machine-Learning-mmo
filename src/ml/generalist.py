@@ -51,7 +51,7 @@ DEFAULT_WEIGHTS = {name: 1.0 for name in ARCHETYPES}
 def _num(value):
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return number if math.isfinite(number) else 0.0
 
