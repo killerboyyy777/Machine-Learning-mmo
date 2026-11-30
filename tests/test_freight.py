@@ -670,7 +670,34 @@ def _station_freight_mark(label, deliver):
         _reset()
 
 
+def _terminal_rows_are_pruned():
+    # #1174: a settled row must not occupy a board slot or survive a reload.
+    saved = dict(srv.FREIGHT)
+    try:
+        srv.FREIGHT.clear()
+        rec = {
+            "id": 900001,
+            "state": "expired",
+            "poster": "Station",
+            "poster_kind": "station",
+            "origin": ORIGIN,
+            "destination": DEST,
+            "items": [],
+            "gathered_items": [],
+            "refund": 0,
+        }
+        srv.FREIGHT[rec["id"]] = rec
+        srv.prune_freight(now=time.time() + 10**7)
+        assert rec["id"] not in srv.FREIGHT
+        assert srv._normalize_freight_record(rec) is None
+        print("FREIGHT_TERMINAL_PRUNE_OK")
+    finally:
+        srv.FREIGHT.clear()
+        srv.FREIGHT.update(saved)
+
+
 _station_freight_mark("delivery", True)
 _station_freight_mark("expiry", False)
+_terminal_rows_are_pruned()
 
 print("FREIGHT_CONSERVATION_OK")

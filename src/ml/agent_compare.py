@@ -347,7 +347,10 @@ def _finite(value):
     if isinstance(value, bool):
         return True
     if isinstance(value, (int, float)):
-        return math.isfinite(float(value))
+        try:
+            return math.isfinite(float(value))
+        except (OverflowError, TypeError, ValueError):
+            return False
     if hasattr(value, "detach"):
         value = value.detach()
     if hasattr(value, "tolist"):
@@ -824,7 +827,9 @@ def _top_archetype_share(entries):
     labels = [
         entry["archetype"]
         for entry in entries
-        if isinstance(entry, dict) and entry.get("archetype") in allowed
+        if isinstance(entry, dict)
+        and isinstance(entry.get("archetype"), str)
+        and entry["archetype"] in allowed
     ]
     if len(labels) < MIN_LADDER_ENTRIES:
         return None
@@ -865,10 +870,12 @@ def _derive(measurement):
     values, limits, notes = {}, {}, {}
 
     if len(complete_pairs) >= MIN_PAIRED_SEEDS and steps >= MIN_STEPS:
-        base_mean = statistics.fmean(float(p[2]["reward"]) for p in complete_pairs)
-        mean_diff = statistics.fmean(
-            float(p[1]["reward"]) - float(p[2]["reward"]) for p in complete_pairs
-        )
+        rewards = [
+            (float(p[1]["reward"]), float(p[2]["reward"])) for p in complete_pairs
+        ]
+        finite_base = [base for _, base in rewards if _finite(base)]
+        base_mean = statistics.fmean(finite_base) if finite_base else 0.0
+        mean_diff = statistics.fmean(champ - base for champ, base in rewards)
         floor = -max(REWARD_FLOOR, REWARD_FLOOR_FRACTION * abs(base_mean))
         values["reward.mean_diff"] = round(mean_diff, 6)
         limits["reward.mean_diff"] = round(floor, 6)
@@ -955,7 +962,10 @@ def _row(check, derived):
         "status": "skip",
         "detail": derived["notes"].get(metric) or f"no measurement for {metric}",
     }
-    if value is not None:
+    if value is not None and (not _finite(value) or not _finite(limit)):
+        row["status"] = "fail"
+        row["detail"] = f"non-finite measurement for {metric}"
+    elif value is not None:
         try:
             ok = balance._passes(value, op, limit)
         except (TypeError, ValueError) as exc:

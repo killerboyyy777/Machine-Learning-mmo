@@ -668,6 +668,8 @@ def parse_args():
         parser.error("--steps must be >= 0 and --save-every must be >= 1")
     if not math.isfinite(args.td_clip) or args.td_clip <= 0:
         parser.error("--td-clip must be finite and > 0")
+    if not math.isfinite(args.noop_penalty) or args.noop_penalty < 0:
+        parser.error("--noop-penalty must be finite and >= 0")
     for name in ("rnd_lambda", "rnd_lambda_min"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:

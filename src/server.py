@@ -10491,7 +10491,18 @@ def prune_freight(now=None):
             del FREIGHT[cid]
             changed = True
             continue
-        if state not in ("open", "carried") or now < rec["expires_at"]:
+        if state not in ("open", "carried"):
+            # A terminal row with no goods and no refund owed is dropped on
+            # reload too, so keep memory and the save file in agreement.
+            if (
+                state in ("expired", "lost")
+                and not rec.get("items")
+                and not int(rec.get("refund") or 0)
+            ):
+                del FREIGHT[cid]
+                changed = True
+            continue
+        if now < rec["expires_at"]:
             continue
         station = rec.get("poster_kind") == "station"
         if state == "open":
@@ -14975,6 +14986,14 @@ def _config_payload():
                 default = _config_default(file_id, key)
                 present = key in body
                 value = body.get(key, default)
+                try:
+                    text = (
+                        config_schema.format_value(spec, value)
+                        if value is not None
+                        else ""
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    text = str(value)
                 fields.append(
                     {
                         "key": key,
@@ -14987,11 +15006,7 @@ def _config_payload():
                         "help": spec["help"],
                         "default": default,
                         "value": value,
-                        "text": (
-                            config_schema.format_value(spec, value)
-                            if value is not None
-                            else ""
-                        ),
+                        "text": text,
                         "present": present,
                     }
                 )

@@ -2321,7 +2321,8 @@ class TextMMOEnv:
                     setattr(self, attr, default)
             self._refresh_holdings()
             self._mask_cache = [
-                1 if self._action_to_cmd(a) is not None else 0 for a in ACTIONS
+                1 if self._action_to_cmd(a, dry_run=True) is not None else 0
+                for a in ACTIONS
             ]
         return list(self._mask_cache)
 
@@ -2368,7 +2369,7 @@ class TextMMOEnv:
         self._state["guild_vault_gold"] = 0
         self._state["guild_cycle"] = int(self._state.get("guild_cycle", 0) or 0) + 1
 
-    def _action_to_cmd(self, action):
+    def _action_to_cmd(self, action, dry_run=False):
         s = self._state
         if self._curriculum_gated(action):
             return None
@@ -2875,7 +2876,8 @@ class TextMMOEnv:
                 else None
             )
             price = max(1, ask - 1) if ask else max(1, cands[0][1] + 1)
-            self._pending_market_list = True
+            if not dry_run:
+                self._pending_market_list = True
             return {"cmd": "market_post", "item": cands[0][2], "price": price}
         if action == "market_buy":
             # A full pack bounces server-side (gold never charged), so skip.
@@ -2893,7 +2895,8 @@ class TextMMOEnv:
                 cheapest = min(o.get("price", 0) for o in others)
                 if s.get("gold", 0) < cheapest:
                     return None
-            self._pending_market_list = True
+            if not dry_run:
+                self._pending_market_list = True
             return {"cmd": "market_buy"}
         if action == "market_buy_order":
             # Standing bid from the market room only (#158): escrow the bid
@@ -2920,7 +2923,8 @@ class TextMMOEnv:
             price = max(merchant_value(iid) + 1, top.get("price", 0) - 1)
             if s.get("gold", 0) < price + broker_fee(price):
                 return None
-            self._pending_market_list = True
+            if not dry_run:
+                self._pending_market_list = True
             return {"cmd": "market_buy_order", "item": top.get("item"), "price": price}
         if action == "market_cancel":
             # Cancel our own cheapest standing order if we have any (asks
@@ -2929,12 +2933,14 @@ class TextMMOEnv:
             if ms and ms.get("orders"):
                 mine = [o for o in ms["orders"] if o.get("seller") == self.name]
                 if mine:
-                    self._pending_market_list = True
+                    if not dry_run:
+                        self._pending_market_list = True
                     return {"cmd": "market_cancel", "id": mine[0]["id"]}
             if s.get("room_id") == "market" and ms and ms.get("bids"):
                 mine_b = [b for b in ms["bids"] if b.get("buyer") == self.name]
                 if mine_b:
-                    self._pending_market_list = True
+                    if not dry_run:
+                        self._pending_market_list = True
                     return {"cmd": "market_cancel", "id": mine_b[0]["id"]}
             return None
         if action == "market_list":
@@ -2975,7 +2981,8 @@ class TextMMOEnv:
             if own_open < slots:
                 return None
             if s.get("gold", 0) >= market_slot_price(slots):
-                self._pending_market_list = True
+                if not dry_run:
+                    self._pending_market_list = True
                 return {"cmd": "market_expand"}
             return None
         if action == "party_invite":
@@ -3233,12 +3240,20 @@ class TextMMOEnv:
             for n in (s["inv_names"] or [])
         ]
         held_bonus = [b for b in held_bonus if b >= 0]
-        arrows_norm = min(len(held_bonus), 20) / 20.0
         # cmd_attack picks from the whole pack; stats.inv stops at 20 names,
         # so use the published counts when the snapshot has them (#1078).
-        carried_ids = inv_ids
-        if s.get("ammo_counts") is not None:
-            carried_ids = {iid for iid, count in s["ammo_counts"].items() if count > 0}
+        ammo_counts = s.get("ammo_counts")
+        if ammo_counts is not None:
+            carried_ids = {iid for iid, count in ammo_counts.items() if count > 0}
+            arrows_held = sum(
+                count
+                for iid, count in ammo_counts.items()
+                if iid in ammo_bonus and count > 0
+            )
+        else:
+            carried_ids = inv_ids
+            arrows_held = len(held_bonus)
+        arrows_norm = min(arrows_held, 20) / 20.0
         equipped_id = srv.find_item_by_name(list(srv.ITEM_DEFS), s.get("equipped"))
         ammo_id = (
             srv.ITEM_DEFS.get(equipped_id, {}).get("ammo") if equipped_id else None
@@ -3370,7 +3385,8 @@ class TextMMOEnv:
         # is already fresh from the disposition features above).
         self._inv_type_cache = {}
         self._mask_cache = [
-            1 if self._action_to_cmd(a) is not None else 0 for a in ACTIONS
+            1 if self._action_to_cmd(a, dry_run=True) is not None else 0
+            for a in ACTIONS
         ]
         return obs
 

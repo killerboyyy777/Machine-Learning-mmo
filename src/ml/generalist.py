@@ -47,6 +47,9 @@ ARCHETYPES = {
 }
 DEFAULT_WEIGHTS = {name: 1.0 for name in ARCHETYPES}
 
+# The env publishes deaths as a positive count; the fighter pays it as a cost.
+SIGN = {"deaths": -1.0}
+
 
 def _num(value):
     try:
@@ -57,11 +60,11 @@ def _num(value):
 
 
 def archetype_reward(signals, archetype):
-    """Reward for one doctrine: sum of that archetype's signals."""
+    """Reward for one doctrine: sum of that archetype's signed signals."""
     keys = ARCHETYPES.get(archetype)
     if keys is None:
         raise KeyError(f"unknown archetype {archetype!r}")
-    return sum(_num(signals.get(key)) for key in keys)
+    return sum(SIGN.get(key, 1.0) * _num(signals.get(key)) for key in keys)
 
 
 def cross_archetype_reward(signals, weights=None):

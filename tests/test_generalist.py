@@ -23,7 +23,10 @@ def test_archetype_and_cross_rewards():
     ] == [0.0]
     weights = {"fighter": 2.0, "trader": 0.0}
     assert generalist.cross_archetype_reward(signals, weights) == 4
-    assert generalist.archetype_reward({"score_delta": 1, "deaths": -1}, "fighter") == 0
+    death = {"score_delta": 1, "deaths": 1}
+    assert generalist.archetype_reward(death, "fighter") == 0
+    assert generalist.cross_archetype_reward(death) == 0
+    assert generalist.cross_archetype_reward({"deaths": 1}) == -1
     print("GENERALIST_REWARD_OK")
 
 
@@ -76,7 +79,7 @@ def test_pilot_verdict():
     assert tied["verdict"] == "inconclusive", tied
     assert tied["final_lead"] < 0
 
-    losing = [{"score_delta": 1, "deaths": -2, "profit": -1} for _ in range(9)]
+    losing = [{"score_delta": 1, "deaths": 2, "profit": -1} for _ in range(9)]
     loss = generalist.pilot_report(generalist.same_frame_curve(losing, bin_steps=3))
     assert loss["verdict"] == "inconclusive", loss
     assert loss["final_lead"] < 0

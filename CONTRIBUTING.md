@@ -5,7 +5,7 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
 ## Workflow for all contributors
 
 1. **Issues first.** Report bugs and request features through the YAML issue forms in `.github/ISSUE_TEMPLATE/`. Fill in reproduction steps, logs, and the area, priority, and effort dropdowns so triage takes one click.
-2. **One branch per change.** Branch from `master` with a name like `feature/...` or `fix/...`, and keep one concern per branch. `master` is protected, so a PR merge needs four green CI checks on an up-to-date branch. Use the PR flow even though direct pushes are technically allowed.
+2. **One branch per change.** Branch from `master` with a name like `feature/...` or `fix/...`, and keep one concern per branch. `master` is protected, so a PR merge needs nine green CI checks on an up-to-date branch. Use the PR flow even though direct pushes are technically allowed.
 3. **Prove it the way CI does.** Before opening a PR, run at least:
    ```bash
    python tests/test_server_unit.py
@@ -45,7 +45,7 @@ Run `python tests/test_metrics_route.py`, `python tests/test_telemetry.py`, and 
 
 ## Branch protection
 
-The "Master Branch Protection" ruleset guards `master`. A PR merge needs four green CI checks on an up-to-date branch, and force pushes and deletions are forbidden.
+The "Master Branch Protection" ruleset guards `master`. A PR merge needs nine green CI checks on an up-to-date branch, and force pushes and deletions are forbidden.
 
 There is deliberately no approval requirement. The owner cannot approve their own PR, so any approval count above zero deadlocks every merge. This was verified the hard way. Add `required_approving_review_count` when a second human joins. The convention stays branches, PRs, and green CI, then `gh pr merge --squash` once clean. Never bypass the rule for yourself.
 

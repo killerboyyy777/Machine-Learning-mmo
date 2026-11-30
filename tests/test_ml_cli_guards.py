@@ -520,6 +520,9 @@ if HAVE_TORCH:
         (["--rnd-lambda", "-1"], "--rnd-lambda"),
         (["--rnd-lambda-min", "nan"], "--rnd-lambda-min"),
         (["--rnd-lambda-min", "-0.1"], "--rnd-lambda-min"),
+        (["--noop-penalty", "nan"], "--noop-penalty"),
+        (["--noop-penalty", "inf"], "--noop-penalty"),
+        (["--noop-penalty", "-1"], "--noop-penalty"),
     ):
         _cli_error(torch_farm.parse_args, _argv, _option)
     with patch.object(
