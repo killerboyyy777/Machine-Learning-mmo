@@ -11,8 +11,10 @@ Four farms under torchrun, with identical arguments on every rank:
 
 The layer uses gloo gradient all-reduce, so a CPU install is enough and no
 package beyond torch is needed. All ranks must launch the same argument set.
-Collective calls match by order, so ranks may train at different speeds but
-must reach the same number of learning steps.
+Each reserved farm step contributes exactly one collective. Per-rank budgets
+are equal, so an uneven --steps total cannot leave one rank short. A step with
+no learn, such as a lost connection, contributes a zero gradient instead of
+skipping its collective. LOCAL_RANK stays inert because gloo binds no device.
 """
 
 import os
@@ -83,11 +85,14 @@ def shared_agent_name(prefix, config):
 
 
 def step_budget(total, config):
-    """Split a lifetime total across ranks, remainder to the low ranks."""
+    """Give every rank the same step budget, dropping an uneven remainder.
+
+    A remainder would let low ranks take one extra step, and their extra
+    collective would wait forever for peers that already finished.
+    """
     if not config.is_distributed or total <= 0:
         return total
-    base, extra = divmod(total, config.world_size)
-    return base + (1 if config.rank < extra else 0)
+    return total // config.world_size
 
 
 def episode_id(runner_index, episode_count, config):
@@ -143,12 +148,17 @@ class TorchProcessGroup(ProcessGroup):
         self._dist.barrier()
 
     def all_reduce_grads(self, parameters):
+        import torch
+
         world = self.config.world_size
         for param in parameters:
-            if param.grad is None:
-                continue
-            self._dist.all_reduce(param.grad, op=self._dist.ReduceOp.SUM)
-            param.grad.div_(world)
+            grad = param.grad
+            if grad is None:
+                # A missing gradient still needs a collective. Skipping it
+                # would shift every later all-reduce out of order on this rank.
+                grad = torch.zeros_like(param)
+            self._dist.all_reduce(grad, op=self._dist.ReduceOp.SUM)
+            grad.div_(world)
 
     def average_pair(self, first, second):
         import torch
@@ -204,6 +214,33 @@ class DistributedContext:
 
     def close(self):
         self.pg.close()
+
+
+class StepSync:
+    """One collective per reserved farm step, entered in step order.
+
+    The farm reserves a step once per runner loop turn. A successful learn
+    contributes its gradient and a skipped step contributes zeros. Both paths
+    use the same hook, so a lost connection cannot shift collective order.
+    """
+
+    def __init__(self, context):
+        self.context = context
+        self.steps = 0
+        self.collectives = 0
+
+    def reserve(self):
+        self.steps += 1
+
+    def sync(self, module, zero=False):
+        """Perform this step's collective. Zero means no learn ran this step."""
+        if zero:
+            module.zero_grad(set_to_none=True)
+        self.context.sync_q_gradients(module)
+        self.collectives += 1
+
+    def aligned(self):
+        return self.collectives == self.steps
 
 
 def build_context(config=None, process_group=None):

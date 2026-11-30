@@ -59,7 +59,7 @@ from gcrl import (
     sample_goal,
     sparse_reward,
 )
-from distributed import build_context, config_from_env
+from distributed import StepSync, build_context, config_from_env
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
 
@@ -120,7 +120,8 @@ class TorchFarm:
             her_social=getattr(args, "her_social", False),
         )
         if self.dist.config.is_distributed:
-            self.agent.gradient_sync = self.dist.sync_q_gradients
+            self.sync = StepSync(self.dist)
+            self.agent.gradient_sync = self.sync.sync
         loaded = self.agent.load_weights(args.weights)
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
             loaded = self.agent.load_weights(args.best_weights)
@@ -172,6 +173,11 @@ class TorchFarm:
         if self.should_stop():
             return False
         self.steps += 1
+        # The step budget counts reserved attempts, so the collective count
+        # follows it rather than the number of successful learn() calls.
+        step_sync = getattr(self, "sync", None)
+        if step_sync is not None:
+            step_sync.reserve()
         limit = getattr(self, "step_limit", self.args.steps)
         if limit > 0 and self.steps >= limit:
             self.stop.set()
@@ -382,6 +388,9 @@ class Runner:
                         f"reconnecting",
                         flush=True,
                     )
+                    # A lost step still owes one collective. Skipping it would
+                    # pair this rank's next gradient with a peer's current one.
+                    self.farm.agent.sync_gradients()
                     await self.reset()
                     continue
                 next_features = flatten_obs(next_obs)

@@ -62,6 +62,19 @@ def main():
                 f"rank {config.rank}: gradient sync round {round_index}"
             )
 
+    # One rank has no gradient. The collective must still run with a zero
+    # buffer, otherwise its peer would wait forever.
+    module.zero_grad(set_to_none=True)
+    if config.rank == 1:
+        module.weight.grad = torch.full_like(module.weight, 2.0)
+    context.sync_q_gradients(module)
+    if config.rank == 1 and not torch.allclose(
+        module.weight.grad, torch.ones_like(module.weight)
+    ):
+        raise AssertionError(f"rank {config.rank}: zero-buffer sync")
+    if config.rank == 0 and module.weight.grad is not None:
+        raise AssertionError(f"rank {config.rank}: unexpected gradient")
+
     agent = _Agent()
     agent._rnd_mean = float(config.rank + 1)
     agent._rnd_var = float((config.rank + 1) * 2)

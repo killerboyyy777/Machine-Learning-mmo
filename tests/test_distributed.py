@@ -21,7 +21,10 @@ from distributed import (  # noqa: E402
     ENV_FLAG,
     DistributedConfig,
     DistributedContext,
+    StepSync,
+    TorchProcessGroup,
     config_from_env,
+    step_budget,
 )
 
 _ENV_KEYS = ("RANK", "WORLD_SIZE", "LOCAL_RANK", ENV_FLAG)
@@ -97,6 +100,61 @@ class _AgentStub:
     pass
 
 
+class _FakeTensor:
+    def __init__(self, values):
+        self.values = list(values)
+
+    def div_(self, divisor):
+        self.values = [value / divisor for value in self.values]
+
+
+class _ShapeParam:
+    def __init__(self, shape, grad=None):
+        self.shape = shape
+        self.grad = grad
+
+
+class _SyncStub:
+    def __init__(self, params):
+        self.params = params
+
+    def parameters(self):
+        return iter(self.params)
+
+    def zero_grad(self, set_to_none=True):
+        for param in self.params:
+            param.grad = None
+
+
+class _FakeDist:
+    class ReduceOp:
+        SUM = "SUM"
+
+    def __init__(self):
+        self.calls = []
+        self.closed = False
+
+    def init_process_group(self, **kwargs):
+        pass
+
+    def all_reduce(self, tensor, op=None):
+        self.calls.append((list(tensor.values), op))
+
+    def destroy_process_group(self):
+        self.closed = True
+
+
+class _FakeTorch:
+    def __init__(self, dist):
+        self.distributed = dist
+
+    def zeros_like(self, param):
+        size = 1
+        for dim in param.shape:
+            size *= dim
+        return _FakeTensor([0.0] * size)
+
+
 def test_default_path_ignores_torchrun_env():
     _set_env(RANK=3, WORLD_SIZE=4, LOCAL_RANK=2)
     config = config_from_env(False)
@@ -131,7 +189,7 @@ def test_enabled_rank_derivation():
     _set_env(RANK=0, WORLD_SIZE=4)
     primary = DistributedContext(config_from_env(True), FakeProcessGroup(0, 4))
     assert primary.should_write_checkpoints is True
-    assert primary.step_budget(10) == 3
+    assert primary.step_budget(10) == 2
     print("RANK_DERIVATION_OK")
 
 
@@ -180,6 +238,79 @@ def test_rank_zero_only_writes_with_fakes():
         )
         assert context.should_write_checkpoints is expected
     print("RANK_ZERO_WRITES_OK")
+
+
+def test_uneven_step_budgets_are_equal():
+    assert step_budget(10, DistributedConfig(True, 0, 4)) == 2
+    assert step_budget(10, DistributedConfig(True, 3, 4)) == 2
+    assert step_budget(0, DistributedConfig(True, 0, 4)) == 0
+    assert step_budget(10, DistributedConfig()) == 10
+    print("EVEN_BUDGET_OK")
+
+
+def test_zero_buffer_all_reduce_keeps_collective_order():
+    from unittest.mock import patch
+
+    fake_dist = _FakeDist()
+    fake_torch = _FakeTorch(fake_dist)
+    with patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
+        group = TorchProcessGroup(DistributedConfig(True, 0, 2))
+        params = [
+            _ShapeParam([2, 2]),
+            _ShapeParam([2], _FakeTensor([6.0, 8.0])),
+        ]
+        group.all_reduce_grads(params)
+        group.close()
+    assert len(fake_dist.calls) == 2
+    assert fake_dist.calls[0] == ([0.0, 0.0, 0.0, 0.0], "SUM")
+    assert fake_dist.calls[1] == ([6.0, 8.0], "SUM")
+    assert fake_dist.closed
+    print("ZERO_BUFFER_ORDER_OK")
+
+
+def test_two_farms_uneven_steps_stay_paired():
+    total = 9
+    world = 2
+    budget = step_budget(total, DistributedConfig(True, 0, world))
+    assert budget == 4
+    records = []
+
+    class _RecordingPG(FakeProcessGroup):
+        def __init__(self, rank):
+            super().__init__(rank, world)
+
+        def all_reduce_grads(self, parameters):
+            super().all_reduce_grads(parameters)
+            values = tuple(
+                tuple(param.grad.values) if param.grad is not None else None
+                for param in parameters
+            )
+            records.append((self.rank, values))
+
+    syncs = []
+    for rank in (0, 1):
+        context = DistributedContext(
+            DistributedConfig(True, rank, world), _RecordingPG(rank)
+        )
+        syncs.append(StepSync(context))
+
+    lost = {0: {1, 3}, 1: {2}}
+    for step in range(budget):
+        for rank, sync in enumerate(syncs):
+            sync.reserve()
+            module = _SyncStub([_ShapeParam([2], _FakeTensor([float(step), 1.0]))])
+            sync.sync(module, zero=step in lost[rank])
+
+    for sync in syncs:
+        assert sync.aligned()
+    assert len(records) == 2 * budget
+    assert sum(1 for rank, _ in records if rank == 0) == budget
+    assert sum(1 for rank, _ in records if rank == 1) == budget
+    for index in range(budget):
+        first, second = records[2 * index], records[2 * index + 1]
+        assert first[0] == 0 and second[0] == 1
+        assert first[1] == second[1]
+    print("TWO_FARM_UNEVEN_STEPS_OK")
 
 
 try:
@@ -260,6 +391,52 @@ if HAVE_TORCH:
             assert os.path.exists(weights + ".farm.json")
         print("FARM_RANK_ZERO_WRITES_OK")
 
+    def test_sync_between_backward_and_optimizer_step():
+        import torch
+        from dqn_agent import TorchDQNAgent
+        from ml_env import N_ACTIONS, OBS_SIZE
+
+        agent = TorchDQNAgent(name="SyncOrder", rnd_lambda=0.0)
+        agent.batch_size = 2
+        transition = {
+            "state": [0.0] * OBS_SIZE,
+            "action": 0,
+            "reward": 1.0,
+            "next_state": [0.0] * OBS_SIZE,
+            "next_mask": [1] * N_ACTIONS,
+            "done": False,
+            "gold_delta": 0.0,
+            "loot_delta": 0.0,
+            "market_pnl": 0.0,
+            "quest_reward": 0.0,
+            "quest_intrinsic": 0.0,
+            "rnd_bonus": 0.0,
+        }
+        for _ in range(2):
+            agent.store(transition)
+        events = []
+        original_step = agent.optimizer.step
+
+        def step_hook(*args, **kwargs):
+            events.append("step")
+            return original_step(*args, **kwargs)
+
+        agent.optimizer.step = step_hook
+        before = agent.q.q_head.weight.detach().clone()
+
+        def sync_hook(module, zero=False):
+            assert not zero
+            events.append("sync")
+            assert events == ["sync"], events
+            assert module.q_head.weight.grad is not None
+            assert torch.equal(module.q_head.weight.detach(), before)
+
+        agent.gradient_sync = sync_hook
+        agent.learn()
+        assert events == ["sync", "step"], events
+        assert not torch.equal(agent.q.q_head.weight.detach(), before)
+        print("SYNC_PLACEMENT_OK")
+
 
 def main():
     test_default_path_ignores_torchrun_env()
@@ -268,10 +445,14 @@ def main():
     test_gradient_sync_uses_fake_collective()
     test_rnd_stats_reconciled()
     test_rank_zero_only_writes_with_fakes()
+    test_uneven_step_budgets_are_equal()
+    test_zero_buffer_all_reduce_keeps_collective_order()
+    test_two_farms_uneven_steps_stay_paired()
     if HAVE_TORCH:
         test_farm_default_path_unchanged()
         test_farm_rank_one_skips_writes()
         test_farm_rank_zero_writes()
+        test_sync_between_backward_and_optimizer_step()
     _restore_env()
     print("ALL_DISTRIBUTED_OK")
 
