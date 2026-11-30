@@ -16,6 +16,8 @@ import time
 from collections import deque
 from pathlib import Path
 
+from .registry_backend import RegistryBackend
+
 # Reset ladder for the resume CLI (#290, slice 6/6): increasing wipe
 # scope over the registry tree, applied before load. Modes after `none`
 # are cumulative: lineage forgets ancestry, cell additionally forgets
@@ -103,8 +105,12 @@ class AgentEntry:
         }
 
 
-class Registry:
-    """Central registry for all conductor-managed agents."""
+class Registry(RegistryBackend):
+    """Central registry for all conductor-managed agents.
+
+    This is the default backend. State stays in one process and persists to
+    one JSON file. The conductor stack only depends on the backend contract.
+    """
 
     def __init__(self, base_dir, max_agents=50):
         self.base_dir = Path(base_dir)

@@ -13,7 +13,7 @@ from .metrics import MetricsLogger
 from .mixer import Mixer
 from .pbt import PBTManager
 from .reload import CheckpointWatcher
-from .registry import Registry
+from .registry_backend import create_registry_backend
 from .supervisor import Supervisor
 
 
@@ -125,6 +125,7 @@ class Conductor:
         telemetry=None,
         reload=None,
         structured_log=None,
+        registry_backend=None,
     ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -132,7 +133,9 @@ class Conductor:
         self.structured_log = structured_log
         self._watcher = CheckpointWatcher(reload, interval=5.0) if reload else None
 
-        self.registry = Registry(str(self.base_dir / "registry"), max_agents)
+        self.registry = create_registry_backend(
+            self.base_dir, max_agents, backend=registry_backend
+        )
         if reset != "none":
             # Reset ladder (#290, slice 6/6): wipe persisted state BEFORE
             # load. reset="all" deletes registry.json, so the load below

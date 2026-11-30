@@ -1,0 +1,337 @@
+"""Pluggable registry backend tests (#74).
+
+Run from the repo root:  python tests/test_registry_backend.py
+
+Covers the unchanged in-process default, injected backends, env selection,
+and the Redis backend against a fake client. The optional redis package and
+a Redis server are never needed or contacted.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import types
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
+
+from ml.conductor import Conductor, Registry  # noqa: E402
+from ml.conductor.registry_backend import (  # noqa: E402
+    BACKEND_ENV,
+    REDIS_URL_ENV,
+    RegistryBackend,
+    create_registry_backend,
+)
+
+MODULE = "ml.conductor.redis_registry"
+
+
+@contextmanager
+def registry_env(backend=None, url=None):
+    """Set only the two backend variables and restore them afterwards."""
+    keys = (BACKEND_ENV, REDIS_URL_ENV)
+    saved = {key: os.environ.get(key) for key in keys}
+    for key in keys:
+        os.environ.pop(key, None)
+    if backend is not None:
+        os.environ[BACKEND_ENV] = backend
+    if url is not None:
+        os.environ[REDIS_URL_ENV] = url
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def expect_raises(error, call):
+    try:
+        call()
+    except error:
+        return
+    raise AssertionError(f"expected {error.__name__}")
+
+
+class FakeLock:
+    def __init__(self):
+        self.held = False
+
+    def __enter__(self):
+        if self.held:
+            raise AssertionError("reentrant lock")
+        self.held = True
+        return self
+
+    def __exit__(self, *exc):
+        self.held = False
+        return False
+
+
+class FakeRedis:
+    """Small in-memory stand-in for the redis-py calls the backend uses."""
+
+    def __init__(self):
+        self.hashes = {}
+        self.lists = {}
+        self.locks = {}
+
+    def lock(self, name, **kwargs):
+        return self.locks.setdefault(name, FakeLock())
+
+    def hget(self, name, key):
+        return self.hashes.get(name, {}).get(key)
+
+    def hset(self, name, key, value):
+        bucket = self.hashes.setdefault(name, {})
+        existed = key in bucket
+        bucket[key] = value
+        return 0 if existed else 1
+
+    def hgetall(self, name):
+        return dict(self.hashes.get(name, {}))
+
+    def hdel(self, name, key):
+        bucket = self.hashes.get(name, {})
+        if key not in bucket:
+            return 0
+        del bucket[key]
+        return 1
+
+    def rpush(self, name, value):
+        bucket = self.lists.setdefault(name, [])
+        bucket.append(value)
+        return len(bucket)
+
+    def lrange(self, name, start, end):
+        bucket = self.lists.get(name, [])
+        return list(bucket[start : None if end == -1 else end + 1])
+
+    def lrem(self, name, count, value):
+        bucket = self.lists.get(name, [])
+        before = len(bucket)
+        bucket[:] = [item for item in bucket if item != value]
+        return before - len(bucket)
+
+    def delete(self, name):
+        hashes = len(self.hashes.pop(name, {}))
+        lists = len(self.lists.pop(name, []))
+        return hashes + lists
+
+
+def test_default_path(tmp):
+    """No env and no injection keeps the exact in-process behavior."""
+    assert MODULE not in sys.modules
+    with registry_env():
+        backend = create_registry_backend(tmp, 3)
+        assert isinstance(backend, Registry)
+        assert isinstance(backend, RegistryBackend)
+        cond = Conductor(tmp, max_agents=2)
+        assert isinstance(cond.registry, Registry)
+        reg = cond.registry
+        reg.register("a", "linear")
+        reg.register("b", "torch")
+        assert len(reg.alive_agents()) == 2
+        assert reg.alloc_character() in ("role_0", "role_1")
+        expect_raises(RuntimeError, lambda: reg.register("c", "linear"))
+        reg.save()
+        path = os.path.join(tmp, "registry", "registry.json")
+        assert os.path.isfile(path)
+        assert not os.path.exists(path + ".tmp")
+        restored = Registry(os.path.join(tmp, "registry"), 2)
+        restored.load()
+        assert restored.get("a") is not None
+        assert len(restored.alive_agents()) == 2
+    assert MODULE not in sys.modules
+    print("DEFAULT_PATH_OK")
+
+
+def test_default_without_redis_package(tmp):
+    """The default path never attempts a redis import."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == "redis" or name.startswith("redis."):
+            raise AssertionError("default path imported redis")
+        return real_import(name, *args, **kwargs)
+
+    with patch.object(builtins, "__import__", blocked), registry_env():
+        cond = Conductor(tmp, max_agents=2, resume=False)
+        cond.registry.register("x", "linear")
+        assert len(cond.registry.alive_agents()) == 1
+    assert MODULE not in sys.modules
+    print("NO_REDIS_IMPORT_OK")
+
+
+def test_injected_backend(tmp):
+    """Conductor and every consumer use the backend object it was given."""
+    backend = Registry(os.path.join(tmp, "registry"), 2)
+    with registry_env():
+        cond = Conductor(tmp, max_agents=2, registry_backend=backend)
+    assert cond.registry is backend
+    assert cond.mixer.registry is backend
+    assert cond.churn.registry is backend
+    assert cond.supervisor.registry is backend
+    assert cond.pbt is None
+    print("INJECTED_BACKEND_OK")
+
+
+def test_env_selection(tmp):
+    """Env selection reaches the conductor without touching defaults."""
+
+    class CaptureRegistry(Registry):
+        instances = []
+
+        def __init__(self, base_dir, max_agents=50, url=None):
+            super().__init__(base_dir, max_agents)
+            self.url = url
+            CaptureRegistry.instances.append(self)
+
+    fake_module = types.ModuleType(MODULE)
+    fake_module.RedisRegistry = CaptureRegistry
+    with (
+        registry_env("redis", "redis://fake/0"),
+        patch.dict(sys.modules, {MODULE: fake_module}),
+    ):
+        cond = Conductor(tmp, max_agents=2)
+    assert isinstance(cond.registry, CaptureRegistry)
+    assert cond.registry.url == "redis://fake/0"
+    assert cond.registry.base_dir == Path(tmp) / "registry"
+    expect_raises(ValueError, lambda: _unknown_backend(tmp))
+    print("ENV_SELECTION_OK")
+
+
+def _unknown_backend(tmp):
+    with registry_env("bogus"):
+        create_registry_backend(tmp, 2)
+
+
+def test_redis_backend_with_fake(tmp):
+    """Core operations, cap, roles and persistence work on a fake client."""
+    assert "redis" not in sys.modules
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    assert isinstance(backend, RegistryBackend)
+    first_role = backend.alloc_character()
+    assert first_role == "role_0"
+    backend.register("a1", "linear", character=first_role)
+    second_role = backend.alloc_character()
+    assert second_role == "role_1"
+    backend.register("a2", "torch", character=second_role)
+    assert backend.alloc_character() is None
+    expect_raises(RuntimeError, lambda: backend.register("a3", "linear"))
+    assert len(backend.alive_agents()) == 2
+    assert len(backend.alive_agents(agent_type="torch")) == 1
+    assert len(backend.alive_agents(branch="experimental")) == 2
+
+    backend.mark_dead("a1")
+    assert len(backend.alive_agents()) == 1
+    assert backend.alloc_character() == "role_0"
+    backend.register("a3", "linear", character="role_0")
+
+    backend.record_episode("a2", 5.0)
+    backend.record_episode("a2", 7.0)
+    entry = backend.get("a2")
+    assert entry.episodes == 2
+    assert entry.total_reward == 12.0
+    assert entry.mean_reward == 6.0
+    assert backend.promote("a2") is True
+    assert backend.get("a2").branch == "stable"
+    assert backend.demote("a2") is True
+    assert backend.get("a2").branch == "experimental"
+    entry = backend.get("a2")
+    entry.alive = False
+    assert backend.get("a2").alive is False
+
+    snap = backend.snapshot()
+    assert snap["total"] == 3
+    assert snap["alive"] == 1
+    backend.save()
+    path = os.path.join(tmp, "registry.json")
+    assert os.path.isfile(path)
+    assert not os.path.exists(path + ".tmp")
+
+    restored = RedisRegistry(
+        os.path.join(tmp, "restored"), max_agents=2, client=FakeRedis()
+    )
+    restored.load(path)
+    assert len(restored.alive_agents()) == 1
+    assert restored.get("a3") is not None
+    assert restored.get("a2").alive is False
+
+    shared = FakeRedis()
+    p1 = RedisRegistry(
+        os.path.join(tmp, "p1"), max_agents=2, client=shared, prefix="shared"
+    )
+    p2 = RedisRegistry(
+        os.path.join(tmp, "p2"), max_agents=2, client=shared, prefix="shared"
+    )
+    assert p1.alloc_character() == "role_0"
+    assert p2.alloc_character() == "role_0"
+    p1.register("s1", "linear", character="role_0")
+    p2.register("s2", "linear", character="role_0")
+    assert p2.get("s2").character == "role_1"
+    assert len(p2.alive_agents()) == 2
+
+    removed = backend.remove("a3")
+    assert removed is not None and removed.alive is False
+    assert backend.get("a3") is None
+    assert "redis" not in sys.modules
+    print("REDIS_FAKE_OK")
+
+
+def test_redis_load_validates_rows(tmp):
+    """Snapshot load rejects the malformed rows the default backend rejects."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    path = os.path.join(tmp, "registry.json")
+    with open(path, "w") as f:
+        json.dump(
+            {
+                "agents": [
+                    {
+                        "agent_id": "good",
+                        "agent_type": "linear",
+                        "branch": "experimental",
+                        "checkpoint": "",
+                        "episodes": 1,
+                        "total_reward": 2.0,
+                        "alive": True,
+                    },
+                    {
+                        "agent_id": "bad",
+                        "agent_type": 123,
+                        "episodes": 1,
+                        "total_reward": None,
+                    },
+                ]
+            },
+            f,
+        )
+    backend = RedisRegistry(tmp, max_agents=3, client=FakeRedis())
+    backend.load(path)
+    assert backend.get("good") is not None
+    assert backend.get("bad") is None
+    assert len(backend.alive_agents()) == 1
+    print("REDIS_LOAD_VALIDATION_OK")
+
+
+if __name__ == "__main__":
+    test_default_path(tempfile.mkdtemp())
+    test_default_without_redis_package(tempfile.mkdtemp())
+    test_injected_backend(tempfile.mkdtemp())
+    test_env_selection(tempfile.mkdtemp())
+    test_redis_backend_with_fake(tempfile.mkdtemp())
+    test_redis_load_validates_rows(tempfile.mkdtemp())
+    print("REGISTRY_BACKEND_OK")
