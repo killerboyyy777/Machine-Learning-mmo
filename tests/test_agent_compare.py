@@ -1106,6 +1106,107 @@ def test_churn_run_guard_rejects_unreadable_transcript():
     print("CHURN_RUN_GUARD_OK")
 
 
+def test_churn_data_does_not_cover_diversity_scenario():
+    measurement = _measurement(champ_actions=[], base_actions=[])
+    ac.add_churn_diversity(measurement, rows=_incarnation_rows([0, 1]))
+    report = ac.evaluate(measurement)
+    rows = _rows(report)
+    assert rows["diversity.churn_collapse"]["status"] == "pass"
+    assert rows["diversity.mode_collapse"]["status"] == "skip"
+    assert rows["coverage.diversity"]["status"] == "fail"
+    assert "coverage.churn" not in rows
+    assert report["verdict"] == "FAIL"
+    print("CHURN_SCENARIO_COVERAGE_OK")
+
+
+def test_churn_run_guard_rejects_missing_transcript():
+    original_collect = ac.collect
+    original_health = ac.add_policy_health
+
+    async def fake_collect(*args, **kwargs):
+        return _measurement()
+
+    ac.collect = fake_collect
+    ac.add_policy_health = lambda *args, **kwargs: None
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            missing = os.path.join(folder, "missing.jsonl")
+            try:
+                ac.main(
+                    [
+                        "run",
+                        "--checkpoint",
+                        "champ.pt",
+                        "--baseline",
+                        "base.pt",
+                        "--churn-transcript",
+                        missing,
+                        "--out",
+                        os.path.join(folder, "report.json"),
+                    ]
+                )
+            except SystemExit as exc:
+                assert exc.code == 2, exc.code
+            else:
+                raise AssertionError("run must reject a missing transcript")
+    finally:
+        ac.collect = original_collect
+        ac.add_policy_health = original_health
+    print("CHURN_MISSING_PATH_OK")
+
+
+def test_churn_score_prefers_inline_rows_over_error():
+    with tempfile.TemporaryDirectory() as folder:
+        measurement = _measurement()
+        measurement["churn"] = {
+            "rows": _incarnation_rows([0, 1], collapse_from=1),
+            "window": 100,
+            "transcript": folder,
+        }
+        source = os.path.join(folder, "captures.json")
+        target = os.path.join(folder, "report.json")
+        with open(source, "w", encoding="utf-8") as fh:
+            json.dump(measurement, fh)
+        code = ac.main(["score", "--measurements", source, "--out", target])
+        assert code == 1
+        with open(target, encoding="utf-8") as fh:
+            report = json.load(fh)
+        assert _rows(report)["diversity.churn_collapse"]["status"] == "fail"
+
+    direct = _measurement()
+    direct["churn"] = {
+        "rows": _incarnation_rows([0, 1], collapse_from=1),
+        "error": "cannot read churn transcript",
+    }
+    assert _rows(ac.evaluate(direct))["diversity.churn_collapse"]["status"] == "fail"
+    print("CHURN_INLINE_ROWS_OK")
+
+
+def test_churn_stray_high_incarnation_cannot_hide_collapse():
+    rows = _incarnation_rows([0, 1], collapse_from=1)
+    rows.append({"incarnation": 999, "action": 7})
+    measurement = _measurement()
+    ac.add_churn_diversity(measurement, rows=rows)
+    row = _rows(ac.evaluate(measurement))["diversity.churn_collapse"]
+    assert row["status"] == "fail", row
+    assert "incarnation 1 window" in row["detail"], row
+    print("CHURN_OUTLIER_OK")
+
+
+def test_churn_compares_equal_sized_windows():
+    early = [0] * 37 + [action for action in range(1, 10) for _ in range(7)]
+    late_head = [0] * 7 + [action for action in range(1, 10) for _ in range(7)]
+    rows = [{"incarnation": 0, "action": action} for action in early] + [
+        {"incarnation": 1, "action": action} for action in late_head + [0] * 30
+    ]
+    measurement = _measurement()
+    ac.add_churn_diversity(measurement, rows=rows)
+    row = _rows(ac.evaluate(measurement))["diversity.churn_collapse"]
+    assert row["value"] == 0.0, row
+    assert row["status"] == "pass", row
+    print("CHURN_EQUAL_WINDOWS_OK")
+
+
 def test_archetype_dominance_pass_fail_and_skip():
     balanced = _measurement()
     ac.add_archetype_ladder(
@@ -1189,6 +1290,11 @@ if __name__ == "__main__":
     test_churn_skips_malformed_window()
     test_churn_score_skips_unreadable_transcript()
     test_churn_run_guard_rejects_unreadable_transcript()
+    test_churn_data_does_not_cover_diversity_scenario()
+    test_churn_run_guard_rejects_missing_transcript()
+    test_churn_score_prefers_inline_rows_over_error()
+    test_churn_stray_high_incarnation_cannot_hide_collapse()
+    test_churn_compares_equal_sized_windows()
     test_archetype_dominance_pass_fail_and_skip()
     test_ladder_file_loading()
     print("ALL_AGENT_COMPARE_OK")
