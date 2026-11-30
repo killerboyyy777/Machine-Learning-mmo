@@ -1,0 +1,267 @@
+"""Opt-in rank-aware coordination for multi-process TorchFarm runs.
+
+torchrun exports RANK, WORLD_SIZE and LOCAL_RANK. This module turns those
+values into rank-scoped character names, per-rank step budgets and a
+gradient-sync hook. A plain single-process run ignores the torchrun variables
+and keeps its original names, budget and checkpoint behavior.
+
+Four farms under torchrun, with identical arguments on every rank:
+
+    torchrun --nproc_per_node=4 src/torch_agents/torch_farm.py --distributed ...
+
+The layer uses gloo gradient all-reduce, so a CPU install is enough and no
+package beyond torch is needed. All ranks must launch the same argument set.
+Each reserved farm step contributes exactly one collective. Per-rank budgets
+are equal, so an uneven --steps total cannot leave one rank short. A step with
+no learn, such as a lost connection, contributes a zero gradient instead of
+skipping its collective. LOCAL_RANK stays inert because gloo binds no device.
+
+A rank or runner failure invalidates the run. Restart the full torchrun group
+rather than resuming from a checkpoint. A local alignment check raises before
+another collective so a misaligned rank fails instead of hanging on a peer.
+"""
+
+import os
+from dataclasses import dataclass
+
+DEFAULT_BACKEND = "gloo"
+ENV_FLAG = "TEXTMMO_DISTRIBUTED"
+
+
+@dataclass(frozen=True)
+class DistributedConfig:
+    enabled: bool = False
+    rank: int = 0
+    world_size: int = 1
+    local_rank: int = 0
+    backend: str = DEFAULT_BACKEND
+
+    @property
+    def is_distributed(self):
+        return self.enabled and self.world_size > 1
+
+    @property
+    def is_primary(self):
+        return self.rank == 0
+
+
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def config_from_env(enabled=False, backend=DEFAULT_BACKEND):
+    """Read torchrun variables only after an explicit opt-in.
+
+    Without --distributed or TEXTMMO_DISTRIBUTED=1 the config is rank 0 of a
+    single rank run, even when RANK is set. A plain trainer launch therefore
+    behaves the same on a machine that exports torchrun variables.
+    """
+    if not enabled and os.environ.get(ENV_FLAG) != "1":
+        return DistributedConfig()
+    rank = max(0, _env_int("RANK", 0))
+    world_size = max(1, _env_int("WORLD_SIZE", 1))
+    local_rank = max(0, _env_int("LOCAL_RANK", 0))
+    return DistributedConfig(
+        enabled=True,
+        rank=min(rank, world_size - 1),
+        world_size=world_size,
+        local_rank=local_rank,
+        backend=backend,
+    )
+
+
+def agent_name(prefix, index, config):
+    if not config.is_distributed:
+        return f"{prefix}{index}"
+    return f"{prefix}_r{config.rank}_{index}"
+
+
+def shared_agent_name(prefix, config):
+    if not config.is_distributed:
+        return f"{prefix}Shared"
+    return f"{prefix}_r{config.rank}Shared"
+
+
+def step_budget(total, config):
+    """Give every rank the same step budget, dropping an uneven remainder.
+
+    A remainder would let low ranks take one extra step, and their extra
+    collective would wait forever for peers that already finished.
+    """
+    if not config.is_distributed or total <= 0:
+        return total
+    return total // config.world_size
+
+
+def episode_id(runner_index, episode_count, config):
+    """HER episode key. The rank prefix stops cross-rank suffix links."""
+    if not config.is_distributed:
+        return f"{runner_index}:{episode_count}"
+    return f"r{config.rank}:{runner_index}:{episode_count}"
+
+
+class ProcessGroup:
+    """Collective operations used by the farm, with a no-op default.
+
+    Tests inject a fake with the same methods, so the offline suite needs
+    neither torch nor a second process.
+    """
+
+    def is_primary(self):
+        return True
+
+    def barrier(self):
+        pass
+
+    def all_reduce_grads(self, parameters):
+        pass
+
+    def average_pair(self, first, second):
+        return first, second
+
+    def close(self):
+        pass
+
+
+class TorchProcessGroup(ProcessGroup):
+    """gloo-backed collectives, imported lazily to keep torch optional."""
+
+    def __init__(self, config):
+        import torch.distributed as dist
+
+        self._dist = dist
+        self.config = config
+        self._open = False
+        dist.init_process_group(
+            backend=config.backend,
+            rank=config.rank,
+            world_size=config.world_size,
+        )
+        self._open = True
+
+    def is_primary(self):
+        return self.config.is_primary
+
+    def barrier(self):
+        self._dist.barrier()
+
+    def all_reduce_grads(self, parameters):
+        import torch
+
+        world = self.config.world_size
+        for param in parameters:
+            grad = param.grad
+            if grad is None:
+                # A missing gradient still needs a collective. Skipping it
+                # would shift every later all-reduce out of order on this rank.
+                grad = torch.zeros_like(param)
+            self._dist.all_reduce(grad, op=self._dist.ReduceOp.SUM)
+            grad.div_(world)
+
+    def average_pair(self, first, second):
+        import torch
+
+        values = torch.tensor([float(first), float(second)], dtype=torch.float64)
+        self._dist.all_reduce(values, op=self._dist.ReduceOp.SUM)
+        values /= self.config.world_size
+        return float(values[0]), float(values[1])
+
+    def close(self):
+        if self._open:
+            self._dist.destroy_process_group()
+            self._open = False
+
+
+class DistributedContext:
+    """Binds rank configuration to the collective backend."""
+
+    def __init__(self, config, process_group=None):
+        self.config = config
+        self.pg = process_group if process_group is not None else ProcessGroup()
+
+    @property
+    def should_write_checkpoints(self):
+        return self.config.is_primary and self.pg.is_primary()
+
+    def name(self, prefix, index):
+        return agent_name(prefix, index, self.config)
+
+    def shared_name(self, prefix):
+        return shared_agent_name(prefix, self.config)
+
+    def step_budget(self, total):
+        return step_budget(total, self.config)
+
+    def episode_id(self, runner_index, episode_count):
+        return episode_id(runner_index, episode_count, self.config)
+
+    def sync_q_gradients(self, q_module):
+        if self.config.is_distributed:
+            self.pg.all_reduce_grads(q_module.parameters())
+
+    def reconcile_rnd(self, agent):
+        """Average RND running stats across ranks into every local agent."""
+        if not self.config.is_distributed:
+            return
+        mean, var = self.pg.average_pair(agent._rnd_mean, agent._rnd_var)
+        agent._rnd_mean = mean
+        agent._rnd_var = var
+
+    def barrier(self):
+        self.pg.barrier()
+
+    def close(self):
+        self.pg.close()
+
+
+class StepSync:
+    """One collective per reserved farm step, entered in step order.
+
+    The farm reserves a step once per runner loop turn. A successful learn
+    contributes its gradient and a skipped step contributes zeros. Both paths
+    use the same hook, so a lost connection cannot shift collective order.
+    """
+
+    def __init__(self, context):
+        self.context = context
+        self.steps = 0
+        self.collectives = 0
+
+    def reserve(self):
+        self.steps += 1
+
+    def sync(self, module, zero=False):
+        """Perform this step's collective. Zero means no learn ran this step."""
+        if zero:
+            module.zero_grad(set_to_none=True)
+        self.context.sync_q_gradients(module)
+        self.collectives += 1
+
+    def aligned(self):
+        return self.collectives == self.steps
+
+    def check_aligned(self):
+        """Fail fast rather than enter another collective out of order."""
+        if not self.aligned():
+            raise RuntimeError(
+                f"distributed collectives misaligned: {self.collectives} synced "
+                f"for {self.steps} reserved steps. A rank or runner failed. "
+                f"Restart the full torchrun group before training again."
+            )
+
+
+def build_context(config=None, process_group=None):
+    """Create a context. Only an enabled multi-rank config opens torch."""
+    if config is None:
+        config = DistributedConfig()
+    if process_group is not None:
+        return DistributedContext(config, process_group)
+    if config.is_distributed:
+        return DistributedContext(config, TorchProcessGroup(config))
+    return DistributedContext(config)

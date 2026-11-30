@@ -349,6 +349,9 @@ class TorchDQNAgent:
 
         self.t_step = 0
         self.episode_count = 0
+        # Installed by the distributed farm. The zero flag marks a step with
+        # no gradient, so the collective still runs with zero buffers.
+        self.gradient_sync = None
         # Set by the CLI so a directly-constructed agent (tests) opens no run
         # directory; the run log is opt-in from the command line (#65).
         self.run = None
@@ -446,6 +449,11 @@ class TorchDQNAgent:
         self.replay[self.replay_idx] = transition
         self.replay_idx = (self.replay_idx + 1) % self.replay_size
 
+    def sync_gradients(self) -> None:
+        """Contribute a zero-gradient collective for a step with no learn."""
+        if self.gradient_sync is not None:
+            self.gradient_sync(self.q, zero=True)
+
     def learn(self) -> dict[str, float | None]:
         """One learning step: sample a minibatch from replay and perform
         a TD update with auxiliary gold/loot/market/quest prediction heads.
@@ -467,6 +475,7 @@ class TorchDQNAgent:
         # performed zero gradient steps while looking like training.
         available = [i for i, t in enumerate(self.replay) if t is not None]
         if len(available) < self.batch_size:
+            self.sync_gradients()
             return {
                 "td": None,
                 "gold": None,
@@ -506,6 +515,7 @@ class TorchDQNAgent:
             batch = batch + relabeled
 
         if len(batch) < self.batch_size:
+            self.sync_gradients()
             return {
                 "td": None,
                 "gold": None,
@@ -684,6 +694,8 @@ class TorchDQNAgent:
 
         self.optimizer.zero_grad()
         total_loss.backward()
+        if self.gradient_sync is not None:
+            self.gradient_sync(self.q)
         self.optimizer.step()
 
         # RND predictor chase: fit visited states toward the frozen target

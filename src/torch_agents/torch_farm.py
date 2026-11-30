@@ -14,6 +14,10 @@ pass a larger total to continue training.
 
 Run from the repository root:
     python src/torch_agents/torch_farm.py --agents 4 --steps 1000000
+
+Distributed training is opt in. Launch identical arguments on every rank:
+    torchrun --nproc_per_node=4 src/torch_agents/torch_farm.py \
+        --distributed --agents 4 --steps 1000000
 """
 
 import argparse
@@ -55,6 +59,7 @@ from gcrl import (
     sample_goal,
     sparse_reward,
 )
+from distributed import StepSync, build_context, config_from_env
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
 
@@ -75,15 +80,34 @@ def open_run(args):
     )
 
 
+_FALLBACK_DIST = build_context()
+
+
+def _dist(farm):
+    """Context for a farm, including duck-typed test farms without one."""
+    return getattr(farm, "dist", None) or _FALLBACK_DIST
+
+
 class TorchFarm:
-    def __init__(self, args):
+    def __init__(self, args, dist_context=None):
         self.args = args
+        self.dist = (
+            dist_context
+            if dist_context is not None
+            else build_context(
+                config_from_env(
+                    getattr(args, "distributed", False),
+                    getattr(args, "dist_backend", "gloo"),
+                )
+            )
+        )
+        self.step_limit = self.dist.step_budget(args.steps)
         self.stop = asyncio.Event()
         self.steps = 0
         self.last_save_step = -1
         self.last_best_score = float("-inf")
         self.agent = TorchDQNAgent(
-            name=args.name_prefix + "Shared",
+            name=self.dist.shared_name(args.name_prefix),
             url=args.url,
             rnd_lambda=args.rnd_lambda,
             rnd_lambda_min=args.rnd_lambda_min,
@@ -95,6 +119,9 @@ class TorchFarm:
             her=getattr(args, "her", False),
             her_social=getattr(args, "her_social", False),
         )
+        if self.dist.config.is_distributed:
+            self.sync = StepSync(self.dist)
+            self.agent.gradient_sync = self.sync.sync
         loaded = self.agent.load_weights(args.weights)
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
             loaded = self.agent.load_weights(args.best_weights)
@@ -137,9 +164,8 @@ class TorchFarm:
         return self.spawn_rooms[index % len(self.spawn_rooms)]
 
     def should_stop(self):
-        return self.stop.is_set() or (
-            self.args.steps > 0 and self.steps >= self.args.steps
-        )
+        limit = getattr(self, "step_limit", self.args.steps)
+        return self.stop.is_set() or (limit > 0 and self.steps >= limit)
 
     def reserve_step(self):
         """Claim before the await: runners that all pass should_stop() in one
@@ -147,7 +173,13 @@ class TorchFarm:
         if self.should_stop():
             return False
         self.steps += 1
-        if self.args.steps > 0 and self.steps >= self.args.steps:
+        # The step budget counts reserved attempts, so the collective count
+        # follows it rather than the number of successful learn() calls.
+        step_sync = getattr(self, "sync", None)
+        if step_sync is not None:
+            step_sync.reserve()
+        limit = getattr(self, "step_limit", self.args.steps)
+        if limit > 0 and self.steps >= limit:
             self.stop.set()
         return True
 
@@ -155,6 +187,16 @@ class TorchFarm:
         if not force and self.steps < self.args.save_every:
             return
         if not force and self.steps - self.last_save_step < self.args.save_every:
+            return
+        # A misaligned rank must fail before the RND collective, otherwise a
+        # pending gradient all-reduce on a peer would mismatch it. Only rank 0
+        # writes the shared files.
+        if force:
+            step_sync = getattr(self, "sync", None)
+            if step_sync is not None:
+                step_sync.check_aligned()
+            _dist(self).reconcile_rnd(self.agent)
+        if not _dist(self).should_write_checkpoints:
             return
         saved_steps = self.steps
         self.agent.save_weights(self.args.weights)
@@ -194,7 +236,7 @@ class Runner:
     def __init__(self, index, farm):
         self.farm = farm
         self.index = index
-        self.name = f"{farm.args.name_prefix}{index}"
+        self.name = _dist(farm).name(farm.args.name_prefix, index)
         self.spawn_room = farm.spawn_room_for(index)
         axes = GROUP_AXES if getattr(farm.args, "her_social", False) else None
         self.goal = sample_goal(axes=axes) if getattr(farm.args, "her", False) else None
@@ -248,7 +290,7 @@ class Runner:
         self.prev_inventory = set(self.obs.get("inv_names", []) or [])
         self.prev_orders = []
         self.episode_count += 1
-        self.episode = f"{self.index}:{self.episode_count}"
+        self.episode = _dist(self.farm).episode_id(self.index, self.episode_count)
         self.step_in_episode = 0
         if getattr(self.farm.args, "her", False):
             axes = GROUP_AXES if getattr(self.farm.args, "her_social", False) else None
@@ -350,6 +392,9 @@ class Runner:
                         f"reconnecting",
                         flush=True,
                     )
+                    # A lost step still owes one collective. Skipping it would
+                    # pair this rank's next gradient with a peer's current one.
+                    self.farm.agent.sync_gradients()
                     await self.reset()
                     continue
                 next_features = flatten_obs(next_obs)
@@ -411,7 +456,8 @@ class Runner:
                     # otherwise write (possibly degraded) later weights under
                     # this peak's score metadata.
                     self.farm.agent.best_score = self.score
-                    self.farm.agent.save_weights(self.farm.args.best_weights)
+                    if _dist(self.farm).should_write_checkpoints:
+                        self.farm.agent.save_weights(self.farm.args.best_weights)
                 await self.farm.checkpoint()
 
                 if done:
@@ -448,7 +494,7 @@ def _is_crash(result):
 
 async def main_async(args):
     farm = TorchFarm(args)
-    farm.run = open_run(args)
+    farm.run = open_run(args) if _dist(farm).should_write_checkpoints else None
     if farm.run is not None:
         print(f"[torch-farm] run record: {farm.run.run_id} ({farm.run.path})")
     farm.runners = [Runner(i, farm) for i in range(args.agents)]
@@ -459,10 +505,18 @@ async def main_async(args):
         except (NotImplementedError, ValueError):
             pass
 
-    print(
-        f"[torch-farm] {args.agents} agents sharing one DQN, {N_ACTIONS} actions, "
-        f"{args.steps or 'unlimited'} total steps"
-    )
+    context = _dist(farm)
+    if context.config.is_distributed:
+        print(
+            f"[torch-farm] rank {context.config.rank}/{context.config.world_size}: "
+            f"{args.agents} agents sharing one DQN, "
+            f"{farm.step_limit or 'unlimited'} steps, checkpoints on rank 0"
+        )
+    else:
+        print(
+            f"[torch-farm] {args.agents} agents sharing one DQN, {N_ACTIONS} actions, "
+            f"{args.steps or 'unlimited'} total steps"
+        )
     if farm.spawn_rooms:
         print(
             f"[torch-farm] spawn spread over {len(farm.spawn_rooms)} safe "
@@ -503,7 +557,10 @@ async def main_async(args):
             if not task.done():
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        await farm.checkpoint(force=True)
+        try:
+            await farm.checkpoint(force=True)
+        finally:
+            _dist(farm).close()
         # A stop is not a crash: task.cancel() and the should_stop re-raise
         # both surface as exceptions here, and counting them would deflate
         # runners_alive on every clean Ctrl-C or step-limit exit (#420).
@@ -660,6 +717,18 @@ def parse_args():
         action="store_false",
         default=True,
         help="do not write a run record to the dashboard index (#65)",
+    )
+    parser.add_argument(
+        "--distributed",
+        action="store_true",
+        default=False,
+        help="opt in to rank-aware training under torchrun; every rank "
+        "must pass the same arguments",
+    )
+    parser.add_argument(
+        "--dist-backend",
+        default="gloo",
+        help="torch.distributed backend for --distributed (default gloo)",
     )
     args = parser.parse_args()
     if args.agents < 1:
