@@ -697,17 +697,68 @@ def add_churn_diversity(measurement, rows=None, transcript_path=None, window=Non
         rows = block.get("rows")
     if rows is None:
         return measurement
-    width = (
-        window if window is not None else (block.get("window") or CHURN_WINDOW_STEPS)
-    )
+    if window is not None:
+        width = window
+    elif "window" in block:
+        width = block["window"]
+    else:
+        width = CHURN_WINDOW_STEPS
     measurement["churn"] = {"rows": list(rows), "window": width}
     if transcript_path is not None:
         measurement["churn"]["source"] = transcript_path
     return measurement
 
 
-def _churn_entropy_drop(rows, window):
+def _positive_window(value):
+    """Return a positive integer window, or None for an unusable value."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        try:
+            number = int(value)
+        except ValueError:
+            return None
+        return number if number > 0 else None
+    return None
+
+
+def _sorted_incarnations(values):
+    """Order numeric incarnations by value, then mixed labels by type and text.
+
+    Supervisor incarnations are integers and reach two digits, so text order
+    puts generation 10 before 2 and picks the wrong final generation.
+    """
+
+    def number(value):
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value)
+            except ValueError:
+                return None
+        return None
+
+    parsed = [
+        (number(value), type(value).__name__, str(value), value) for value in values
+    ]
+    if all(item[0] is not None for item in parsed):
+        return [item[3] for item in sorted(parsed, key=lambda item: item[:3])]
+    return [item[3] for item in sorted(parsed, key=lambda item: item[1:3])]
+
+
+def _churn_measurement(rows, window):
     """Compare the first and last incarnation windows of a labelled transcript."""
+    width = _positive_window(window)
+    if width is None:
+        return {
+            "value": None,
+            "detail": "churn window is not a positive integer; check skipped",
+        }
     labelled = [
         row
         for row in rows
@@ -715,31 +766,40 @@ def _churn_entropy_drop(rows, window):
         and isinstance(row.get("incarnation"), (int, str))
         and isinstance(row.get("action"), (int, str))
     ]
-    incarnations = sorted({row["incarnation"] for row in labelled}, key=str)
+    incarnations = _sorted_incarnations({row["incarnation"] for row in labelled})
     if len(incarnations) < CHURN_MIN_INCARNATIONS:
-        return None
+        return {
+            "value": None,
+            "detail": "fewer than two incarnation generations; check skipped",
+        }
     early, late = incarnations[0], incarnations[-1]
     early_windows = diversity.diversity_timeline(
-        labelled, window=window, incarnation=early
+        labelled, window=width, incarnation=early
     )
     late_windows = diversity.diversity_timeline(
-        labelled, window=window, incarnation=late
+        labelled, window=width, incarnation=late
     )
     if not early_windows or not late_windows:
-        return None
+        return {
+            "value": None,
+            "detail": "no labelled window for the early or late generation; skipped",
+        }
     first, last = early_windows[0], late_windows[-1]
     if (
         first["n_steps"] < CHURN_MIN_WINDOW_STEPS
         or last["n_steps"] < CHURN_MIN_WINDOW_STEPS
     ):
-        return None
+        return {
+            "value": None,
+            "detail": "early or late window is too short; check skipped",
+        }
     early_all = diversity.summarize(labelled, incarnation=early)
     late_all = diversity.summarize(labelled, incarnation=late)
     return {
-        "value": round(first["entropy_norm"] - last["entropy_norm"], 6),
+        "value": round(first["entropy"] - last["entropy"], 6),
         "detail": (
-            f"incarnation {early} window entropy_norm={first['entropy_norm']} "
-            f"vs incarnation {late} window entropy_norm={last['entropy_norm']}; "
+            f"incarnation {early} window entropy={first['entropy']} "
+            f"vs incarnation {late} window entropy={last['entropy']}; "
             f"early {early_all['n_steps']} step(s), late {late_all['n_steps']} step(s)"
         ),
     }
@@ -854,14 +914,14 @@ def _derive(measurement):
             notes[key] = block["detail"]
 
     churn = measurement.get("churn") or {}
-    churn_rows = churn.get("rows") or []
-    if churn_rows:
-        drop = _churn_entropy_drop(
-            churn_rows, churn.get("window") or CHURN_WINDOW_STEPS
-        )
-        if drop is not None:
-            values["diversity.churn_entropy_drop"] = drop["value"]
-            notes["diversity.churn_entropy_drop"] = drop["detail"]
+    if churn.get("error"):
+        notes["diversity.churn_entropy_drop"] = churn["error"]
+    elif churn.get("rows"):
+        width = churn["window"] if "window" in churn else CHURN_WINDOW_STEPS
+        outcome = _churn_measurement(churn["rows"], width)
+        notes["diversity.churn_entropy_drop"] = outcome["detail"]
+        if outcome["value"] is not None:
+            values["diversity.churn_entropy_drop"] = outcome["value"]
 
     ladder = measurement.get("ladder") or {}
     share = _top_archetype_share(ladder.get("entries") or [])
@@ -1054,11 +1114,15 @@ def main(argv=None):
             measurement = json.load(handle)
         churn = measurement.get("churn") or {}
         if churn.get("transcript"):
-            add_churn_diversity(
-                measurement,
-                transcript_path=churn["transcript"],
-                window=churn.get("window"),
-            )
+            try:
+                add_churn_diversity(
+                    measurement,
+                    transcript_path=churn["transcript"],
+                    window=churn.get("window"),
+                )
+            except (OSError, ValueError) as exc:
+                detail = f"cannot read churn transcript: {exc}"
+                measurement.setdefault("churn", {})["error"] = detail
         report = evaluate(measurement)
         if args.out:
             _write_json(args.out, report)
@@ -1085,7 +1149,10 @@ def main(argv=None):
             measurement, args.checkpoint, run_id=args.run_id, run_root=args.run_root
         )
         if args.churn_transcript:
-            add_churn_diversity(measurement, transcript_path=args.churn_transcript)
+            try:
+                add_churn_diversity(measurement, transcript_path=args.churn_transcript)
+            except (OSError, ValueError) as exc:
+                parser.error(f"cannot read churn transcript: {exc}")
         if args.ladder:
             try:
                 entries = _read_ladder_entries(args.ladder)

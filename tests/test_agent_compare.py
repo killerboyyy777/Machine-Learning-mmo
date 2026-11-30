@@ -906,14 +906,17 @@ def test_collect_shares_goal_pair_and_repeats():
     print("COLLECT_GOAL_PAIR_OK")
 
 
-def _incarnation_rows(incarnations, actions_per=100, spread=10, collapse_from=None):
+def _incarnation_rows(
+    incarnations, actions_per=100, spread=10, collapse_from=None, spreads=None
+):
     rows = []
     for index, incarnation in enumerate(incarnations):
+        width = spreads[index] if spreads is not None else spread
         for step in range(actions_per):
             action = (
                 0
                 if collapse_from is not None and index >= collapse_from
-                else step % spread
+                else step % width
             )
             rows.append({"incarnation": incarnation, "action": action, "step": step})
     return rows
@@ -932,14 +935,16 @@ def test_churn_diversity_pass_fail_and_skip():
     ac.add_churn_diversity(steady, rows=_incarnation_rows([0, 1]))
     row = _rows(ac.evaluate(steady))["diversity.churn_collapse"]
     assert row["value"] == 0.0 and row["status"] == "pass"
+    assert row["limit"] == ac.MAX_CHURN_ENTROPY_DROP
     assert row["blocking"] is True and row["provisional"] is True
     assert "incarnation 0" in row["detail"] and "incarnation 1" in row["detail"]
+    assert "entropy=" in row["detail"]
 
     collapsed = _measurement()
     ac.add_churn_diversity(collapsed, rows=_incarnation_rows([0, 1], collapse_from=1))
     report = ac.evaluate(collapsed)
     row = _rows(report)["diversity.churn_collapse"]
-    assert row["value"] == 1.0 and row["status"] == "fail"
+    assert row["value"] > ac.MAX_CHURN_ENTROPY_DROP and row["status"] == "fail"
     assert report["verdict"] == "FAIL"
 
     assert (
@@ -980,8 +985,125 @@ def test_churn_reads_transcript_in_score_path():
         with open(target, encoding="utf-8") as fh:
             report = json.load(fh)
         row = _rows(report)["diversity.churn_collapse"]
-        assert row["value"] == 1.0 and row["status"] == "fail"
+        assert row["value"] > ac.MAX_CHURN_ENTROPY_DROP and row["status"] == "fail"
+        assert row["limit"] == ac.MAX_CHURN_ENTROPY_DROP
     print("CHURN_SCORE_TRANSCRIPT_OK")
+
+
+def test_churn_sort_numeric_incarnations():
+    two_digits = _measurement()
+    ac.add_churn_diversity(two_digits, rows=_incarnation_rows([2, 10], collapse_from=1))
+    row = _rows(ac.evaluate(two_digits))["diversity.churn_collapse"]
+    assert row["status"] == "fail", row
+    assert "incarnation 2 window" in row["detail"], row
+    assert "incarnation 10 window" in row["detail"], row
+
+    through_ten = _measurement()
+    ac.add_churn_diversity(
+        through_ten, rows=_incarnation_rows(list(range(11)), collapse_from=10)
+    )
+    row = _rows(ac.evaluate(through_ten))["diversity.churn_collapse"]
+    assert row["status"] == "fail", row
+    assert "incarnation 10 window" in row["detail"], row
+
+    mixed = _measurement()
+    ac.add_churn_diversity(
+        mixed,
+        rows=[
+            {"incarnation": label, "action": step % 10}
+            for label in (0, "gen-1")
+            for step in range(100)
+        ],
+    )
+    first = _rows(ac.evaluate(mixed))["diversity.churn_collapse"]
+    second = _rows(ac.evaluate(mixed))["diversity.churn_collapse"]
+    assert first == second, (first, second)
+    print("CHURN_NUMERIC_INCARNATIONS_OK")
+
+
+def test_churn_uses_raw_entropy_for_partial_variety_loss():
+    measurement = _measurement()
+    ac.add_churn_diversity(measurement, rows=_incarnation_rows([0, 1], spreads=[10, 2]))
+    row = _rows(ac.evaluate(measurement))["diversity.churn_collapse"]
+    assert row["limit"] == ac.MAX_CHURN_ENTROPY_DROP
+    assert row["value"] > ac.MAX_CHURN_ENTROPY_DROP, row
+    assert row["status"] == "fail", row
+    assert "entropy=" in row["detail"] and "entropy_norm" not in row["detail"]
+    print("CHURN_RAW_ENTROPY_OK")
+
+
+def test_churn_skips_malformed_window():
+    for bad in ("oops", 0, -1):
+        measurement = _measurement()
+        ac.add_churn_diversity(
+            measurement,
+            rows=_incarnation_rows([0, 1], collapse_from=1),
+            window=bad,
+        )
+        row = _rows(ac.evaluate(measurement))["diversity.churn_collapse"]
+        assert row["status"] == "skip", (bad, row)
+        assert "positive integer" in row["detail"], row
+
+    stored = _measurement()
+    stored["churn"] = {
+        "rows": _incarnation_rows([0, 1], collapse_from=1),
+        "window": "oops",
+    }
+    assert _rows(ac.evaluate(stored))["diversity.churn_collapse"]["status"] == "skip"
+    print("CHURN_WINDOW_GUARD_OK")
+
+
+def test_churn_score_skips_unreadable_transcript():
+    with tempfile.TemporaryDirectory() as folder:
+        measurement = _measurement()
+        measurement["churn"] = {"transcript": folder, "window": 100}
+        source = os.path.join(folder, "captures.json")
+        target = os.path.join(folder, "report.json")
+        with open(source, "w", encoding="utf-8") as fh:
+            json.dump(measurement, fh)
+        code = ac.main(["score", "--measurements", source, "--out", target])
+        assert code == 0
+        with open(target, encoding="utf-8") as fh:
+            report = json.load(fh)
+        row = _rows(report)["diversity.churn_collapse"]
+        assert row["status"] == "skip", row
+        assert "cannot read churn transcript" in row["detail"], row
+    print("CHURN_SCORE_GUARD_OK")
+
+
+def test_churn_run_guard_rejects_unreadable_transcript():
+    original_collect = ac.collect
+    original_health = ac.add_policy_health
+
+    async def fake_collect(*args, **kwargs):
+        return _measurement()
+
+    ac.collect = fake_collect
+    ac.add_policy_health = lambda *args, **kwargs: None
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                ac.main(
+                    [
+                        "run",
+                        "--checkpoint",
+                        "champ.pt",
+                        "--baseline",
+                        "base.pt",
+                        "--churn-transcript",
+                        folder,
+                        "--out",
+                        os.path.join(folder, "report.json"),
+                    ]
+                )
+            except SystemExit as exc:
+                assert exc.code == 2, exc.code
+            else:
+                raise AssertionError("run must reject an unreadable transcript")
+    finally:
+        ac.collect = original_collect
+        ac.add_policy_health = original_health
+    print("CHURN_RUN_GUARD_OK")
 
 
 def test_archetype_dominance_pass_fail_and_skip():
@@ -992,6 +1114,7 @@ def test_archetype_dominance_pass_fail_and_skip():
     )
     row = _rows(ac.evaluate(balanced))["archetype.dominance"]
     assert row["value"] == 0.3 and row["status"] == "pass"
+    assert row["limit"] == ac.MAX_ARCHETYPE_SHARE
     assert row["blocking"] is True and row["provisional"] is True
 
     counts = {"fighter": 7, "trader": 1, "explorer": 1, "social": 1}
@@ -1015,9 +1138,16 @@ def test_archetype_dominance_pass_fail_and_skip():
     unlabelled = _measurement()
     ac.add_archetype_ladder(unlabelled, [{"name": "agent-0"}] * 12)
     assert _rows(ac.evaluate(unlabelled))["archetype.dominance"]["status"] == "skip"
-    thin = _measurement()
-    ac.add_archetype_ladder(thin, _ladder_entries({"fighter": 2, "trader": 1}))
-    assert _rows(ac.evaluate(thin))["archetype.dominance"]["status"] == "skip"
+    boundary_entries = _ladder_entries({"fighter": ac.MIN_LADDER_ENTRIES})
+    at_boundary = _measurement()
+    ac.add_archetype_ladder(at_boundary, boundary_entries)
+    assert (
+        _rows(ac.evaluate(at_boundary))["archetype.dominance"]["status"] == "fail"
+    ), ac.MIN_LADDER_ENTRIES
+    below_boundary = _measurement()
+    ac.add_archetype_ladder(below_boundary, boundary_entries[:-1])
+    assert len(boundary_entries[:-1]) == ac.MIN_LADDER_ENTRIES - 1
+    assert _rows(ac.evaluate(below_boundary))["archetype.dominance"]["status"] == "skip"
     print("ARCHETYPE_DOMINANCE_OK")
 
 
@@ -1054,6 +1184,11 @@ if __name__ == "__main__":
     test_collect_shares_goal_pair_and_repeats()
     test_churn_diversity_pass_fail_and_skip()
     test_churn_reads_transcript_in_score_path()
+    test_churn_sort_numeric_incarnations()
+    test_churn_uses_raw_entropy_for_partial_variety_loss()
+    test_churn_skips_malformed_window()
+    test_churn_score_skips_unreadable_transcript()
+    test_churn_run_guard_rejects_unreadable_transcript()
     test_archetype_dominance_pass_fail_and_skip()
     test_ladder_file_loading()
     print("ALL_AGENT_COMPARE_OK")
