@@ -1,0 +1,125 @@
+"""Registry backend contract and selection.
+
+The conductor stack talks to one registry object. A backend is that object:
+the in-process :class:`~ml.conductor.registry.Registry` is the default, and a
+shared backend can replace it without changing orchestration code. Selection
+happens once at construction, from an injected object or two environment
+variables, so no default path imports an optional client.
+"""
+
+import os
+from abc import ABC, abstractmethod
+from pathlib import Path
+
+BACKEND_ENV = "TEXTMMO_REGISTRY_BACKEND"
+REDIS_URL_ENV = "TEXTMMO_REDIS_URL"
+MEMORY_BACKENDS = ("", "memory", "inprocess", "in-process")
+
+
+class RegistryBackend(ABC):
+    """Surface the conductor stack needs from an agent registry.
+
+    Implementations own the agent rows, the cap and role allocation, and the
+    persistence hooks used at startup and shutdown. `max_agents` is an
+    integer attribute; the concrete backends set it in their constructors.
+    """
+
+    max_agents = 0
+
+    @abstractmethod
+    def register(
+        self,
+        agent_id,
+        agent_type,
+        branch="experimental",
+        checkpoint=None,
+        goal=None,
+        character=None,
+        parent_id=None,
+    ):
+        """Add an agent or return the existing row."""
+
+    @abstractmethod
+    def alloc_character(self):
+        """Claim a free role name, or None when the pool is full."""
+
+    @abstractmethod
+    def get(self, agent_id):
+        """Return the entry for one id, or None."""
+
+    @abstractmethod
+    def alive_agents(self, agent_type=None, branch=None):
+        """Return live entries, optionally filtered by type and branch."""
+
+    @abstractmethod
+    def record_episode(self, agent_id, reward):
+        """Charge one episode to an agent."""
+
+    @abstractmethod
+    def promote(self, agent_id):
+        """Move an experimental entry to stable."""
+
+    @abstractmethod
+    def demote(self, agent_id):
+        """Move a stable entry to experimental."""
+
+    @abstractmethod
+    def remove(self, agent_id):
+        """Drop an entry and return it, or None."""
+
+    @abstractmethod
+    def mark_dead(self, agent_id):
+        """Mark an entry dead without dropping its history row."""
+
+    @abstractmethod
+    def snapshot(self):
+        """Return a JSON-serializable view of the registry."""
+
+    @abstractmethod
+    def save(self, path=None):
+        """Persist the registry and its lineages."""
+
+    @abstractmethod
+    def load(self, path=None):
+        """Restore persisted state."""
+
+    @abstractmethod
+    def save_lineage(self, agent_id):
+        """Persist one agent's lineage record."""
+
+    @abstractmethod
+    def load_lineage(self, agent_id):
+        """Read back one agent's lineage record."""
+
+    @abstractmethod
+    def prune_lineages(self):
+        """Drop lineage records for ids no longer in the registry."""
+
+    @abstractmethod
+    def reset_state(self, mode="none"):
+        """Wipe persisted state per the reset ladder."""
+
+
+def create_registry_backend(base_dir, max_agents, backend=None):
+    """Return the registry backend for one conductor.
+
+    An injected `backend` wins. Without one, the memory backend keeps the
+    existing behavior and only an explicit `TEXTMMO_REGISTRY_BACKEND=redis`
+    loads the shared backend. `TEXTMMO_REDIS_URL` supplies its client URL.
+    """
+    if backend is not None:
+        return backend
+    name = os.environ.get(BACKEND_ENV, "").strip().lower()
+    if name in MEMORY_BACKENDS:
+        from .registry import Registry
+
+        return Registry(str(Path(base_dir) / "registry"), max_agents)
+    if name == "redis":
+        from .redis_registry import RedisRegistry
+
+        return RedisRegistry(
+            str(Path(base_dir) / "registry"),
+            max_agents,
+            url=os.environ.get(REDIS_URL_ENV),
+        )
+    raise ValueError(f"unknown registry backend {name!r} (want memory or redis)")

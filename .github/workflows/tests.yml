@@ -43,6 +43,7 @@ jobs:
       - run: python tests/test_conductor.py
       - run: python tests/test_audit_fixes.py
       - run: python tests/test_registry_corrupt.py
+      - run: python tests/test_registry_backend.py
       - run: python tests/test_reward_modes.py
       - run: python tests/test_scripted_bots.py
       - run: python tests/test_pbt.py
