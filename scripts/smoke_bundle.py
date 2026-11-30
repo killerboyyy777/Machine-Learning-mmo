@@ -25,6 +25,8 @@ GM_PORT = 18767
 START_TIMEOUT_SECONDS = 60
 EXIT_TIMEOUT_SECONDS = 15
 POLL_SECONDS = 0.25
+START_ATTEMPTS = 3
+START_RETRY_SECONDS = 2.0
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -42,6 +44,37 @@ def find_exe(root):
     if os.name != "nt":
         exe.chmod(exe.stat().st_mode | 0o111)
     return exe
+
+
+def start_bundle(exe, work, stream, env):
+    argv = [
+        str(exe),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(GAME_PORT),
+        "--http-port",
+        str(HTTP_PORT),
+        "--gm-port",
+        str(GM_PORT),
+    ]
+    for attempt in range(START_ATTEMPTS):
+        try:
+            return subprocess.Popen(
+                argv,
+                cwd=str(work),
+                env=env,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError:
+            # A Windows runner can briefly deny a launch of a freshly
+            # extracted executable, so retry OSError without masking a
+            # bundle that never starts.
+            if os.name != "nt" or attempt == START_ATTEMPTS - 1:
+                raise
+            time.sleep(START_RETRY_SECONDS)
+    raise AssertionError("unreachable")
 
 
 def check_ports_free():
@@ -156,23 +189,7 @@ def run(bundle):
         env.pop("TEXTMMO_DATA_DIR", None)
         env["TEXTMMO_GM_SEED"] = "700"
         with open(log, "wb") as stream:
-            proc = subprocess.Popen(
-                [
-                    str(exe),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(GAME_PORT),
-                    "--http-port",
-                    str(HTTP_PORT),
-                    "--gm-port",
-                    str(GM_PORT),
-                ],
-                cwd=str(work),
-                env=env,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-            )
+            proc = start_bundle(exe, work, stream, env)
             try:
                 wait_until_ready(proc)
                 data_dir = root / "data"
