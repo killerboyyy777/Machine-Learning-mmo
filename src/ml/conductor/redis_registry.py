@@ -12,7 +12,7 @@ import shutil
 import time
 from pathlib import Path
 
-from .registry import RESET_MODES, AgentEntry
+from .registry import RESET_MODES, AgentEntry, _is_number
 from .registry_backend import RegistryBackend
 
 
@@ -83,6 +83,29 @@ def _entry(row, backend=None):
     if backend is not None:
         entry._backend = backend
     return entry
+
+
+def _valid_row(row):
+    """Apply the same field checks as Registry.load to one snapshot row."""
+    if not isinstance(row, dict):
+        return False
+    if not isinstance(row.get("agent_id"), str):
+        return False
+    if not isinstance(row.get("agent_type"), str):
+        return False
+    if not isinstance(row.get("branch", "experimental"), str):
+        return False
+    for name in ("character", "parent_id"):
+        value = row.get(name)
+        if value is not None and not isinstance(value, str):
+            return False
+    if row.get("goal") is not None and not isinstance(row["goal"], dict):
+        return False
+    if not _is_number(row.get("episodes", 0)):
+        return False
+    if "total_reward" in row:
+        return _is_number(row["total_reward"])
+    return _is_number(row.get("mean_reward", 0))
 
 
 class RedisRegistry(RegistryBackend):
@@ -162,6 +185,18 @@ class RedisRegistry(RegistryBackend):
             alive = sum(1 for row in rows.values() if row.get("alive", True))
             if alive >= self.max_agents:
                 raise RuntimeError(f"Registry full ({self.max_agents} agents)")
+            taken = {
+                row.get("character")
+                for row in rows.values()
+                if row.get("alive", True) and row.get("character")
+            }
+            if character in taken:
+                character = None
+                for i in range(self.max_agents):
+                    name = f"role_{i}"
+                    if name not in taken:
+                        character = name
+                        break
             cp_dir = self.base_dir / agent_id
             cp_dir.mkdir(parents=True, exist_ok=True)
             cp = checkpoint or str(cp_dir / "checkpoint.pt")
@@ -277,15 +312,16 @@ class RedisRegistry(RegistryBackend):
         }
 
     def save(self, path=None):
-        path = path or str(self.base_dir / "registry.json")
-        data = self.snapshot()
-        tmp = f"{path}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, path)
-        for row in self._rows().values():
-            self.save_lineage(row["agent_id"])
-        self.prune_lineages()
+        with self._lock():
+            path = path or str(self.base_dir / "registry.json")
+            data = self.snapshot()
+            tmp = f"{path}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, path)
+            for row in self._rows().values():
+                self.save_lineage(row["agent_id"])
+            self.prune_lineages()
 
     def load(self, path=None):
         path = path or str(self.base_dir / "registry.json")
@@ -310,14 +346,16 @@ class RedisRegistry(RegistryBackend):
         with self._lock():
             rows = self._rows()
             for row in agents:
-                agent_id = row.get("agent_id") if isinstance(row, dict) else None
-                if not isinstance(agent_id, str) or agent_id in rows:
+                if not _valid_row(row):
+                    print(
+                        f"Warning: {os.path.basename(path)}: skipping malformed "
+                        "agent entry"
+                    )
                     continue
-                try:
-                    stored = _row(_entry(row))
-                except (KeyError, TypeError, ValueError):
+                agent_id = row["agent_id"]
+                if agent_id in rows:
                     continue
-                self._put(agent_id, stored)
+                self._put(agent_id, _row(_entry(row)))
                 self._client.rpush(self._order_key, agent_id)
 
     def lineage_dir(self, agent_id):

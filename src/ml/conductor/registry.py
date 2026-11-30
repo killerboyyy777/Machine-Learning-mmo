@@ -108,7 +108,7 @@ class AgentEntry:
 class Registry(RegistryBackend):
     """Central registry for all conductor-managed agents.
 
-    This is the default backend: state stays in one process and persists to
+    This is the default backend. State stays in one process and persists to
     one JSON file. The conductor stack only depends on the backend contract.
     """
 

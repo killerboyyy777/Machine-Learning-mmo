@@ -7,6 +7,7 @@ and the Redis backend against a fake client. The optional redis package and
 a Redis server are never needed or contacted.
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -269,11 +270,61 @@ def test_redis_backend_with_fake(tmp):
     assert restored.get("a3") is not None
     assert restored.get("a2").alive is False
 
+    shared = FakeRedis()
+    p1 = RedisRegistry(
+        os.path.join(tmp, "p1"), max_agents=2, client=shared, prefix="shared"
+    )
+    p2 = RedisRegistry(
+        os.path.join(tmp, "p2"), max_agents=2, client=shared, prefix="shared"
+    )
+    assert p1.alloc_character() == "role_0"
+    assert p2.alloc_character() == "role_0"
+    p1.register("s1", "linear", character="role_0")
+    p2.register("s2", "linear", character="role_0")
+    assert p2.get("s2").character == "role_1"
+    assert len(p2.alive_agents()) == 2
+
     removed = backend.remove("a3")
     assert removed is not None and removed.alive is False
     assert backend.get("a3") is None
     assert "redis" not in sys.modules
     print("REDIS_FAKE_OK")
+
+
+def test_redis_load_validates_rows(tmp):
+    """Snapshot load rejects the malformed rows the default backend rejects."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    path = os.path.join(tmp, "registry.json")
+    with open(path, "w") as f:
+        json.dump(
+            {
+                "agents": [
+                    {
+                        "agent_id": "good",
+                        "agent_type": "linear",
+                        "branch": "experimental",
+                        "checkpoint": "",
+                        "episodes": 1,
+                        "total_reward": 2.0,
+                        "alive": True,
+                    },
+                    {
+                        "agent_id": "bad",
+                        "agent_type": 123,
+                        "episodes": 1,
+                        "total_reward": None,
+                    },
+                ]
+            },
+            f,
+        )
+    backend = RedisRegistry(tmp, max_agents=3, client=FakeRedis())
+    backend.load(path)
+    assert backend.get("good") is not None
+    assert backend.get("bad") is None
+    assert len(backend.alive_agents()) == 1
+    print("REDIS_LOAD_VALIDATION_OK")
 
 
 if __name__ == "__main__":
@@ -282,4 +333,5 @@ if __name__ == "__main__":
     test_injected_backend(tempfile.mkdtemp())
     test_env_selection(tempfile.mkdtemp())
     test_redis_backend_with_fake(tempfile.mkdtemp())
+    test_redis_load_validates_rows(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")

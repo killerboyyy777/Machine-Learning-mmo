@@ -1,7 +1,7 @@
 """Registry backend contract and selection.
 
-The conductor stack talks to one registry object. A backend is that object:
-the in-process :class:`~ml.conductor.registry.Registry` is the default, and a
+The conductor stack talks to one registry object. A backend is that object.
+The in-process :class:`~ml.conductor.registry.Registry` is the default, and a
 shared backend can replace it without changing orchestration code. Selection
 happens once at construction, from an injected object or two environment
 variables, so no default path imports an optional client.
