@@ -77,13 +77,15 @@ SCENARIOS = (
     "reward",
     "survival",
     "diversity",
+    "churn",
     "timing",
     "policy_health",
     "archetype",
 )
 # The arena ladder carries no archetype label in this build, so no ladder data
-# is the normal case. Coverage must not turn that absence into a failure.
-OPTIONAL_SCENARIOS = frozenset(("archetype",))
+# is the normal case. A transcript is also opt-in. Coverage must not turn
+# either absence into a failure.
+OPTIONAL_SCENARIOS = frozenset(("archetype", "churn"))
 
 # (id, scenario, metric, op, default limit, blocking, provisional)
 CHECKS = (
@@ -143,7 +145,7 @@ CHECKS = (
     ),
     (
         "diversity.churn_collapse",
-        "diversity",
+        "churn",
         "diversity.churn_entropy_drop",
         "<=",
         MAX_CHURN_ENTROPY_DROP,
@@ -692,6 +694,10 @@ def add_churn_diversity(measurement, rows=None, transcript_path=None, window=Non
     """
     block = measurement.get("churn") or {}
     if transcript_path is not None:
+        if not os.path.isfile(transcript_path):
+            raise FileNotFoundError(
+                f"churn transcript is not a file: {transcript_path}"
+            )
         rows = transcript.read_transcript(transcript_path)
     elif rows is None:
         rows = block.get("rows")
@@ -752,7 +758,7 @@ def _sorted_incarnations(values):
 
 
 def _churn_measurement(rows, window):
-    """Compare the first and last incarnation windows of a labelled transcript."""
+    """Compare equal-sized first and last windows of eligible incarnations."""
     width = _positive_window(window)
     if width is None:
         return {
@@ -766,41 +772,42 @@ def _churn_measurement(rows, window):
         and isinstance(row.get("incarnation"), (int, str))
         and isinstance(row.get("action"), (int, str))
     ]
-    incarnations = _sorted_incarnations({row["incarnation"] for row in labelled})
-    if len(incarnations) < CHURN_MIN_INCARNATIONS:
+    counts = {}
+    for row in labelled:
+        incarnation = row["incarnation"]
+        counts[incarnation] = counts.get(incarnation, 0) + 1
+    eligible = [
+        incarnation
+        for incarnation, number in counts.items()
+        if number >= CHURN_MIN_WINDOW_STEPS
+    ]
+    if len(eligible) < CHURN_MIN_INCARNATIONS:
         return {
             "value": None,
-            "detail": "fewer than two incarnation generations; check skipped",
+            "detail": "fewer than two eligible incarnation generations; skipped",
         }
-    early, late = incarnations[0], incarnations[-1]
+    ordered = _sorted_incarnations(eligible)
+    early, late = ordered[0], ordered[-1]
+    size = min(width, counts[early], counts[late])
+    if size < CHURN_MIN_WINDOW_STEPS:
+        return {
+            "value": None,
+            "detail": "equal-sized churn window is too short; check skipped",
+        }
+    early_rows = [row for row in labelled if row["incarnation"] == early][:size]
+    late_rows = [row for row in labelled if row["incarnation"] == late][-size:]
     early_windows = diversity.diversity_timeline(
-        labelled, window=width, incarnation=early
+        early_rows, window=size, incarnation=early
     )
     late_windows = diversity.diversity_timeline(
-        labelled, window=width, incarnation=late
+        late_rows, window=size, incarnation=late
     )
-    if not early_windows or not late_windows:
-        return {
-            "value": None,
-            "detail": "no labelled window for the early or late generation; skipped",
-        }
     first, last = early_windows[0], late_windows[-1]
-    if (
-        first["n_steps"] < CHURN_MIN_WINDOW_STEPS
-        or last["n_steps"] < CHURN_MIN_WINDOW_STEPS
-    ):
-        return {
-            "value": None,
-            "detail": "early or late window is too short; check skipped",
-        }
-    early_all = diversity.summarize(labelled, incarnation=early)
-    late_all = diversity.summarize(labelled, incarnation=late)
     return {
         "value": round(first["entropy"] - last["entropy"], 6),
         "detail": (
-            f"incarnation {early} window entropy={first['entropy']} "
-            f"vs incarnation {late} window entropy={last['entropy']}; "
-            f"early {early_all['n_steps']} step(s), late {late_all['n_steps']} step(s)"
+            f"incarnation {early} window entropy={first['entropy']} ({size} step(s)) "
+            f"vs incarnation {late} window entropy={last['entropy']} ({size} step(s))"
         ),
     }
 
@@ -914,14 +921,14 @@ def _derive(measurement):
             notes[key] = block["detail"]
 
     churn = measurement.get("churn") or {}
-    if churn.get("error"):
-        notes["diversity.churn_entropy_drop"] = churn["error"]
-    elif churn.get("rows"):
+    if churn.get("rows"):
         width = churn["window"] if "window" in churn else CHURN_WINDOW_STEPS
         outcome = _churn_measurement(churn["rows"], width)
         notes["diversity.churn_entropy_drop"] = outcome["detail"]
         if outcome["value"] is not None:
             values["diversity.churn_entropy_drop"] = outcome["value"]
+    elif churn.get("error"):
+        notes["diversity.churn_entropy_drop"] = churn["error"]
 
     ladder = measurement.get("ladder") or {}
     share = _top_archetype_share(ladder.get("entries") or [])
