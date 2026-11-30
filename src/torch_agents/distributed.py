@@ -15,6 +15,10 @@ Each reserved farm step contributes exactly one collective. Per-rank budgets
 are equal, so an uneven --steps total cannot leave one rank short. A step with
 no learn, such as a lost connection, contributes a zero gradient instead of
 skipping its collective. LOCAL_RANK stays inert because gloo binds no device.
+
+A rank or runner failure invalidates the run. Restart the full torchrun group
+rather than resuming from a checkpoint. A local alignment check raises before
+another collective so a misaligned rank fails instead of hanging on a peer.
 """
 
 import os
@@ -241,6 +245,15 @@ class StepSync:
 
     def aligned(self):
         return self.collectives == self.steps
+
+    def check_aligned(self):
+        """Fail fast rather than enter another collective out of order."""
+        if not self.aligned():
+            raise RuntimeError(
+                f"distributed collectives misaligned: {self.collectives} synced "
+                f"for {self.steps} reserved steps. A rank or runner failed. "
+                f"Restart the full torchrun group before training again."
+            )
 
 
 def build_context(config=None, process_group=None):

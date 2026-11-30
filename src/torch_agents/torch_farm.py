@@ -188,9 +188,13 @@ class TorchFarm:
             return
         if not force and self.steps - self.last_save_step < self.args.save_every:
             return
-        # Every rank reaches the forced checkpoint once, so the RND collective
-        # stays balanced. Only rank 0 writes the shared files.
+        # A misaligned rank must fail before the RND collective, otherwise a
+        # pending gradient all-reduce on a peer would mismatch it. Only rank 0
+        # writes the shared files.
         if force:
+            step_sync = getattr(self, "sync", None)
+            if step_sync is not None:
+                step_sync.check_aligned()
             _dist(self).reconcile_rnd(self.agent)
         if not _dist(self).should_write_checkpoints:
             return
@@ -553,7 +557,10 @@ async def main_async(args):
             if not task.done():
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        await farm.checkpoint(force=True)
+        try:
+            await farm.checkpoint(force=True)
+        finally:
+            _dist(farm).close()
         # A stop is not a crash: task.cancel() and the should_stop re-raise
         # both surface as exceptions here, and counting them would deflate
         # runners_alive on every clean Ctrl-C or step-limit exit (#420).
@@ -592,7 +599,6 @@ async def main_async(args):
             print(
                 f"[torch-farm] run {farm.run.run_id} -> {farm.run.manifest['status']}"
             )
-        _dist(farm).close()
     return 1 if crashed else 0
 
 

@@ -268,6 +268,21 @@ def test_zero_buffer_all_reduce_keeps_collective_order():
     print("ZERO_BUFFER_ORDER_OK")
 
 
+def _assert_paired_records(records, budget, lost):
+    """Each step ordinal has one collective per rank, in rank order."""
+    assert len(records) == 2 * budget
+    for index in range(budget):
+        first, second = records[2 * index], records[2 * index + 1]
+        assert first[0] == 0 and second[0] == 1
+        assert first[1] == index and second[1] == index
+        for rank, record in ((0, first), (1, second)):
+            values = record[2][0]
+            if index in lost.get(rank, ()):
+                assert values == (0.0, 0.0), (index, rank, values)
+            else:
+                assert values == (float(index), 1.0), (index, rank, values)
+
+
 def test_two_farms_uneven_steps_stay_paired():
     total = 9
     world = 2
@@ -278,14 +293,17 @@ def test_two_farms_uneven_steps_stay_paired():
     class _RecordingPG(FakeProcessGroup):
         def __init__(self, rank):
             super().__init__(rank, world)
+            self.ordinal = 0
 
         def all_reduce_grads(self, parameters):
-            super().all_reduce_grads(parameters)
+            params = list(parameters)
+            super().all_reduce_grads(params)
             values = tuple(
-                tuple(param.grad.values) if param.grad is not None else None
-                for param in parameters
+                tuple(param.grad.values) if param.grad is not None else (0.0, 0.0)
+                for param in params
             )
-            records.append((self.rank, values))
+            records.append((self.rank, self.ordinal, values))
+            self.ordinal += 1
 
     syncs = []
     for rank in (0, 1):
@@ -303,14 +321,43 @@ def test_two_farms_uneven_steps_stay_paired():
 
     for sync in syncs:
         assert sync.aligned()
-    assert len(records) == 2 * budget
-    assert sum(1 for rank, _ in records if rank == 0) == budget
-    assert sum(1 for rank, _ in records if rank == 1) == budget
-    for index in range(budget):
-        first, second = records[2 * index], records[2 * index + 1]
-        assert first[0] == 0 and second[0] == 1
-        assert first[1] == second[1]
+    _assert_paired_records(records, budget, lost)
+
+    broken = list(records)
+    rank, ordinal, values = broken[2]
+    broken[2] = (rank, ordinal, ((values[0][0] + 1.0, values[0][1]),))
+    try:
+        _assert_paired_records(broken, budget, lost)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("pairing check missed a changed step tag")
+
+    broken = list(records)
+    rank, ordinal, values = broken[2]
+    broken[2] = (rank, ordinal + 1, values)
+    try:
+        _assert_paired_records(broken, budget, lost)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("pairing check missed an ordinal change")
     print("TWO_FARM_UNEVEN_STEPS_OK")
+
+
+def test_misaligned_sync_fails_before_collective():
+    context = DistributedContext(DistributedConfig(True, 1, 2), FakeProcessGroup(1, 2))
+    sync = StepSync(context)
+    sync.reserve()
+    try:
+        sync.check_aligned()
+    except RuntimeError as exc:
+        assert "misaligned" in str(exc)
+        assert "torchrun" in str(exc)
+    else:
+        raise AssertionError("misaligned sync did not raise")
+    assert context.pg.grad_calls == 0
+    print("ALIGNMENT_FAIL_FAST_OK")
 
 
 try:
@@ -391,6 +438,25 @@ if HAVE_TORCH:
             assert os.path.exists(weights + ".farm.json")
         print("FARM_RANK_ZERO_WRITES_OK")
 
+    def test_checkpoint_rejects_misaligned_farm():
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "misaligned.pt")
+            best = os.path.join(tmp, "misaligned_best.pt")
+            pg = FakeProcessGroup(0, 2)
+            context = DistributedContext(DistributedConfig(True, 0, 2), pg)
+            farm = TorchFarm(_torch_args(weights, best), dist_context=context)
+            farm.sync.reserve()
+            try:
+                asyncio.run(farm.checkpoint(force=True))
+            except RuntimeError as exc:
+                assert "misaligned" in str(exc)
+            else:
+                raise AssertionError("misaligned checkpoint did not raise")
+            assert not os.path.exists(weights)
+            assert pg.pair_calls == 0
+        print("CHECKPOINT_ALIGNMENT_OK")
+
     def test_sync_between_backward_and_optimizer_step():
         import torch
         from dqn_agent import TorchDQNAgent
@@ -448,10 +514,12 @@ def main():
     test_uneven_step_budgets_are_equal()
     test_zero_buffer_all_reduce_keeps_collective_order()
     test_two_farms_uneven_steps_stay_paired()
+    test_misaligned_sync_fails_before_collective()
     if HAVE_TORCH:
         test_farm_default_path_unchanged()
         test_farm_rank_one_skips_writes()
         test_farm_rank_zero_writes()
+        test_checkpoint_rejects_misaligned_farm()
         test_sync_between_backward_and_optimizer_step()
     _restore_env()
     print("ALL_DISTRIBUTED_OK")
