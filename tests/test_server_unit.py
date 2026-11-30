@@ -421,6 +421,21 @@ def config_editor_check(folder):
     finally:
         srv.CONFIG_FILE = real_srv
 
+    # --- a malformed value stays visible instead of crashing the GET ------
+    path = sandbox("server_config.json", "server_config.json")
+    data = json.loads(read_text(path))
+    data["economy"]["TAX_RATE"] = "abc"
+    with open(path, "w", newline="") as fh:
+        fh.write(json.dumps(data))
+    real_srv = srv.CONFIG_FILE
+    try:
+        srv.CONFIG_FILE = path
+        sections = {s["name"]: s for s in srv._config_payload()["files"][0]["sections"]}
+        rate = {f["key"]: f for f in sections["economy"]["fields"]}["TAX_RATE"]
+        assert rate["value"] == "abc" and rate["text"] == "abc", rate
+    finally:
+        srv.CONFIG_FILE = real_srv
+
     # --- the POST path validates before it writes --------------------------
     path = sandbox("server_config.json", "server_config.json")
     real_srv = srv.CONFIG_FILE
@@ -7458,14 +7473,25 @@ async def _test_commands(srv):
     print("DRONE_CMD_SET_WHITESPACE_REJECTED_OK")
 
     invalid_script = "if (nonexistent) { follow };"
+    saved_send = srv.send
+    sent = []
+
+    async def capture_send(player, payload):
+        sent.append(payload)
+
+    srv.send = capture_send
     try:
         await srv.cmd_companion(
             comp_owner, {"action": "script", "sub": "set", "script": invalid_script}
         )
-        raise AssertionError("Invalid script should be rejected")
-    except AssertionError as e:
-        assert "unknown" in str(e).lower() or "invalid" in str(e).lower()
-        print("DRONE_CMD_SET_INVALID_OK")
+    finally:
+        srv.send = saved_send
+    assert rec["script"] == valid_script, rec["script"]
+    assert any(
+        row.get("type") == "error" and "invalid" in str(row.get("text", "")).lower()
+        for row in sent
+    ), sent
+    print("DRONE_CMD_SET_INVALID_OK")
 
     await srv.cmd_companion(comp_owner, {"action": "script", "sub": "show"})
     print("DRONE_CMD_SHOW_OK")

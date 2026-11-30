@@ -27,6 +27,7 @@ sys.path.insert(
 
 import ml_env
 from ml_env import (
+    ACTIONS,
     GOAL_AXES,
     ITEM_ID_TO_NAME,
     ITEM_LIST,
@@ -551,6 +552,52 @@ def test_ammo_best_norm_requires_ranged_weapon():
     print("AMMO_BEST_NEEDS_RANGED_OK")
 
 
+def test_arrows_norm_uses_published_ammo_counts():
+    # #1163: stats.inv stops at 20 names, but ammo_counts holds the pack.
+    filler = srv.ITEM_DEFS["iron_ore"]["name"]
+    env = TextMMOEnv("AmmoTruncCount")
+    env._apply_event(
+        {
+            "type": "stats",
+            "inv": [filler] * 20,
+            "equipped": srv.ITEM_DEFS["oak_longbow"]["name"],
+            "ammo": [{"id": "iron_arrow", "count": 3}],
+        }
+    )
+    obs = env._build_obs()
+    assert obs["arrows_norm"] == 0.15, obs["arrows_norm"]
+    assert obs["ammo_best_norm"] == 0.25
+    assert len(flatten_obs(obs)) == OBS_SIZE
+    print("ARROWS_NORM_FULL_COUNTS_OK")
+
+
+def test_mask_computation_does_not_queue_market_list():
+    # #1164: a read-only mask must not arm a pending command.
+    async def probe():
+        env = TextMMOEnv("MaskNoSideEffect", step_delay=0)
+        env._apply_event({"type": "stats", "gold": 100})
+        env._apply_event(
+            {
+                "type": "market",
+                "orders": [{"item": "Arrow", "price": 5, "seller": "Other", "id": 1}],
+                "bids": [],
+            }
+        )
+        calls = []
+
+        async def fake_send(cmd, **kw):
+            calls.append(cmd)
+
+        env._send = fake_send
+        env._build_obs()
+        assert env._pending_market_list is False
+        await env.step(ACTIONS.index("look"))
+        assert calls == ["look"], calls
+
+    asyncio.run(probe())
+    print("MASK_NO_SIDE_EFFECT_OK")
+
+
 def test_ammo_effect_flags_follow_auto_select():
     # #986: the server fires the best arrow in the family and applies that
     # arrow's ammo_effect. Give Fire and Blood the same bonus so the bonus
@@ -847,6 +894,8 @@ test_discounted_commission_parses()
 test_pack_masks_from_server_count()
 test_arrow_family_uses_server_ids()
 test_ammo_best_norm_requires_ranged_weapon()
+test_arrows_norm_uses_published_ammo_counts()
+test_mask_computation_does_not_queue_market_list()
 test_ammo_effect_flags_follow_auto_select()
 test_ammo_flags_use_full_stats_ammo()
 test_ammo_counts_reset_when_stats_omit_ammo()

@@ -428,6 +428,47 @@ def test_linear_policy_gate_passes_with_ml_client_run_log():
     print("LINEAR_GATE_OK")
 
 
+def test_non_finite_reward_fails_closed():
+    # #1166: an infinite baseline must never make an infinite regression pass.
+    report = ac.evaluate(_measurement(champ_reward=0.0, base_reward=float("inf")))
+    row = _rows(report)["reward.non_regression"]
+    assert row["status"] == "fail", row
+    assert "non-finite" in row["detail"], row
+    assert report["verdict"] == "FAIL", report["summary"]
+    assert report["summary"]["blocking_fail"] >= 1
+    print("NON_FINITE_REWARD_FAIL_OK")
+
+
+def test_finite_rejects_oversized_int():
+    # #1167: a large checkpoint int must count as bad, not raise.
+    assert ac._finite(10**400) is False
+    m = _measurement()
+    ck = {
+        "version": {},
+        "q_state_dict": {},
+        "target_state_dict": {},
+        "optimizer_state_dict": {"state": {0: {"step": 10**400}}},
+    }
+    ac.add_policy_health(
+        m,
+        "c.pt",
+        checkpoint_loader=lambda path: ck,
+        version_fn=lambda *a, **k: {},
+    )
+    row = _rows(ac.evaluate(m))["policy_health.finite_weights"]
+    assert row["status"] == "fail" and row["value"] >= 1, row
+    print("FINITE_OVERSIZED_OK")
+
+
+def test_unhashable_archetype_label_skips():
+    # #1168: a malformed label must not abort the report.
+    m = _measurement()
+    m["ladder"] = {"entries": [{"archetype": ["fighter"]}] * 12}
+    rows = _rows(ac.evaluate(m))
+    assert rows["archetype.dominance"]["status"] == "skip"
+    print("UNHASHABLE_ARCHETYPE_SKIP_OK")
+
+
 def test_finite_weights():
     valid = {
         "q_state_dict": {"w": [0.1, -0.2]},
@@ -1306,5 +1347,8 @@ if __name__ == "__main__":
     test_churn_stray_high_incarnation_cannot_hide_collapse()
     test_churn_compares_equal_sized_windows()
     test_archetype_dominance_pass_fail_and_skip()
+    test_unhashable_archetype_label_skips()
+    test_non_finite_reward_fails_closed()
+    test_finite_rejects_oversized_int()
     test_ladder_file_loading()
     print("ALL_AGENT_COMPARE_OK")
