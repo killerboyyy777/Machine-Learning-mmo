@@ -349,6 +349,9 @@ class TorchDQNAgent:
 
         self.t_step = 0
         self.episode_count = 0
+        # Only the distributed farm sets this. A single-process run keeps the
+        # plain backward/step pair and never enters a collective.
+        self.gradient_sync = None
         # Set by the CLI so a directly-constructed agent (tests) opens no run
         # directory; the run log is opt-in from the command line (#65).
         self.run = None
@@ -684,6 +687,8 @@ class TorchDQNAgent:
 
         self.optimizer.zero_grad()
         total_loss.backward()
+        if self.gradient_sync is not None:
+            self.gradient_sync(self.q)
         self.optimizer.step()
 
         # RND predictor chase: fit visited states toward the frozen target

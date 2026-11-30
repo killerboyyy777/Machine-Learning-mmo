@@ -70,6 +70,7 @@ jobs:
       - run: python tests/test_soak_args.py
       - run: python tests/test_gm_unit.py
       - run: python tests/test_farm_resume.py
+      - run: python tests/test_distributed.py
       - run: python tests/test_training_health.py
       - run: python tests/test_ml_cli_guards.py
       - run: python tests/test_balance_harness.py
@@ -193,6 +194,12 @@ jobs:
       - run: python tests/test_eval_stats.py
       - run: python tests/test_eval_rewards.py
       - run: python tests/test_her_fixes.py
+      - run: python tests/test_distributed.py
+      # torchrun sets RANK/WORLD_SIZE/LOCAL_RANK; the smoke needs no server.
+      - name: Distributed torchrun smoke
+        env:
+          USE_LIBUV: "0"
+        run: python -m torch.distributed.run --nproc_per_node=2 tests/distributed_smoke.py --rounds 2
 
   audit:
     name: Dependency audit (pip-audit)
