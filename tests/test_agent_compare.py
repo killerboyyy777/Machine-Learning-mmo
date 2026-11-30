@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from ml import agent_compare as ac  # noqa: E402
 from ml import runlog  # noqa: E402
+from ml import transcript  # noqa: E402
 
 
 def _healthy():
@@ -905,6 +906,130 @@ def test_collect_shares_goal_pair_and_repeats():
     print("COLLECT_GOAL_PAIR_OK")
 
 
+def _incarnation_rows(incarnations, actions_per=100, spread=10, collapse_from=None):
+    rows = []
+    for index, incarnation in enumerate(incarnations):
+        for step in range(actions_per):
+            action = (
+                0
+                if collapse_from is not None and index >= collapse_from
+                else step % spread
+            )
+            rows.append({"incarnation": incarnation, "action": action, "step": step})
+    return rows
+
+
+def _ladder_entries(counts):
+    return [
+        {"name": f"agent-{index}", "archetype": name}
+        for name, number in counts.items()
+        for index in range(number)
+    ]
+
+
+def test_churn_diversity_pass_fail_and_skip():
+    steady = _measurement()
+    ac.add_churn_diversity(steady, rows=_incarnation_rows([0, 1]))
+    row = _rows(ac.evaluate(steady))["diversity.churn_collapse"]
+    assert row["value"] == 0.0 and row["status"] == "pass"
+    assert row["blocking"] is True and row["provisional"] is True
+    assert "incarnation 0" in row["detail"] and "incarnation 1" in row["detail"]
+
+    collapsed = _measurement()
+    ac.add_churn_diversity(collapsed, rows=_incarnation_rows([0, 1], collapse_from=1))
+    report = ac.evaluate(collapsed)
+    row = _rows(report)["diversity.churn_collapse"]
+    assert row["value"] == 1.0 and row["status"] == "fail"
+    assert report["verdict"] == "FAIL"
+
+    assert (
+        _rows(ac.evaluate(_measurement()))["diversity.churn_collapse"]["status"]
+        == "skip"
+    )
+    unlabelled = _measurement()
+    ac.add_churn_diversity(unlabelled, rows=[{"action": 0} for _ in range(100)])
+    assert (
+        _rows(ac.evaluate(unlabelled))["diversity.churn_collapse"]["status"] == "skip"
+    )
+    one_generation = _measurement()
+    ac.add_churn_diversity(one_generation, rows=_incarnation_rows([0]))
+    assert (
+        _rows(ac.evaluate(one_generation))["diversity.churn_collapse"]["status"]
+        == "skip"
+    )
+    print("CHURN_DIVERSITY_OK")
+
+
+def test_churn_reads_transcript_in_score_path():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "actions.jsonl")
+        for incarnation, actions in ((0, [0, 1] * 50), (2, [3] * 100)):
+            writer = transcript.TranscriptWriter(path, incarnation=incarnation)
+            for action in actions:
+                writer.record(action=action)
+        assert len(transcript.read_transcript(path)) == 200
+
+        measurement = _measurement()
+        measurement["churn"] = {"transcript": path, "window": 100}
+        source = os.path.join(folder, "captures.json")
+        target = os.path.join(folder, "report.json")
+        with open(source, "w", encoding="utf-8") as fh:
+            json.dump(measurement, fh)
+        code = ac.main(["score", "--measurements", source, "--out", target])
+        assert code == 1
+        with open(target, encoding="utf-8") as fh:
+            report = json.load(fh)
+        row = _rows(report)["diversity.churn_collapse"]
+        assert row["value"] == 1.0 and row["status"] == "fail"
+    print("CHURN_SCORE_TRANSCRIPT_OK")
+
+
+def test_archetype_dominance_pass_fail_and_skip():
+    balanced = _measurement()
+    ac.add_archetype_ladder(
+        balanced,
+        _ladder_entries({"fighter": 3, "trader": 3, "explorer": 2, "social": 2}),
+    )
+    row = _rows(ac.evaluate(balanced))["archetype.dominance"]
+    assert row["value"] == 0.3 and row["status"] == "pass"
+    assert row["blocking"] is True and row["provisional"] is True
+
+    counts = {"fighter": 7, "trader": 1, "explorer": 1, "social": 1}
+    dominated = _measurement()
+    ac.add_archetype_ladder(dominated, _ladder_entries(counts))
+    report = ac.evaluate(dominated)
+    row = _rows(report)["archetype.dominance"]
+    assert row["value"] == 0.7 and row["status"] == "fail"
+    assert "fighter holds 7 of 10" in row["detail"]
+    assert report["verdict"] == "FAIL"
+
+    labelled = _ladder_entries(counts) + [{"archetype": "wizard"}] * 5
+    only_named = _measurement()
+    ac.add_archetype_ladder(only_named, labelled)
+    assert _rows(ac.evaluate(only_named))["archetype.dominance"]["value"] == 0.7
+
+    absent = ac.evaluate(_measurement())
+    assert _rows(absent)["archetype.dominance"]["status"] == "skip"
+    assert "coverage.archetype" not in _rows(absent)
+
+    unlabelled = _measurement()
+    ac.add_archetype_ladder(unlabelled, [{"name": "agent-0"}] * 12)
+    assert _rows(ac.evaluate(unlabelled))["archetype.dominance"]["status"] == "skip"
+    thin = _measurement()
+    ac.add_archetype_ladder(thin, _ladder_entries({"fighter": 2, "trader": 1}))
+    assert _rows(ac.evaluate(thin))["archetype.dominance"]["status"] == "skip"
+    print("ARCHETYPE_DOMINANCE_OK")
+
+
+def test_ladder_file_loading():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "ladder.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"entries": [{"archetype": "fighter"}]}, fh)
+        assert ac._read_ladder_entries(path) == [{"archetype": "fighter"}]
+    print("LADDER_FILE_OK")
+
+
 if __name__ == "__main__":
     test_collect_wraps_actions_and_pads_clock()
     test_collect_marks_incomplete_and_over_cap_seeds()
@@ -927,4 +1052,8 @@ if __name__ == "__main__":
     test_non_isolated_report_marks_reward_and_survival_non_blocking()
     test_collect_timeout_bounds_hung_provider()
     test_collect_shares_goal_pair_and_repeats()
+    test_churn_diversity_pass_fail_and_skip()
+    test_churn_reads_transcript_in_score_path()
+    test_archetype_dominance_pass_fail_and_skip()
+    test_ladder_file_loading()
     print("ALL_AGENT_COMPARE_OK")

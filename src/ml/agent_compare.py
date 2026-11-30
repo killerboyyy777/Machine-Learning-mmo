@@ -1,4 +1,4 @@
-"""Agent comparison gate for v0.44.0 (#44).
+"""Agent comparison gate for v0.44.0 (PR #1104).
 
 Runs a champion and a baseline over identical seeds with the deterministic
 eval harness, then scores reward, survival, diversity and policy health
@@ -6,6 +6,15 @@ against explicit limits. The harness is the only live component: every check
 reads records that already exist on disk or captures made during evaluation.
 Pass --baseline-url for a second server with the same world seed; without it
 the reward and survival checks are comparative only and never block.
+
+Two provisional checks read data the harness does not capture on its own. The
+churn check reads action rows labelled by PBT incarnation from a transcript
+supplied with --churn-transcript, or from "rows" in the "churn" capture field.
+The archetype check reads ladder entries with an explicit "archetype" field
+from --ladder or the "ladder" capture field. The arena ladder in this build
+has no archetype field, so there is no automatic source for that check and a
+caller must supply the labels. Both checks skip when their data is absent, so
+older captures still score.
 
 Usage::
 
@@ -34,7 +43,14 @@ _SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from ml import balance, diversity, runlog, versioning  # noqa: E402
+from ml import (  # noqa: E402
+    balance,
+    diversity,
+    generalist,
+    runlog,
+    transcript,
+    versioning,
+)
 
 REPORT_SCHEMA = "agent_compare_report/v1"
 
@@ -50,8 +66,24 @@ REWARD_FLOOR_FRACTION = 0.10
 COLLAPSE_TOP_SHARE = 0.8
 MAX_TOP_SHARE_RISE = 0.05
 MAX_ENTROPY_DROP = -0.05
+CHURN_WINDOW_STEPS = 100
+CHURN_MIN_INCARNATIONS = 2
+CHURN_MIN_WINDOW_STEPS = 20
+MAX_CHURN_ENTROPY_DROP = 0.05
+MIN_LADDER_ENTRIES = 10
+MAX_ARCHETYPE_SHARE = 0.6
 
-SCENARIOS = ("reward", "survival", "diversity", "timing", "policy_health")
+SCENARIOS = (
+    "reward",
+    "survival",
+    "diversity",
+    "timing",
+    "policy_health",
+    "archetype",
+)
+# The arena ladder carries no archetype label in this build, so no ladder data
+# is the normal case. Coverage must not turn that absence into a failure.
+OPTIONAL_SCENARIOS = frozenset(("archetype",))
 
 # (id, scenario, metric, op, default limit, blocking, provisional)
 CHECKS = (
@@ -110,6 +142,15 @@ CHECKS = (
         True,
     ),
     (
+        "diversity.churn_collapse",
+        "diversity",
+        "diversity.churn_entropy_drop",
+        "<=",
+        MAX_CHURN_ENTROPY_DROP,
+        True,
+        True,
+    ),
+    (
         "timing.clock_skew",
         "timing",
         "timing.clock_skew",
@@ -153,6 +194,15 @@ CHECKS = (
         0,
         True,
         False,
+    ),
+    (
+        "archetype.dominance",
+        "archetype",
+        "archetype.top_share",
+        "<=",
+        MAX_ARCHETYPE_SHARE,
+        True,
+        True,
     ),
 )
 
@@ -634,6 +684,93 @@ def add_policy_health(
     return measurement
 
 
+def add_churn_diversity(measurement, rows=None, transcript_path=None, window=None):
+    """Attach incarnation-labelled action rows for the churn check.
+
+    A transcript path is read with transcript.read_transcript, so a real gate
+    run can reuse the PBT action log without a new capture protocol.
+    """
+    block = measurement.get("churn") or {}
+    if transcript_path is not None:
+        rows = transcript.read_transcript(transcript_path)
+    elif rows is None:
+        rows = block.get("rows")
+    if rows is None:
+        return measurement
+    width = (
+        window if window is not None else (block.get("window") or CHURN_WINDOW_STEPS)
+    )
+    measurement["churn"] = {"rows": list(rows), "window": width}
+    if transcript_path is not None:
+        measurement["churn"]["source"] = transcript_path
+    return measurement
+
+
+def _churn_entropy_drop(rows, window):
+    """Compare the first and last incarnation windows of a labelled transcript."""
+    labelled = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and isinstance(row.get("incarnation"), (int, str))
+        and isinstance(row.get("action"), (int, str))
+    ]
+    incarnations = sorted({row["incarnation"] for row in labelled}, key=str)
+    if len(incarnations) < CHURN_MIN_INCARNATIONS:
+        return None
+    early, late = incarnations[0], incarnations[-1]
+    early_windows = diversity.diversity_timeline(
+        labelled, window=window, incarnation=early
+    )
+    late_windows = diversity.diversity_timeline(
+        labelled, window=window, incarnation=late
+    )
+    if not early_windows or not late_windows:
+        return None
+    first, last = early_windows[0], late_windows[-1]
+    if (
+        first["n_steps"] < CHURN_MIN_WINDOW_STEPS
+        or last["n_steps"] < CHURN_MIN_WINDOW_STEPS
+    ):
+        return None
+    early_all = diversity.summarize(labelled, incarnation=early)
+    late_all = diversity.summarize(labelled, incarnation=late)
+    return {
+        "value": round(first["entropy_norm"] - last["entropy_norm"], 6),
+        "detail": (
+            f"incarnation {early} window entropy_norm={first['entropy_norm']} "
+            f"vs incarnation {late} window entropy_norm={last['entropy_norm']}; "
+            f"early {early_all['n_steps']} step(s), late {late_all['n_steps']} step(s)"
+        ),
+    }
+
+
+def add_archetype_ladder(measurement, entries):
+    """Attach ladder entries carrying an explicit trainer-side archetype."""
+    measurement["ladder"] = {"entries": list(entries)}
+    return measurement
+
+
+def _top_archetype_share(entries):
+    """Share of labelled ladder entries held by the most common archetype."""
+    allowed = set(generalist.ARCHETYPES)
+    labels = [
+        entry["archetype"]
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("archetype") in allowed
+    ]
+    if len(labels) < MIN_LADDER_ENTRIES:
+        return None
+    counts = {}
+    for label in labels:
+        counts[label] = counts.get(label, 0) + 1
+    top, number = max(counts.items(), key=lambda pair: (pair[1], pair[0]))
+    return {
+        "value": round(number / len(labels), 6),
+        "detail": f"{top} holds {number} of {len(labels)} labelled ladder entries",
+    }
+
+
 def _derive(measurement):
     meta = measurement.get("meta") or {}
     steps = meta.get("steps") or 0
@@ -716,6 +853,22 @@ def _derive(measurement):
         if block.get("detail"):
             notes[key] = block["detail"]
 
+    churn = measurement.get("churn") or {}
+    churn_rows = churn.get("rows") or []
+    if churn_rows:
+        drop = _churn_entropy_drop(
+            churn_rows, churn.get("window") or CHURN_WINDOW_STEPS
+        )
+        if drop is not None:
+            values["diversity.churn_entropy_drop"] = drop["value"]
+            notes["diversity.churn_entropy_drop"] = drop["detail"]
+
+    ladder = measurement.get("ladder") or {}
+    share = _top_archetype_share(ladder.get("entries") or [])
+    if share is not None:
+        values["archetype.top_share"] = share["value"]
+        notes["archetype.top_share"] = share["detail"]
+
     return {"values": values, "limits": limits, "notes": notes}
 
 
@@ -758,7 +911,7 @@ def evaluate(measurement):
     rows = [_row(check, derived) for check in CHECKS]
     evaluated = {row["scenario"] for row in rows if row["status"] in ("pass", "fail")}
     for scenario in SCENARIOS:
-        if scenario in evaluated:
+        if scenario in evaluated or scenario in OPTIONAL_SCENARIOS:
             continue
         rows.append(
             {
@@ -843,6 +996,17 @@ def _write_json(path, obj):
     os.replace(tmp, path)
 
 
+def _read_ladder_entries(path):
+    """Read explicit archetype-labelled ladder entries from a JSON file."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if isinstance(data, dict):
+        data = data.get("entries") or []
+    if not isinstance(data, list):
+        return []
+    return [entry for entry in data if isinstance(entry, dict)]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Agent comparison gate.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -867,6 +1031,16 @@ def main(argv=None):
     run_p.add_argument("--run-id", default=None, help="champion run id for loss checks")
     run_p.add_argument("--run-root", default=None)
     run_p.add_argument(
+        "--churn-transcript",
+        default=None,
+        help="PBT transcript with incarnation-labelled action rows",
+    )
+    run_p.add_argument(
+        "--ladder",
+        default=None,
+        help="JSON file with ladder entries carrying an explicit archetype",
+    )
+    run_p.add_argument(
         "--fast-clock", action="store_true", help="virtual clock for tests"
     )
     run_p.add_argument("--out", default="agent_compare/report.json")
@@ -878,6 +1052,13 @@ def main(argv=None):
     if args.command == "score":
         with open(args.measurements, encoding="utf-8") as handle:
             measurement = json.load(handle)
+        churn = measurement.get("churn") or {}
+        if churn.get("transcript"):
+            add_churn_diversity(
+                measurement,
+                transcript_path=churn["transcript"],
+                window=churn.get("window"),
+            )
         report = evaluate(measurement)
         if args.out:
             _write_json(args.out, report)
@@ -903,6 +1084,14 @@ def main(argv=None):
         add_policy_health(
             measurement, args.checkpoint, run_id=args.run_id, run_root=args.run_root
         )
+        if args.churn_transcript:
+            add_churn_diversity(measurement, transcript_path=args.churn_transcript)
+        if args.ladder:
+            try:
+                entries = _read_ladder_entries(args.ladder)
+            except (OSError, ValueError) as exc:
+                parser.error(f"cannot read ladder file: {exc}")
+            add_archetype_ladder(measurement, entries)
         report = evaluate(measurement)
         _write_json(args.out, report)
     print(
