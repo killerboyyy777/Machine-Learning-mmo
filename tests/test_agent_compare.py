@@ -1194,13 +1194,23 @@ def test_churn_stray_high_incarnation_cannot_hide_collapse():
 
 
 def test_churn_compares_equal_sized_windows():
-    early = [0] * 37 + [action for action in range(1, 10) for _ in range(7)]
-    late_head = [0] * 7 + [action for action in range(1, 10) for _ in range(7)]
-    rows = [{"incarnation": 0, "action": action} for action in early] + [
-        {"incarnation": 1, "action": action} for action in late_head + [0] * 30
-    ]
+    def rows_for(incarnation, counts):
+        return [
+            {"incarnation": incarnation, "action": action}
+            for action, number in enumerate(counts)
+            for _ in range(number)
+        ]
+
+    # The late tail repeats the extra 30 rows so equal slices match, while the
+    # old 30-row final window still read as a collapse.
+    early = rows_for(0, [70, 10, 10, 10])
+    late = (
+        rows_for(1, [24, 2, 2, 2])
+        + rows_for(1, [46, 8, 8, 8])
+        + rows_for(1, [24, 2, 2, 2])
+    )
     measurement = _measurement()
-    ac.add_churn_diversity(measurement, rows=rows)
+    ac.add_churn_diversity(measurement, rows=early + late)
     row = _rows(ac.evaluate(measurement))["diversity.churn_collapse"]
     assert row["value"] == 0.0, row
     assert row["status"] == "pass", row
