@@ -163,9 +163,8 @@ class TorchFarm:
         return self.spawn_rooms[index % len(self.spawn_rooms)]
 
     def should_stop(self):
-        return self.stop.is_set() or (
-            self.step_limit > 0 and self.steps >= self.step_limit
-        )
+        limit = getattr(self, "step_limit", self.args.steps)
+        return self.stop.is_set() or (limit > 0 and self.steps >= limit)
 
     def reserve_step(self):
         """Claim before the await: runners that all pass should_stop() in one
@@ -173,7 +172,8 @@ class TorchFarm:
         if self.should_stop():
             return False
         self.steps += 1
-        if self.step_limit > 0 and self.steps >= self.step_limit:
+        limit = getattr(self, "step_limit", self.args.steps)
+        if limit > 0 and self.steps >= limit:
             self.stop.set()
         return True
 
@@ -185,8 +185,8 @@ class TorchFarm:
         # Every rank reaches the forced checkpoint once, so the RND collective
         # stays balanced. Only rank 0 writes the shared files.
         if force:
-            self.dist.reconcile_rnd(self.agent)
-        if not self.dist.should_write_checkpoints:
+            _dist(self).reconcile_rnd(self.agent)
+        if not _dist(self).should_write_checkpoints:
             return
         saved_steps = self.steps
         self.agent.save_weights(self.args.weights)
