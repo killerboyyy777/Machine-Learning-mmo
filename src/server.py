@@ -2327,6 +2327,7 @@ def _rebuild_guild_index():
 
 GUILDS_FILE_BLOCKED = False
 GUILD_ID_COLLISIONS = 0
+_GUILDS_PENDING_CLEANUP = None
 
 
 FREIGHT_FILE_BLOCKED = False
@@ -2349,6 +2350,7 @@ _freight_counter = itertools.count(1)
 _freight_dirty = False
 _freight_station_at = 0.0
 FREIGHT_DUPLICATE_IDS = 0
+_FREIGHT_PENDING_CLEANUP = None
 
 FREIGHT_FIELDS = (
     "id",
@@ -2461,6 +2463,33 @@ def _save_freight_rows(path, rows, stats):
         {"version": FREIGHT_VERSION, "contracts": rows, "stats": stats},
         generations=0,
     )
+
+
+def _distinct_recovery(rows, retained):
+    """Only the first copy of a persisted row can be paid out (#1239)."""
+    chosen = []
+    for row in rows:
+        if row == retained.get(row.get("id")) or row in chosen:
+            continue
+        chosen.append(row)
+    return chosen
+
+
+def _finish_freight_cleanup(path, rows, stats, recovery):
+    """Clean the file before payout, or hold the rows and block saves (#1237)."""
+    global FREIGHT_FILE_BLOCKED, _FREIGHT_PENDING_CLEANUP
+    if not _save_freight_rows(path, rows, stats):
+        _FREIGHT_PENDING_CLEANUP = (path, rows, stats, recovery)
+        FREIGHT_FILE_BLOCKED = True
+        print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
+        return False
+    for row in recovery:
+        _recover_freight_row(row)
+    mark_freight_dirty()
+    if _FREIGHT_PENDING_CLEANUP is not None and _FREIGHT_PENDING_CLEANUP[0] == path:
+        _FREIGHT_PENDING_CLEANUP = None
+        FREIGHT_FILE_BLOCKED = False
+    return True
 
 
 def _freight_recovery_money(row):
@@ -2589,17 +2618,14 @@ def load_freight(path=None):
             f"Warning: {os.path.basename(loaded_from)} has duplicate freight "
             f"contract ids; keeping the first row and recovering the rest"
         )
-    if (rejected or duplicates) and _save_freight_rows(
-        loaded_from, list(loaded.values()), dict(FREIGHT_STATS)
-    ):
+    if rejected or duplicates:
+        recovery = list(rejected)
+        recovery.extend(_distinct_recovery(duplicates, loaded))
         # The bad rows are gone from disk before any payout, so a crash cannot
         # pay the same claim twice after a restart.
-        for row in rejected:
-            _recover_freight_row(row)
-        for rec in duplicates:
-            if rec != loaded[rec["id"]]:
-                _recover_freight_row(rec)
-        mark_freight_dirty()
+        _finish_freight_cleanup(
+            loaded_from, list(loaded.values()), dict(FREIGHT_STATS), recovery
+        )
     _freight_counter = itertools.count(max(loaded) + 1 if loaded else 1)
     return loaded
 
@@ -2607,7 +2633,11 @@ def load_freight(path=None):
 def save_freight(path=None):
     global _freight_dirty
     path = path or FREIGHT_FILE
-    if FREIGHT_FILE_BLOCKED:
+    if _FREIGHT_PENDING_CLEANUP is not None:
+        pending = _FREIGHT_PENDING_CLEANUP
+        if not _finish_freight_cleanup(pending[0], pending[1], pending[2], pending[3]):
+            return False
+    elif FREIGHT_FILE_BLOCKED:
         return False
     payload = {
         "version": FREIGHT_VERSION,
@@ -2674,12 +2704,32 @@ def _valid_guild_transfer(row, tid):
     )
 
 
+def _guild_recovery_owner(record):
+    """Leader key, or the founder when no leader is recorded (#1234).
+
+    The guild name identifies the vault, not a player account, so it is never
+    used as an owner.
+    """
+    members = record.get("members")
+    if isinstance(members, dict):
+        leaders = sorted(
+            str(key).strip().lower()
+            for key, row in members.items()
+            if isinstance(row, dict)
+            and row.get("rank") == "leader"
+            and str(key).strip()
+        )
+        if leaders:
+            return leaders[0]
+    return str(record.get("founder") or "").strip().lower() or None
+
+
 def _recover_duplicate_guild(record):
     """Bank a colliding guild's vault so its stored property stays reachable."""
-    key = str(record.get("name_key") or "").strip().lower()
-    if not key:
+    owner = _guild_recovery_owner(record)
+    if not owner:
         return
-    entry = get_score_entry(key)
+    entry = get_score_entry(owner)
     gold = _finite_int(record.get("vault_gold"), minimum=0)
     if gold:
         entry["gold_bank"] = entry.get("gold_bank", 0) + gold
@@ -2689,6 +2739,22 @@ def _recover_duplicate_guild(record):
             iid for iid in items if isinstance(iid, str) and iid
         )
     mark_scores_dirty()
+
+
+def _finish_guild_cleanup(path, clean, recovery):
+    """Clean the file before banking vaults, or block saves until retry (#1237)."""
+    global GUILDS_FILE_BLOCKED, _GUILDS_PENDING_CLEANUP
+    if not _atomic_json_write(path, clean, generations=0):
+        _GUILDS_PENDING_CLEANUP = (path, clean, recovery)
+        GUILDS_FILE_BLOCKED = True
+        print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
+        return False
+    for record in recovery:
+        _recover_duplicate_guild(record)
+    if _GUILDS_PENDING_CLEANUP is not None and _GUILDS_PENDING_CLEANUP[0] == path:
+        _GUILDS_PENDING_CLEANUP = None
+        GUILDS_FILE_BLOCKED = False
+    return True
 
 
 def load_guilds(path=None):
@@ -2738,7 +2804,7 @@ def load_guilds(path=None):
                     continue
                 if guild_id in guilds:
                     # The first key wins. The later record is cleaned from
-                    # disk and its vault is banked under the guild name.
+                    # disk and its vault is banked to a real player.
                     duplicates.append(record)
                     continue
                 guilds[guild_id] = record
@@ -2827,22 +2893,21 @@ def load_guilds(path=None):
         if duplicates:
             clean = dict(data)
             clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
-            if _atomic_json_write(candidate, clean, generations=0):
-                for record in duplicates:
-                    _recover_duplicate_guild(record)
-            else:
-                print(
-                    f"Warning: could not clean {os.path.basename(candidate)}; "
-                    "duplicate vault left in place, not banked"
-                )
+            # An identical row is the same persisted vault, not a second one.
+            recovery = _distinct_recovery(duplicates, guilds)
+            _finish_guild_cleanup(candidate, clean, recovery)
         return guilds, tombstones
     return {}, []
 
 
 def save_guilds(path=None):
-    if path is None and GUILDS_FILE_BLOCKED:
-        return False
     path = path or GUILDS_FILE
+    if _GUILDS_PENDING_CLEANUP is not None:
+        pending = _GUILDS_PENDING_CLEANUP
+        if not _finish_guild_cleanup(pending[0], pending[1], pending[2]):
+            return False
+    elif GUILDS_FILE_BLOCKED:
+        return False
     tmp = path + ".tmp"
     try:
         with open(tmp, "w") as f:
