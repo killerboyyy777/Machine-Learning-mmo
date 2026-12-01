@@ -80,6 +80,22 @@ def _safe_entry(row, backend=None):
         return None
 
 
+def _alive_rows(rows):
+    """Read capacity from dict rows only; an external writer can tear fields."""
+    return [
+        row for row in rows.values() if isinstance(row, dict) and row.get("alive", True)
+    ]
+
+
+def _taken_characters(rows):
+    """Ignore role values a writer tore, since they cannot name a role."""
+    return {
+        row["character"]
+        for row in rows
+        if isinstance(row.get("character"), str) and row["character"]
+    }
+
+
 class RedisRegistry(RegistryBackend):
     """Registry whose rows live in a Redis hash shared by conductors.
 
@@ -154,14 +170,10 @@ class RedisRegistry(RegistryBackend):
             rows = self._rows()
             if agent_id in rows:
                 return _safe_entry(rows[agent_id], self)
-            alive = sum(1 for row in rows.values() if row.get("alive", True))
-            if alive >= self.max_agents:
+            live = _alive_rows(rows)
+            if len(live) >= self.max_agents:
                 raise RuntimeError(f"Registry full ({self.max_agents} agents)")
-            taken = {
-                row.get("character")
-                for row in rows.values()
-                if row.get("alive", True) and row.get("character")
-            }
+            taken = _taken_characters(live)
             # A taken role is reassigned here, unlike the default backend:
             # two processes can claim the same free role before either row
             # lands, and the second claim must still get a distinct name.
@@ -192,11 +204,7 @@ class RedisRegistry(RegistryBackend):
     def alloc_character(self):
         with self._lock():
             rows = self._rows()
-            taken = {
-                row.get("character")
-                for row in rows.values()
-                if row.get("alive", True) and row.get("character")
-            }
+            taken = _taken_characters(_alive_rows(rows))
             for i in range(self.max_agents):
                 name = f"role_{i}"
                 if name not in taken:
