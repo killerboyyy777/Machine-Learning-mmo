@@ -2,4 +2,4 @@
 # Not installed by default and not used when TEXTMMO_REGISTRY_BACKEND is unset.
 #     pip install -r requirements-redis.txt
 #     TEXTMMO_REGISTRY_BACKEND=redis TEXTMMO_REDIS_URL=redis://host:6379/0 ...
-redis==5.2.1
+redis==8.2.0
