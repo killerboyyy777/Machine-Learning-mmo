@@ -106,6 +106,7 @@ class TorchFarm:
         self.steps = 0
         self.last_save_step = -1
         self.last_best_score = float("-inf")
+        self.pending_best = float("-inf")
         self.agent = TorchDQNAgent(
             name=self.dist.shared_name(args.name_prefix),
             url=args.url,
@@ -121,7 +122,7 @@ class TorchFarm:
         )
         if self.dist.config.is_distributed:
             self.sync = StepSync(self.dist)
-            self.agent.gradient_sync = self.sync.sync
+            self.agent.gradient_sync = self._distributed_sync
         loaded = self.agent.load_weights(args.weights)
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
             loaded = self.agent.load_weights(args.best_weights)
@@ -129,6 +130,9 @@ class TorchFarm:
             # Seed from the restored peak: score > -inf is always true on
             # the first step, which used to clobber the best file with an
             # early worse score (#378).
+            self.last_best_score = self.agent.best_score
+        self.dist.broadcast_model(self.agent)
+        if self.dist.config.is_distributed:
             self.last_best_score = self.agent.best_score
         self._farm_state_path = args.weights + ".farm.json"
         try:
@@ -155,6 +159,21 @@ class TorchFarm:
         # steps this run actually did (#65).
         self.base_steps = self.steps
 
+    def _step_limit(self):
+        limit = getattr(self, "step_limit", None)
+        if limit is None:
+            return None if self.args.steps <= 0 else self.args.steps
+        return limit
+
+    def _distributed_sync(self, module, zero=False):
+        reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
+        self.pending_best = float("-inf")
+        if reduced is not None and reduced > self.last_best_score:
+            self.last_best_score = reduced
+            self.agent.best_score = reduced
+            if self.dist.should_write_checkpoints:
+                self.agent.save_weights(self.args.best_weights)
+
     def spawn_room_for(self, index):
         """Stable per-runner spread target. Index-based, not random: a
         relaunched farm spreads the same way, so a trainee that wanders off
@@ -164,8 +183,8 @@ class TorchFarm:
         return self.spawn_rooms[index % len(self.spawn_rooms)]
 
     def should_stop(self):
-        limit = getattr(self, "step_limit", self.args.steps)
-        return self.stop.is_set() or (limit > 0 and self.steps >= limit)
+        limit = self._step_limit()
+        return self.stop.is_set() or (limit is not None and self.steps >= limit)
 
     def reserve_step(self):
         """Claim before the await: runners that all pass should_stop() in one
@@ -178,8 +197,8 @@ class TorchFarm:
         step_sync = getattr(self, "sync", None)
         if step_sync is not None:
             step_sync.reserve()
-        limit = getattr(self, "step_limit", self.args.steps)
-        if limit > 0 and self.steps >= limit:
+        limit = self._step_limit()
+        if limit is not None and self.steps >= limit:
             self.stop.set()
         return True
 
@@ -450,14 +469,17 @@ class Runner:
                 self.score = next_obs["score_raw"]
                 self.steps += 1
                 if self.score > self.farm.last_best_score:
-                    self.farm.last_best_score = self.score
-                    # Snapshot immediately so the saved best never lags the
-                    # achieving step (#327): the boundary checkpoint would
-                    # otherwise write (possibly degraded) later weights under
-                    # this peak's score metadata.
-                    self.farm.agent.best_score = self.score
-                    if _dist(self.farm).should_write_checkpoints:
-                        self.farm.agent.save_weights(self.farm.args.best_weights)
+                    if _dist(self.farm).config.is_distributed:
+                        self.farm.pending_best = max(self.farm.pending_best, self.score)
+                    else:
+                        # Snapshot immediately so the saved best never lags
+                        # the achieving step (#327): the boundary checkpoint
+                        # would otherwise write (possibly degraded) later
+                        # weights under this peak's score metadata.
+                        self.farm.last_best_score = self.score
+                        self.farm.agent.best_score = self.score
+                        if _dist(self.farm).should_write_checkpoints:
+                            self.farm.agent.save_weights(self.farm.args.best_weights)
                 await self.farm.checkpoint()
 
                 if done:
@@ -510,7 +532,8 @@ async def main_async(args):
         print(
             f"[torch-farm] rank {context.config.rank}/{context.config.world_size}: "
             f"{args.agents} agents sharing one DQN, "
-            f"{farm.step_limit or 'unlimited'} steps, checkpoints on rank 0"
+            f"{'unlimited' if farm.step_limit is None else farm.step_limit} steps, "
+            f"checkpoints on rank 0"
         )
     else:
         print(
@@ -544,6 +567,7 @@ async def main_async(args):
     for task in tasks:
         task.add_done_callback(_runner_done)
     crashed = []
+    checkpoint_error = None
     try:
         # return_exceptions: gather() otherwise reports only the first
         # failure and drops the rest, which is how four of sixteen pilot
@@ -559,6 +583,8 @@ async def main_async(args):
         results = await asyncio.gather(*tasks, return_exceptions=True)
         try:
             await farm.checkpoint(force=True)
+        except Exception as e:
+            checkpoint_error = e
         finally:
             _dist(farm).close()
         # A stop is not a crash: task.cancel() and the should_stop re-raise
@@ -583,8 +609,7 @@ async def main_async(args):
                 line += f" (last issue: {runner.last_error})"
             print(line)
         if farm.run is not None:
-            farm.run.finish(
-                "failed" if crashed else "finished",
+            fields = dict(
                 steps=farm.steps - farm.base_steps,
                 total_steps=farm.steps,
                 best_score=(
@@ -596,10 +621,18 @@ async def main_async(args):
                 crashed=len(crashed),
                 stopped=stopped,
             )
+            if checkpoint_error is not None:
+                fields["error"] = (
+                    f"{type(checkpoint_error).__name__}: {checkpoint_error}"
+                )
+            farm.run.finish(
+                "failed" if crashed or checkpoint_error is not None else "finished",
+                **fields,
+            )
             print(
                 f"[torch-farm] run {farm.run.run_id} -> {farm.run.manifest['status']}"
             )
-    return 1 if crashed else 0
+    return 1 if crashed or checkpoint_error is not None else 0
 
 
 def parse_args():
@@ -735,6 +768,12 @@ def parse_args():
         parser.error("--agents must be >= 1")
     if args.steps < 0 or args.save_every < 1:
         parser.error("--steps must be >= 0 and --save-every must be >= 1")
+    dist_cfg = config_from_env(args.distributed, args.dist_backend)
+    if dist_cfg.is_distributed and 0 < args.steps < dist_cfg.world_size:
+        parser.error(
+            f"--steps must be 0 or at least WORLD_SIZE ({dist_cfg.world_size}), "
+            f"got {args.steps}"
+        )
     if not math.isfinite(args.td_clip) or args.td_clip <= 0:
         parser.error("--td-clip must be finite and > 0")
     if not math.isfinite(args.noop_penalty) or args.noop_penalty < 0:

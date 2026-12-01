@@ -9,9 +9,11 @@ installed and proves the rank-0-only checkpoint guard on the real farm.
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,7 +58,9 @@ class FakeProcessGroup:
         self.pair_calls = 0
         self.barrier_calls = 0
         self.close_calls = 0
+        self.broadcast_calls = 0
         self.grad_params = None
+        self.best = {}
 
     def is_primary(self):
         return self.rank == 0
@@ -64,9 +68,16 @@ class FakeProcessGroup:
     def barrier(self):
         self.barrier_calls += 1
 
-    def all_reduce_grads(self, parameters):
+    def broadcast_state(self, agent):
+        self.broadcast_calls += 1
+
+    def all_reduce_grads(self, parameters, best=None):
         self.grad_calls += 1
         self.grad_params = list(parameters)
+        if best is not None:
+            self.best[self.rank] = best
+            return max(self.best.values())
+        return best
 
     def average_pair(self, first, second):
         self.pair_calls += 1
@@ -74,10 +85,11 @@ class FakeProcessGroup:
             return first, second
         means = [values[0] for values in self.rnd_peers.values()]
         variances = [values[1] for values in self.rnd_peers.values()]
-        return (
-            sum(means) / len(means),
-            sum(variances) / len(variances),
-        )
+        mean = sum(means) / len(means)
+        second_moment = sum(
+            var + m**2 for m, var in zip(means, variances, strict=True)
+        ) / len(means)
+        return mean, second_moment - mean**2
 
     def close(self):
         self.close_calls += 1
@@ -104,8 +116,15 @@ class _FakeTensor:
     def __init__(self, values):
         self.values = list(values)
 
+    def __getitem__(self, index):
+        return self.values[index]
+
     def div_(self, divisor):
         self.values = [value / divisor for value in self.values]
+
+    def __itruediv__(self, divisor):
+        self.values = [value / divisor for value in self.values]
+        return self
 
 
 class _ShapeParam:
@@ -129,22 +148,31 @@ class _SyncStub:
 class _FakeDist:
     class ReduceOp:
         SUM = "SUM"
+        MAX = "MAX"
 
-    def __init__(self):
+    def __init__(self, max_peer=None):
         self.calls = []
         self.closed = False
+        self.max_peer = max_peer
 
     def init_process_group(self, **kwargs):
         pass
 
     def all_reduce(self, tensor, op=None):
         self.calls.append((list(tensor.values), op))
+        if op == self.ReduceOp.MAX and self.max_peer is not None:
+            tensor.values = [max(tensor.values[0], self.max_peer)]
+
+    def broadcast_object_list(self, objects, src=0):
+        pass
 
     def destroy_process_group(self):
         self.closed = True
 
 
 class _FakeTorch:
+    float64 = "float64"
+
     def __init__(self, dist):
         self.distributed = dist
 
@@ -153,6 +181,9 @@ class _FakeTorch:
         for dim in param.shape:
             size *= dim
         return _FakeTensor([0.0] * size)
+
+    def tensor(self, values, dtype=None):
+        return _FakeTensor(list(values))
 
 
 def test_default_path_ignores_torchrun_env():
@@ -164,7 +195,7 @@ def test_default_path_ignores_torchrun_env():
     assert context.name("T", 2) == "T2"
     assert context.shared_name("T") == "TShared"
     assert context.step_budget(10) == 10
-    assert context.step_budget(0) == 0
+    assert context.step_budget(0) is None
     assert context.episode_id(2, 5) == "2:5"
     assert context.should_write_checkpoints is True
     stub = _QStub()
@@ -222,7 +253,7 @@ def test_rnd_stats_reconciled():
             FakeProcessGroup(rank, 2, peers),
         )
         context.reconcile_rnd(agent)
-        assert (agent._rnd_mean, agent._rnd_var) == (2.0, 6.0)
+        assert (agent._rnd_mean, agent._rnd_var) == (2.0, 7.0)
         assert context.pg.pair_calls == 1
     local = _AgentStub()
     local._rnd_mean, local._rnd_var = 5.0, 7.0
@@ -243,7 +274,7 @@ def test_rank_zero_only_writes_with_fakes():
 def test_uneven_step_budgets_are_equal():
     assert step_budget(10, DistributedConfig(True, 0, 4)) == 2
     assert step_budget(10, DistributedConfig(True, 3, 4)) == 2
-    assert step_budget(0, DistributedConfig(True, 0, 4)) == 0
+    assert step_budget(0, DistributedConfig(True, 0, 4)) is None
     assert step_budget(10, DistributedConfig()) == 10
     print("EVEN_BUDGET_OK")
 
@@ -295,9 +326,9 @@ def test_two_farms_uneven_steps_stay_paired():
             super().__init__(rank, world)
             self.ordinal = 0
 
-        def all_reduce_grads(self, parameters):
+        def all_reduce_grads(self, parameters, best=None):
             params = list(parameters)
-            super().all_reduce_grads(params)
+            super().all_reduce_grads(params, best)
             values = tuple(
                 tuple(param.grad.values) if param.grad is not None else (0.0, 0.0)
                 for param in params
@@ -360,8 +391,47 @@ def test_misaligned_sync_fails_before_collective():
     print("ALIGNMENT_FAIL_FAST_OK")
 
 
+def test_torch_group_uses_pooled_variance():
+    from unittest.mock import patch
+
+    class _PeerDist(_FakeDist):
+        def all_reduce(self, tensor, op=None):
+            self.calls.append((list(tensor.values), op))
+            if op == self.ReduceOp.SUM:
+                tensor.values = [
+                    left + right
+                    for left, right in zip(tensor.values, (3.0, 17.0), strict=True)
+                ]
+
+    fake_dist = _PeerDist()
+    fake_torch = _FakeTorch(fake_dist)
+    with patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
+        group = TorchProcessGroup(DistributedConfig(True, 0, 2))
+        mean, variance = group.average_pair(1.0, 4.0)
+        group.close()
+    assert (mean, variance) == (2.0, 7.0)
+    print("POOLED_VARIANCE_OK")
+
+
+def test_missing_gradient_receives_reduced_buffer():
+    from unittest.mock import patch
+
+    fake_dist = _FakeDist(max_peer=9.0)
+    fake_torch = _FakeTorch(fake_dist)
+    with patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
+        group = TorchProcessGroup(DistributedConfig(True, 0, 2))
+        param = _ShapeParam([2])
+        reduced_best = group.all_reduce_grads([param], best=1.0)
+        group.close()
+    assert param.grad is not None
+    assert param.grad.values == [0.0, 0.0]
+    assert reduced_best == 9.0
+    assert fake_dist.calls == [([0.0, 0.0], "SUM"), ([1.0], "MAX")]
+    print("MISSING_GRAD_INSTALLED_OK")
+
+
 try:
-    from torch_farm import Runner, TorchFarm
+    from torch_farm import Runner, TorchFarm, main_async, parse_args
 
     HAVE_TORCH = True
 except ImportError as exc:
@@ -503,6 +573,420 @@ if HAVE_TORCH:
         assert not torch.equal(agent.q.q_head.weight.detach(), before)
         print("SYNC_PLACEMENT_OK")
 
+    def test_early_replay_warmup_applies_update():
+        import torch
+        from dqn_agent import TorchDQNAgent
+
+        class _InstallPG(FakeProcessGroup):
+            def all_reduce_grads(self, parameters, best=None):
+                params = list(parameters)
+                super().all_reduce_grads(params, best)
+                for param in params:
+                    if param.grad is None:
+                        param.grad = torch.full_like(param, 0.01)
+                return best
+
+        agent = TorchDQNAgent(name="Warm", rnd_lambda=0.0)
+        agent.batch_size = 2
+        context = DistributedContext(DistributedConfig(True, 0, 2), _InstallPG(0, 2))
+        agent.gradient_sync = StepSync(context).sync
+        before = agent.q.q_head.weight.detach().clone()
+        losses = agent.learn()
+        assert losses["td"] is None
+        assert context.pg.grad_calls == 1
+        assert not torch.equal(agent.q.q_head.weight.detach(), before)
+        print("WARMUP_STEP_OK")
+
+    def test_lost_connection_applies_update():
+        import torch
+        from ml_env import CONNECTION_ERRORS, N_ACTIONS, OBS_SIZE
+
+        assert ConnectionError in CONNECTION_ERRORS
+
+        class _InstallPG(FakeProcessGroup):
+            def all_reduce_grads(self, parameters, best=None):
+                params = list(parameters)
+                super().all_reduce_grads(params, best)
+                for param in params:
+                    if param.grad is None:
+                        param.grad = torch.full_like(param, 0.01)
+                return best
+
+        class _LostEnv:
+            async def step(self, action):
+                raise ConnectionError("lost")
+
+            def valid_action_mask(self):
+                return [1] * N_ACTIONS
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            pg = _InstallPG(0, 2)
+            context = DistributedContext(DistributedConfig(True, 0, 2), pg)
+            farm = TorchFarm(_torch_args(weights, best), dist_context=context)
+            farm.step_limit = 1
+            runner = Runner(0, farm)
+
+            async def _reset():
+                runner.features = [0.0] * OBS_SIZE
+                runner.obs = {"score_raw": 0.0}
+
+            runner.reset = _reset
+            runner.env = _LostEnv()
+            before = farm.agent.q.q_head.weight.detach().clone()
+            asyncio.run(runner.run())
+            assert pg.grad_calls == 1
+            assert "lost" in runner.last_error
+            assert not torch.equal(farm.agent.q.q_head.weight.detach(), before)
+        print("LOST_CONNECTION_STEP_OK")
+
+    def test_duck_typed_farm_without_dist_updates_best():
+        from types import SimpleNamespace
+
+        from dqn_agent import TorchDQNAgent
+        from ml_env import N_ACTIONS, OBS_SIZE
+        from torch_farm import TextMMOEnv
+
+        next_obs = TextMMOEnv("stub")._build_obs()
+        next_obs.update(gold_raw=0.0, inv_names=[], own_orders=[], score_raw=10.0)
+
+        class _ScoringEnv:
+            async def step(self, action):
+                return dict(next_obs), 1.0, False, {}
+
+            def valid_action_mask(self):
+                return [1] * N_ACTIONS
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            best = os.path.join(tmp, "b.pt")
+            agent = TorchDQNAgent(name="Duck", rnd_lambda=0.0)
+            farm = SimpleNamespace(
+                args=SimpleNamespace(
+                    name_prefix="T",
+                    url="ws://127.0.0.1:9",
+                    reward_formula=None,
+                    best_weights=best,
+                ),
+                agent=agent,
+                spawn_rooms=[],
+                spawn_room_for=lambda index: None,
+                stop=asyncio.Event(),
+                steps=0,
+                last_best_score=0.0,
+            )
+
+            def reserve_step():
+                farm.steps += 1
+                return farm.steps <= 1
+
+            async def checkpoint(force=False):
+                return None
+
+            farm.reserve_step = reserve_step
+            farm.checkpoint = checkpoint
+            runner = Runner(0, farm)
+
+            async def _reset():
+                runner.features = [0.0] * OBS_SIZE
+                runner.obs = {"score_raw": 0.0}
+
+            runner.reset = _reset
+            runner.env = _ScoringEnv()
+            asyncio.run(runner.run())
+            assert farm.last_best_score == 10.0
+            assert agent.best_score == 10.0
+        print("DUCK_FARM_BEST_OK")
+
+    def test_two_rank_zero_gradient_applies_same_update():
+        import threading
+
+        import torch
+        from dqn_agent import TorchDQNAgent
+        from ml_env import N_ACTIONS, OBS_SIZE
+
+        hub = {"barrier": threading.Barrier(2), "grads": {}, "params": {}}
+
+        class _PairPG(FakeProcessGroup):
+            def all_reduce_grads(self, parameters, best=None):
+                params = list(parameters)
+                hub["params"][self.rank] = params
+                hub["grads"][self.rank] = [p.grad for p in params]
+                hub["barrier"].wait(timeout=20)
+                averaged = []
+                for index, param in enumerate(params):
+                    left = hub["grads"][0][index]
+                    right = hub["grads"][1][index]
+                    if left is None and right is None:
+                        averaged.append(None)
+                    else:
+                        a = left if left is not None else torch.zeros_like(param)
+                        b = right if right is not None else torch.zeros_like(param)
+                        averaged.append(((a + b) / 2).clone())
+                for rank in (0, 1):
+                    for param, grad in zip(hub["params"][rank], averaged, strict=True):
+                        param.grad = grad
+                return best
+
+        torch.manual_seed(31)
+        agents = [TorchDQNAgent(name=f"Pair{rank}", rnd_lambda=0.0) for rank in (0, 1)]
+        agents[1].q.load_state_dict(agents[0].q.state_dict())
+        for agent in agents:
+            agent.batch_size = 2
+        transition = {
+            "state": [0.0] * OBS_SIZE,
+            "action": 0,
+            "reward": 1.0,
+            "next_state": [0.0] * OBS_SIZE,
+            "next_mask": [1] * N_ACTIONS,
+            "done": False,
+            "gold_delta": 0.0,
+            "loot_delta": 0.0,
+            "market_pnl": 0.0,
+            "quest_reward": 0.0,
+            "quest_intrinsic": 0.0,
+            "rnd_bonus": 0.0,
+        }
+        for _ in range(2):
+            agents[0].store(transition)
+        before = agents[0].q.q_head.weight.detach().clone()
+        for rank, agent in enumerate(agents):
+            context = DistributedContext(
+                DistributedConfig(True, rank, 2), _PairPG(rank, 2)
+            )
+            agent.gradient_sync = StepSync(context).sync
+
+        errors = []
+
+        def with_data():
+            try:
+                agents[0].learn()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def without_data():
+            try:
+                agents[1].sync_gradients()
+            except BaseException as exc:
+                errors.append(exc)
+
+        workers = [
+            threading.Thread(target=with_data),
+            threading.Thread(target=without_data),
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        assert not any(worker.is_alive() for worker in workers), "collective stalled"
+        assert not errors, errors
+        for left, right in zip(
+            agents[0].q.parameters(), agents[1].q.parameters(), strict=True
+        ):
+            assert torch.equal(left, right)
+        assert not torch.equal(agents[0].q.q_head.weight.detach(), before)
+        print("ZERO_GRADIENT_UPDATE_OK")
+
+    class _BroadcastPG(FakeProcessGroup):
+        def __init__(self, rank, world, tmp):
+            super().__init__(rank, world)
+            self.tmp = tmp
+
+        def broadcast_state(self, agent):
+            import torch
+
+            super().broadcast_state(agent)
+            state_path = os.path.join(self.tmp, "q_state.pt")
+            marker = os.path.join(self.tmp, "ready")
+            if self.rank == 0:
+                torch.save(agent.q.state_dict(), state_path)
+                pending = marker + ".tmp"
+                with open(pending, "w", encoding="ascii") as handle:
+                    handle.write("ready")
+                os.replace(pending, marker)
+                return
+            deadline = time.monotonic() + 20
+            while not os.path.exists(marker):
+                if time.monotonic() > deadline:
+                    raise AssertionError("rank 0 did not publish its state")
+                time.sleep(0.05)
+            agent.q.load_state_dict(torch.load(state_path, weights_only=True))
+
+    def _broadcast_worker(rank, seed, tmp):
+        import torch
+        from dqn_agent import TorchDQNAgent
+
+        torch.manual_seed(seed)
+        baseline = TorchDQNAgent(name=f"base{rank}", rnd_lambda=0.0)
+        with open(
+            os.path.join(tmp, f"fresh{rank}.json"), "w", encoding="ascii"
+        ) as handle:
+            json.dump(
+                [float(p.detach().sum()) for p in baseline.q.parameters()], handle
+            )
+        weights = os.path.join(tmp, f"w{rank}.pt")
+        args = _torch_args(weights, os.path.join(tmp, f"b{rank}.pt"))
+        pg = _BroadcastPG(rank, 2, tmp)
+        context = DistributedContext(DistributedConfig(True, rank, 2), pg)
+        farm = TorchFarm(args, dist_context=context)
+        with open(
+            os.path.join(tmp, f"sig{rank}.json"), "w", encoding="ascii"
+        ) as handle:
+            json.dump(
+                [float(p.detach().sum()) for p in farm.agent.q.parameters()], handle
+            )
+        with open(
+            os.path.join(tmp, f"calls{rank}.json"), "w", encoding="ascii"
+        ) as handle:
+            json.dump(pg.broadcast_calls, handle)
+
+    def test_initial_model_broadcast_from_rank_zero():
+        # The Manager event stalled under Linux fork after torch import, so
+        # the ranks hand off state through files in the shared temp directory.
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        with tempfile.TemporaryDirectory() as tmp:
+            workers = [
+                ctx.Process(target=_broadcast_worker, args=(rank, rank + 1, tmp))
+                for rank in (0, 1)
+            ]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(timeout=60)
+                assert all(not w.is_alive() for w in workers), [
+                    w.name for w in workers if w.is_alive()
+                ]
+                assert all(w.exitcode == 0 for w in workers), [
+                    w.exitcode for w in workers
+                ]
+
+                def _read(name):
+                    with open(os.path.join(tmp, name), encoding="ascii") as handle:
+                        return json.load(handle)
+
+                assert _read("calls0.json") == 1
+                assert _read("calls1.json") == 1
+                assert _read("sig0.json") == _read("sig1.json")
+                assert _read("fresh1.json") != _read("sig1.json")
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(timeout=5)
+                    if worker.is_alive():
+                        worker.kill()
+                        worker.join(timeout=5)
+        print("INITIAL_BROADCAST_OK")
+
+    def test_small_step_budgets_stop_instead_of_running_forever():
+        for total in (1, 2, 3):
+            with tempfile.TemporaryDirectory() as tmp:
+                weights = os.path.join(tmp, "w.pt")
+                best = os.path.join(tmp, "b.pt")
+                context = DistributedContext(
+                    DistributedConfig(True, 0, 4), FakeProcessGroup(0, 4)
+                )
+                farm = TorchFarm(_torch_args(weights, best), dist_context=context)
+                farm.step_limit = step_budget(total, DistributedConfig(True, 0, 4))
+                assert farm.step_limit == 0
+                assert farm.should_stop()
+                assert not farm.reserve_step()
+                assert farm.steps == 0
+        print("SMALL_BUDGET_STOP_OK")
+
+    def test_small_distributed_steps_rejected_by_cli():
+        from unittest.mock import patch
+
+        _set_env(RANK=0, WORLD_SIZE=4)
+        for total in (1, 2, 3):
+            argv = ["torch_farm.py", "--distributed", "--steps", str(total)]
+            with patch.object(sys, "argv", argv):
+                try:
+                    parse_args()
+                except SystemExit as exc:
+                    assert exc.code == 2
+                else:
+                    raise AssertionError(f"--steps {total} was not rejected")
+        argv = ["torch_farm.py", "--distributed", "--steps", "4"]
+        with patch.object(sys, "argv", argv):
+            assert parse_args().steps == 4
+        print("SMALL_STEPS_CLI_OK")
+
+    def test_non_primary_best_score_is_saved_by_rank_zero():
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            pg = FakeProcessGroup(0, 2)
+            farms = []
+            for rank in (0, 1):
+                context = DistributedContext(DistributedConfig(True, rank, 2), pg)
+                farms.append(
+                    TorchFarm(_torch_args(weights, best), dist_context=context)
+                )
+            primary, peer = farms
+            module = type("Module", (), {"parameters": lambda self: iter([])})()
+
+            peer.pending_best = 42.0
+            pg.rank = 1
+            peer._distributed_sync(module, zero=False)
+            assert peer.last_best_score == 42.0
+            assert not os.path.exists(best)
+
+            primary.pending_best = float("-inf")
+            pg.rank = 0
+            primary._distributed_sync(module, zero=False)
+            assert primary.last_best_score == 42.0
+            assert primary.agent.best_score == 42.0
+            assert os.path.exists(best)
+            saved = torch.load(best, weights_only=True)
+            assert saved["best_score"] == 42.0
+        print("GLOBAL_BEST_SAVED_OK")
+
+    def test_misaligned_shutdown_finishes_run_as_failed():
+        from unittest.mock import patch
+
+        from runlog import start_run
+
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            runs_dir = os.path.join(tmp, "runs")
+            args = _torch_args(weights, best)
+            args.agents = 0
+            args.run_record = True
+            args.runs_dir = runs_dir
+            pg = FakeProcessGroup(0, 2)
+            context = DistributedContext(DistributedConfig(True, 0, 2), pg)
+            farm = TorchFarm(args, dist_context=context)
+            farm.sync.reserve()
+            run = start_run("torch_farm", root=runs_dir, seed=None, hparams=vars(args))
+            with (
+                patch("torch_farm.TorchFarm", return_value=farm),
+                patch("torch_farm.open_run", return_value=run),
+            ):
+                rc = asyncio.run(main_async(args))
+            assert rc == 1
+            assert pg.close_calls == 1
+            assert run.manifest["status"] == "failed"
+            assert "misaligned" in run.manifest["error"]
+            with open(os.path.join(run.path, "run.json")) as handle:
+                saved = json.load(handle)
+            assert saved["status"] == "failed"
+            assert "misaligned" in saved["error"]
+        print("MISALIGNED_SHUTDOWN_OK")
+
 
 def main():
     test_default_path_ignores_torchrun_env()
@@ -515,12 +999,23 @@ def main():
     test_zero_buffer_all_reduce_keeps_collective_order()
     test_two_farms_uneven_steps_stay_paired()
     test_misaligned_sync_fails_before_collective()
+    test_torch_group_uses_pooled_variance()
+    test_missing_gradient_receives_reduced_buffer()
     if HAVE_TORCH:
         test_farm_default_path_unchanged()
         test_farm_rank_one_skips_writes()
         test_farm_rank_zero_writes()
         test_checkpoint_rejects_misaligned_farm()
         test_sync_between_backward_and_optimizer_step()
+        test_early_replay_warmup_applies_update()
+        test_lost_connection_applies_update()
+        test_duck_typed_farm_without_dist_updates_best()
+        test_two_rank_zero_gradient_applies_same_update()
+        test_initial_model_broadcast_from_rank_zero()
+        test_small_step_budgets_stop_instead_of_running_forever()
+        test_small_distributed_steps_rejected_by_cli()
+        test_non_primary_best_score_is_saved_by_rank_zero()
+        test_misaligned_shutdown_finishes_run_as_failed()
     _restore_env()
     print("ALL_DISTRIBUTED_OK")
 
