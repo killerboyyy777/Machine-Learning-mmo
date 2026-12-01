@@ -836,6 +836,124 @@ def arena_expected_large_gap_check():
     print("ARENA_EXPECTED_STABLE_OK")
 
 
+def standing_bounty_expiry_check():
+    # #1215: a spike bounty must expire once its qualifying ask leaves, a
+    # still-qualifying one must survive, and a later re-spike must post again.
+    saved = (
+        srv.BOUNTY_OVERPOP_ENABLED,
+        srv.BOUNTY_PRICESPIKE_ENABLED,
+        srv.BOUNTY_UNDELVED_ENABLED,
+        srv.tax_treasury,
+        srv.tax_collected_lifetime,
+        srv.tax_sunk_lifetime,
+        srv._last_standing_tick,
+    )
+    item_a = "spike_expiry_alpha"
+    item_b = "spike_expiry_beta"
+    mob_a = "Spike Expiry Alpha"
+    mob_b = "Spike Expiry Beta"
+    merchant_id = "spike_expiry_merchant"
+    mob_ids = ("spike_expiry_mob_a", "spike_expiry_mob_b")
+    ask_ids = (900001, 900002)
+    try:
+        srv.BOUNTY_OVERPOP_ENABLED = False
+        srv.BOUNTY_PRICESPIKE_ENABLED = True
+        srv.BOUNTY_UNDELVED_ENABLED = False
+        srv.tax_treasury = 1000.0
+        srv.tax_collected_lifetime = 0.0
+        srv.tax_sunk_lifetime = 0.0
+        srv.WORLD["npcs"][merchant_id] = {"shop": {item_a: 10, item_b: 10}}
+        srv.npcs[mob_ids[0]] = {
+            "id": mob_ids[0],
+            "name": mob_a,
+            "hostile": True,
+            "alive": True,
+            "loot": [item_a],
+        }
+        srv.npcs[mob_ids[1]] = {
+            "id": mob_ids[1],
+            "name": mob_b,
+            "hostile": True,
+            "alive": True,
+            "loot": [item_b],
+        }
+        ask_a = {
+            "id": ask_ids[0],
+            "seller": "SpikeSeller",
+            "item": item_a,
+            "price": 30,
+            "ts": 0,
+        }
+        ask_b = {
+            "id": ask_ids[1],
+            "seller": "SpikeSeller",
+            "item": item_b,
+            "price": 30,
+            "ts": 0,
+        }
+        srv.market_orders.append(ask_a)
+        srv.market_orders.append(ask_b)
+
+        def tick(t):
+            srv._last_standing_tick = t - srv.STANDING_TICK_SECONDS
+            srv.tick_standing_bounties(t)
+
+        def open_bounty(iid):
+            return [
+                c
+                for c in srv._commissions.values()
+                if c.get("standing") == f"spike:{iid}" and c.get("status") == "open"
+            ]
+
+        t0 = 1_000_000.0
+        tick(t0)
+        a_rows = open_bounty(item_a)
+        b_rows = open_bounty(item_b)
+        assert len(a_rows) == 1 and len(b_rows) == 1, (a_rows, b_rows)
+        a_id, b_id = a_rows[0]["id"], b_rows[0]["id"]
+        a_reward = a_rows[0]["reward_gold"]
+        b_reward = b_rows[0]["reward_gold"]
+
+        # A leaves the spiked set while its loot-source mob stays alive.
+        srv.market_orders[:] = [o for o in srv.market_orders if o["id"] != ask_ids[0]]
+        tick(t0 + srv.STANDING_TICK_SECONDS)
+        assert not open_bounty(item_a), "stale spike bounty survived ask removal"
+        assert open_bounty(item_b), "qualifying spike bounty was expired"
+        assert srv._commissions[a_id]["status"] == "expired"
+        assert srv._commissions[a_id]["reward_gold"] == a_reward
+        survivor = open_bounty(item_b)[0]
+        assert survivor["id"] == b_id
+        assert survivor["reward_gold"] == b_reward
+        assert survivor["escrow"] == b_reward
+
+        # A re-spikes later and must be able to post a fresh bounty.
+        srv.market_orders.append(ask_a)
+        tick(t0 + 2 * srv.STANDING_TICK_SECONDS)
+        fresh = open_bounty(item_a)
+        assert len(fresh) == 1 and fresh[0]["id"] != a_id, fresh
+    finally:
+        for cid in [
+            cid
+            for cid, c in srv._commissions.items()
+            if str(c.get("standing") or "") in (f"spike:{item_a}", f"spike:{item_b}")
+        ]:
+            del srv._commissions[cid]
+        srv.market_orders[:] = [o for o in srv.market_orders if o["id"] not in ask_ids]
+        srv.WORLD["npcs"].pop(merchant_id, None)
+        for nid in mob_ids:
+            srv.npcs.pop(nid, None)
+        (
+            srv.BOUNTY_OVERPOP_ENABLED,
+            srv.BOUNTY_PRICESPIKE_ENABLED,
+            srv.BOUNTY_UNDELVED_ENABLED,
+            srv.tax_treasury,
+            srv.tax_collected_lifetime,
+            srv.tax_sunk_lifetime,
+            srv._last_standing_tick,
+        ) = saved
+    print("STANDING_BOUNTY_EXPIRY_OK")
+
+
 async def main():
     def read_bytes(path):
         with open(path, "rb") as fh:
@@ -861,6 +979,7 @@ async def main():
         assert token not in server_src, token
     print("DEAD_CODE_ABSENT_OK")
     arena_expected_large_gap_check()
+    standing_bounty_expiry_check()
 
     dashboard_post_json_check()
     activity_stream_close_check()

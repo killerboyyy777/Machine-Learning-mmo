@@ -16334,23 +16334,31 @@ def tick_standing_bounties(now):
             mp = merchant.get(ask.get("item"))
             if mp and ask.get("price", 0) >= BOUNTY_PRICESPIKE_MULT * mp:
                 spiked[ask["item"]] = ask["price"]
-        for iid in spiked:
-            key = f"spike:{iid}"
-            mob = None
+
+        def _spike_mob(iid):
             for npc in npcs.values():
                 if (
                     npc.get("hostile")
                     and npc.get("alive")
                     and iid in (npc.get("loot") or [])
                 ):
-                    mob = npc.get("name")
-                    break
-            if key in have:
-                if mob is None:
-                    for c in live:
-                        if c.get("standing") == key:
-                            _standing_expire(c, now)
+                    return npc.get("name")
+            return None
+
+        # The posting loop below never visits a key that has left the spiked
+        # set, so reconcile every open spike bounty before posting new ones.
+        for c in live:
+            standing = str(c.get("standing") or "")
+            if not standing.startswith("spike:"):
                 continue
+            iid = standing[len("spike:") :]
+            if iid not in spiked or _spike_mob(iid) is None:
+                _standing_expire(c, now)
+        for iid in spiked:
+            key = f"spike:{iid}"
+            if key in have:
+                continue
+            mob = _spike_mob(iid)
             if mob is not None:
                 _standing_post(
                     key,
