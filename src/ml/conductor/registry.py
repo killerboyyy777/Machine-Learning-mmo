@@ -105,6 +105,58 @@ class AgentEntry:
         }
 
 
+def _entry_from_row(row, entry_cls=AgentEntry):
+    """Rebuild an entry from one persisted row, raising on torn fields.
+
+    Both registry backends decode rows through this function so their field
+    checks cannot drift. Callers catch the errors and skip the row.
+    """
+    agent_id = row["agent_id"]
+    agent_type = row["agent_type"]
+    branch = row.get("branch", "experimental")
+    checkpoint = row.get("checkpoint", "")
+    character = row.get("character")
+    parent_id = row.get("parent_id")
+    goal = row.get("goal")
+    if not isinstance(agent_id, str):
+        raise TypeError("agent_id must be a string")
+    if not isinstance(agent_type, str):
+        raise TypeError("agent_type must be a string")
+    if not isinstance(branch, str):
+        raise TypeError("branch must be a string")
+    for name, value in (("character", character), ("parent_id", parent_id)):
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"{name} must be a string or null")
+    if goal is not None and not isinstance(goal, dict):
+        raise TypeError("goal must be an object or null")
+    episodes = row.get("episodes", 0)
+    if not _is_number(episodes):
+        raise TypeError("episodes must be a number")
+    if "total_reward" in row:
+        total_reward = row["total_reward"]
+        if not _is_number(total_reward):
+            raise TypeError("total_reward must be a number")
+    else:
+        # Pre-#46 snapshots only stored the rounded mean.
+        mean_reward = row.get("mean_reward", 0)
+        if not _is_number(mean_reward):
+            raise TypeError("mean_reward must be a number")
+        total_reward = mean_reward * episodes
+    entry = entry_cls(
+        agent_id,
+        agent_type,
+        branch,
+        checkpoint,
+        goal=goal,
+        character=character,
+        parent_id=parent_id,
+    )
+    entry.episodes = episodes
+    entry.total_reward = total_reward
+    entry.alive = row.get("alive", True)
+    return entry
+
+
 class Registry(RegistryBackend):
     """Central registry for all conductor-managed agents.
 
@@ -390,53 +442,7 @@ class Registry(RegistryBackend):
         with self._lock:
             for a in agents:
                 try:
-                    agent_id = a["agent_id"]
-                    agent_type = a["agent_type"]
-                    branch = a.get("branch", "experimental")
-                    checkpoint = a.get("checkpoint", "")
-                    character = a.get("character")
-                    parent_id = a.get("parent_id")
-                    goal = a.get("goal")
-                    if not isinstance(agent_id, str):
-                        raise TypeError("agent_id must be a string")
-                    if not isinstance(agent_type, str):
-                        raise TypeError("agent_type must be a string")
-                    if not isinstance(branch, str):
-                        raise TypeError("branch must be a string")
-                    for name, value in (
-                        ("character", character),
-                        ("parent_id", parent_id),
-                    ):
-                        if value is not None and not isinstance(value, str):
-                            raise TypeError(f"{name} must be a string or null")
-                    if goal is not None and not isinstance(goal, dict):
-                        raise TypeError("goal must be an object or null")
-                    episodes = a.get("episodes", 0)
-                    if not _is_number(episodes):
-                        raise TypeError("episodes must be a number")
-                    if "total_reward" in a:
-                        total_reward = a["total_reward"]
-                        if not _is_number(total_reward):
-                            raise TypeError("total_reward must be a number")
-                    else:
-                        # Pre-#46 snapshots only stored the rounded mean.
-                        mean_reward = a.get("mean_reward", 0)
-                        if not _is_number(mean_reward):
-                            raise TypeError("mean_reward must be a number")
-                        total_reward = mean_reward * episodes
-                    entry = AgentEntry(
-                        agent_id,
-                        agent_type,
-                        branch,
-                        checkpoint,
-                        goal=goal,
-                        character=character,
-                        parent_id=parent_id,
-                    )
-                    entry.episodes = episodes
-                    entry.total_reward = total_reward
-                    entry.alive = a.get("alive", True)
-                    self._agents[entry.agent_id] = entry
+                    entry = _entry_from_row(a)
                 except (AttributeError, KeyError, TypeError, ValueError) as e:
                     # One torn row must not keep the rest of the population
                     # (or the whole run) from starting.
@@ -445,3 +451,4 @@ class Registry(RegistryBackend):
                         f"agent entry ({e})"
                     )
                     continue
+                self._agents[entry.agent_id] = entry

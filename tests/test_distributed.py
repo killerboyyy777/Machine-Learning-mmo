@@ -388,6 +388,7 @@ def test_misaligned_sync_fails_before_collective():
     else:
         raise AssertionError("misaligned sync did not raise")
     assert context.pg.grad_calls == 0
+    assert context.pg.close_calls == 1
     print("ALIGNMENT_FAIL_FAST_OK")
 
 
@@ -525,6 +526,7 @@ if HAVE_TORCH:
                 raise AssertionError("misaligned checkpoint did not raise")
             assert not os.path.exists(weights)
             assert pg.pair_calls == 0
+            assert pg.close_calls == 1
         print("CHECKPOINT_ALIGNMENT_OK")
 
     def test_sync_between_backward_and_optimizer_step():

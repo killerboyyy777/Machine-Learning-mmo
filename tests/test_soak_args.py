@@ -98,7 +98,27 @@ def test_invalid_values_fail_before_startup():
     print("SOAK_ARGS_INVALID_OK")
 
 
+def test_help_does_not_claim_pbt():
+    """The shipped soak builds Conductor without PBT (#1224)."""
+    with (
+        mock.patch.object(soak, "seed_everything") as seed,
+        contextlib.redirect_stdout(io.StringIO()) as out,
+    ):
+        try:
+            _parse(["--help"])
+        except SystemExit as exc:
+            assert exc.code == 0
+        else:
+            raise AssertionError("--help did not exit")
+    assert seed.call_count == 0
+    text = out.getvalue()
+    assert "--max-steps" in text and "mixer/status" in text
+    assert "PBT" not in text and "pbt" not in text
+    print("SOAK_HELP_NO_PBT_OK")
+
+
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
+    test_help_does_not_claim_pbt()
     print("ALL_SOAK_ARGS_OK")

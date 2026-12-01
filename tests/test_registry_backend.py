@@ -327,6 +327,104 @@ def test_redis_load_validates_rows(tmp):
     print("REDIS_LOAD_VALIDATION_OK")
 
 
+def test_redis_url_uses_shared_constant(tmp):
+    """The client URL comes from REDIS_URL_ENV, not a literal (#1179)."""
+    from ml.conductor import redis_registry
+
+    captured = {}
+
+    class _Client:
+        @staticmethod
+        def from_url(url):
+            captured["url"] = url
+            return object()
+
+    fake_redis = types.ModuleType("redis")
+    fake_redis.Redis = _Client
+    with (
+        patch.dict(sys.modules, {"redis": fake_redis}),
+        patch.object(redis_registry, "REDIS_URL_ENV", "TEXTMMO_TEST_URL_ENV"),
+        patch.dict(os.environ, {"TEXTMMO_TEST_URL_ENV": "redis://from-env/2"}),
+    ):
+        redis_registry.RedisRegistry(tmp)
+    assert captured["url"] == "redis://from-env/2"
+    print("REDIS_URL_CONSTANT_OK")
+
+
+def test_redis_torn_rows_are_skipped(tmp):
+    """A valid-JSON row with torn fields must not raise from read paths (#1179)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    rows = [
+        (
+            "good",
+            {
+                "agent_id": "good",
+                "agent_type": "linear",
+                "episodes": 1,
+                "total_reward": 1.0,
+            },
+        ),
+        ("bad-shape", ["not", "a", "row"]),
+        ("bad-type", {"agent_id": "no-type", "episodes": 1, "total_reward": 1.0}),
+        (
+            "bad-goal",
+            {
+                "agent_id": "bad-goal",
+                "agent_type": "linear",
+                "goal": 7,
+                "episodes": 1,
+                "total_reward": 1.0,
+            },
+        ),
+    ]
+    for key, row in rows:
+        client.hset(backend._agents_key, key, json.dumps(row))
+        client.rpush(backend._order_key, key)
+
+    assert [e.agent_id for e in backend.alive_agents()] == ["good"]
+    assert backend.get("bad-shape") is None
+    assert backend.remove("bad-goal") is None
+    assert backend.mark_dead("bad-type") is None
+    snap = backend.snapshot()
+    assert snap["total"] == 1 and snap["agents"][0]["agent_id"] == "good"
+    print("REDIS_TORN_ROWS_OK")
+
+
+def test_redis_uses_shared_row_decoder(tmp):
+    """Both backends decode rows through one function (#1179)."""
+    from ml.conductor import registry
+    from ml.conductor.redis_registry import RedisRegistry
+
+    real = registry._entry_from_row
+    seen = []
+
+    def spy(row, entry_cls=registry.AgentEntry):
+        seen.append(row)
+        return real(row, entry_cls)
+
+    with patch.object(registry, "_entry_from_row", spy):
+        client = FakeRedis()
+        backend = RedisRegistry(tmp, client=client)
+        client.hset(
+            backend._agents_key,
+            "a",
+            json.dumps(
+                {
+                    "agent_id": "a",
+                    "agent_type": "linear",
+                    "episodes": 0,
+                    "total_reward": 0.0,
+                }
+            ),
+        )
+        assert backend.get("a") is not None
+    assert len(seen) == 1
+    print("REDIS_SHARED_DECODER_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -334,4 +432,7 @@ if __name__ == "__main__":
     test_env_selection(tempfile.mkdtemp())
     test_redis_backend_with_fake(tempfile.mkdtemp())
     test_redis_load_validates_rows(tempfile.mkdtemp())
+    test_redis_url_uses_shared_constant(tempfile.mkdtemp())
+    test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
+    test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")

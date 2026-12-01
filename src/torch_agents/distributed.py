@@ -233,6 +233,7 @@ class DistributedContext:
     def __init__(self, config, process_group=None):
         self.config = config
         self.pg = process_group if process_group is not None else ProcessGroup()
+        self._closed = False
 
     @property
     def should_write_checkpoints(self):
@@ -271,6 +272,11 @@ class DistributedContext:
         self.pg.barrier()
 
     def close(self):
+        # Misalignment closes here and the run's finally closes again; only
+        # the first call should reach the process group.
+        if self._closed:
+            return
+        self._closed = True
         self.pg.close()
 
 
@@ -304,6 +310,9 @@ class StepSync:
     def check_aligned(self):
         """Fail fast rather than enter another collective out of order."""
         if not self.aligned():
+            # A failed rank cannot rejoin the group; release it at the point
+            # of detection so callers that only check alignment clean up too.
+            self.context.close()
             raise RuntimeError(
                 f"distributed collectives misaligned: {self.collectives} synced "
                 f"for {self.steps} reserved steps. A rank or runner failed. "
