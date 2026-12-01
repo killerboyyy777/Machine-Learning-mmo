@@ -490,6 +490,9 @@ FREIGHT_MAX_PACKAGE_UNITS = 6
 FREIGHT_MAX_CONTRACTS = 300
 FREIGHT_DELIVERED_RETENTION_SECONDS = 86400
 FREIGHT_BONUS_DEFAULT_SECONDS = 1800
+FREIGHT_TIME_SKEW_SECONDS = 300
+FREIGHT_MAX_GOLD = 100000
+FREIGHT_RECOVERY_MAX_GOLD = 1000
 # NPC stations trade with each other and post their own consignments. The
 # goods are real items already lying at the origin station, so a station
 # contract creates no items; only the fee is minted, on delivery, as payment
@@ -2237,19 +2240,20 @@ GUILDS_FILE_BLOCKED = False
 
 FREIGHT_FILE_BLOCKED = False
 FREIGHT = {}
-FREIGHT_STATS = {
-    "posted": 0,
-    "accepted": 0,
-    "delivered": 0,
-    "cancelled": 0,
-    "expired": 0,
-    "lost": 0,
-    "deposits_forfeited": 0,
-    "fee_paid": 0,
-    "station_posted": 0,
-    "station_fee_paid": 0,
-    "bonus_paid": 0,
-}
+FREIGHT_STAT_KEYS = (
+    "posted",
+    "accepted",
+    "delivered",
+    "cancelled",
+    "expired",
+    "lost",
+    "deposits_forfeited",
+    "fee_paid",
+    "station_posted",
+    "station_fee_paid",
+    "bonus_paid",
+)
+FREIGHT_STATS = {key: 0 for key in FREIGHT_STAT_KEYS}
 _freight_counter = itertools.count(1)
 _freight_dirty = False
 _freight_station_at = 0.0
@@ -2297,7 +2301,7 @@ def _normalize_freight_record(row):
     if rec["id"] is None or rec["id"] <= 0:
         return None
     for key in ("fee", "deposit", "bonus", "refund"):
-        value = _finite_int(rec.get(key) or 0, minimum=0)
+        value = _finite_int(rec.get(key) or 0, minimum=0, maximum=FREIGHT_MAX_GOLD)
         if value is None:
             return None
         rec[key] = value
@@ -2306,6 +2310,14 @@ def _normalize_freight_record(row):
         if value is None:
             return None
         rec[key] = value
+    now = time.time()
+    deadline_cap = now + FREIGHT_TTL_SECONDS + FREIGHT_TIME_SKEW_SECONDS
+    if (
+        rec["posted_at"] > now + FREIGHT_TIME_SKEW_SECONDS
+        or rec["expires_at"] > deadline_cap
+        or rec["bonus_until"] > deadline_cap
+    ):
+        return None
     items = rec.get("items")
     if not isinstance(items, list):
         return None
@@ -2332,12 +2344,100 @@ def _normalize_freight_record(row):
         return None
     if rec.get("state") not in ("open", "carried", "delivered", "expired", "lost"):
         return None
+    escrow = rec["fee"] + rec["deposit"] + rec["bonus"]
+    if rec["state"] in ("open", "carried"):
+        allowed = 0
+    elif rec["state"] == "expired":
+        allowed = rec["fee"] + rec["bonus"]
+    elif rec["state"] == "delivered":
+        allowed = rec["bonus"]
+    else:
+        allowed = escrow
+    if rec["refund"] > allowed:
+        return None
     for key in ("poster", "origin", "destination"):
         if not isinstance(rec.get(key), str) or not rec[key]:
             return None
     if rec.get("hauler") is not None and not isinstance(rec["hauler"], str):
         rec["hauler"] = None
     return rec
+
+
+def _save_freight_rows(path, rows, stats):
+    return _atomic_json_write(
+        path,
+        {"version": FREIGHT_VERSION, "contracts": rows, "stats": stats},
+        generations=0,
+    )
+
+
+def _freight_recovery_money(row):
+    """Escrow a rejected row could have held, or zero when it cannot be trusted."""
+    money = {
+        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_RECOVERY_MAX_GOLD)
+        for key in ("fee", "deposit", "bonus", "refund")
+    }
+    if any(value is None for value in money.values()):
+        return {key: 0 for key in money}
+    expected = max(1, money["fee"] * FREIGHT_DEPOSIT_PCT // 100) if money["fee"] else 0
+    if money["deposit"] != expected:
+        return {key: 0 for key in money}
+    return money
+
+
+def _recover_freight_row(row):
+    """Bank goods and escrow a rejected row still owes, not what it claims."""
+    if not isinstance(row, dict) or row.get("poster_kind") == "station":
+        return
+    poster = _freight_identity(row.get("poster"))
+    if not poster:
+        return
+    raw_items = row.get("items")
+    items = (
+        [
+            iid
+            for iid in raw_items[:FREIGHT_MAX_PACKAGE_UNITS]
+            if isinstance(iid, str) and iid
+        ]
+        if isinstance(raw_items, list)
+        else []
+    )
+    raw_gathered = row.get("gathered_items")
+    gathered = (
+        [iid for iid in raw_gathered if isinstance(iid, str)]
+        if isinstance(raw_gathered, list)
+        else []
+    )
+    state = row.get("state")
+    if state not in ("open", "carried", "delivered", "expired", "lost"):
+        state = "open"
+    money = _freight_recovery_money(row)
+    entry = get_score_entry(poster)
+    if items:
+        entry.setdefault("item_bank", []).extend(items)
+        for iid in items:
+            if iid in gathered:
+                gathered.remove(iid)
+                _credit_gathered(poster, iid, 1)
+    # Each branch mirrors the settlement the same state would have reached if
+    # the row had stayed loaded. Delivered already paid the hauler, and a loss
+    # forfeits the deposit, so neither pays it out twice.
+    if state in ("open", "carried"):
+        owed = money["fee"] + money["bonus"]
+    elif state == "expired":
+        owed = min(money["refund"], money["fee"] + money["bonus"])
+    elif state == "delivered":
+        owed = min(money["refund"], money["bonus"])
+    else:
+        owed = min(money["refund"], money["fee"] + money["deposit"] + money["bonus"])
+    if state == "carried":
+        hauler = _freight_identity(row.get("hauler"))
+        if hauler and hauler != poster:
+            held = get_score_entry(hauler)
+            held["gold_bank"] = held.get("gold_bank", 0) + money["deposit"]
+    if owed:
+        entry["gold_bank"] = entry.get("gold_bank", 0) + owed
+    mark_scores_dirty()
 
 
 def load_freight(path=None):
@@ -2368,15 +2468,31 @@ def load_freight(path=None):
             f"{FREIGHT_VERSION}; not loaded"
         )
         return {}
-    FREIGHT_STATS.update(data.get("stats") or {})
+    stats = data.get("stats")
+    if isinstance(stats, dict):
+        for key in FREIGHT_STAT_KEYS:
+            value = _finite_int(stats.get(key), minimum=0)
+            if value is not None:
+                FREIGHT_STATS[key] = value
     raw = data.get("contracts")
     if not isinstance(raw, list):
         return {}
     loaded = {}
+    rejected = []
     for row in raw[:FREIGHT_MAX_CONTRACTS]:
         rec = _normalize_freight_record(row)
         if rec is not None:
             loaded[rec["id"]] = rec
+        else:
+            rejected.append(row)
+    if rejected and _save_freight_rows(
+        loaded_from, list(loaded.values()), dict(FREIGHT_STATS)
+    ):
+        # The bad rows are gone from disk before any payout, so a crash cannot
+        # pay the same claim twice after a restart.
+        for row in rejected:
+            _recover_freight_row(row)
+        mark_freight_dirty()
     _freight_counter = itertools.count(max(loaded) + 1 if loaded else 1)
     return loaded
 
@@ -10724,23 +10840,24 @@ async def _freight_post(player, msg):
             player, {"type": "error", "text": "Freight has to go somewhere else."}
         )
         return
-    try:
-        fee = int(msg.get("fee", 0))
-    except (TypeError, ValueError):
-        fee = 0
-    if fee <= 0:
+    fee = _finite_int(msg.get("fee", 0), minimum=1, maximum=FREIGHT_MAX_GOLD)
+    if fee is None:
         await send(player, {"type": "error", "text": "Name a fee of at least 1 gold."})
         return
-    try:
-        bonus = max(0, int(msg.get("bonus", 0) or 0))
-        bonus_seconds = max(0, int(msg.get("bonus_seconds", 0) or 0))
-    except (TypeError, ValueError):
+    bonus = _finite_int(msg.get("bonus", 0) or 0, minimum=0, maximum=FREIGHT_MAX_GOLD)
+    if bonus is None:
         bonus = 0
-        bonus_seconds = 0
+    seconds = _finite_int(
+        msg.get("bonus_seconds", 0) or 0,
+        minimum=0,
+        maximum=FREIGHT_TTL_SECONDS,
+    )
     if bonus:
         # Rush money only pays for speed, so it rides the same escrow as the
         # fee and is handed back to the poster when the target is missed.
-        bonus_seconds = bonus_seconds or FREIGHT_BONUS_DEFAULT_SECONDS
+        bonus_seconds = seconds or FREIGHT_BONUS_DEFAULT_SECONDS
+    else:
+        bonus_seconds = seconds or 0
     up_front = fee + bonus
     if player.gold < up_front:
         await send(
@@ -10810,15 +10927,12 @@ async def _freight_post(player, msg):
             },
         )
         return
-    gathered_items = []
-    for iid in package:
-        if int(_gather_credits(player.name).get(iid, 0) or 0) > 0:
-            gathered_items.append(iid)
-        player.inventory.remove(iid)
-        _spend_gathered(player, iid)
-    player.gold -= up_front
-    cid = next(_freight_counter)
+    gathered_items = [
+        iid for iid in package if int(_gather_credits(player.name).get(iid, 0) or 0) > 0
+    ]
     now = time.time()
+    bonus_until = now + bonus_seconds if bonus else 0.0
+    cid = next(_freight_counter)
     rec = {
         "id": cid,
         "poster": _freight_identity(player.name),
@@ -10830,7 +10944,7 @@ async def _freight_post(player, msg):
         "fee": fee,
         "deposit": max(1, (fee * FREIGHT_DEPOSIT_PCT) // 100),
         "bonus": bonus,
-        "bonus_until": now + bonus_seconds if bonus else 0.0,
+        "bonus_until": bonus_until,
         "posted_at": now,
         "expires_at": now + FREIGHT_TTL_SECONDS,
         "state": "open",
@@ -10839,6 +10953,16 @@ async def _freight_post(player, msg):
         "lost_at": 0.0,
         "gathered_items": gathered_items,
     }
+    if any(
+        _finite_number(rec[key]) is None
+        for key in ("bonus_until", "posted_at", "expires_at")
+    ):
+        await send(player, {"type": "error", "text": "That deadline is not usable."})
+        return
+    for iid in package:
+        player.inventory.remove(iid)
+        _spend_gathered(player, iid)
+    player.gold -= up_front
     FREIGHT[cid] = rec
     FREIGHT_STATS["posted"] += 1
     FREIGHT_STATS["fee_paid"] += fee
