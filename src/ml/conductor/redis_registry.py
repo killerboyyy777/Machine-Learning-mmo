@@ -153,7 +153,7 @@ class RedisRegistry(RegistryBackend):
         with self._lock():
             rows = self._rows()
             if agent_id in rows:
-                return _entry(rows[agent_id], self)
+                return _safe_entry(rows[agent_id], self)
             alive = sum(1 for row in rows.values() if row.get("alive", True))
             if alive >= self.max_agents:
                 raise RuntimeError(f"Registry full ({self.max_agents} agents)")
@@ -293,7 +293,9 @@ class RedisRegistry(RegistryBackend):
                 json.dump(data, f, indent=2)
             os.replace(tmp, path)
             for row in self._rows().values():
-                self.save_lineage(row["agent_id"])
+                entry = _safe_entry(row)
+                if entry is not None:
+                    self.save_lineage(entry.agent_id)
             self.prune_lineages()
 
     def load(self, path=None):
