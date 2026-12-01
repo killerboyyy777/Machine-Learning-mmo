@@ -643,6 +643,66 @@ if HAVE_TORCH:
             assert not torch.equal(farm.agent.q.q_head.weight.detach(), before)
         print("LOST_CONNECTION_STEP_OK")
 
+    def test_duck_typed_farm_without_dist_updates_best():
+        from types import SimpleNamespace
+
+        from dqn_agent import TorchDQNAgent
+        from ml_env import N_ACTIONS, OBS_SIZE
+        from torch_farm import TextMMOEnv
+
+        next_obs = TextMMOEnv("stub")._build_obs()
+        next_obs.update(gold_raw=0.0, inv_names=[], own_orders=[], score_raw=10.0)
+
+        class _ScoringEnv:
+            async def step(self, action):
+                return dict(next_obs), 1.0, False, {}
+
+            def valid_action_mask(self):
+                return [1] * N_ACTIONS
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            best = os.path.join(tmp, "b.pt")
+            agent = TorchDQNAgent(name="Duck", rnd_lambda=0.0)
+            farm = SimpleNamespace(
+                args=SimpleNamespace(
+                    name_prefix="T",
+                    url="ws://127.0.0.1:9",
+                    reward_formula=None,
+                    best_weights=best,
+                ),
+                agent=agent,
+                spawn_rooms=[],
+                spawn_room_for=lambda index: None,
+                stop=asyncio.Event(),
+                steps=0,
+                last_best_score=0.0,
+            )
+
+            def reserve_step():
+                farm.steps += 1
+                return farm.steps <= 1
+
+            async def checkpoint(force=False):
+                return None
+
+            farm.reserve_step = reserve_step
+            farm.checkpoint = checkpoint
+            runner = Runner(0, farm)
+
+            async def _reset():
+                runner.features = [0.0] * OBS_SIZE
+                runner.obs = {"score_raw": 0.0}
+
+            runner.reset = _reset
+            runner.env = _ScoringEnv()
+            asyncio.run(runner.run())
+            assert farm.last_best_score == 10.0
+            assert agent.best_score == 10.0
+        print("DUCK_FARM_BEST_OK")
+
     def test_two_rank_zero_gradient_applies_same_update():
         import threading
 
@@ -914,6 +974,7 @@ def main():
         test_sync_between_backward_and_optimizer_step()
         test_early_replay_warmup_applies_update()
         test_lost_connection_applies_update()
+        test_duck_typed_farm_without_dist_updates_best()
         test_two_rank_zero_gradient_applies_same_update()
         test_initial_model_broadcast_from_rank_zero()
         test_small_step_budgets_stop_instead_of_running_forever()

@@ -469,7 +469,7 @@ class Runner:
                 self.score = next_obs["score_raw"]
                 self.steps += 1
                 if self.score > self.farm.last_best_score:
-                    if self.farm.dist.config.is_distributed:
+                    if _dist(self.farm).config.is_distributed:
                         self.farm.pending_best = max(self.farm.pending_best, self.score)
                     else:
                         # Snapshot immediately so the saved best never lags
