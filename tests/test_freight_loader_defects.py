@@ -16,6 +16,7 @@ import server as srv  # noqa: E402
 
 ITEM = sorted(srv.ITEM_DEFS)[0]
 INF = "1e9999"
+FUTURE = "1e100"
 SENT = []
 
 
@@ -48,7 +49,8 @@ def _restore():
 
 
 def _write(path, payload):
-    text = json.dumps(payload).replace('"1e9999"', "1e9999")
+    text = json.dumps(payload)
+    text = text.replace('"1e9999"', "1e9999").replace('"1e100"', "1e100")
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
 
@@ -186,13 +188,13 @@ def test_forged_refund_rejected(tmp):
         4,
         state="expired",
         items=[],
-        refund=10**9,
+        refund=30,
         expires_at=time.time() - 1,
     )
     delivered = _row(
         5,
         state="delivered",
-        refund=10**9,
+        refund=30,
         delivered_at=time.time(),
         hauler="Hauler",
     )
@@ -205,8 +207,102 @@ def test_forged_refund_rejected(tmp):
         },
     )
     assert set(srv.load_freight(path)) == {1}
-    assert srv.get_score_entry("FreightPoster").get("gold_bank", 0) == 0
+    # Expiry can return fee + bonus only. A delivered row already paid the
+    # hauler, so its forged refund is worth nothing here.
+    assert srv.get_score_entry("FreightPoster").get("gold_bank", 0) == 20
+    assert srv.get_score_entry("Hauler").get("gold_bank", 0) == 0
     print("FREIGHT_REFUND_INVARIANT_OK")
+
+
+def test_forged_escrow_rejected(tmp):
+    srv.SCORES.clear()
+    path = os.path.join(tmp, "freight.json")
+    big_deposit = _row(
+        6,
+        state="carried",
+        expires_at=FUTURE,
+        hauler="Hauler",
+        fee=20,
+        deposit=100000,
+    )
+    big_fee = _row(
+        7,
+        state="carried",
+        expires_at=FUTURE,
+        hauler="Hauler",
+        fee=100000,
+        deposit=5,
+        bonus=100000,
+    )
+    _write(
+        path,
+        {
+            "version": srv.FREIGHT_VERSION,
+            "contracts": [_row(1), big_deposit, big_fee],
+            "stats": {},
+        },
+    )
+    assert set(srv.load_freight(path)) == {1}
+    assert srv.get_score_entry("Hauler").get("gold_bank", 0) == 0
+    assert srv.get_score_entry("FreightPoster").get("gold_bank", 0) == 0
+    print("FREIGHT_ESCROW_INVARIANT_OK")
+
+
+def test_carried_future_expiry(tmp):
+    srv.SCORES.clear()
+    path = os.path.join(tmp, "freight.json")
+    carried = _row(
+        8,
+        state="carried",
+        expires_at=FUTURE,
+        hauler="Hauler",
+        fee=20,
+        deposit=5,
+    )
+    _write(
+        path,
+        {"version": srv.FREIGHT_VERSION, "contracts": [_row(1), carried], "stats": {}},
+    )
+    assert set(srv.load_freight(path)) == {1}
+    poster = srv.get_score_entry("FreightPoster")
+    hauler = srv.get_score_entry("Hauler")
+    assert ITEM in poster.get("item_bank", []), poster
+    assert poster.get("gold_bank", 0) == 20, poster
+    assert hauler.get("gold_bank", 0) == 5, hauler
+    print("FREIGHT_CARRIED_EXPIRY_OK")
+
+
+def test_carried_restart_no_double_refund(tmp):
+    srv.SCORES.clear()
+    path = os.path.join(tmp, "freight.json")
+    carried = _row(
+        9,
+        state="carried",
+        expires_at=FUTURE,
+        hauler="Hauler",
+        fee=20,
+        deposit=5,
+    )
+    _write(
+        path,
+        {"version": srv.FREIGHT_VERSION, "contracts": [_row(1), carried], "stats": {}},
+    )
+    assert set(srv.load_freight(path)) == {1}
+    poster = srv.get_score_entry("FreightPoster")
+    hauler = srv.get_score_entry("Hauler")
+    before = (
+        list(poster.get("item_bank", [])),
+        poster.get("gold_bank", 0),
+        hauler.get("gold_bank", 0),
+    )
+    assert set(srv.load_freight(path)) == {1}
+    after = (
+        list(poster.get("item_bank", [])),
+        poster.get("gold_bank", 0),
+        hauler.get("gold_bank", 0),
+    )
+    assert after == before, (before, after)
+    print("FREIGHT_CARRIED_RESTART_OK")
 
 
 def main():
@@ -217,6 +313,9 @@ def main():
             test_future_expiry_recovered(tmp)
             test_bad_state_recovered(tmp)
             test_forged_refund_rejected(tmp)
+            test_forged_escrow_rejected(tmp)
+            test_carried_future_expiry(tmp)
+            test_carried_restart_no_double_refund(tmp)
     finally:
         _restore()
     print("ALL_FREIGHT_LOADER_DEFECTS_OK")

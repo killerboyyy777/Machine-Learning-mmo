@@ -492,6 +492,7 @@ FREIGHT_DELIVERED_RETENTION_SECONDS = 86400
 FREIGHT_BONUS_DEFAULT_SECONDS = 1800
 FREIGHT_TIME_SKEW_SECONDS = 300
 FREIGHT_MAX_GOLD = 100000
+FREIGHT_RECOVERY_MAX_GOLD = 1000
 # NPC stations trade with each other and post their own consignments. The
 # goods are real items already lying at the origin station, so a station
 # contract creates no items; only the fee is minted, on delivery, as payment
@@ -2370,6 +2371,20 @@ def _save_freight_rows(path, rows, stats):
     )
 
 
+def _freight_recovery_money(row):
+    """Escrow a rejected row could have held, or zero when it cannot be trusted."""
+    money = {
+        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_RECOVERY_MAX_GOLD)
+        for key in ("fee", "deposit", "bonus", "refund")
+    }
+    if any(value is None for value in money.values()):
+        return {key: 0 for key in money}
+    expected = max(1, money["fee"] * FREIGHT_DEPOSIT_PCT // 100) if money["fee"] else 0
+    if money["deposit"] != expected:
+        return {key: 0 for key in money}
+    return money
+
+
 def _recover_freight_row(row):
     """Bank goods and escrow a rejected row still owes, not what it claims."""
     if not isinstance(row, dict) or row.get("poster_kind") == "station":
@@ -2396,10 +2411,7 @@ def _recover_freight_row(row):
     state = row.get("state")
     if state not in ("open", "carried", "delivered", "expired", "lost"):
         state = "open"
-    money = {
-        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_MAX_GOLD) or 0
-        for key in ("fee", "deposit", "bonus", "refund")
-    }
+    money = _freight_recovery_money(row)
     entry = get_score_entry(poster)
     if items:
         entry.setdefault("item_bank", []).extend(items)
@@ -2407,15 +2419,17 @@ def _recover_freight_row(row):
             if iid in gathered:
                 gathered.remove(iid)
                 _credit_gathered(poster, iid, 1)
+    # Each branch mirrors the settlement the same state would have reached if
+    # the row had stayed loaded. Delivered already paid the hauler, and a loss
+    # forfeits the deposit, so neither pays it out twice.
     if state in ("open", "carried"):
         owed = money["fee"] + money["bonus"]
     elif state == "expired":
         owed = min(money["refund"], money["fee"] + money["bonus"])
+    elif state == "delivered":
+        owed = min(money["refund"], money["bonus"])
     else:
-        owed = min(
-            money["refund"],
-            money["fee"] + money["deposit"] + money["bonus"],
-        )
+        owed = min(money["refund"], money["fee"] + money["deposit"] + money["bonus"])
     if state == "carried":
         hauler = _freight_identity(row.get("hauler"))
         if hauler and hauler != poster:
