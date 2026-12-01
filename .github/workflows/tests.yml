@@ -70,6 +70,7 @@ jobs:
       - run: python tests/test_soak_args.py
       - run: python tests/test_gm_unit.py
       - run: python tests/test_farm_resume.py
+      - run: python tests/test_botfarm_checkpoint_defects.py
       - run: python tests/test_distributed.py
       - run: python tests/test_training_health.py
       - run: python tests/test_ml_cli_guards.py

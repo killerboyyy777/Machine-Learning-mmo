@@ -210,6 +210,7 @@ class Farm:
     def __init__(self, args):
         self.args = args
         self.stop = asyncio.Event()
+        self.failed = None
         self.steps = 0
         self.epsilon = args.epsilon_start
         self.agent = LinearQAgent(OBS_SIZE, N_ACTIONS)
@@ -281,8 +282,8 @@ class Farm:
         # Full LinearQAgent format (weights, bias, training_steps, dims,
         # version) so restarts resume the epsilon schedule (#231: the old
         # weights+bias-only blob reset training_steps to 0 on every load).
-        self.agent.save(WEIGHTS_FILE)
-        print(f"Saved current weights to {WEIGHTS_FILE}")
+        self.agent.save(self.args.weights)
+        print(f"Saved current weights to {self.args.weights}")
 
 
 class BotRunner:
@@ -333,42 +334,44 @@ class BotRunner:
                 await asyncio.sleep(delay)
 
     async def run(self):
-        await self._reset_with_retry()
-        if self.policy is not None:
-            await self.run_scripted()
-            return
-        while not self.farm.stop.is_set():
-            if not self.farm.reserve_step():
-                break
-            action = self.farm.agent.act(
-                self.features, self.farm.epsilon_now(), self.env.valid_action_mask()
-            )
-            try:
-                next_obs, reward, done, info = await self.env.step(action)
-            except (ConnectionError, OSError, websockets.ConnectionClosed):
-                await self._reset_with_retry()
-                continue
-            next_features = flatten_obs(next_obs)
-            self.farm.agent.update(
-                self.features,
-                action,
-                reward,
-                next_features,
-                done,
-                self.env.valid_action_mask(),
-            )
-            self.farm.agent.training_steps += 1
+        try:
+            await self._reset_with_retry()
+            if self.policy is not None:
+                await self.run_scripted()
+                return
+            while not self.farm.stop.is_set():
+                if not self.farm.reserve_step():
+                    break
+                action = self.farm.agent.act(
+                    self.features, self.farm.epsilon_now(), self.env.valid_action_mask()
+                )
+                try:
+                    next_obs, reward, done, info = await self.env.step(action)
+                except (ConnectionError, OSError, websockets.ConnectionClosed):
+                    await self._reset_with_retry()
+                    continue
+                next_features = flatten_obs(next_obs)
+                self.farm.agent.update(
+                    self.features,
+                    action,
+                    reward,
+                    next_features,
+                    done,
+                    self.env.valid_action_mask(),
+                )
+                self.farm.agent.training_steps += 1
 
-            self.features = next_features
-            self.score = next_obs["score_raw"]
-            self.recent_rewards.append(reward)
-            if len(self.recent_rewards) > self.farm.args.reward_window:
-                del self.recent_rewards[0]
-            self.total_steps += 1
+                self.features = next_features
+                self.score = next_obs["score_raw"]
+                self.recent_rewards.append(reward)
+                if len(self.recent_rewards) > self.farm.args.reward_window:
+                    del self.recent_rewards[0]
+                self.total_steps += 1
 
-            if done:
-                await self._reset_with_retry()
-        await self.env.close()
+                if done:
+                    await self._reset_with_retry()
+        finally:
+            await self.env.close()
 
     async def run_scripted(self):
         """Fixed-baseline loop: policy picks actions, no weights update.
@@ -390,7 +393,6 @@ class BotRunner:
             self.total_steps += 1
             if done:
                 await self._reset_with_retry()
-        await self.env.close()
 
 
 async def evaluator(farm):
@@ -404,7 +406,7 @@ async def evaluator(farm):
             label=f"{farm.args.bots} bots {farm.args.scripted}",
             seed=farm.args.seed,
             hparams=vars(farm.args),
-            checkpoint=WEIGHTS_FILE,
+            checkpoint=farm.args.weights,
             best_checkpoint=BEST_FILE,
         )
         print(f"[farm] run record: {run.run_id} ({run.path})")
@@ -418,13 +420,17 @@ async def evaluator(farm):
         while not farm.stop.is_set():
             await asyncio.sleep(farm.args.eval_every)
             if farm.steps >= farm.next_checkpoint:
-                cands = [b.fitness() for b in farm.bots]
-                cands = [c for c in cands if c is not None]
-                if cands and max(cands) > farm.best_fitness + 1e-6:
-                    best_bot = max(
-                        farm.bots, key=lambda b: b.fitness() or float("-inf")
-                    )
-                    farm.promote(max(cands), best_bot.score)
+                # Scripted baselines never update the shared agent, so their
+                # reward must not set the RL best checkpoint.
+                cands = [
+                    (b.fitness(), b)
+                    for b in farm.bots
+                    if getattr(b, "policy", None) is None
+                ]
+                cands = [(fit, b) for fit, b in cands if fit is not None]
+                if cands and max(fit for fit, _ in cands) > farm.best_fitness + 1e-6:
+                    fit, best_bot = max(cands, key=lambda pair: pair[0])
+                    farm.promote(fit, best_bot.score)
                 while farm.next_checkpoint <= farm.steps:
                     farm.next_checkpoint += max(1, farm.args.checkpoint_every)
             # periodic status line so you can watch the farm from the console
@@ -444,12 +450,17 @@ async def evaluator(farm):
                     epsilon=farm.epsilon_now(),
                 )
         if run is not None:
-            run.finish(
-                steps=farm.steps,
-                fitness=(
+            finish = {
+                "steps": farm.steps,
+                "fitness": (
                     farm.best_fitness if farm.best_fitness > float("-inf") else None
                 ),
-            )
+            }
+            failed = getattr(farm, "failed", None)
+            if failed is not None:
+                finish["status"] = "failed"
+                finish["error"] = f"{type(failed).__name__}: {failed}"
+            run.finish(**finish)
             print(f"[farm] run {run.run_id} -> {run.manifest['status']}")
 
 
@@ -573,15 +584,19 @@ async def main():
     print(f"[farm] {args.bots} bots training on {args.url} - Ctrl+C to stop.")
 
     interrupted = False
+    failed = None
     try:
         await asyncio.gather(*bot_tasks)
     except KeyboardInterrupt:
         print("\nStopping (KeyboardInterrupt)...")
         interrupted = True
-        farm.stop.set()
+    except Exception as exc:
+        failed = exc
+        farm.failed = exc
+        print(f"\nStopping (runner failure: {exc!r})...")
     finally:
-        if not farm.stop.is_set():
-            farm.stop.set()
+        farm.stop.set()
+        await asyncio.gather(*bot_tasks, return_exceptions=True)
         await asyncio.gather(eval_task, return_exceptions=True)
 
     print("\n--- Farm summary ---")
@@ -592,12 +607,14 @@ async def main():
         f"  best kept: {farm.best_fitness if farm.best_fitness > float('-inf') else 0.0:.4f} fitness, "
         f"score={farm.best_score if farm.best_score > float('-inf') else 0.0:.2f}"
     )
+    if failed is not None:
+        print(f"  stopped after runner error: {failed!r}")
     farm.save_weights()
     if farm.best_fitness > float("-inf"):
         print(f"  best policy snapshot: {BEST_FILE}")
 
-    # Exit with code 1 if interrupted by Ctrl+C, else 0 (steps exhausted / normal end)
-    raise SystemExit(1 if interrupted else 0)
+    # Exit with code 1 when the run ended early, else 0 (steps exhausted).
+    raise SystemExit(1 if (interrupted or failed is not None) else 0)
 
 
 if __name__ == "__main__":

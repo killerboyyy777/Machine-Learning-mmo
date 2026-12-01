@@ -114,7 +114,7 @@ import json as _json  # noqa: E402
 
 assert _json.load(open(farm_mod.BEST_FILE))["fitness"] == 0.5
 farm.save_weights()
-assert os.path.isfile(farm_mod.WEIGHTS_FILE)
+assert os.path.isfile(args.weights)
 print("FARM_MATH_OK")
 
 # --- torch DQN store/learn/save (skips cleanly without torch) ---
