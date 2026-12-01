@@ -745,6 +745,7 @@ class Supervisor:
 
     async def _run_with_recovery(self, at):
         """Run an agent task, handling crashes gracefully."""
+        expired = False
         try:
             async for event in at.run():
                 # An episode finished under this policy, so whatever it did
@@ -753,11 +754,22 @@ class Supervisor:
                 self._clear_policy_faults(at.policy_fn)
                 self.registry.record_episode(at.agent_id, event["reward"])
                 self._log_episode(at.agent_id, event)
+                retired = False
                 if self._episode_hook is not None:
                     try:
-                        self._episode_hook(at.agent_id, event)
+                        retired = bool(self._episode_hook(at.agent_id, event))
                     except Exception:
                         pass
+                entry = self.registry.get(at.agent_id)
+                if retired or (entry is not None and not entry.alive):
+                    # Lifetime expiry ends the loop at this boundary: a reset
+                    # here would log in and act past the agent's budget.
+                    # Keep the idle task registered so reap() still closes
+                    # its env and accounts the churn death.
+                    if entry is not None:
+                        entry.alive = False
+                    expired = True
+                    at.done.set()
                 if self._mixer is not None:
                     try:
                         floor = self._floor_fn(at.env)
@@ -783,12 +795,13 @@ class Supervisor:
                 at.agent_id, at.episodes, at.total_reward, error=traceback.format_exc()
             )
         finally:
-            # A restart installs a fresh task and spec while this one is
-            # shutting down; its teardown must not drop the replacement.
-            owns_spec = self._tasks.get(at.agent_id) is at
-            self._tasks.pop(at.agent_id, None)
-            if owns_spec:
-                self._drop_specs((at.agent_id,))
+            if not expired:
+                # A restart installs a fresh task and spec while this one is
+                # shutting down; its teardown must not drop the replacement.
+                owns_spec = self._tasks.get(at.agent_id) is at
+                self._tasks.pop(at.agent_id, None)
+                if owns_spec:
+                    self._drop_specs((at.agent_id,))
             self._release_policy(at)
             # The agent isn't running anymore (cancelled, crashed, or
             # reaped): drop it from the mixer too, or dead ids pile up in
@@ -921,6 +934,14 @@ class Supervisor:
                 self._mixer.assign_one(agent_id)
             except Exception:
                 pass
+        if not started and agent_id not in self._tasks:
+            # The old task is already gone, so a live row with no task is a
+            # ghost: reap() only walks _tasks and churn counts it toward the
+            # cap. Retire it so the next churn tick can replace it.
+            entry = self.registry.get(agent_id)
+            if entry is not None and entry.alive:
+                entry.alive = False
+            self._drop_specs((agent_id,))
         return started
 
     async def reap(self):

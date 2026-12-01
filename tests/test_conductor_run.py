@@ -75,6 +75,99 @@ async def _supervisor_flow(tmpdir):
     print("SUPERVISOR_FLOW_OK")
 
 
+async def _churn_expiry_stops_episode_loop(tmpdir):
+    """#1218: an expired agent must not reset into another episode."""
+    reg = Registry(os.path.join(tmpdir, "expiry"), max_agents=2)
+    aid = "expire-1"
+    reg.register(aid, "linear")
+    churn = ChurnManager(reg, arrivals_per_minute=0)
+    churn._next_arrival = float("inf")
+    churn._lifetimes[aid] = 1
+
+    resets = []
+    actions = []
+
+    class CountingEnv(FakeEnv):
+        async def reset(self):
+            resets.append(1)
+            return await super().reset()
+
+    def policy(obs, agent_id):
+        actions.append(1)
+        return 0
+
+    sup = Supervisor(reg, episode_hook=churn.report_episode)
+    assert await sup.start_agent(aid, lambda i: CountingEnv(), policy) is True
+    for _ in range(100):
+        task = sup._tasks.get(aid)
+        if task is not None and task.task.done():
+            break
+        await asyncio.sleep(0.01)
+    task = sup._tasks[aid]
+    assert task.task.done(), "expired agent kept running"
+    assert task.episodes == 1, task.episodes
+    assert len(resets) == 1, resets
+    assert len(actions) == 1, actions
+    assert reg.get(aid).alive is False
+    # The idle task stays for reap, which closes it and logs the death.
+    assert await sup.reap() == 1
+    assert aid not in sup._tasks
+    await sup.stop_all()
+    print("CHURN_EXPIRY_BOUNDARY_OK")
+
+
+async def _failed_restart_no_ghost(tmpdir):
+    """#1219: a failed restart must not leave a live row with no task."""
+    reg = Registry(os.path.join(tmpdir, "restart-fail"), max_agents=20)
+    churn = ChurnManager(
+        reg,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        top_up_per_tick=1,
+    )
+    churn._next_arrival = float("inf")
+    sup = Supervisor(reg, max_concurrent=20, episode_hook=churn.report_episode)
+    doomed = [f"r{i}" for i in range(5)]
+    calls = {}
+
+    def factory(agent_id):
+        if agent_id in doomed:
+            calls[agent_id] = calls.get(agent_id, 0) + 1
+            if calls[agent_id] > 1:
+                raise RuntimeError("factory exploded on restart")
+        return FakeEnv()
+
+    for i in range(20):
+        aid = doomed[i] if i < len(doomed) else f"ok{i}"
+        reg.register(aid, "linear")
+        assert await sup.start_agent(aid, factory, lambda o, a: 0) is True
+    assert len(reg.alive_agents()) == len(sup._tasks) == 20
+    for aid in doomed:
+        assert await sup.restart_agent(aid) is False
+
+    # Five failed restarts retire five rows: the 15/20 gate shape, with no
+    # ghost left for reap and no spec stranded for a later restart.
+    assert len(reg.alive_agents()) == len(sup._tasks) == 15
+    for aid in doomed:
+        assert reg.get(aid).alive is False
+        assert aid not in sup._tasks and aid not in sup._specs
+    assert await sup.reap() == 0
+
+    # Churn refills one slot per tick and each fresh id can start, so the
+    # cap recovers from 15/20 to 20/20 without a manual intervention.
+    for _ in doomed:
+        spawned = churn.tick(1.0)
+        assert len(spawned) == 1, spawned
+        new_id = spawned[0]
+        assert new_id not in doomed
+        assert (
+            await sup.start_agent(new_id, lambda i: FakeEnv(), lambda o, a: 0) is True
+        )
+    assert len(reg.alive_agents()) == len(sup._tasks) == 20
+    await sup.stop_all()
+    print("RESTART_FAILURE_NO_GHOST_OK")
+
+
 async def _conductor_run(tmpdir):
     cond = Conductor(
         os.path.join(tmpdir, "cond"),
@@ -236,6 +329,8 @@ async def _conductor_resume_restarts_tasks(tmpdir):
 async def main():
     tmpdir = tempfile.mkdtemp()
     await _supervisor_flow(tmpdir)
+    await _churn_expiry_stops_episode_loop(tmpdir)
+    await _failed_restart_no_ghost(tmpdir)
     await _conductor_run(tmpdir)
     await _conductor_resume(tmpdir)
     # A geometric draw can be tiny even with a huge mean; pin it so the
