@@ -133,7 +133,7 @@ def parse_args():
         "--max-steps",
         type=int,
         default=500,
-        help="env steps per episode (episodes drive mixer/PBT/status)",
+        help="env steps per episode (episodes drive mixer/status)",
     )
     p.add_argument("--step-timeout", type=float, default=30.0)
     p.add_argument(

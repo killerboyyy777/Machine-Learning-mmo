@@ -12,8 +12,9 @@ import shutil
 import time
 from pathlib import Path
 
-from .registry import RESET_MODES, AgentEntry, _is_number
-from .registry_backend import RegistryBackend
+from . import registry as _registry
+from .registry import RESET_MODES, AgentEntry
+from .registry_backend import REDIS_URL_ENV, RegistryBackend
 
 
 def _text(value):
@@ -63,49 +64,20 @@ def _row(entry):
 
 def _entry(row, backend=None):
     """Rebuild an entry from one stored row, skipping torn fields."""
-    entry = _SharedEntry(
-        row["agent_id"],
-        row["agent_type"],
-        row.get("branch", "experimental"),
-        row.get("checkpoint", ""),
-        goal=row.get("goal"),
-        character=row.get("character"),
-        parent_id=row.get("parent_id"),
-    )
+    entry = _registry._entry_from_row(row, _SharedEntry)
     entry.created_at = row.get("created_at", entry.created_at)
     entry.last_active = row.get("last_active", entry.last_active)
-    entry.episodes = row.get("episodes", 0)
-    total = row.get("total_reward")
-    if total is None:
-        total = row.get("mean_reward", 0) * entry.episodes
-    entry.total_reward = total
-    entry.alive = row.get("alive", True)
     if backend is not None:
         entry._backend = backend
     return entry
 
 
-def _valid_row(row):
-    """Apply the same field checks as Registry.load to one snapshot row."""
-    if not isinstance(row, dict):
-        return False
-    if not isinstance(row.get("agent_id"), str):
-        return False
-    if not isinstance(row.get("agent_type"), str):
-        return False
-    if not isinstance(row.get("branch", "experimental"), str):
-        return False
-    for name in ("character", "parent_id"):
-        value = row.get(name)
-        if value is not None and not isinstance(value, str):
-            return False
-    if row.get("goal") is not None and not isinstance(row["goal"], dict):
-        return False
-    if not _is_number(row.get("episodes", 0)):
-        return False
-    if "total_reward" in row:
-        return _is_number(row["total_reward"])
-    return _is_number(row.get("mean_reward", 0))
+def _safe_entry(row, backend=None):
+    """Decode a row, or return None when an external writer tore its fields."""
+    try:
+        return _entry(row, backend)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 class RedisRegistry(RegistryBackend):
@@ -125,7 +97,7 @@ class RedisRegistry(RegistryBackend):
             import redis
 
             client = redis.Redis.from_url(
-                url or os.environ.get("TEXTMMO_REDIS_URL") or "redis://localhost:6379/0"
+                url or os.environ.get(REDIS_URL_ENV) or "redis://localhost:6379/0"
             )
         self._client = client
         digest = hashlib.sha1(str(self.base_dir.resolve()).encode()).hexdigest()[:12]
@@ -190,6 +162,9 @@ class RedisRegistry(RegistryBackend):
                 for row in rows.values()
                 if row.get("alive", True) and row.get("character")
             }
+            # A taken role is reassigned here, unlike the default backend:
+            # two processes can claim the same free role before either row
+            # lands, and the second claim must still get a distinct name.
             if character in taken:
                 character = None
                 for i in range(self.max_agents):
@@ -229,24 +204,19 @@ class RedisRegistry(RegistryBackend):
             return None
 
     def get(self, agent_id):
-        row = self._row_or_none(agent_id)
-        if row is None:
-            return None
-        try:
-            return _entry(row, self)
-        except (KeyError, TypeError, ValueError):
-            return None
+        return _safe_entry(self._row_or_none(agent_id), self)
 
     def alive_agents(self, agent_type=None, branch=None):
         agents = []
         for row in self._rows().values():
-            if not row.get("alive", True):
+            entry = _safe_entry(row, self)
+            if entry is None or not entry.alive:
                 continue
-            if agent_type and row.get("agent_type") != agent_type:
+            if agent_type and entry.agent_type != agent_type:
                 continue
-            if branch and row.get("branch") != branch:
+            if branch and entry.branch != branch:
                 continue
-            agents.append(_entry(row, self))
+            agents.append(entry)
         return agents
 
     def record_episode(self, agent_id, reward):
@@ -284,8 +254,9 @@ class RedisRegistry(RegistryBackend):
                 return None
             self._client.hdel(self._agents_key, agent_id)
             self._client.lrem(self._order_key, 1, agent_id)
-            entry = _entry(row)
-            entry.alive = False
+            entry = _safe_entry(row)
+            if entry is not None:
+                entry.alive = False
             return entry
 
     def mark_dead(self, agent_id):
@@ -295,7 +266,7 @@ class RedisRegistry(RegistryBackend):
                 return None
             row["alive"] = False
             self._put(agent_id, row)
-            return _entry(row, self)
+            return _safe_entry(row, self)
 
     def snapshot(self):
         rows = self._rows()
@@ -304,7 +275,9 @@ class RedisRegistry(RegistryBackend):
         agents = []
         for agent_id in ids:
             if agent_id in rows:
-                agents.append(_entry(rows[agent_id]).to_dict())
+                entry = _safe_entry(rows[agent_id])
+                if entry is not None:
+                    agents.append(entry.to_dict())
         return {
             "total": len(agents),
             "alive": sum(1 for agent in agents if agent["alive"]),
@@ -346,16 +319,18 @@ class RedisRegistry(RegistryBackend):
         with self._lock():
             rows = self._rows()
             for row in agents:
-                if not _valid_row(row):
+                try:
+                    entry = _entry(row)
+                except (AttributeError, KeyError, TypeError, ValueError) as e:
                     print(
                         f"Warning: {os.path.basename(path)}: skipping malformed "
-                        "agent entry"
+                        f"agent entry ({e})"
                     )
                     continue
-                agent_id = row["agent_id"]
+                agent_id = entry.agent_id
                 if agent_id in rows:
                     continue
-                self._put(agent_id, _row(_entry(row)))
+                self._put(agent_id, _row(entry))
                 self._client.rpush(self._order_key, agent_id)
 
     def lineage_dir(self, agent_id):
