@@ -68,6 +68,7 @@ COMPANION_MAX_PLAYERS = 5000
 # minutes out per downing left it riding ~20% of swings and the gate measured
 # 8.2% companion damage share against a 20% floor (#590).
 COMPANION_DOWNED_SECONDS = 60
+COMPANION_TIME_SKEW_SECONDS = 300
 # A downed pet retreats, then comes back whole. It used to return at 25% hp,
 # which died to the next hit; once the civilian rooms were lethal enough to
 # hold the gate civ floor, that turned every pet into a near-permanent
@@ -1964,6 +1965,11 @@ def _normalize_companion_record(rec):
         acquired_at = 0.0
     if not all(math.isfinite(v) for v in (xp, downed_until, acquired_at)):
         return None
+    if (
+        downed_until
+        > time.time() + COMPANION_DOWNED_SECONDS + COMPANION_TIME_SKEW_SECONDS
+    ):
+        downed_until = 0.0
     if hp > 0:
         downed_until = 0.0
     elif downed_until <= 0:
@@ -2014,8 +2020,11 @@ def load_companions(path=None):
             break
         if not isinstance(row, dict):
             continue
+        raw_companions = row.get("companions")
+        if not isinstance(raw_companions, list):
+            continue
         records = []
-        for rec in list(row.get("companions") or [])[:COMPANION_MAX_PER_PLAYER]:
+        for rec in raw_companions[:COMPANION_MAX_PER_PLAYER]:
             norm = _normalize_companion_record(rec)
             if norm is not None:
                 records.append(norm)
@@ -2023,12 +2032,14 @@ def load_companions(path=None):
             continue
         try:
             active = int(row.get("active", 0) or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             active = 0
         active = max(0, min(active, len(records) - 1))
         try:
             updated_at = float(row.get("updated_at", 0) or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            updated_at = 0.0
+        if not math.isfinite(updated_at):
             updated_at = 0.0
         loaded[str(key).lower()] = {
             "companions": records,
@@ -4337,7 +4348,11 @@ def _companion_revive_cost(rec, now=None):
     if not _companion_is_downed(rec, now):
         return 0
     now = now if now is not None else time.time()
-    remaining = max(0.0, float(rec.get("downed_until", 0) or 0) - now)
+    deadline = _finite_number(rec.get("downed_until", 0) or 0)
+    remaining = max(0.0, (deadline or 0.0) - now)
+    remaining = min(
+        remaining, float(COMPANION_DOWNED_SECONDS + COMPANION_TIME_SKEW_SECONDS)
+    )
     seconds = int(remaining)
     if remaining > seconds:
         seconds += 1
