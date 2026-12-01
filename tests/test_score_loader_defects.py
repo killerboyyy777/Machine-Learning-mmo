@@ -1,4 +1,4 @@
-"""Score loader must sanitize fields used by scoring and command paths (#1192, #1201, #1202, #1203).
+"""Score loader must sanitize fields used by scoring and command paths (#1192, #1201, #1202, #1203, #1204).
 
 Run from the repo root:  python tests/test_score_loader_defects.py
 """
@@ -197,6 +197,96 @@ def test_craft_job_limits(tmp):
     print("SCORE_CRAFT_JOB_LIMITS_OK")
 
 
+def test_canonical_job_round_trip(tmp):
+    recipe = srv.RECIPES["iron_plate"]
+    assert recipe["inputs"]["iron_ore"] == 2
+    job = {
+        "id": 7,
+        "recipe": "iron_plate",
+        "result": recipe["result"],
+        "output_qty": srv._craft_output_qty(recipe),
+        "ticks_total": srv._craft_ticks(recipe),
+        "started_at": time.time(),
+        "inputs": dict(recipe["inputs"]),
+        "gathered_inputs": dict(recipe["inputs"]),
+        "tier": recipe.get("tier", 0),
+    }
+    srv.SCORES_FILE = os.path.join(tmp, "scores.json")
+    srv.SCORES = {"crafter": {"display_name": "Crafter", "craft_jobs": [job]}}
+    assert srv.save_scores()
+    srv.SCORES = srv.load_scores()
+    loaded = srv.get_score_entry("Crafter")["craft_jobs"][0]
+    assert loaded["inputs"] == recipe["inputs"], loaded["inputs"]
+    assert loaded["gathered_inputs"] == recipe["inputs"], loaded["gathered_inputs"]
+    assert loaded["inputs"]["iron_ore"] == 2, loaded["inputs"]
+    print("SCORE_CRAFT_JOB_ROUND_TRIP_OK")
+
+
+def test_history_scalar_preserved(tmp):
+    _load(
+        tmp,
+        {
+            "alice": {
+                "history": [
+                    ["hit", 3],
+                    ["gather", 2.5],
+                    ["move", "north"],
+                ]
+            }
+        },
+    )
+    history = srv.get_score_entry("Alice")["history"]
+    assert history[0] == ["hit", 3], history
+    assert type(history[0][1]) is int, history
+    assert type(history[1][1]) is float, history
+    print("SCORE_HISTORY_SCALAR_OK")
+
+
+def test_pending_recipe_cap(tmp):
+    _load(
+        tmp,
+        {
+            "alice": {
+                "craft_pending": [
+                    {
+                        "id": 1,
+                        "recipe": "iron_plate",
+                        "result": "iron_plate",
+                        "qty": 24,
+                        "kind": "output",
+                    },
+                    {
+                        "id": 2,
+                        "recipe": "iron_plate",
+                        "result": "iron_plate",
+                        "qty": 1,
+                        "kind": "output",
+                    },
+                ]
+            }
+        },
+    )
+    pending = srv.get_score_entry("Alice")["craft_pending"]
+    assert pending[0]["qty"] <= 2, pending
+    assert pending[1]["qty"] == 1, pending
+    print("SCORE_PENDING_RECIPE_CAP_OK")
+
+
+def test_invalid_job_view(tmp):
+    view = srv._craft_job_view(
+        {
+            "id": 1,
+            "ticks_total": HUGE,
+            "started_at": float("inf"),
+            "result": "iron_plate",
+        },
+        time.time(),
+    )
+    assert view["seconds_left"] == 0, view
+    assert view["ready"] is False, view
+    print("SCORE_INVALID_JOB_VIEW_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -205,6 +295,10 @@ def main():
             test_history_signatures(tmp)
             test_market_slots_cap(tmp)
             test_craft_job_limits(tmp)
+            test_canonical_job_round_trip(tmp)
+            test_history_scalar_preserved(tmp)
+            test_pending_recipe_cap(tmp)
+            test_invalid_job_view(tmp)
     finally:
         _restore()
     print("ALL_SCORE_LOADER_DEFECTS_OK")

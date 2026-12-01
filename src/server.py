@@ -1704,10 +1704,12 @@ def _normalize_score_job(job):
         for iid, count in raw.items():
             if allowed is not None and iid not in allowed:
                 continue
-            cap = qty_cap
+            cap = CRAFT_SAVE_MAX_UNITS
             if allowed is not None:
-                expected = _finite_int(allowed.get(iid), minimum=0, maximum=qty_cap)
-                cap = 0 if expected is None else expected
+                expected = _finite_int(
+                    allowed.get(iid), minimum=0, maximum=CRAFT_SAVE_MAX_UNITS
+                )
+                cap = CRAFT_SAVE_MAX_UNITS if expected is None else expected
             value = _finite_int(count, minimum=0, maximum=cap)
             if value is not None and value > 0:
                 clean[str(iid)] = value
@@ -1717,11 +1719,25 @@ def _normalize_score_job(job):
 
 def _normalize_score_pending(item):
     row = dict(item)
+    cap = CRAFT_SAVE_MAX_UNITS
+    rid = row.get("recipe")
+    recipe = RECIPES.get(rid) if isinstance(rid, str) else None
+    if recipe is not None:
+        counts = [
+            _finite_int(value, minimum=0, maximum=cap)
+            for value in (
+                recipe.get("output_qty", 1),
+                *(recipe.get("inputs") or {}).values(),
+            )
+        ]
+        counts = [value for value in counts if value is not None]
+        if counts:
+            cap = max(counts)
     qty = _finite_int(row.get("qty"), minimum=1)
     if qty is None:
         row.pop("qty", None)
     else:
-        row["qty"] = min(qty, CRAFT_SAVE_MAX_UNITS)
+        row["qty"] = min(qty, cap)
     gathered = _finite_int(row.get("gathered"), minimum=0)
     if gathered is None:
         row.pop("gathered", None)
@@ -1740,10 +1756,9 @@ def _normalize_score_signature(sig):
         elif isinstance(item, str):
             clean.append(item[:120])
         else:
-            number = _finite_number(item)
-            if number is None:
+            if _finite_number(item) is None:
                 return None
-            clean.append(number)
+            clean.append(item)
     return clean
 
 
@@ -7547,6 +7562,8 @@ def _queue_craft_pending(
 
 def _craft_job_view(job, now):
     ticks_left = _craft_ticks_left(job, now)
+    deadline = _craft_deadline(job)
+    finite = math.isfinite(deadline)
     return {
         "id": job.get("id"),
         "recipe": job.get("recipe"),
@@ -7554,8 +7571,8 @@ def _craft_job_view(job, now):
         "output_qty": job.get("output_qty", 1),
         "ticks_total": job.get("ticks_total", CRAFT_JOB_DEFAULT_TICKS),
         "ticks_left": ticks_left,
-        "seconds_left": max(0, int(_craft_deadline(job) - now)),
-        "ready": ticks_left == 0,
+        "seconds_left": max(0, int(deadline - now)) if finite else 0,
+        "ready": finite and ticks_left == 0,
     }
 
 
