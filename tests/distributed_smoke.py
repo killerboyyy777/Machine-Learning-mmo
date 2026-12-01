@@ -63,17 +63,33 @@ def main():
             )
 
     # One rank has no gradient. The collective must still run with a zero
-    # buffer, otherwise its peer would wait forever.
+    # buffer, and both ranks must receive the reduced update.
     module.zero_grad(set_to_none=True)
     if config.rank == 1:
         module.weight.grad = torch.full_like(module.weight, 2.0)
     context.sync_q_gradients(module)
-    if config.rank == 1 and not torch.allclose(
-        module.weight.grad, torch.ones_like(module.weight)
+    if not torch.allclose(module.weight.grad, torch.ones_like(module.weight)):
+        raise AssertionError(f"rank {config.rank}: zero-buffer update")
+
+    from dqn_agent import TorchDQNAgent
+
+    model = TorchDQNAgent(name=f"r{config.rank}", rnd_lambda=0.0)
+    with torch.no_grad():
+        for param in model.q.parameters():
+            param.add_(float(config.rank))
+    context.broadcast_model(model)
+    signature = torch.tensor(
+        [sum(float(p.detach().sum()) for p in model.q.parameters())],
+        dtype=torch.float64,
+    )
+    gathered_signatures = [
+        torch.zeros_like(signature) for _ in range(config.world_size)
+    ]
+    dist.all_gather(gathered_signatures, signature)
+    if not all(
+        torch.allclose(value, gathered_signatures[0]) for value in gathered_signatures
     ):
-        raise AssertionError(f"rank {config.rank}: zero-buffer sync")
-    if config.rank == 0 and module.weight.grad is not None:
-        raise AssertionError(f"rank {config.rank}: unexpected gradient")
+        raise AssertionError(f"rank {config.rank}: initial model broadcast")
 
     agent = _Agent()
     agent._rnd_mean = float(config.rank + 1)
@@ -84,7 +100,7 @@ def main():
         torch.zeros(2, dtype=torch.float64) for _ in range(config.world_size)
     ]
     dist.all_gather(gathered_stats, local_stats)
-    expected_stats = torch.tensor([1.5, 3.0], dtype=torch.float64)
+    expected_stats = torch.tensor([1.5, 3.25], dtype=torch.float64)
     for stats in gathered_stats:
         if not torch.allclose(stats, expected_stats):
             raise AssertionError(f"rank {config.rank}: RND stats {stats.tolist()}")

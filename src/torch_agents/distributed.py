@@ -89,13 +89,17 @@ def shared_agent_name(prefix, config):
 
 
 def step_budget(total, config):
-    """Give every rank the same step budget, dropping an uneven remainder.
+    """Give every rank the same finite budget, or None for unlimited.
 
     A remainder would let low ranks take one extra step, and their extra
-    collective would wait forever for peers that already finished.
+    collective would wait forever for peers that already finished. An uneven
+    total below the world size is rejected at the CLI; if one reaches here its
+    zero budget stops the run instead of turning into an unlimited one.
     """
-    if not config.is_distributed or total <= 0:
-        return total
+    if not config.is_distributed:
+        return None if total <= 0 else total
+    if total <= 0:
+        return None
     return total // config.world_size
 
 
@@ -119,8 +123,11 @@ class ProcessGroup:
     def barrier(self):
         pass
 
-    def all_reduce_grads(self, parameters):
+    def broadcast_state(self, agent):
         pass
+
+    def all_reduce_grads(self, parameters, best=None):
+        return best
 
     def average_pair(self, first, second):
         return first, second
@@ -151,26 +158,68 @@ class TorchProcessGroup(ProcessGroup):
     def barrier(self):
         self._dist.barrier()
 
-    def all_reduce_grads(self, parameters):
+    def broadcast_state(self, agent):
+        if self.config.is_primary:
+            state = {
+                "q": agent.q.state_dict(),
+                "target": agent.target.state_dict(),
+                "optimizer": agent.optimizer.state_dict(),
+                "rnd_pred": agent.rnd_pred.state_dict(),
+                "rnd_opt": agent.rnd_opt.state_dict(),
+                "rnd_target": agent.rnd_target.state_dict(),
+                "rnd_mean": agent._rnd_mean,
+                "rnd_var": agent._rnd_var,
+                "best_score": agent.best_score,
+            }
+        else:
+            state = None
+        objects = [state]
+        self._dist.broadcast_object_list(objects, src=0)
+        if self.config.is_primary:
+            return
+        state = objects[0]
+        agent.q.load_state_dict(state["q"])
+        agent.target.load_state_dict(state["target"])
+        agent.optimizer.load_state_dict(state["optimizer"])
+        agent.rnd_pred.load_state_dict(state["rnd_pred"])
+        agent.rnd_opt.load_state_dict(state["rnd_opt"])
+        agent.rnd_target.load_state_dict(state["rnd_target"])
+        agent._rnd_mean = state["rnd_mean"]
+        agent._rnd_var = state["rnd_var"]
+        agent.best_score = state["best_score"]
+
+    def all_reduce_grads(self, parameters, best=None):
         import torch
 
         world = self.config.world_size
         for param in parameters:
             grad = param.grad
-            if grad is None:
+            missing = grad is None
+            if missing:
                 # A missing gradient still needs a collective. Skipping it
                 # would shift every later all-reduce out of order on this rank.
                 grad = torch.zeros_like(param)
             self._dist.all_reduce(grad, op=self._dist.ReduceOp.SUM)
             grad.div_(world)
+            if missing:
+                param.grad = grad
+        if best is not None:
+            value = torch.tensor([float(best)], dtype=torch.float64)
+            self._dist.all_reduce(value, op=self._dist.ReduceOp.MAX)
+            best = float(value[0])
+        return best
 
     def average_pair(self, first, second):
         import torch
 
-        values = torch.tensor([float(first), float(second)], dtype=torch.float64)
+        values = torch.tensor(
+            [float(first), float(second) + float(first) ** 2], dtype=torch.float64
+        )
         self._dist.all_reduce(values, op=self._dist.ReduceOp.SUM)
         values /= self.config.world_size
-        return float(values[0]), float(values[1])
+        mean = float(values[0])
+        variance = float(values[1]) - mean**2
+        return mean, variance
 
     def close(self):
         if self._open:
@@ -201,9 +250,14 @@ class DistributedContext:
     def episode_id(self, runner_index, episode_count):
         return episode_id(runner_index, episode_count, self.config)
 
-    def sync_q_gradients(self, q_module):
+    def broadcast_model(self, agent):
         if self.config.is_distributed:
-            self.pg.all_reduce_grads(q_module.parameters())
+            self.pg.broadcast_state(agent)
+
+    def sync_q_gradients(self, q_module, best=None):
+        if self.config.is_distributed:
+            return self.pg.all_reduce_grads(q_module.parameters(), best)
+        return best
 
     def reconcile_rnd(self, agent):
         """Average RND running stats across ranks into every local agent."""
@@ -236,12 +290,13 @@ class StepSync:
     def reserve(self):
         self.steps += 1
 
-    def sync(self, module, zero=False):
+    def sync(self, module, zero=False, best=None):
         """Perform this step's collective. Zero means no learn ran this step."""
         if zero:
             module.zero_grad(set_to_none=True)
-        self.context.sync_q_gradients(module)
+        reduced_best = self.context.sync_q_gradients(module, best=best)
         self.collectives += 1
+        return reduced_best
 
     def aligned(self):
         return self.collectives == self.steps

@@ -450,9 +450,10 @@ class TorchDQNAgent:
         self.replay_idx = (self.replay_idx + 1) % self.replay_size
 
     def sync_gradients(self) -> None:
-        """Contribute a zero-gradient collective for a step with no learn."""
+        """Apply the reduced update for a step with no local learn."""
         if self.gradient_sync is not None:
             self.gradient_sync(self.q, zero=True)
+            self.optimizer.step()
 
     def learn(self) -> dict[str, float | None]:
         """One learning step: sample a minibatch from replay and perform
