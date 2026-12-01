@@ -91,6 +91,7 @@ jobs:
       - run: python tests/test_dungeon_descent.py
       - run: python tests/test_env_attack_mask.py
       - run: python tests/test_freight.py
+      - run: python tests/test_freight_loader_defects.py
       - run: python tests/test_guilds.py
       - run: python tests/test_guild_membership.py
       - run: python tests/test_guild_ranks.py
