@@ -731,6 +731,7 @@ class TorchDQNAgent:
                 "target_state_dict": self.target.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "rnd_pred_state_dict": self.rnd_pred.state_dict(),
+                "rnd_target_state_dict": self.rnd_target.state_dict(),
                 "rnd_opt_state_dict": self.rnd_opt.state_dict(),
                 "rnd_mean": self._rnd_mean,
                 "rnd_var": self._rnd_var,
@@ -767,6 +768,7 @@ class TorchDQNAgent:
             "target": copy.deepcopy(self.target.state_dict()),
             "optimizer": copy.deepcopy(self.optimizer.state_dict()),
             "rnd_pred": copy.deepcopy(self.rnd_pred.state_dict()),
+            "rnd_target": copy.deepcopy(self.rnd_target.state_dict()),
             "rnd_opt": copy.deepcopy(self.rnd_opt.state_dict()),
             "rnd_mean": self._rnd_mean,
             "rnd_var": self._rnd_var,
@@ -783,6 +785,7 @@ class TorchDQNAgent:
         self.target.load_state_dict(snapshot["target"])
         self.optimizer.load_state_dict(snapshot["optimizer"])
         self.rnd_pred.load_state_dict(snapshot["rnd_pred"])
+        self.rnd_target.load_state_dict(snapshot["rnd_target"])
         self.rnd_opt.load_state_dict(snapshot["rnd_opt"])
         self._rnd_mean = snapshot["rnd_mean"]
         self._rnd_var = snapshot["rnd_var"]
@@ -826,6 +829,16 @@ class TorchDQNAgent:
                     self.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
                 except RuntimeError as e:
                     print(f"RND predictor shape changed, starting fresh: {e}")
+            if "rnd_target_state_dict" in ckpt:
+                try:
+                    self.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
+                except RuntimeError as e:
+                    print(f"RND target shape changed, starting fresh: {e}")
+            else:
+                print(
+                    f"Checkpoint {path} predates RND target state; the fresh "
+                    f"target defines a new novelty feature space."
+                )
             if "rnd_opt_state_dict" in ckpt:
                 try:
                     self.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
