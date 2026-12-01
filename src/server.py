@@ -439,6 +439,7 @@ BANK_ROOMS = frozenset({"town_square", "market"})
 # is cheap early and a real late-game gold sink.
 MARKET_ORDER_SLOTS_BASE = 3
 MARKET_SLOT_PRICE_BASE = 50
+MARKET_SLOTS_MAX = 64
 # Stale market listings: shelves, not storage. A day is generous for a live
 # game and bounds forgotten listings. Expired items go back to online
 # sellers; offline sellers keep listings until they return -- there is no
@@ -1612,6 +1613,9 @@ def _finite_int(value, minimum=None, maximum=None):
 # No character reaches level 1000 on the XP curve, and xp_to_next overflows
 # a float not long after it, so a higher stored level is corrupt data (#1130).
 SCORE_LEVEL_MAX = 1000
+SCORE_TIME_SKEW_SECONDS = 300
+SCORE_HISTORY_MAX = 200
+SCORE_SIGNATURE_MAX = 8
 SCORE_INT_FIELDS = {
     "level": (1, SCORE_LEVEL_MAX),
     "gold_bank": (0, None),
@@ -1627,7 +1631,7 @@ SCORE_INT_FIELDS = {
     "quest_remedy_completions": (0, None),
     "quest_tonic_completions": (0, None),
     "crafts_total": (0, None),
-    "market_slots": (0, None),
+    "market_slots": (0, MARKET_SLOTS_MAX),
     "wild_deaths": (0, None),
     "civ_deaths": (0, None),
 }
@@ -1688,6 +1692,23 @@ def _normalize_score_pending(item):
     return row
 
 
+def _normalize_score_signature(sig):
+    if not isinstance(sig, (list, tuple)) or len(sig) > SCORE_SIGNATURE_MAX:
+        return None
+    clean = []
+    for item in sig:
+        if isinstance(item, bool):
+            clean.append(item)
+        elif isinstance(item, str):
+            clean.append(item[:120])
+        else:
+            number = _finite_number(item)
+            if number is None:
+                return None
+            clean.append(number)
+    return clean
+
+
 def _normalize_score_entry(entry):
     """Keep usable fields and drop the ones that would break a game path."""
     if not isinstance(entry, dict):
@@ -1714,6 +1735,11 @@ def _normalize_score_entry(entry):
             if value is None:
                 norm.pop(key)
             else:
+                if (
+                    key == "dungeon_left_ts"
+                    and value > time.time() + SCORE_TIME_SKEW_SECONDS
+                ):
+                    value = 0.0
                 norm[key] = value
     for key in SCORE_BOOL_FIELDS:
         if key in norm and not isinstance(norm[key], bool):
@@ -1732,7 +1758,11 @@ def _normalize_score_entry(entry):
     if "history" in norm:
         history = norm["history"]
         norm["history"] = (
-            [list(sig) for sig in history if isinstance(sig, (list, tuple))]
+            [
+                clean
+                for sig in history[:SCORE_HISTORY_MAX]
+                if (clean := _normalize_score_signature(sig)) is not None
+            ]
             if isinstance(history, list)
             else []
         )
@@ -1770,9 +1800,14 @@ def _normalize_score_entry(entry):
             clean = {}
             for name, times in kills.items():
                 if isinstance(times, list):
-                    clean[str(name)] = [
-                        ts for ts in times if _finite_number(ts) is not None
-                    ]
+                    stamps = []
+                    for ts in times:
+                        if isinstance(ts, bool):
+                            continue
+                        number = _finite_number(ts)
+                        if number is not None:
+                            stamps.append(number)
+                    clean[str(name)] = stamps
             norm["kills_by_npc"] = clean
         else:
             norm["kills_by_npc"] = {}
@@ -4379,7 +4414,7 @@ def item_suggested_price(iid):
 
 def market_slot_price(current_slots):
     """Gold cost of the next stall slot: doubling from the base price."""
-    extra = max(0, current_slots - MARKET_ORDER_SLOTS_BASE)
+    extra = max(0, min(current_slots, MARKET_SLOTS_MAX) - MARKET_ORDER_SLOTS_BASE)
     return MARKET_SLOT_PRICE_BASE * (2**extra)
 
 
