@@ -58,17 +58,30 @@ print(
     f"RND_NOVELTY_OK (seen={b_seen:.4f} novel_mean={sum(b_novels)/len(b_novels):.4f})"
 )
 
-# --- RND state survives save/load ---
+# --- RND state survives save/load, including the frozen target ---
 with tempfile.TemporaryDirectory() as tmp:
     path = os.path.join(tmp, "rnd.pt")
-    before = {k: v.clone() for k, v in agent.rnd_pred.state_dict().items()}
+    before_pred = {k: v.clone() for k, v in agent.rnd_pred.state_dict().items()}
+    before_target = {k: v.clone() for k, v in agent.rnd_target.state_dict().items()}
+    probe = [0.2 * ((i % 5) + 1) for i in range(OBS_SIZE)]
     agent.save_weights(path)
+    saved_mean, saved_var = agent._rnd_mean, agent._rnd_var
+    bonus_before = agent.rnd_bonus(probe)
+
+    torch.manual_seed(999)
     fresh = TorchDQNAgent(rnd_lambda=0.1)
+    assert any(
+        not torch.equal(fresh.rnd_target.state_dict()[k], v)
+        for k, v in before_target.items()
+    )
     assert fresh.load_weights(path)
-    for k, v in before.items():
+    for k, v in before_pred.items():
         assert torch.equal(fresh.rnd_pred.state_dict()[k], v), k
-    assert fresh._rnd_mean == agent._rnd_mean
-    assert fresh._rnd_var == agent._rnd_var
+    for k, v in before_target.items():
+        assert torch.equal(fresh.rnd_target.state_dict()[k], v), k
+    assert fresh._rnd_mean == saved_mean
+    assert fresh._rnd_var == saved_var
+    assert fresh.rnd_bonus(probe) == bonus_before
 print("RND_PERSISTENCE_OK")
 
 # --- rnd_lambda=0 disables curiosity: learn() reports rnd 0.0 and the
@@ -105,5 +118,30 @@ with tempfile.TemporaryDirectory() as tmp:
     old = TorchDQNAgent()
     assert old.load_weights(path)
 print("RND_BACKWARD_COMPAT_OK")
+
+# --- a predictor-only checkpoint keeps the fresh frozen target ---
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "old_target.pt")
+    torch.save(
+        {
+            "q_state_dict": agent.q.state_dict(),
+            "target_state_dict": agent.target.state_dict(),
+            "optimizer_state_dict": agent.optimizer.state_dict(),
+            "rnd_pred_state_dict": agent.rnd_pred.state_dict(),
+            "rnd_mean": agent._rnd_mean,
+            "rnd_var": agent._rnd_var,
+            "training_steps": 0,
+            "learn_step": 0,
+            "best_score": 0.0,
+            "obs_size": OBS_SIZE,
+        },
+        path,
+    )
+    legacy = TorchDQNAgent()
+    kept_target = {k: v.clone() for k, v in legacy.rnd_target.state_dict().items()}
+    assert legacy.load_weights(path)
+    for k, v in kept_target.items():
+        assert torch.equal(legacy.rnd_target.state_dict()[k], v), k
+print("RND_TARGET_BACKWARD_COMPAT_OK")
 
 print("ALL_RND_OK")
