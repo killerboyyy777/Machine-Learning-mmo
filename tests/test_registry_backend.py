@@ -425,6 +425,44 @@ def test_redis_uses_shared_row_decoder(tmp):
     print("REDIS_SHARED_DECODER_OK")
 
 
+def test_redis_register_torn_row_is_skipped(tmp):
+    """An existing torn row cannot raise when an agent is re-registered."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    torn = {
+        "agent_id": "torn",
+        "agent_type": "linear",
+        "episodes": 2.0,
+        "mean_reward": "oops",
+    }
+    client.hset(backend._agents_key, "torn", json.dumps(torn))
+    assert backend.register("torn", "linear") is None
+
+    fresh = backend.register("fresh", "linear")
+    assert fresh is not None and fresh.agent_id == "fresh"
+    assert backend.register("fresh", "torch").agent_id == "fresh"
+    print("REDIS_TORN_REREGISTER_OK")
+
+
+def test_redis_save_skips_non_dict_rows(tmp):
+    """A non-dict row cannot raise while saving a snapshot."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=3, client=client)
+    backend.register("good", "linear")
+    client.hset(backend._agents_key, "junk", json.dumps([1, 2, 3]))
+    backend.save()
+    path = os.path.join(tmp, "registry.json")
+    with open(path) as f:
+        data = json.load(f)
+    assert [a["agent_id"] for a in data["agents"]] == ["good"], data
+    assert backend.get("good") is not None
+    print("REDIS_SAVE_NON_DICT_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -435,4 +473,6 @@ if __name__ == "__main__":
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
     test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
+    test_redis_register_torn_row_is_skipped(tempfile.mkdtemp())
+    test_redis_save_skips_non_dict_rows(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
