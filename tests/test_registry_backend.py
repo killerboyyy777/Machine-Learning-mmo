@@ -463,6 +463,46 @@ def test_redis_save_skips_non_dict_rows(tmp):
     print("REDIS_SAVE_NON_DICT_OK")
 
 
+def test_redis_capacity_count_tolerates_non_dict_row(tmp):
+    """A junk row under another key must not break the capacity count."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=1, client=client)
+    client.hset(backend._agents_key, "junk", json.dumps([1, 2, 3]))
+
+    entry = backend.register("new", "linear")
+    assert entry is not None and entry.agent_id == "new"
+    expect_raises(RuntimeError, lambda: backend.register("second", "linear"))
+    print("REDIS_CAPACITY_NON_DICT_OK")
+
+
+def test_redis_role_pool_tolerates_broken_rows(tmp):
+    """Broken rows must not break role allocation from the shared pool."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=1, client=client)
+    client.hset(backend._agents_key, "junk", json.dumps([1, 2, 3]))
+    assert backend.alloc_character() == "role_0"
+
+    other = FakeRedis()
+    other_backend = RedisRegistry(
+        os.path.join(tmp, "other"), max_agents=2, client=other
+    )
+    torn = {
+        "agent_id": "torn",
+        "agent_type": "linear",
+        "character": ["role_0"],
+        "alive": True,
+    }
+    other.hset(other_backend._agents_key, "torn", json.dumps(torn))
+    assert other_backend.alloc_character() == "role_0"
+    entry = other_backend.register("new", "linear", character="role_0")
+    assert entry.character == "role_0"
+    print("REDIS_ROLE_POOL_BROKEN_ROWS_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -475,4 +515,6 @@ if __name__ == "__main__":
     test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
     test_redis_register_torn_row_is_skipped(tempfile.mkdtemp())
     test_redis_save_skips_non_dict_rows(tempfile.mkdtemp())
+    test_redis_capacity_count_tolerates_non_dict_row(tempfile.mkdtemp())
+    test_redis_role_pool_tolerates_broken_rows(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
