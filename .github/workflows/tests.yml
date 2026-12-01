@@ -140,6 +140,7 @@ jobs:
       - run: python tests/test_scores_version.py
       - run: python tests/test_score_loader_defects.py
       - run: python tests/test_loader_robustness.py
+      - run: python tests/test_loader_new_state_defects.py
       - run: python tests/test_writer_failure.py
 
   live:
