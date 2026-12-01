@@ -138,6 +138,65 @@ def test_market_slots_cap(tmp):
     print("SCORE_MARKET_SLOTS_CAP_OK")
 
 
+def test_craft_job_limits(tmp):
+    now = time.time()
+    _load(
+        tmp,
+        {
+            "alice": {
+                "display_name": "Alice",
+                "craft_jobs": [
+                    {
+                        "id": 1,
+                        "recipe": "iron_plate",
+                        "result": "iron_plate",
+                        "output_qty": 10**9,
+                        "ticks_total": HUGE,
+                        "started_at": now - 1000,
+                        "inputs": {"iron_ore": 10**9},
+                        "gathered_inputs": {"iron_ore": 10**9},
+                        "tier": 2,
+                    },
+                    {
+                        "id": 2,
+                        "result": "iron_plate",
+                        "output_qty": 10**9,
+                        "ticks_total": HUGE,
+                        "started_at": now - 1000,
+                        "inputs": {"iron_ore": 10**9},
+                    },
+                ],
+                "craft_pending": [
+                    {
+                        "id": 3,
+                        "result": "iron_plate",
+                        "qty": 10**9,
+                        "kind": "output",
+                        "gathered": 0,
+                    }
+                ],
+            }
+        },
+    )
+    entry = srv.get_score_entry("Alice")
+    for job in entry["craft_jobs"]:
+        assert job["output_qty"] <= srv.INVENTORY_CAP, job
+        assert job["ticks_total"] <= 100, job
+        for key in ("inputs", "gathered_inputs"):
+            for count in (job.get(key) or {}).values():
+                assert count <= srv.INVENTORY_CAP, job
+    assert entry["craft_jobs"][0]["result"] == srv.RECIPES["iron_plate"]["result"]
+    assert "result" not in entry["craft_jobs"][1]
+    assert entry["craft_pending"][0]["qty"] <= srv.INVENTORY_CAP
+    asyncio.run(srv.tick_craft_jobs(now))
+    final = srv.get_score_entry("Alice")
+    assert final["craft_jobs"] == [], final["craft_jobs"]
+    assert all(
+        item.get("qty", 0) <= srv.INVENTORY_CAP for item in final["craft_pending"]
+    ), final["craft_pending"]
+    print("SCORE_CRAFT_JOB_LIMITS_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +204,7 @@ def main():
             test_dungeon_future(tmp)
             test_history_signatures(tmp)
             test_market_slots_cap(tmp)
+            test_craft_job_limits(tmp)
     finally:
         _restore()
     print("ALL_SCORE_LOADER_DEFECTS_OK")

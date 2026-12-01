@@ -1616,6 +1616,9 @@ SCORE_LEVEL_MAX = 1000
 SCORE_TIME_SKEW_SECONDS = 300
 SCORE_HISTORY_MAX = 200
 SCORE_SIGNATURE_MAX = 8
+CRAFT_SAVE_MAX_UNITS = 24
+CRAFT_SAVE_MAX_TICKS = 100
+CRAFT_SAVE_DEFAULT_TICKS = 5
 SCORE_INT_FIELDS = {
     "level": (1, SCORE_LEVEL_MAX),
     "gold_bank": (0, None),
@@ -1666,29 +1669,64 @@ def _normalize_score_counts(mapping):
 
 def _normalize_score_job(job):
     row = dict(job)
-    ticks = _finite_int(row.get("ticks_total"), minimum=1)
+    recipe = (
+        RECIPES.get(row.get("recipe")) if isinstance(row.get("recipe"), str) else None
+    )
+    qty_cap = CRAFT_SAVE_MAX_UNITS
+    ticks_cap = CRAFT_SAVE_MAX_TICKS
+    if recipe is not None:
+        expected = _finite_int(recipe.get("output_qty", 1), minimum=1, maximum=qty_cap)
+        qty_cap = 1 if expected is None else expected
+        expected_ticks = _finite_int(
+            recipe.get("ticks", CRAFT_SAVE_DEFAULT_TICKS),
+            minimum=1,
+            maximum=ticks_cap,
+        )
+        ticks_cap = ticks_cap if expected_ticks is None else expected_ticks
+    ticks = _finite_int(row.get("ticks_total"), minimum=1, maximum=ticks_cap)
     row["ticks_total"] = 1 if ticks is None else ticks
     started = _finite_number(row.get("started_at"))
     row["started_at"] = 0.0 if started is None else started
-    qty = _finite_int(row.get("output_qty"), minimum=1)
+    qty = _finite_int(row.get("output_qty"), minimum=1, maximum=qty_cap)
     row["output_qty"] = 1 if qty is None else qty
+    if recipe is not None:
+        row["result"] = recipe.get("result")
+    else:
+        # Without a recipe there is no proof the output was paid for.
+        row.pop("result", None)
     for key in ("inputs", "gathered_inputs"):
         raw = row.get(key)
         if not isinstance(raw, dict):
             row.pop(key, None)
             continue
-        row[key] = _normalize_score_counts(raw)
+        allowed = recipe.get("inputs") if recipe is not None else None
+        clean = {}
+        for iid, count in raw.items():
+            if allowed is not None and iid not in allowed:
+                continue
+            cap = qty_cap
+            if allowed is not None:
+                expected = _finite_int(allowed.get(iid), minimum=0, maximum=qty_cap)
+                cap = 0 if expected is None else expected
+            value = _finite_int(count, minimum=0, maximum=cap)
+            if value is not None and value > 0:
+                clean[str(iid)] = value
+        row[key] = clean
     return row
 
 
 def _normalize_score_pending(item):
     row = dict(item)
-    for key, minimum in (("qty", 1), ("gathered", 0)):
-        value = _finite_int(row.get(key), minimum=minimum)
-        if value is None:
-            row.pop(key, None)
-        else:
-            row[key] = value
+    qty = _finite_int(row.get("qty"), minimum=1)
+    if qty is None:
+        row.pop("qty", None)
+    else:
+        row["qty"] = min(qty, CRAFT_SAVE_MAX_UNITS)
+    gathered = _finite_int(row.get("gathered"), minimum=0)
+    if gathered is None:
+        row.pop("gathered", None)
+    else:
+        row["gathered"] = gathered
     return row
 
 
@@ -7465,14 +7503,20 @@ def _craft_gathered_output_credit(gathered_inputs):
 
 
 def _craft_deadline(job):
-    ticks = max(1, int(job.get("ticks_total", CRAFT_JOB_DEFAULT_TICKS)))
-    return float(job.get("started_at", 0)) + ticks * NPC_TICK_SECONDS
+    ticks = _finite_int(job.get("ticks_total"), minimum=1, maximum=CRAFT_SAVE_MAX_TICKS)
+    started = _finite_number(job.get("started_at"))
+    if ticks is None or started is None:
+        return float("inf")
+    return started + ticks * NPC_TICK_SECONDS
 
 
 def _craft_ticks_left(job, now):
-    total = max(1, int(job.get("ticks_total", CRAFT_JOB_DEFAULT_TICKS)))
-    elapsed = max(0.0, now - float(job.get("started_at", 0)))
-    return max(0, total - int(elapsed // NPC_TICK_SECONDS))
+    ticks = _finite_int(job.get("ticks_total"), minimum=1, maximum=CRAFT_SAVE_MAX_TICKS)
+    started = _finite_number(job.get("started_at"))
+    if ticks is None or started is None:
+        return 0
+    elapsed = max(0.0, now - started)
+    return max(0, ticks - int(elapsed // NPC_TICK_SECONDS))
 
 
 def _craft_output_text(result, output_qty):
@@ -7580,10 +7624,9 @@ async def _finish_craft_job(entry, job, now):
     if not name or not result:
         return False
     job_id = job.get("id")
-    try:
-        output_qty = max(1, int(job.get("output_qty", 1)))
-    except (TypeError, ValueError):
-        output_qty = 1
+    output_qty = (
+        _finite_int(job.get("output_qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS) or 1
+    )
     output_text = _craft_output_text(result, output_qty)
     player = _online_player(name)
     room = _inventory_room(player) if player is not None else 0
@@ -7653,10 +7696,7 @@ async def _deliver_craft_pending(player, entry=None):
         if room <= 0:
             remaining.append(item)
             continue
-        try:
-            qty = max(1, int(item.get("qty", 1)))
-        except (TypeError, ValueError):
-            qty = 1
+        qty = _finite_int(item.get("qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS) or 1
         taken = min(qty, room)
         player.inventory.extend([item["result"]] * taken)
         gathered = int(item.get("gathered", 0) or 0)
