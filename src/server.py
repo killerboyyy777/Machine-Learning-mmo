@@ -2058,6 +2058,8 @@ def _normalize_companion_record(rec):
         acquired_at = 0.0
     if not all(math.isfinite(v) for v in (xp, downed_until, acquired_at)):
         return None
+    # XP is only ever earned, so a negative save cannot describe real progress.
+    xp = max(0.0, xp)
     if (
         downed_until
         > time.time() + COMPANION_DOWNED_SECONDS + COMPANION_TIME_SKEW_SECONDS
@@ -2324,6 +2326,7 @@ def _rebuild_guild_index():
 
 
 GUILDS_FILE_BLOCKED = False
+GUILD_ID_COLLISIONS = 0
 
 
 FREIGHT_FILE_BLOCKED = False
@@ -2345,6 +2348,7 @@ FREIGHT_STATS = {key: 0 for key in FREIGHT_STAT_KEYS}
 _freight_counter = itertools.count(1)
 _freight_dirty = False
 _freight_station_at = 0.0
+FREIGHT_DUPLICATE_IDS = 0
 
 FREIGHT_FIELDS = (
     "id",
@@ -2529,7 +2533,7 @@ def _recover_freight_row(row):
 
 
 def load_freight(path=None):
-    global FREIGHT_FILE_BLOCKED, _freight_counter
+    global FREIGHT_FILE_BLOCKED, _freight_counter, FREIGHT_DUPLICATE_IDS
     path = path or FREIGHT_FILE
     data = None
     loaded_from = None
@@ -2567,19 +2571,34 @@ def load_freight(path=None):
         return {}
     loaded = {}
     rejected = []
+    duplicates = []
     for row in raw[:FREIGHT_MAX_CONTRACTS]:
         rec = _normalize_freight_record(row)
-        if rec is not None:
-            loaded[rec["id"]] = rec
-        else:
+        if rec is None:
             rejected.append(row)
-    if rejected and _save_freight_rows(
+            continue
+        if rec["id"] in loaded:
+            # First row wins. The later row is cleaned from disk and its goods
+            # and escrow are banked, so neither contract disappears silently.
+            duplicates.append(rec)
+            continue
+        loaded[rec["id"]] = rec
+    if duplicates:
+        FREIGHT_DUPLICATE_IDS += len(duplicates)
+        print(
+            f"Warning: {os.path.basename(loaded_from)} has duplicate freight "
+            f"contract ids; keeping the first row and recovering the rest"
+        )
+    if (rejected or duplicates) and _save_freight_rows(
         loaded_from, list(loaded.values()), dict(FREIGHT_STATS)
     ):
         # The bad rows are gone from disk before any payout, so a crash cannot
         # pay the same claim twice after a restart.
         for row in rejected:
             _recover_freight_row(row)
+        for rec in duplicates:
+            if rec != loaded[rec["id"]]:
+                _recover_freight_row(rec)
         mark_freight_dirty()
     _freight_counter = itertools.count(max(loaded) + 1 if loaded else 1)
     return loaded
@@ -2655,8 +2674,25 @@ def _valid_guild_transfer(row, tid):
     )
 
 
+def _recover_duplicate_guild(record):
+    """Bank a colliding guild's vault so its stored property stays reachable."""
+    key = str(record.get("name_key") or "").strip().lower()
+    if not key:
+        return
+    entry = get_score_entry(key)
+    gold = _finite_int(record.get("vault_gold"), minimum=0)
+    if gold:
+        entry["gold_bank"] = entry.get("gold_bank", 0) + gold
+    items = record.get("vault_items")
+    if isinstance(items, list):
+        entry.setdefault("item_bank", []).extend(
+            iid for iid in items if isinstance(iid, str) and iid
+        )
+    mark_scores_dirty()
+
+
 def load_guilds(path=None):
-    global GUILDS_FILE_BLOCKED
+    global GUILDS_FILE_BLOCKED, GUILD_ID_COLLISIONS
     global GUILD_TRANSFERS, GUILD_TRANSFER_INCOMING, _guild_transfer_ids
     global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
     GUILD_TRANSFERS = {}
@@ -2689,6 +2725,7 @@ def load_guilds(path=None):
                 f"recovered from {os.path.basename(candidate)}"
             )
         guilds = {}
+        duplicates = []
         raw_guilds = data.get("guilds")
         if isinstance(raw_guilds, dict):
             for key, rec in raw_guilds.items():
@@ -2697,8 +2734,20 @@ def load_guilds(path=None):
                 except (TypeError, ValueError):
                     continue
                 record = _normalize_guild_record(guild_id, rec)
-                if record is not None:
-                    guilds[guild_id] = record
+                if record is None:
+                    continue
+                if guild_id in guilds:
+                    # The first key wins. The later record is cleaned from
+                    # disk and its vault is banked under the guild name.
+                    duplicates.append(record)
+                    continue
+                guilds[guild_id] = record
+        if duplicates:
+            GUILD_ID_COLLISIONS += len(duplicates)
+            print(
+                f"Warning: {os.path.basename(candidate)} has guild keys that "
+                f"normalize to the same id; keeping the first row and banking the rest"
+            )
         raw_tombstones = data.get("tombstones")
         tombstones = []
         if isinstance(raw_tombstones, list):
@@ -2775,6 +2824,17 @@ def load_guilds(path=None):
                 and gold >= 0
             ):
                 GUILD_GOLD_TRANSFERRED = gold
+        if duplicates:
+            clean = dict(data)
+            clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
+            if _atomic_json_write(candidate, clean, generations=0):
+                for record in duplicates:
+                    _recover_duplicate_guild(record)
+            else:
+                print(
+                    f"Warning: could not clean {os.path.basename(candidate)}; "
+                    "duplicate vault left in place, not banked"
+                )
         return guilds, tombstones
     return {}, []
 
@@ -4331,6 +4391,8 @@ def _valid_commission_row(row, cid):
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             return False
     if not 1 <= row["required_kills"] <= COMMISSION_MAX_KILLS:
+        return False
+    if row["reward_xp"] > COMMISSION_MAX_XP:
         return False
     if row.get("status") not in ("open", "completed", "cancelled", "expired"):
         return False
