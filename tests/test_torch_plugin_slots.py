@@ -155,17 +155,18 @@ def test_closing_envs_releases_per_env_state():
 
 
 def test_inference_and_learning_never_overlap():
-    started = threading.Event()
+    inference_entered = threading.Event()
+    release_inference = threading.Event()
     counters_lock = threading.Lock()
     active = {"count": 0, "peak": 0}
 
     class OverlapAgent(_FakeDQNAgent):
         def act(self, features, epsilon, mask=None):
-            started.set()
             with counters_lock:
                 active["count"] += 1
                 active["peak"] = max(active["peak"], active["count"])
-            time.sleep(0.05)
+            inference_entered.set()
+            assert release_inference.wait(2.0), "inference was never released"
             with counters_lock:
                 active["count"] -= 1
             return 0
@@ -174,7 +175,6 @@ def test_inference_and_learning_never_overlap():
             with counters_lock:
                 active["count"] += 1
                 active["peak"] = max(active["peak"], active["count"])
-            time.sleep(0.05)
             with counters_lock:
                 active["count"] -= 1
 
@@ -200,10 +200,20 @@ def test_inference_and_learning_never_overlap():
 
             async def interleave():
                 pending = asyncio.create_task(tasks[0]._call_policy(({}, "torch-a")))
-                seen = await asyncio.to_thread(started.wait, 2.0)
-                assert seen, "the policy never reached the worker thread"
-                plugin.learn({}, 0, 0.0, {}, False)
+                entered = await asyncio.to_thread(inference_entered.wait, 2.0)
+                assert entered, "the policy never reached the worker thread"
+                # The worker holds the shared lock until we release it, so
+                # learn must be refused instead of racing a sleep deadline.
+                try:
+                    plugin.learn({}, 0, 0.0, {}, False)
+                except torch_plugin.PluginBusy as exc:
+                    assert "shared torch agent lock" in str(exc), exc
+                else:
+                    raise AssertionError("learn ran while inference held the lock")
+                release_inference.set()
                 await pending
+                # With the lock free, the same learn call must go through.
+                plugin.learn({}, 0, 0.0, {}, False)
                 # A second agent shares the plugin and its policy worker.
                 await tasks[1]._call_policy(({}, "torch-b"))
 
