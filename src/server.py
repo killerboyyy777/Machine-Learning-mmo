@@ -444,6 +444,7 @@ MARKET_SLOT_PRICE_BASE = 50
 # sellers; offline sellers keep listings until they return -- there is no
 # item bank, and voiding player property is worse than listing it.
 MARKET_ORDER_TTL_SECONDS = 86400
+MARKET_TIME_SKEW_SECONDS = 300
 
 # Starting purse for brand-new characters (#258): 0 starting gold plus
 # unprovoked attrition forms a circular poverty trap (nothing affordable
@@ -4034,7 +4035,7 @@ def _valid_market_row(row, owner_key, seen):
     if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
         return False
     ts = _finite_number(row.get("ts"))
-    if ts is None:
+    if ts is None or ts > time.time() + MARKET_TIME_SKEW_SECONDS:
         return False
     row["ts"] = ts
     return True
@@ -4125,8 +4126,15 @@ def _valid_commission_row(row, cid):
         value = row.get(key)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             return False
+    if not 1 <= row["required_kills"] <= COMMISSION_MAX_KILLS:
+        return False
     if row.get("status") not in ("open", "completed", "cancelled", "expired"):
         return False
+    if row["status"] == "open":
+        if row["reward_gold"] <= 0 and row["reward_xp"] <= 0:
+            return False
+        if row["escrow"] != row["reward_gold"]:
+            return False
     ts = row.get("created_ts")
     return (
         isinstance(ts, (int, float))
