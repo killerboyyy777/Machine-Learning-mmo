@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -793,63 +794,97 @@ if HAVE_TORCH:
         print("ZERO_GRADIENT_UPDATE_OK")
 
     class _BroadcastPG(FakeProcessGroup):
-        def __init__(self, rank, world, shared, ready):
+        def __init__(self, rank, world, tmp):
             super().__init__(rank, world)
-            self.shared = shared
-            self.ready = ready
+            self.tmp = tmp
 
         def broadcast_state(self, agent):
-            super().broadcast_state(agent)
-            if self.rank == 0:
-                self.shared["state"] = {
-                    key: value.clone() for key, value in agent.q.state_dict().items()
-                }
-                self.ready.set()
-            else:
-                assert self.ready.wait(30), "rank 0 did not publish its state"
-                agent.q.load_state_dict(self.shared["state"])
+            import torch
 
-    def _broadcast_worker(rank, shared, seed, ready, tmp):
+            super().broadcast_state(agent)
+            state_path = os.path.join(self.tmp, "q_state.pt")
+            marker = os.path.join(self.tmp, "ready")
+            if self.rank == 0:
+                torch.save(agent.q.state_dict(), state_path)
+                pending = marker + ".tmp"
+                with open(pending, "w", encoding="ascii") as handle:
+                    handle.write("ready")
+                os.replace(pending, marker)
+                return
+            deadline = time.monotonic() + 20
+            while not os.path.exists(marker):
+                if time.monotonic() > deadline:
+                    raise AssertionError("rank 0 did not publish its state")
+                time.sleep(0.05)
+            agent.q.load_state_dict(torch.load(state_path, weights_only=True))
+
+    def _broadcast_worker(rank, seed, tmp):
         import torch
         from dqn_agent import TorchDQNAgent
 
         torch.manual_seed(seed)
         baseline = TorchDQNAgent(name=f"base{rank}", rnd_lambda=0.0)
-        shared[f"fresh{rank}"] = [
-            float(p.detach().sum()) for p in baseline.q.parameters()
-        ]
+        with open(
+            os.path.join(tmp, f"fresh{rank}.json"), "w", encoding="ascii"
+        ) as handle:
+            json.dump(
+                [float(p.detach().sum()) for p in baseline.q.parameters()], handle
+            )
         weights = os.path.join(tmp, f"w{rank}.pt")
         args = _torch_args(weights, os.path.join(tmp, f"b{rank}.pt"))
-        pg = _BroadcastPG(rank, 2, shared, ready)
+        pg = _BroadcastPG(rank, 2, tmp)
         context = DistributedContext(DistributedConfig(True, rank, 2), pg)
         farm = TorchFarm(args, dist_context=context)
-        shared[f"sig{rank}"] = [
-            float(p.detach().sum()) for p in farm.agent.q.parameters()
-        ]
-        shared[f"calls{rank}"] = pg.broadcast_calls
+        with open(
+            os.path.join(tmp, f"sig{rank}.json"), "w", encoding="ascii"
+        ) as handle:
+            json.dump(
+                [float(p.detach().sum()) for p in farm.agent.q.parameters()], handle
+            )
+        with open(
+            os.path.join(tmp, f"calls{rank}.json"), "w", encoding="ascii"
+        ) as handle:
+            json.dump(pg.broadcast_calls, handle)
 
     def test_initial_model_broadcast_from_rank_zero():
+        # The Manager event stalled under Linux fork after torch import, so
+        # the ranks hand off state through files in the shared temp directory.
         import multiprocessing as mp
 
-        manager = mp.Manager()
-        shared = manager.dict()
-        ready = manager.Event()
+        ctx = mp.get_context("spawn")
         with tempfile.TemporaryDirectory() as tmp:
             workers = [
-                mp.Process(
-                    target=_broadcast_worker,
-                    args=(rank, shared, rank + 1, ready, tmp),
-                )
+                ctx.Process(target=_broadcast_worker, args=(rank, rank + 1, tmp))
                 for rank in (0, 1)
             ]
-            for worker in workers:
-                worker.start()
-            for worker in workers:
-                worker.join(timeout=90)
-            assert all(w.exitcode == 0 for w in workers), [w.exitcode for w in workers]
-        assert shared["calls0"] == 1 and shared["calls1"] == 1
-        assert shared["sig0"] == shared["sig1"]
-        assert shared["fresh1"] != shared["sig1"]
+            try:
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join(timeout=60)
+                assert all(not w.is_alive() for w in workers), [
+                    w.name for w in workers if w.is_alive()
+                ]
+                assert all(w.exitcode == 0 for w in workers), [
+                    w.exitcode for w in workers
+                ]
+
+                def _read(name):
+                    with open(os.path.join(tmp, name), encoding="ascii") as handle:
+                        return json.load(handle)
+
+                assert _read("calls0.json") == 1
+                assert _read("calls1.json") == 1
+                assert _read("sig0.json") == _read("sig1.json")
+                assert _read("fresh1.json") != _read("sig1.json")
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(timeout=5)
+                    if worker.is_alive():
+                        worker.kill()
+                        worker.join(timeout=5)
         print("INITIAL_BROADCAST_OK")
 
     def test_small_step_budgets_stop_instead_of_running_forever():
