@@ -548,6 +548,7 @@ GUILD_OFFICER_DAILY_ITEMS = 3
 GUILD_NAME_MIN = 3
 GUILD_NAME_MAX = MAX_NAME_LEN
 GUILD_TOMBSTONE_CAP = 200
+GUILD_TIME_SKEW_SECONDS = 300
 GUILD_SAVE_SECONDS = 5.0
 
 # --- Shared intel pool (#504) -----------------------------------------------
@@ -2186,7 +2187,12 @@ def _normalize_guild_record(guild_id, rec):
     vault_gold = _finite_int(rec.get("vault_gold", 0) or 0, minimum=0)
     if vault_gold is None:
         vault_gold = 0
-    vault_items = [i for i in rec.get("vault_items") or [] if isinstance(i, str)]
+    raw_items = rec.get("vault_items")
+    vault_items = (
+        [i for i in raw_items if isinstance(i, str)]
+        if isinstance(raw_items, list)
+        else []
+    )
     audit = _guild_audit_trim(rec.get("audit"))
     withdrawn = rec.get("withdrawn_today")
     if not isinstance(withdrawn, dict):
@@ -2489,11 +2495,25 @@ def load_guilds(path=None):
                 if record is not None:
                     guilds[guild_id] = record
         raw_tombstones = data.get("tombstones")
-        tombstones = (
-            [t for t in raw_tombstones if isinstance(t, dict)]
-            if isinstance(raw_tombstones, list)
-            else []
-        )
+        tombstones = []
+        if isinstance(raw_tombstones, list):
+            now = time.time()
+            for row in raw_tombstones:
+                if not isinstance(row, dict):
+                    continue
+                key = row.get("name_key")
+                if not isinstance(key, str) or not key.strip():
+                    continue
+                ts = _finite_number(row.get("disbanded_ts"))
+                if ts is None or ts > now + GUILD_TIME_SKEW_SECONDS:
+                    continue
+                tombstones.append(
+                    {
+                        "name": str(row.get("name") or key),
+                        "name_key": key.strip().lower(),
+                        "disbanded_ts": ts,
+                    }
+                )
         raw_transfers = data.get("transfers")
         if isinstance(raw_transfers, dict):
             for key, row in raw_transfers.items():
@@ -2506,6 +2526,7 @@ def load_guilds(path=None):
             _guild_transfer_ids = itertools.count(max(GUILD_TRANSFERS, default=0) + 1)
         raw_incoming = data.get("transfer_incoming")
         if isinstance(raw_incoming, dict):
+            now = time.time()
             for key, rows in raw_incoming.items():
                 try:
                     gid = int(key)
@@ -2513,15 +2534,23 @@ def load_guilds(path=None):
                     continue
                 if not isinstance(rows, list):
                     continue
-                kept = [
-                    row
-                    for row in rows
-                    if isinstance(row, dict)
-                    and isinstance(row.get("ts"), (int, float))
-                    and not isinstance(row.get("ts"), bool)
-                    and isinstance(row.get("from"), int)
-                    and not isinstance(row.get("from"), bool)
-                ]
+                kept = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    ts = _finite_number(row.get("ts"))
+                    source = row.get("from")
+                    if (
+                        ts is None
+                        or ts > now + GUILD_TIME_SKEW_SECONDS
+                        or not isinstance(source, int)
+                        or isinstance(source, bool)
+                        or source <= 0
+                    ):
+                        continue
+                    clean = dict(row)
+                    clean["ts"] = ts
+                    kept.append(clean)
                 if kept:
                     GUILD_TRANSFER_INCOMING[gid] = kept
         stats = data.get("transfer_stats")
@@ -8317,10 +8346,8 @@ async def _guild_hall_gate(player, text):
 
 
 def _guild_ts(value):
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    number = _finite_number(value)
+    return 0.0 if number is None else number
 
 
 def _guild_rank_order(rank):
@@ -9580,7 +9607,11 @@ def _guild_transfer_incoming_prune(now=None):
     cutoff = now - GUILD_TRANSFER_INCOMING_WINDOW_SECONDS
     for gid in list(GUILD_TRANSFER_INCOMING):
         current = GUILD_TRANSFER_INCOMING[gid]
-        kept = [row for row in current if float(row.get("ts", 0) or 0) >= cutoff]
+        kept = []
+        for row in current:
+            ts = _finite_number(row.get("ts"))
+            if ts is not None and ts >= cutoff:
+                kept.append(row)
         if len(kept) != len(current):
             mark_guilds_dirty()
         if kept:
