@@ -1200,14 +1200,24 @@ def validate_world(data):
     start = data.get("start_room")
     if start not in rooms:
         errors.append(f"start_room {start!r} is not a room")
-    regions = data.get("regions") or {}
+    regions = data.get("regions")
+    if regions is None:
+        regions = {}
+    elif not isinstance(regions, dict):
+        errors.append("regions must be an object")
+        regions = {}
     for key, label in regions.items():
         if not isinstance(key, str) or not key:
             errors.append(f"region {key!r} needs a string id")
             continue
         if not isinstance(label, str) or not label:
             errors.append(f"region {key!r} needs a display name")
-    territory = data.get("territory") or {}
+    territory = data.get("territory")
+    if territory is None:
+        territory = {}
+    elif not isinstance(territory, dict):
+        errors.append("territory must be an object")
+        territory = {}
     radius = territory.get("density_radius", 2)
     if isinstance(radius, bool) or not isinstance(radius, int) or radius < 1:
         errors.append("territory density_radius must be a positive integer")
