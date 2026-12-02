@@ -105,6 +105,7 @@ jobs:
       - run: python tests/test_intel_store.py
       - run: python tests/test_intel_log.py
       - run: python tests/test_intel_query.py
+      - run: python tests/test_claim_trust.py
       - run: python tests/test_npc_archetypes.py
       - run: python tests/test_npc_tick_parity.py
       - run: python tests/test_npc_ai_state.py
@@ -135,6 +136,7 @@ jobs:
       - run: python tests/test_plugin_inventory.py
       - run: python tests/test_repro.py
       - run: python tests/test_replay.py
+      - run: python tests/test_claim_regret.py
       - run: python tests/test_transcript.py
       - run: python tests/test_json_encoding.py
       - run: python tests/test_config_bounds.py

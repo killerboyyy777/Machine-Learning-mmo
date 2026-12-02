@@ -574,6 +574,30 @@ INTEL_QUERY_MAX_N = 50
 INTEL_QUERY_DEFAULT_MAX_AGE = 1800
 INTEL_QUERY_CACHE_MAX = 64
 
+# Unverified claim channel (#627). Default-off: the verified intel store keeps
+# its no-lies stance and the balance gate sees no new behavior. A claim costs
+# gold so noise is not free, and it never grants a bonus to sender or reader.
+CLAIMS_ENABLED = os.environ.get("TEXTMMO_CLAIMS", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+CLAIM_FILE = join(DATA_DIR, "claims.json")
+CLAIM_VERSION = 1
+TRUST_FILE = join(DATA_DIR, "trust.json")
+TRUST_VERSION = 1
+CLAIM_KINDS = ("route", "price", "loot")
+CLAIM_KIND_HINT = "Claim kinds: route, price, loot."
+CLAIM_NO_GUILD = "You are not in a guild. Join one to share claims."
+CLAIM_SEND_FEE_PCT = 5.0
+CLAIM_TTL_SECONDS = 21600
+CLAIM_MAX_ENTRIES = 2000
+CLAIM_QUERY_DEFAULT_N = 10
+CLAIM_QUERY_MAX_N = 50
+# Private RNG: enabling claims must not shift the global world stream (#627).
+CLAIM_SEED_SALT = 0xA27
+
 XP_BASE = 100
 XP_GROWTH = 1.5
 LEVEL_HP_PER_LEVEL = 5
@@ -3916,6 +3940,7 @@ NO_BUFF_TICK = frozenset(
         "leaderboard",
         "help",
         "intel",
+        "claim",
         "commission_list",
         "party_info",
         "market_list",
@@ -4518,6 +4543,142 @@ def _load_versioned_state(path, version):
     return None
 
 
+# --- Unverified claims and per-receiver trust (#627) -------------------------
+CLAIM_ROWS = []
+CLAIM_SEQ = 0
+TRUST_ROWS = {}
+
+
+def _valid_claim_row(row, seen):
+    if not isinstance(row, dict):
+        return False
+    cid = row.get("id")
+    if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid in seen:
+        return False
+    sender = row.get("sender")
+    if not isinstance(sender, str) or not sender or len(sender) > MAX_NAME_LEN:
+        return False
+    if row.get("kind") not in CLAIM_KINDS or row.get("room") not in ROOMS:
+        return False
+    value = row.get("value")
+    if not isinstance(value, str) or not value:
+        return False
+    subject = row.get("subject")
+    if subject is not None and (not isinstance(subject, str) or not subject):
+        return False
+    ts = _finite_number(row.get("ts"))
+    if ts is None or ts > time.time() + SCORE_TIME_SKEW_SECONDS:
+        return False
+    cost = _finite_int(row.get("cost"), minimum=1)
+    nonce = _finite_int(row.get("nonce"), minimum=0)
+    if cost is None or nonce is None:
+        return False
+    row["ts"] = ts
+    row["cost"] = cost
+    row["nonce"] = nonce
+    row["subject"] = subject if subject else None
+    return True
+
+
+def load_claims(path=None):
+    path = path or CLAIM_FILE
+    data = _load_versioned_state(path, CLAIM_VERSION)
+    if data is None:
+        return [], 0
+    rows = []
+    seen = set()
+    raw = data.get("claims")
+    if isinstance(raw, list):
+        for row in raw:
+            if not _valid_claim_row(row, seen):
+                continue
+            seen.add(row["id"])
+            rows.append(row)
+    seq = _finite_int(data.get("seq", 0), minimum=0)
+    if seq is None:
+        seq = 0
+    seq = max([seq] + [row["id"] for row in rows])
+    return rows[-CLAIM_MAX_ENTRIES:], seq
+
+
+def save_claims(path=None):
+    path = path or CLAIM_FILE
+    return _atomic_json_write(
+        path, {"version": CLAIM_VERSION, "seq": CLAIM_SEQ, "claims": CLAIM_ROWS}
+    )
+
+
+def _valid_trust_receiver(receiver, record):
+    if not isinstance(receiver, str) or not receiver or not isinstance(record, dict):
+        return False
+    for row in record.values():
+        if not isinstance(row, dict):
+            return False
+        honest = _finite_int(row.get("honest"), minimum=0)
+        total = _finite_int(row.get("total"), minimum=0)
+        if honest is None or total is None or honest > total:
+            return False
+    return True
+
+
+def load_trust(path=None):
+    path = path or TRUST_FILE
+    data = _load_versioned_state(path, TRUST_VERSION)
+    if data is None:
+        return {}
+    raw = data.get("receivers")
+    if not isinstance(raw, dict):
+        return {}
+    loaded = {}
+    for receiver, record in raw.items():
+        if not _valid_trust_receiver(receiver, record):
+            continue
+        key = str(receiver).strip().lower()
+        if not key:
+            continue
+        loaded[key] = {
+            str(source)
+            .strip()
+            .lower(): {
+                "honest": int(row["honest"]),
+                "total": int(row["total"]),
+            }
+            for source, row in record.items()
+            if isinstance(source, str) and source.strip()
+        }
+    return loaded
+
+
+def save_trust(path=None):
+    path = path or TRUST_FILE
+    return _atomic_json_write(path, {"version": TRUST_VERSION, "receivers": TRUST_ROWS})
+
+
+def _trust_update(receiver, source, honest, trust=None):
+    store = TRUST_ROWS if trust is None else trust
+    receiver_key = str(receiver or "").strip().lower()
+    source_key = str(source or "").strip().lower()
+    if not receiver_key or not source_key:
+        return None
+    row = store.setdefault(receiver_key, {}).setdefault(
+        source_key, {"honest": 0, "total": 0}
+    )
+    row["total"] += 1
+    if honest:
+        row["honest"] += 1
+    return row
+
+
+def _trust_score(receiver, source, trust=None):
+    store = TRUST_ROWS if trust is None else trust
+    row = store.get(str(receiver or "").strip().lower(), {}).get(
+        str(source or "").strip().lower()
+    )
+    if row is None or row.get("total", 0) <= 0:
+        return None
+    return row["honest"] / row["total"]
+
+
 def _valid_market_row(row, owner_key, seen):
     if not isinstance(row, dict):
         return False
@@ -4745,6 +4906,12 @@ tax_treasury = float(WORLD_SEED)
 tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
 _last_bank_interest_ts = time.time()
+
+# Claim state is separate from intel: a future version loads empty without
+# blocking saves, the same fallback escrow uses.
+CLAIM_RNG = random.Random(int(float(WORLD_SEED)) + CLAIM_SEED_SALT)
+CLAIM_ROWS, CLAIM_SEQ = load_claims()
+TRUST_ROWS = load_trust()
 
 # Standing-bid (buy order) fees (#158): broker fee on bid creation, relist
 # fee on bid modify, both as a percent of the (new) bid value, sunk to the
@@ -10907,6 +11074,180 @@ async def cmd_intel(player, msg):
     await _intel_refuse(player, f"Unknown intel action '{action}'. Use log or query.")
 
 
+# --- Unverified claims (#627) ------------------------------------------------
+# A claim states something about a decision the receiver already makes: a
+# route through move_*, or an order on the market. It carries no reward of its
+# own. The sender pays a sunk fee; the receiver pays through the decision it
+# takes. No claim verb enters ACTIONS, so checkpoints keep their width.
+
+
+def claim_send_cost(value):
+    """Sunk cost of one claim, priced like a broker fee on its stated value."""
+    return _broker_fee(max(1, value), CLAIM_SEND_FEE_PCT)
+
+
+def claim_nonce(rng=None):
+    """Private seeded draw, so claims cannot move the global world stream."""
+    chooser = rng if rng is not None else CLAIM_RNG
+    return chooser.randrange(1 << 30)
+
+
+def _claim_row_view(row):
+    return {
+        "id": row["id"],
+        "ts": row["ts"],
+        "sender": row["sender"],
+        "room": row["room"],
+        "kind": row["kind"],
+        "subject": row.get("subject"),
+        "value": row["value"],
+        "cost": row["cost"],
+    }
+
+
+async def _claim_refuse(player, text):
+    await send(player, {"type": "error", "text": text})
+
+
+async def _claim_send(player, msg):
+    record = _guild_for_member(player.name)
+    if record is None:
+        await _claim_refuse(player, CLAIM_NO_GUILD)
+        return
+    kind = str(msg.get("kind") or "").strip().lower()
+    if kind not in CLAIM_KINDS:
+        await _claim_refuse(player, f"Unknown claim kind '{kind}'. {CLAIM_KIND_HINT}")
+        return
+    subject = str(msg.get("subject") or "").strip().lower() or None
+    value = str(msg.get("value") or "").strip()
+    if not value:
+        await _claim_refuse(player, "A claim needs a value.")
+        return
+    # The claim names a decision the receiver already makes, so a route is a
+    # room exit and a price names a traded item. Neither grants a bonus.
+    if kind == "route" and (
+        subject not in ROOMS or value not in ROOMS[subject].get("exits", {})
+    ):
+        await _claim_refuse(
+            player, "A route claim needs a known room and one of its exits."
+        )
+        return
+    if kind == "price" and not find_item_by_name(list(ITEM_DEFS), subject or ""):
+        await _claim_refuse(player, "A price claim needs a known item.")
+        return
+    stated = _finite_int(msg.get("worth"), minimum=0)
+    if stated is None:
+        stated = 0
+    cost = claim_send_cost(stated)
+    if player.gold < cost:
+        await _claim_refuse(player, f"You need {cost} gold to send a claim.")
+        return
+    global CLAIM_SEQ
+    player.gold -= cost
+    _treasury_credit(cost)
+    mark_scores_dirty()
+    CLAIM_SEQ += 1
+    row = {
+        "id": CLAIM_SEQ,
+        "ts": time.time(),
+        "sender": str(player.name).strip().lower(),
+        "guild": record.get("id"),
+        "room": player.room,
+        "kind": kind,
+        "subject": subject,
+        "value": value,
+        "cost": cost,
+        "nonce": claim_nonce(),
+    }
+    CLAIM_ROWS.append(row)
+    if len(CLAIM_ROWS) > CLAIM_MAX_ENTRIES:
+        del CLAIM_ROWS[: len(CLAIM_ROWS) - CLAIM_MAX_ENTRIES]
+    save_claims()
+    await send(
+        player,
+        {
+            "type": "claim",
+            "action": "send",
+            "id": row["id"],
+            "cost": cost,
+            "text": f"Claim sent for {cost} gold.",
+        },
+    )
+
+
+async def _claim_query(player, msg):
+    room = str(msg.get("room") or "").strip() or player.room
+    kind = str(msg.get("kind") or "").strip().lower() or None
+    subject = str(msg.get("subject") or "").strip().lower() or None
+    if room not in ROOMS:
+        await _claim_refuse(player, f"No room '{room}' in the world.")
+        return
+    limit = _intel_query_int(msg.get("n"), CLAIM_QUERY_DEFAULT_N, 1, CLAIM_QUERY_MAX_N)
+    now = time.time()
+    rows = [
+        r
+        for r in CLAIM_ROWS
+        if r["room"] == room
+        and (kind is None or r["kind"] == kind)
+        and (subject is None or r["subject"] == subject)
+        and now - r["ts"] <= CLAIM_TTL_SECONDS
+    ]
+    rows.sort(key=lambda r: (-r["ts"], r["id"]))
+    views = [_claim_row_view(r) for r in rows[:limit]]
+    await send(
+        player,
+        {
+            "type": "claim",
+            "action": "query",
+            "room": room,
+            "kind": kind,
+            "subject": subject,
+            "count": len(views),
+            "rows": views,
+            "text": f"{len(views)} unverified claim(s) for {ROOMS[room]['name']}.",
+        },
+    )
+
+
+async def _claim_outcome(player, msg):
+    source = str(msg.get("source") or "").strip().lower()
+    cid = _finite_int(msg.get("id"), minimum=1)
+    if not source or cid is None:
+        await _claim_refuse(player, "An outcome needs a claim id and a source.")
+        return
+    row = _trust_update(player.name, source, bool(msg.get("honest")))
+    save_trust()
+    await send(
+        player,
+        {
+            "type": "claim",
+            "action": "outcome",
+            "source": source,
+            "score": _trust_score(player.name, source),
+            "text": f"Recorded {row['total']} observation(s) of {source}.",
+        },
+    )
+
+
+async def cmd_claim(player, msg):
+    if not CLAIMS_ENABLED:
+        await _claim_refuse(player, "The claim channel is disabled.")
+        return
+    action = str(msg.get("action") or "query").strip().lower()
+    if action == "send":
+        await _claim_send(player, msg)
+        return
+    if action == "query":
+        await _claim_query(player, msg)
+        return
+    if action == "outcome":
+        await _claim_outcome(player, msg)
+        return
+    await _claim_refuse(
+        player, f"Unknown claim action '{action}'. Use send, query or outcome."
+    )
+
+
 def _freight_find(raw_id):
     try:
         cid = int(raw_id)
@@ -11879,6 +12220,7 @@ async def cmd_help(player, msg):
                 "guild [create|info|invite|join|leave|kick|promote|demote|disband|vault|audit|"
                 "transfer|accept|decline|cancel] "
                 "intel [log|query] "
+                "claim [send|query|outcome] "
                 "freight [post|quote|accept|deliver|claim|cancel|list|status] "
                 "inventory stats who leaderboard help party_invite party_accept party_leave party_info "
                 "market_post market_list market_cancel market_buy market_expand market_buy_order market_buy_modify quest "
@@ -14774,6 +15116,7 @@ HANDLERS = {
     "commission_cancel": cmd_commission_cancel,
     "guild": cmd_guild,
     "intel": cmd_intel,
+    "claim": cmd_claim,
     "freight": cmd_freight,
     "arena": cmd_arena,
 }
