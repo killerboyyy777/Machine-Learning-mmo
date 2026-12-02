@@ -200,6 +200,57 @@ async def main():
             assert cid.gold == 0 and len(srv.CLAIM_ROWS) == 2
             print("SEND_COST_OK")
 
+            # _broker_fee converts worth to float, so an unbounded worth can
+            # overflow before the gold check. An oversized int and a large
+            # finite float must both return a refusal frame instead of raising.
+            gold_before = aria.gold
+            rows_before = len(srv.CLAIM_ROWS)
+            seq_before = srv.CLAIM_SEQ
+            treasury_before = srv.tax_collected_lifetime
+            for huge in (10**400, 1e308):
+                inbox.clear()
+                await srv.cmd_claim(
+                    aria,
+                    {
+                        "action": "send",
+                        "kind": "loot",
+                        "value": "sword",
+                        "worth": huge,
+                    },
+                )
+                assert texts(inbox) == [
+                    f"A claim worth over {srv.CLAIM_SEND_WORTH_MAX} gold cannot be sent."
+                ], texts(inbox)
+                assert aria.gold == gold_before, aria.gold
+                assert srv.tax_collected_lifetime == treasury_before
+                assert len(srv.CLAIM_ROWS) == rows_before
+                assert srv.CLAIM_SEQ == seq_before
+                assert read_json(db)["claims"][0]["cost"] == 5
+            print("SEND_WORTH_OVERFLOW_OK")
+
+            # A valid worth still pays the 5 percent fee with a 1 gold floor
+            # and stores a claim, including at the cap.
+            assert srv.claim_send_cost(srv.CLAIM_SEND_WORTH_MAX) == (
+                srv.CLAIM_SEND_WORTH_MAX * 5 // 100
+            )
+            inbox.clear()
+            bob_before = bob.gold
+            await srv.cmd_claim(
+                bob,
+                {
+                    "action": "send",
+                    "kind": "loot",
+                    "value": "sword",
+                    "worth": 100,
+                },
+            )
+            assert inbox[-1]["type"] == "claim" and inbox[-1]["action"] == "send"
+            assert inbox[-1]["cost"] == 5
+            assert bob.gold == bob_before - 5, bob.gold
+            assert len(srv.CLAIM_ROWS) == rows_before + 1
+            assert srv.CLAIM_ROWS[-1]["cost"] == 5
+            print("SEND_WORTH_VALID_OK")
+
             # The read path is additive: a query never charges or verifies.
             inbox.clear()
             gold_before = bob.gold
