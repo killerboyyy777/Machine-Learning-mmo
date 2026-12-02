@@ -1027,7 +1027,28 @@ def validate_world(data):
     start = data.get("start_room")
     if start not in rooms:
         errors.append(f"start_room {start!r} is not a room")
+    regions = data.get("regions") or {}
+    for key, label in regions.items():
+        if not isinstance(key, str) or not key:
+            errors.append(f"region {key!r} needs a string id")
+            continue
+        if not isinstance(label, str) or not label:
+            errors.append(f"region {key!r} needs a display name")
+    territory = data.get("territory") or {}
+    radius = territory.get("density_radius", 2)
+    if isinstance(radius, bool) or not isinstance(radius, int) or radius < 1:
+        errors.append("territory density_radius must be a positive integer")
     for rid, room in rooms.items():
+        if "region" in room:
+            region = room["region"]
+            if not isinstance(region, str) or not region:
+                errors.append(f"room {rid!r} has invalid region {region!r}")
+            elif regions and region not in regions:
+                errors.append(f"room {rid!r} has unknown region {region!r}")
+        if "density" in room:
+            density = room["density"]
+            if isinstance(density, bool) or not isinstance(density, int) or density < 1:
+                errors.append(f"room {rid!r} has invalid density {density!r}")
         for direction, dest in (room.get("exits") or {}).items():
             if dest not in rooms and dest != "dungeon_entrance":
                 errors.append(
@@ -5763,6 +5784,8 @@ def room_view(room_id):
         "type": "room",
         "id": room_id,
         "name": room["name"],
+        "region": room.get("region", ""),
+        "density": room.get("density", 0),
         "description": room.get("description", ""),
         "exits": dict(room.get("exits", {})),
         "npcs": [n["name"] for n in npcs_in_room(room_id)],
@@ -14922,6 +14945,8 @@ def world_snapshot():
             {
                 "id": rid,
                 "name": r["name"],
+                "region": r.get("region", ""),
+                "density": r.get("density", 0),
                 "shelter": bool(r.get("shelter", False)),
                 "wild": bool(r.get("wild", False)),
                 "exits": [
