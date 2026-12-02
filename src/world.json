@@ -1,5 +1,13 @@
 {
   "start_room": "town_square",
+  "regions": {
+    "forest": "Forest",
+    "harbor": "Harbor",
+    "highlands": "Highlands",
+    "necropolis": "Necropolis",
+    "town": "Town"
+  },
+  "territory": {"density_radius": 2},
   "companions": {
     "wolf": {
       "name": "Wolf",
@@ -38,6 +46,8 @@
   "rooms": {
     "town_square": {
       "name": "Town Square",
+      "region": "town",
+      "density": 11,
       "description": "A worn stone square at the heart of town. A notice board creaks in the wind. Benches invite weary travelers to rest (2 gold).",
       "shelter": false,
       "exits": {"north": "forest_edge", "east": "old_shop", "south": "graveyard", "west": "market"},
@@ -45,6 +55,8 @@
     },
     "market": {
       "name": "Market",
+      "region": "town",
+      "density": 12,
       "description": "A small market stall run by a wandering merchant. Prices are chalked on a board. A corner bunkhouse rents rest (2 gold).",
       "shelter": false,
       "exits": {"east": "town_square", "west": "artisan_row", "north": "harbor_lane"},
@@ -52,18 +64,24 @@
     },
     "old_shop": {
       "name": "Old Shop",
+      "region": "town",
+      "density": 5,
       "description": "Dusty shelves line the walls of this abandoned shop. Something might still be worth grabbing.",
       "shelter": true,
       "exits": {"west": "town_square"}
     },
     "forest_edge": {
       "name": "Forest Edge",
+      "region": "forest",
+      "density": 10,
       "description": "Tall pines mark the border of a dark forest. You hear rustling nearby.",
       "shelter": false,
       "exits": {"south": "town_square", "north": "deep_forest", "east": "healing_spring"}
     },
     "healing_spring": {
       "name": "Healing Spring",
+      "region": "forest",
+      "density": 7,
       "description": "A clear spring bubbles up between mossy stones. The water looks restorative. Pilgrims rest here (2 gold).",
       "shelter": false,
       "exits": {"west": "forest_edge", "east": "stillwater_lake"},
@@ -71,6 +89,8 @@
     },
     "deep_forest": {
       "name": "Deep Forest",
+      "region": "forest",
+      "density": 10,
       "description": "Sunlight barely reaches the forest floor here. Something is watching you.",
       "shelter": false,
       "wild": true,
@@ -78,6 +98,8 @@
     },
     "mountain_pass": {
       "name": "Mountain Pass",
+      "region": "highlands",
+      "density": 10,
       "description": "A narrow, windswept pass. It's a dangerous shortcut, but a shortcut all the same.",
       "shelter": false,
       "wild": true,
@@ -85,36 +107,48 @@
     },
     "graveyard": {
       "name": "Old Graveyard",
+      "region": "necropolis",
+      "density": 11,
       "description": "Crooked headstones lean at odd angles. The air is cold.",
       "shelter": false,
       "exits": {"north": "town_square", "up": "mountain_pass", "enter": "dungeon_entrance", "down": "crypt_hall"}
     },
     "harbor_lane": {
       "name": "Harbor Lane",
+      "region": "harbor",
+      "density": 7,
       "description": "A cobbled lane sloping down to the water. Gulls cry overhead and ropes creak.",
       "shelter": false,
       "exits": {"east": "salt_docks", "north": "chandlery", "south": "market"}
     },
     "salt_docks": {
       "name": "Salt Docks",
+      "region": "harbor",
+      "density": 6,
       "description": "Barnacled piers jut into grey water. Rough folk load and unload cargo day and night.",
       "shelter": false,
       "exits": {"west": "harbor_lane", "south": "tide_pools"}
     },
     "chandlery": {
       "name": "Chandlery",
+      "region": "harbor",
+      "density": 4,
       "description": "A cramped supply shop smelling of tar and lamp oil. Sailors' remedies line the shelves.",
       "shelter": true,
       "exits": {"south": "harbor_lane"}
     },
     "tide_pools": {
       "name": "Tide Pools",
+      "region": "harbor",
+      "density": 5,
       "description": "Shallow pools left by the tide, full of crabs and glinting shells.",
       "shelter": false,
       "exits": {"north": "salt_docks", "south": "tideline_lighthouse"}
     },
     "tideline_lighthouse": {
       "name": "Tideline Lighthouse",
+      "region": "harbor",
+      "density": 5,
       "description": "A squat stone tower above the pools, its lamp long dark. The keeper's room is dry and windless.",
       "shelter": true,
       "wild": true,
@@ -122,6 +156,8 @@
     },
     "sunken_tunnel": {
       "name": "Sunken Tunnel",
+      "region": "harbor",
+      "density": 6,
       "description": "A service tunnel cut under the reef, long since half filled with sand. The drip never stops.",
       "shelter": true,
       "wild": true,
@@ -129,48 +165,64 @@
     },
     "artisan_row": {
       "name": "Artisan Row",
+      "region": "town",
+      "density": 8,
       "description": "Workshops hum along this narrow street. Hammers ring and leather stretches.",
       "shelter": false,
       "exits": {"east": "market", "west": "tannery", "north": "smithy", "south": "guild_hall"}
     },
     "guild_hall": {
       "name": "Adventurers Guild Hall",
+      "region": "town",
+      "density": 5,
       "description": "A high timber hall hung with monster trophies and contract boards. Guild clerks stamp bounties for any hunter brave enough to sign. Post and fill contracts here.",
       "shelter": true,
       "exits": {"north": "artisan_row"}
     },
     "tannery": {
       "name": "Tannery",
+      "region": "town",
+      "density": 5,
       "description": "The sharp smell of curing hides hangs thick. Pelts stretch on wooden frames.",
       "shelter": true,
       "exits": {"east": "artisan_row"}
     },
     "smithy": {
       "name": "Smithy",
+      "region": "town",
+      "density": 6,
       "description": "A soot-stained forge. Half-finished blades cool in a trough of hissing water.",
       "shelter": true,
       "exits": {"south": "artisan_row", "east": "forge"}
     },
     "forge": {
       "name": "Deep Forge",
+      "region": "town",
+      "density": 6,
       "description": "The inner forge burns unnaturally hot. Something small and angry tends the coals.",
       "shelter": true,
       "exits": {"west": "smithy", "south": "artisan_row"}
     },
     "stillwater_lake": {
       "name": "Stillwater Lake",
+      "region": "forest",
+      "density": 6,
       "description": "A glassy lake fed by the spring. Ripples move against the wind sometimes.",
       "shelter": false,
       "exits": {"west": "healing_spring", "east": "reed_beds", "north": "lake_shrine"}
     },
     "reed_beds": {
       "name": "Reed Beds",
+      "region": "forest",
+      "density": 5,
       "description": "Tall reeds whisper around muddy channels. Herbs grow thick between the roots.",
       "shelter": false,
       "exits": {"west": "stillwater_lake", "north": "heron_nest"}
     },
     "lake_shrine": {
       "name": "Lake Shrine",
+      "region": "forest",
+      "density": 4,
       "description": "A weathered stone shrine overlooks the water. Offerings of shells have piled for years. The quiet invites rest (2 gold).",
       "shelter": false,
       "exits": {"south": "stillwater_lake"},
@@ -178,30 +230,40 @@
     },
     "heron_nest": {
       "name": "Heron Nest",
+      "region": "forest",
+      "density": 3,
       "description": "A massive nest of driftwood crowns the reeds. Huge feathers drift on the breeze.",
       "shelter": false,
       "exits": {"south": "reed_beds"}
     },
     "pinewood_thicket": {
       "name": "Pinewood Thicket",
+      "region": "forest",
+      "density": 7,
       "description": "Dense pinewood north of the deep forest. Axe-marks scar the oldest trunks.",
       "shelter": false,
       "exits": {"south": "deep_forest", "north": "frozen_pass", "east": "lumber_camp"}
     },
     "frozen_pass": {
       "name": "Frozen Pass",
+      "region": "forest",
+      "density": 6,
       "description": "A high pass where snow lingers year-round. The wind cuts like a blade.",
       "shelter": false,
       "exits": {"south": "pinewood_thicket", "north": "storm_summit"}
     },
     "lumber_camp": {
       "name": "Lumber Camp",
+      "region": "forest",
+      "density": 4,
       "description": "An abandoned logging camp. Felled trunks rot beside a collapsed bunkhouse.",
       "shelter": false,
       "exits": {"west": "pinewood_thicket"}
     },
     "storm_summit": {
       "name": "Storm Summit",
+      "region": "highlands",
+      "density": 5,
       "description": "The highest peak for miles. Lightning scars the black rock between snowdrifts.",
       "shelter": false,
       "wild": true,
@@ -209,6 +271,8 @@
     },
     "summit_gatehouse": {
       "name": "Summit Gatehouse",
+      "region": "highlands",
+      "density": 5,
       "description": "A squat stone refuge wedged below the peak, built by climbers who learned what the gale does to a body left in the open.",
       "shelter": true,
       "wild": true,
@@ -216,6 +280,8 @@
     },
     "howling_tunnel": {
       "name": "Howling Tunnel",
+      "region": "highlands",
+      "density": 6,
       "description": "A cut-stone tunnel bored under the col. The wind still finds the shaft above and screams down it.",
       "shelter": true,
       "wild": true,
@@ -223,18 +289,24 @@
     },
     "highland_trail": {
       "name": "Highland Trail",
+      "region": "highlands",
+      "density": 7,
       "description": "A rocky trail winding through high meadows dotted with sweet mountain berries.",
       "shelter": false,
       "exits": {"west": "mountain_pass", "east": "eagle_roost", "north": "stone_circle"}
     },
     "eagle_roost": {
       "name": "Eagle Roost",
+      "region": "highlands",
+      "density": 5,
       "description": "Sheer cliffs pocked with nests. A dizzying shaft of air rises to a higher ledge.",
       "shelter": false,
       "exits": {"west": "highland_trail", "up": "sky_nest"}
     },
     "stone_circle": {
       "name": "Stone Circle",
+      "region": "highlands",
+      "density": 4,
       "description": "Ancient standing stones hum faintly. Moss and mountain berries grow between them.",
       "shelter": false,
       "wild": true,
@@ -242,6 +314,8 @@
     },
     "sky_nest": {
       "name": "Sky Nest",
+      "region": "highlands",
+      "density": 3,
       "description": "A vast aerie above the clouds. Frost crystals glitter in a giant's nest of bones.",
       "shelter": false,
       "wild": true,
@@ -249,30 +323,40 @@
     },
     "crypt_hall": {
       "name": "Crypt Hall",
+      "region": "necropolis",
+      "density": 7,
       "description": "A torch-lit hall beneath the graveyard. Stone sarcophagi line the damp walls.",
       "shelter": true,
       "exits": {"up": "graveyard", "south": "burial_chamber", "east": "bone_pit"}
     },
     "burial_chamber": {
       "name": "Burial Chamber",
+      "region": "necropolis",
+      "density": 6,
       "description": "A sealed chamber of old kings. Grave goods glint in the dark.",
       "shelter": true,
       "exits": {"north": "crypt_hall", "up": "graveyard"}
     },
     "bone_pit": {
       "name": "Bone Pit",
+      "region": "necropolis",
+      "density": 7,
       "description": "A pit of ancient bones that shift and clatter on their own. Something down here is wrong.",
       "shelter": true,
       "exits": {"west": "crypt_hall", "down": "deep_catacombs", "up": "graveyard"}
     },
     "deep_catacombs": {
       "name": "Deep Catacombs",
+      "region": "necropolis",
+      "density": 6,
       "description": "The lowest dark, where even the dead seem afraid to go. A lost blade gleams ahead.",
       "shelter": true,
       "exits": {"up": "bone_pit", "south": "graveyard"}
     },
     "howling_col": {
       "name": "Howling Col",
+      "region": "highlands",
+      "density": 5,
       "description": "A wind-scoured saddle beyond the summit. The gale never stops screaming through the gap.",
       "shelter": false,
       "wild": true,
@@ -280,6 +364,8 @@
     },
     "glacier_crown": {
       "name": "Glacier Crown",
+      "region": "highlands",
+      "density": 4,
       "description": "A dome of ancient blue ice. Deep cracks glow from within, and something vast sleeps below.",
       "shelter": false,
       "wild": true,
@@ -287,6 +373,8 @@
     },
     "windcarved_crag": {
       "name": "Windcarved Crag",
+      "region": "highlands",
+      "density": 4,
       "description": "A lonely tor sculpted by centuries of wind into knives and arches. Loose scree hides patient hunters.",
       "shelter": false,
       "wild": true,
@@ -294,6 +382,8 @@
     },
     "sunken_reef": {
       "name": "Sunken Reef",
+      "region": "harbor",
+      "density": 5,
       "description": "A drowned reef of black coral. Tidewater drains hissing through the rock twice a day.",
       "shelter": false,
       "wild": true,
@@ -301,6 +391,8 @@
     },
     "drowned_grotto": {
       "name": "Drowned Grotto",
+      "region": "harbor",
+      "density": 4,
       "description": "A sea-cave that floods at high tide. Barnacled bones and ship fittings litter the floor.",
       "shelter": false,
       "wild": true,
@@ -308,6 +400,8 @@
     },
     "saltspray_bluff": {
       "name": "Saltspray Bluff",
+      "region": "harbor",
+      "density": 4,
       "description": "White cliffs crusted with salt. Gulls and patient predators watch the surf below.",
       "shelter": false,
       "wild": true,
