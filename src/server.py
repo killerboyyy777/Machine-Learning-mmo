@@ -915,6 +915,9 @@ def _npc_ai_snapshot():
 NPC_BARK_PREFIX = "[ambient] "
 NPC_BARK_MAX_PER_TICK = max(1, OUTBOUND_QUEUE_MAX // 8)
 NPC_BARK_COOLDOWN_S = 12.0
+# Dungeon guard ids carry an instance number, so the cooldown map would grow
+# with every run if it never dropped old ids.
+NPC_BARK_TRACK_CAP = 512
 NPC_VOICE_DEFAULT = {"temper": "even", "edge": "hush"}
 NPC_VOICES = WORLD.get("npc_voice", {})
 NPC_BARK_STATS = {
@@ -1022,6 +1025,16 @@ def _npc_bark_due(npc_id, now):
     last = _NPC_BARK_LAST.get(npc_id)
     if last is not None and now - last < NPC_BARK_COOLDOWN_S:
         return False
+    if last is None and len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
+        stale = [
+            key
+            for key, stamp in _NPC_BARK_LAST.items()
+            if now - stamp >= NPC_BARK_COOLDOWN_S
+        ]
+        for key in stale:
+            del _NPC_BARK_LAST[key]
+        if len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
+            _NPC_BARK_LAST.clear()
     _NPC_BARK_LAST[npc_id] = now
     return True
 

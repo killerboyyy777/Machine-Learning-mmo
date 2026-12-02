@@ -172,6 +172,10 @@ try:
     assert len(sent) == 2 * srv.NPC_BARK_MAX_PER_TICK
     assert srv.NPC_BARK_STATS["emitted"] == 2 * srv.NPC_BARK_MAX_PER_TICK
     assert dict(srv.SCORES) == saved["scores"]
+
+    for i in range(srv.NPC_BARK_TRACK_CAP + 100):
+        srv._npc_bark_due(f"leak_probe_{i}", 5000.0)
+    assert len(srv._NPC_BARK_LAST) <= srv.NPC_BARK_TRACK_CAP
 finally:
     srv.all_npcs = saved["all_npcs"]
     srv.players_in_room = saved["players_in_room"]
