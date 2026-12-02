@@ -71,6 +71,24 @@ def test_schema_validation():
     assert any("density_radius" in e for e in errors), errors
 
 
+def test_string_regions_reports_validation_error():
+    bad = {**_world(), "regions": "town"}
+    errors = srv.validate_world(bad)
+    assert "regions must be an object" in errors, errors
+
+
+def test_list_regions_reports_validation_error():
+    bad = {**_world(), "regions": ["town"]}
+    errors = srv.validate_world(bad)
+    assert "regions must be an object" in errors, errors
+
+
+def test_list_territory_reports_validation_error():
+    bad = {**_world(), "territory": ["density_radius"]}
+    errors = srv.validate_world(bad)
+    assert "territory must be an object" in errors, errors
+
+
 def test_additive_room_fields():
     world = _world()
     snapshot = {row["id"]: row for row in srv.world_snapshot()["rooms"]}
@@ -141,6 +159,9 @@ def test_density_matches_hop_helper():
 
 if __name__ == "__main__":
     test_schema_validation()
+    test_string_regions_reports_validation_error()
+    test_list_regions_reports_validation_error()
+    test_list_territory_reports_validation_error()
     test_additive_room_fields()
     test_room_count_and_obs_size()
     test_density_matches_hop_helper()
