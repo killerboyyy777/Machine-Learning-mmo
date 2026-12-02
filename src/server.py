@@ -591,6 +591,9 @@ CLAIM_KINDS = ("route", "price", "loot")
 CLAIM_KIND_HINT = "Claim kinds: route, price, loot."
 CLAIM_NO_GUILD = "You are not in a guild. Join one to share claims."
 CLAIM_SEND_FEE_PCT = 5.0
+# The sunk fee is priced in floating point by _broker_fee, so an unbounded
+# worth can overflow before the gold check. Cap it to the claim channel.
+CLAIM_SEND_WORTH_MAX = 10**12
 CLAIM_TTL_SECONDS = 21600
 CLAIM_MAX_ENTRIES = 2000
 CLAIM_QUERY_DEFAULT_N = 10
@@ -11148,6 +11151,11 @@ async def _claim_send(player, msg):
     stated = _finite_int(msg.get("worth"), minimum=0)
     if stated is None:
         stated = 0
+    elif stated > CLAIM_SEND_WORTH_MAX:
+        await _claim_refuse(
+            player, f"A claim worth over {CLAIM_SEND_WORTH_MAX} gold cannot be sent."
+        )
+        return
     cost = claim_send_cost(stated)
     if player.gold < cost:
         await _claim_refuse(player, f"You need {cost} gold to send a claim.")
