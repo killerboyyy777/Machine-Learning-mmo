@@ -109,6 +109,7 @@ jobs:
       - run: python tests/test_npc_tick_parity.py
       - run: python tests/test_npc_ai_state.py
       - run: python tests/test_npc_ai_telemetry.py
+      - run: python tests/test_npc_ambient.py
       - run: python tests/test_npc_leash.py
       - run: python tests/test_scripted_danger.py
       - run: python tests/test_arena_spectator.py
