@@ -908,6 +908,155 @@ def _npc_ai_snapshot():
     return stats
 
 
+# Ambient NPC expression (#320). Flavor only: no state, loot, progress or
+# protocol change. Counters are process globals like NPC_AI_STATS, so a restart
+# clears them and SCORES never sees them. The cap is derived from the outbound
+# queue so one tick cannot bury a client in chat.
+NPC_BARK_PREFIX = "[ambient] "
+NPC_BARK_MAX_PER_TICK = max(1, OUTBOUND_QUEUE_MAX // 8)
+NPC_BARK_COOLDOWN_S = 12.0
+# Dungeon guard ids carry an instance number, so the cooldown map would grow
+# with every run if it never dropped old ids.
+NPC_BARK_TRACK_CAP = 512
+NPC_VOICE_DEFAULT = {"temper": "even", "edge": "hush"}
+NPC_VOICES = WORLD.get("npc_voice", {})
+NPC_BARK_STATS = {
+    "emitted": 0,
+    "phase": 0,
+    "by_state": {state: 0 for state in NPC_STATES},
+    "by_voice": {},
+}
+_NPC_BARK_LAST = {}
+# The message event is additive. Generated text must never satisfy a branch in
+# ml_env.py's message handler (commissions, guild invite/founding, vault).
+_BARK_RESERVED = (
+    "Open commissions",
+    "No open commissions",
+    " invites you to join ",
+    "Guild ",
+    " founded.",
+    "You join ",
+    "You leave ",
+    " is disbanded.",
+    " is dissolved.",
+    " removes you from ",
+    " vault: ",
+    " The vault holds ",
+)
+_BARK_MOTIFS = {
+    "IDLE": ("linger", "listen", "drift"),
+    "AGGRO": ("bristle", "brace", "snarl"),
+    "CHASING": ("press", "pursue", "surge"),
+    "LEASHING": ("relent", "turn", "withdraw"),
+    "FLEEING": ("scatter", "retreat", "bolt"),
+}
+_BARK_TEMPER = {
+    "even": ("softly", "slowly", "quietly"),
+    "low": ("gravely", "roughly", "lowly"),
+    "clipped": ("briefly", "sharply", "dryly"),
+    "brisk": ("quickly", "keenly", "lightly"),
+}
+_BARK_EDGE = {
+    "hush": ("hmm", "ah", "shh"),
+    "hiss": ("sss", "tsk", "hah"),
+    "click": ("tik", "kak", "hk"),
+    "gasp": ("ha", "eh", "oh"),
+}
+_BARK_JOINS = (", ", " ", "... ")
+_BARK_AROUSAL = {"IDLE": 0, "LEASHING": 1, "AGGRO": 2, "CHASING": 3, "FLEEING": 2}
+
+
+def _npc_voice(npc):
+    voice = dict(NPC_VOICE_DEFAULT)
+    preset = NPC_VOICES.get(npc.get("archetype"))
+    if isinstance(preset, dict):
+        voice.update(preset)
+    own = npc.get("voice")
+    if isinstance(own, dict):
+        voice.update(own)
+    return voice
+
+
+def _bark_seed(npc, phase):
+    key = f"{npc.get('id', '?')}:{phase}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big")
+
+
+def _bark_inflect(word, arousal):
+    if arousal >= 3:
+        return word[:-1] + "ing" if word.endswith("e") else word + "ing"
+    if arousal == 2:
+        return word if word.endswith("s") else word + "s"
+    return word
+
+
+def _npc_bark(npc, phase):
+    """Compose one short bark from live state and per-entity voice traits."""
+    state = npc.get("state") if npc.get("state") in NPC_STATES else "IDLE"
+    try:
+        ratio = float(npc.get("hp", 1)) / max(1.0, float(npc.get("max_hp", 1)))
+    except (TypeError, ValueError):
+        ratio = 1.0
+    arousal = min(3, _BARK_AROUSAL[state] + (1 if ratio < 0.35 else 0))
+    rng = random.Random(_bark_seed(npc, phase))
+    voice = _npc_voice(npc)
+    temper = str(voice.get("temper", "even"))
+    edge = str(voice.get("edge", "hush"))
+    word = _bark_inflect(rng.choice(_BARK_MOTIFS[state]), arousal)
+    tone = rng.choice(_BARK_TEMPER.get(temper, _BARK_TEMPER["even"]))
+    particle = rng.choice(_BARK_EDGE.get(edge, _BARK_EDGE["hush"]))
+    parts = (str(npc.get("name") or "Something"), word, tone, particle)
+    text = NPC_BARK_PREFIX + rng.choice(_BARK_JOINS).join(parts) + "."
+    if any(reserved in text for reserved in _BARK_RESERVED):
+        return NPC_BARK_PREFIX + "hmm."
+    return text
+
+
+def _note_npc_bark(npc):
+    NPC_BARK_STATS["emitted"] += 1
+    state = npc.get("state") if npc.get("state") in NPC_STATES else "IDLE"
+    NPC_BARK_STATS["by_state"][state] += 1
+    temper = str(_npc_voice(npc).get("temper", "even"))
+    by_voice = NPC_BARK_STATS["by_voice"]
+    by_voice[temper] = by_voice.get(temper, 0) + 1
+
+
+def _npc_bark_due(npc_id, now):
+    last = _NPC_BARK_LAST.get(npc_id)
+    if last is not None and now - last < NPC_BARK_COOLDOWN_S:
+        return False
+    if last is None and len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
+        stale = [
+            key
+            for key, stamp in _NPC_BARK_LAST.items()
+            if now - stamp >= NPC_BARK_COOLDOWN_S
+        ]
+        for key in stale:
+            del _NPC_BARK_LAST[key]
+        if len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
+            _NPC_BARK_LAST.clear()
+    _NPC_BARK_LAST[npc_id] = now
+    return True
+
+
+async def _emit_npc_ambient(now):
+    """At most NPC_BARK_MAX_PER_TICK additive messages in one world tick."""
+    emitted = 0
+    for npc in list(all_npcs()):
+        if emitted >= NPC_BARK_MAX_PER_TICK:
+            break
+        if not npc.get("alive", False) or not players_in_room(npc["room"]):
+            continue
+        if not _npc_bark_due(npc["id"], now):
+            continue
+        NPC_BARK_STATS["phase"] += 1
+        text = _npc_bark(npc, NPC_BARK_STATS["phase"])
+        await broadcast_room(npc["room"], {"type": "message", "text": text})
+        _note_npc_bark(npc)
+        emitted += 1
+    return emitted
+
+
 def _note_acquisition(source, earned=False, attempts=0):
     stats = ACQUISITION_STATS["sources"][source]
     stats["attempts"] += attempts
@@ -16876,6 +17025,7 @@ async def npc_ai_loop():
                         npc["room"] = dest
                         await sync_room(room_id)
                         await sync_room(dest)
+        await _emit_npc_ambient(now)
 
 
 async def _leave_party_on_disconnect(player):
