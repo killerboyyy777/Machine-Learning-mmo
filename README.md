@@ -70,7 +70,7 @@ The server keeps durable state in JSON files in `TEXTMMO_DATA_DIR`, which defaul
 | `companions.json` | Player companions. | Companion progress is lost. |
 | `intel.json` | Bot-cadence intel rows. | Intel history is lost. |
 | `claims.json` | Unverified claim rows and their id counter, written when a claim is sent. | Claims and the counter are lost; the next claim starts at id 1. |
-| `trust.json` | Honest and total counts recorded by `claim outcome`, keyed by receiver and source. | Trust history is lost. |
+| `trust.json` | Honest and total counts recorded by `claim outcome`, keyed by receiver and source, and the claim ids each receiver already reported. | Trust history is lost; a receiver can report an old claim again. |
 | `freight.json` | Freight contracts and the contract counter. | Freight state is lost. |
 
 `world.json` and `server_config.json` are inputs you edit, not saved state. Checkpoints record a canonical `world.json` hash alongside the config hash, so changing rooms, NPCs, items or recipes marks older checkpoints as world drift; checkpoints saved before that field existed are treated as compatible. The rotated backups are safe to delete only while their primary file is present and valid: `scores.json.1` and `scores.json.2` are its two generations, while `guilds.json`, `market.json`, `commissions.json`, `intel.json`, `claims.json`, `trust.json`, `freight.json`, and `arena.json` keep one `.1` copy each (`companions.json` has none). A missing or unreadable primary falls back to a backup with a warning; a file written by a newer version is left on disk but not loaded. If both the primary and its backups are gone, that state is lost permanently.

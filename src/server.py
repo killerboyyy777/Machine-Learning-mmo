@@ -4640,6 +4640,24 @@ def _valid_trust_receiver(receiver, record):
     return True
 
 
+def _valid_reported_outcomes(raw):
+    if not isinstance(raw, list):
+        return set()
+    loaded = set()
+    for entry in raw:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            continue
+        receiver, cid = entry
+        if not isinstance(receiver, str) or len(receiver) > MAX_NAME_LEN:
+            continue
+        cid = _finite_int(cid, minimum=1)
+        key = receiver.strip().lower()
+        if cid is None or not key:
+            continue
+        loaded.add((key, cid))
+    return loaded
+
+
 def load_trust(path=None):
     path = path or TRUST_FILE
     data = _load_versioned_state(path, TRUST_VERSION)
@@ -4665,12 +4683,18 @@ def load_trust(path=None):
             for source, row in record.items()
             if isinstance(source, str) and source.strip()
         }
+    _REPORTED_OUTCOMES.clear()
+    _REPORTED_OUTCOMES.update(_valid_reported_outcomes(data.get("reported")))
     return loaded
 
 
 def save_trust(path=None):
     path = path or TRUST_FILE
-    return _atomic_json_write(path, {"version": TRUST_VERSION, "receivers": TRUST_ROWS})
+    reported = [[receiver, cid] for receiver, cid in sorted(_REPORTED_OUTCOMES)]
+    return _atomic_json_write(
+        path,
+        {"version": TRUST_VERSION, "receivers": TRUST_ROWS, "reported": reported},
+    )
 
 
 def _trust_update(receiver, source, honest, trust=None):
@@ -11269,12 +11293,13 @@ async def _claim_outcome(player, msg):
         return
     trust_before = copy.deepcopy(TRUST_ROWS)
     row = _trust_update(player.name, sender, honest)
+    _REPORTED_OUTCOMES.add(key)
     if not save_trust():
         TRUST_ROWS.clear()
         TRUST_ROWS.update(trust_before)
+        _REPORTED_OUTCOMES.discard(key)
         await _claim_refuse(player, "The outcome could not be saved; try again.")
         return
-    _REPORTED_OUTCOMES.add(key)
     await send(
         player,
         {

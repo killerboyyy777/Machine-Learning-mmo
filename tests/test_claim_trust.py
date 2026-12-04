@@ -308,6 +308,26 @@ async def main():
             assert srv.load_trust(trust_db) == {}
             assert srv.save_trust(trust_db) is True
             assert read_json(trust_db)["version"] == srv.TRUST_VERSION
+
+            # A v0.47.0 or v0.47.1 trust file has no reported ids. It still
+            # loads, and an absent list starts with an empty guard.
+            legacy = {"dana": {"aria": {"honest": 1, "total": 2}}}
+            with open(trust_db, "w", encoding="utf-8") as handle:
+                json.dump({"version": srv.TRUST_VERSION, "receivers": legacy}, handle)
+            srv._REPORTED_OUTCOMES = {("stale", 7)}
+            assert srv.load_trust(trust_db) == legacy
+            assert srv._REPORTED_OUTCOMES == set()
+            with open(trust_db, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "version": srv.TRUST_VERSION,
+                        "receivers": legacy,
+                        "reported": ["bogus", ["", 1], ["DANA", True], ["dana", 2]],
+                    },
+                    handle,
+                )
+            assert srv.load_trust(trust_db) == legacy
+            assert srv._REPORTED_OUTCOMES == {("dana", 2)}
             print("STORE_VERSION_FALLBACK_OK")
 
             # An outcome must name a stored claim, carry the claim sender as
@@ -368,6 +388,22 @@ async def main():
             assert texts(inbox) == ["You already reported claim 1."], texts(inbox)
             assert srv.TRUST_ROWS == trusted
             print("OUTCOME_VALIDATION_OK")
+
+            # Reported ids are saved with the trust rows. A fresh process
+            # rebuilds the guard from trust.json and still refuses the report.
+            trusted = copy.deepcopy(srv.TRUST_ROWS)
+            assert ["bob", 1] in read_json(trust_db)["reported"]
+            srv._REPORTED_OUTCOMES = set()
+            srv.TRUST_ROWS = srv.load_trust()
+            assert ("bob", 1) in srv._REPORTED_OUTCOMES, srv._REPORTED_OUTCOMES
+            assert srv.TRUST_ROWS == trusted
+            inbox.clear()
+            await srv.cmd_claim(
+                bob, {"action": "outcome", "id": 1, "source": "aria", "honest": False}
+            )
+            assert texts(inbox) == ["You already reported claim 1."], texts(inbox)
+            assert srv.TRUST_ROWS == trusted
+            print("OUTCOME_RESTART_DEDUPE_OK")
 
             # Instanced dungeon rooms are not static world rooms: refuse the
             # send before the fee, refuse the query, and never persist a row
