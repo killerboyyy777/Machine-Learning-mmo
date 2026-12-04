@@ -816,6 +816,102 @@ def test_redis_lineage_stays_inside(tmp):
     print("REDIS_LINEAGE_CONTAINMENT_OK")
 
 
+def _reset_shapes():
+    """Registry shapes that used to crash reset_state before load (#1277)."""
+    return (
+        ("dict", {"a": _decoder_row("a", parent_id="root")}),
+        ("list", [_decoder_row("good", parent_id="root"), "junk"]),
+    )
+
+
+def _write_reset_registry(base, agents):
+    reg_dir = os.path.join(base, "registry")
+    os.makedirs(reg_dir, exist_ok=True)
+    path = os.path.join(reg_dir, "registry.json")
+    with open(path, "w") as f:
+        json.dump({"agents": agents}, f)
+    return path
+
+
+def test_reset_survives_torn_agent_shapes(tmp):
+    """Reset keeps valid parent clears despite torn registry rows (#1277)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    for shape, agents in _reset_shapes():
+        file_base = os.path.join(tmp, f"file-{shape}")
+        path = _write_reset_registry(file_base, agents)
+        reg = Registry(os.path.join(file_base, "registry"), max_agents=3)
+        with redirect_stdout(io.StringIO()) as out:
+            reg.reset_state("lineage")
+        message = out.getvalue()
+        assert "Warning" in message, message
+        with open(path) as f:
+            saved = json.load(f)
+        if shape == "dict":
+            assert "unexpected shape" in message, message
+            assert saved["agents"]["a"]["parent_id"] == "root"
+        else:
+            assert "skipping malformed agent entry" in message, message
+            assert saved["agents"][0]["parent_id"] is None
+
+        redis_base = os.path.join(tmp, f"redis-{shape}")
+        path = _write_reset_registry(redis_base, agents)
+        backend = RedisRegistry(
+            os.path.join(redis_base, "registry"), max_agents=3, client=FakeRedis()
+        )
+        backend._client.hset(
+            backend._agents_key,
+            "live",
+            json.dumps(_decoder_row("live", parent_id="root")),
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            backend.reset_state("lineage")
+        message = out.getvalue()
+        assert "Warning" in message, message
+        with open(path) as f:
+            saved = json.load(f)
+        row = json.loads(backend._client.hget(backend._agents_key, "live"))
+        assert row["parent_id"] is None
+        if shape == "dict":
+            assert "unexpected shape" in message, message
+            assert saved["agents"]["a"]["parent_id"] == "root"
+        else:
+            assert "skipping malformed agent entry" in message, message
+            assert saved["agents"][0]["parent_id"] is None
+    print("RESET_TORN_SHAPES_OK")
+
+
+def test_conductor_reset_survives_torn_registry(tmp):
+    """Conductor starts on torn rows under both backends and reset modes (#1277)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    for mode in ("lineage", "cell"):
+        for shape, agents in _reset_shapes():
+            for name in ("file", "redis"):
+                base = os.path.join(tmp, f"conductor-{mode}-{shape}-{name}")
+                _write_reset_registry(base, agents)
+                backend = None
+                if name == "redis":
+                    backend = RedisRegistry(
+                        os.path.join(base, "registry"),
+                        max_agents=3,
+                        client=FakeRedis(),
+                    )
+                with redirect_stdout(io.StringIO()) as out:
+                    cond = Conductor(
+                        base,
+                        max_agents=3,
+                        resume=True,
+                        reset=mode,
+                        registry_backend=backend,
+                    )
+                assert "Warning" in out.getvalue(), out.getvalue()
+                assert cond.registry.snapshot()["total"] == (
+                    0 if shape == "dict" else 1
+                )
+    print("CONDUCTOR_RESET_TORN_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -841,4 +937,6 @@ if __name__ == "__main__":
     test_decoder_rejects_unsafe_agent_id()
     test_file_backend_lineage_stays_inside(tempfile.mkdtemp())
     test_redis_lineage_stays_inside(tempfile.mkdtemp())
+    test_reset_survives_torn_agent_shapes(tempfile.mkdtemp())
+    test_conductor_reset_survives_torn_registry(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
