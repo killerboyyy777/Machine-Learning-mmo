@@ -34,6 +34,27 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_safe_agent_id(agent_id):
+    """True when an id is one path component that cannot escape a directory."""
+    return (
+        isinstance(agent_id, str)
+        and bool(agent_id)
+        and agent_id not in (".", "..")
+        and not any(char in agent_id for char in ("/", "\\", ":", "\0"))
+    )
+
+
+def _lineage_dir(base_dir, agent_id):
+    """Resolve a lineage dir under base_dir, refusing ids that escape it."""
+    if not _is_safe_agent_id(agent_id):
+        raise ValueError(f"agent_id {agent_id!r} is not a safe path component")
+    root = Path(base_dir).resolve() / "lineages"
+    target = (root / agent_id).resolve()
+    if target == root or root not in target.parents:
+        raise ValueError(f"agent_id {agent_id!r} escapes the lineage directory")
+    return target
+
+
 class AgentEntry:
     """One agent in the registry."""
 
@@ -109,7 +130,9 @@ def _entry_from_row(row, entry_cls=AgentEntry):
     """Rebuild an entry from one persisted row, raising on torn fields.
 
     Both registry backends decode rows through this function so their field
-    checks cannot drift. Callers catch the errors and skip the row.
+    checks cannot drift. Callers catch the errors and skip the row. Alive
+    must be a real boolean: the string "false" is truthy in Python, so
+    coercing it would resurrect a dead agent after a restart (#1263).
     """
     agent_id = row["agent_id"]
     agent_type = row["agent_type"]
@@ -118,12 +141,16 @@ def _entry_from_row(row, entry_cls=AgentEntry):
     character = row.get("character")
     parent_id = row.get("parent_id")
     goal = row.get("goal")
-    if not isinstance(agent_id, str):
-        raise TypeError("agent_id must be a string")
+    if not _is_safe_agent_id(agent_id):
+        raise TypeError("agent_id must be a single safe path component")
     if not isinstance(agent_type, str):
         raise TypeError("agent_type must be a string")
     if not isinstance(branch, str):
         raise TypeError("branch must be a string")
+    # Null means a spawn with no saved weights yet. Lineage saves pass any
+    # other value to os.path.isfile, so a non-string would raise there (#1265).
+    if checkpoint is not None and not isinstance(checkpoint, str):
+        raise TypeError("checkpoint must be a string or null")
     for name, value in (("character", character), ("parent_id", parent_id)):
         if value is not None and not isinstance(value, str):
             raise TypeError(f"{name} must be a string or null")
@@ -132,6 +159,9 @@ def _entry_from_row(row, entry_cls=AgentEntry):
     episodes = row.get("episodes", 0)
     if not _is_number(episodes):
         raise TypeError("episodes must be a number")
+    alive = row.get("alive", True)
+    if not isinstance(alive, bool):
+        raise TypeError("alive must be a boolean")
     if "total_reward" in row:
         total_reward = row["total_reward"]
         if not _is_number(total_reward):
@@ -153,7 +183,7 @@ def _entry_from_row(row, entry_cls=AgentEntry):
     )
     entry.episodes = episodes
     entry.total_reward = total_reward
-    entry.alive = row.get("alive", True)
+    entry.alive = alive
     return entry
 
 
@@ -184,6 +214,8 @@ class Registry(RegistryBackend):
         parent_id=None,
     ):
         """Register a new agent. Returns the AgentEntry."""
+        if not _is_safe_agent_id(agent_id):
+            raise ValueError(f"agent_id {agent_id!r} is not a safe path component")
         with self._lock:
             if agent_id in self._agents:
                 return self._agents[agent_id]
@@ -308,7 +340,7 @@ class Registry(RegistryBackend):
 
     def lineage_dir(self, agent_id):
         """On-disk lineage record for one agent."""
-        return self.base_dir / "lineages" / agent_id
+        return _lineage_dir(self.base_dir, agent_id)
 
     def save_lineage(self, agent_id):
         """Persist one agent's lineage: goal weights, parent link, and a

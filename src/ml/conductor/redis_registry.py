@@ -81,9 +81,11 @@ def _safe_entry(row, backend=None):
 
 
 def _alive_rows(rows):
-    """Read capacity from dict rows only; an external writer can tear fields."""
+    """Count only rows with a boolean alive flag; a torn string is not alive."""
     return [
-        row for row in rows.values() if isinstance(row, dict) and row.get("alive", True)
+        row
+        for row in rows.values()
+        if isinstance(row, dict) and row.get("alive", True) is True
     ]
 
 
@@ -166,6 +168,8 @@ class RedisRegistry(RegistryBackend):
         character=None,
         parent_id=None,
     ):
+        if not _registry._is_safe_agent_id(agent_id):
+            raise ValueError(f"agent_id {agent_id!r} is not a safe path component")
         with self._lock():
             rows = self._rows()
             if agent_id in rows:
@@ -344,7 +348,7 @@ class RedisRegistry(RegistryBackend):
                 self._client.rpush(self._order_key, agent_id)
 
     def lineage_dir(self, agent_id):
-        return self.base_dir / "lineages" / agent_id
+        return _registry._lineage_dir(self.base_dir, agent_id)
 
     def save_lineage(self, agent_id):
         row = self._row_or_none(agent_id)
