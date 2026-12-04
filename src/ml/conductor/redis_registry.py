@@ -351,16 +351,16 @@ class RedisRegistry(RegistryBackend):
         return _registry._lineage_dir(self.base_dir, agent_id)
 
     def save_lineage(self, agent_id):
-        row = self._row_or_none(agent_id)
-        if row is None:
+        entry = _safe_entry(self._row_or_none(agent_id))
+        if entry is None:
             return False
         d = self.lineage_dir(agent_id)
         d.mkdir(parents=True, exist_ok=True)
         with open(d / "goal.json", "w") as f:
-            json.dump(row.get("goal") or {}, f, indent=2)
+            json.dump(entry.goal or {}, f, indent=2)
         with open(d / "parent_id", "w") as f:
-            f.write(row.get("parent_id") or "")
-        checkpoint = row.get("checkpoint")
+            f.write(entry.parent_id or "")
+        checkpoint = entry.checkpoint_path
         if checkpoint and os.path.isfile(checkpoint):
             shutil.copyfile(checkpoint, d / "ckpt")
         return True
@@ -417,9 +417,11 @@ class RedisRegistry(RegistryBackend):
                 removed.append(str(lin))
             rows = self._rows()
             for agent_id, row in rows.items():
-                if row.get("parent_id") is not None:
-                    row["parent_id"] = None
-                    self._put(agent_id, row)
+                entry = _safe_entry(row)
+                if entry is None or entry.parent_id is None:
+                    continue
+                row["parent_id"] = None
+                self._put(agent_id, row)
             reg_path = self.base_dir / "registry.json"
             if reg_path.is_file():
                 try:
@@ -435,7 +437,10 @@ class RedisRegistry(RegistryBackend):
                     pass
             if mode == "cell":
                 for row in rows.values():
-                    checkpoint = row.get("checkpoint")
+                    entry = _safe_entry(row)
+                    if entry is None:
+                        continue
+                    checkpoint = entry.checkpoint_path
                     if not checkpoint or not os.path.isfile(checkpoint):
                         continue
                     try:
