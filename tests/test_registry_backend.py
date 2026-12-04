@@ -503,6 +503,218 @@ def test_redis_role_pool_tolerates_broken_rows(tmp):
     print("REDIS_ROLE_POOL_BROKEN_ROWS_OK")
 
 
+def _decoder_row(agent_id, **overrides):
+    row = {
+        "agent_id": agent_id,
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 1,
+        "total_reward": 2.0,
+        "alive": True,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_decoder_requires_boolean_alive():
+    """A string alive flag must never become a live entry (#1263)."""
+    from ml.conductor import registry
+
+    base = _decoder_row("old")
+    assert registry._entry_from_row(base).alive is True
+    assert registry._entry_from_row(_decoder_row("old", alive=False)).alive is False
+    legacy = {key: value for key, value in base.items() if key != "alive"}
+    assert registry._entry_from_row(legacy).alive is True
+    for value in ("false", "true", "", 0, 1, None, [], {}):
+        try:
+            registry._entry_from_row(_decoder_row("old", alive=value))
+        except TypeError:
+            continue
+        raise AssertionError(f"alive {value!r} was accepted")
+    print("DECODER_BOOLEAN_ALIVE_OK")
+
+
+def test_decoder_requires_string_checkpoint():
+    """Malformed checkpoint values must not reach path uses (#1265)."""
+    from ml.conductor import registry
+
+    entry = registry._entry_from_row(_decoder_row("old", checkpoint="ck.pt"))
+    assert entry.checkpoint_path == "ck.pt"
+    for value in ("", None):
+        entry = registry._entry_from_row(_decoder_row("old", checkpoint=value))
+        assert entry.checkpoint_path == value
+    for value in ({"not": "a path"}, ["ck.pt"], 7, True):
+        try:
+            registry._entry_from_row(_decoder_row("old", checkpoint=value))
+        except TypeError:
+            continue
+        raise AssertionError(f"checkpoint {value!r} was accepted")
+    print("DECODER_STRING_CHECKPOINT_OK")
+
+
+def test_file_backend_skips_malformed_decoder_rows(tmp):
+    """File load, save and reset stay safe with torn alive and checkpoint (#1263, #1265)."""
+    path = os.path.join(tmp, "registry.json")
+    with open(path, "w") as f:
+        json.dump(
+            {
+                "agents": [
+                    _decoder_row("good"),
+                    _decoder_row("string-false", alive="false"),
+                    _decoder_row("string-true", alive="true"),
+                    _decoder_row("dict-checkpoint", checkpoint={"not": "a path"}),
+                    _decoder_row("list-checkpoint", checkpoint=["ck.pt"]),
+                ]
+            },
+            f,
+        )
+    reg = Registry(tmp, max_agents=2)
+    reg.load(path)
+    assert [e.agent_id for e in reg.alive_agents()] == ["good"]
+    assert reg.get("string-false") is None
+    assert reg.get("dict-checkpoint") is None
+    assert reg.alloc_character() == "role_0"
+    assert reg.reset_state("cell") == []
+    reg.save()
+    with open(path) as f:
+        saved = json.load(f)
+    assert [a["agent_id"] for a in saved["agents"]] == ["good"]
+    assert saved["alive"] == 1
+    print("FILE_DECODER_REGRESSIONS_OK")
+
+
+def test_redis_backend_skips_malformed_decoder_rows(tmp):
+    """Redis load, save and reset stay safe with torn alive and checkpoint (#1263, #1265)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    path = os.path.join(tmp, "registry.json")
+    with open(path, "w") as f:
+        json.dump(
+            {
+                "agents": [
+                    _decoder_row("good"),
+                    _decoder_row("string-false", alive="false"),
+                    _decoder_row("string-true", alive="true"),
+                    _decoder_row("dict-checkpoint", checkpoint={"not": "a path"}),
+                    _decoder_row("list-checkpoint", checkpoint=["ck.pt"]),
+                ]
+            },
+            f,
+        )
+    backend = RedisRegistry(tmp, max_agents=2, client=FakeRedis())
+    backend.load(path)
+    assert [e.agent_id for e in backend.alive_agents()] == ["good"]
+    assert backend.get("string-false") is None
+    assert backend.get("dict-checkpoint") is None
+    assert backend.reset_state("cell") == []
+    backend.save()
+    with open(path) as f:
+        saved = json.load(f)
+    assert [a["agent_id"] for a in saved["agents"]] == ["good"]
+    assert saved["alive"] == 1
+    print("REDIS_DECODER_REGRESSIONS_OK")
+
+
+def test_redis_capacity_ignores_string_alive(tmp):
+    """A string alive flag in a raw Redis row takes no capacity or role (#1263)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=1, client=client)
+    for agent_id, value in (("string-false", "false"), ("string-true", "true")):
+        client.hset(
+            backend._agents_key,
+            agent_id,
+            json.dumps(_decoder_row(agent_id, alive=value, character="role_0")),
+        )
+    assert backend.alloc_character() == "role_0"
+    entry = backend.register("new", "linear")
+    assert entry is not None and entry.agent_id == "new"
+    print("REDIS_STRING_ALIVE_CAPACITY_OK")
+
+
+def test_decoder_rejects_unsafe_agent_id():
+    """A crafted agent id must stay one safe path component (#1266)."""
+    from ml.conductor import registry
+
+    valid = "agent_00001_000002"
+    assert registry._entry_from_row(_decoder_row(valid)).agent_id == valid
+    unsafe = (
+        "../../outside",
+        "/tmp/outside",
+        "..\\outside",
+        "C:\\outside",
+        ".",
+        "..",
+        "",
+        7,
+    )
+    for value in unsafe:
+        try:
+            registry._entry_from_row(_decoder_row(value))
+        except TypeError:
+            continue
+        raise AssertionError(f"agent_id {value!r} was accepted")
+    print("DECODER_SAFE_AGENT_ID_OK")
+
+
+def test_file_backend_lineage_stays_inside(tmp):
+    """File load and save cannot write a lineage outside the registry (#1266)."""
+    base = os.path.join(tmp, "registry")
+    valid = "agent_00001_000002"
+    absolute = os.path.join(tmp, "absolute")
+    path = os.path.join(base, "registry.json")
+    os.makedirs(base)
+    with open(path, "w") as f:
+        json.dump(
+            {
+                "agents": [
+                    _decoder_row(valid),
+                    _decoder_row("../../outside"),
+                    _decoder_row(absolute),
+                ]
+            },
+            f,
+        )
+    reg = Registry(base, max_agents=3)
+    reg.load(path)
+    assert [e.agent_id for e in reg.alive_agents()] == [valid]
+    reg.save()
+    assert not os.path.exists(os.path.join(tmp, "outside"))
+    assert not os.path.exists(absolute)
+    lineage = Path(base) / "lineages" / valid / "goal.json"
+    assert lineage.is_file()
+    for value in ("../../outside", absolute):
+        expect_raises(ValueError, lambda value=value: reg.lineage_dir(value))
+    expect_raises(ValueError, lambda: reg.register("../../outside", "linear"))
+    print("FILE_LINEAGE_CONTAINMENT_OK")
+
+
+def test_redis_lineage_stays_inside(tmp):
+    """Redis rows cannot write a lineage outside the registry (#1266)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    base = os.path.join(tmp, "registry")
+    valid = "agent_00001_000002"
+    absolute = os.path.join(tmp, "absolute")
+    client = FakeRedis()
+    backend = RedisRegistry(base, max_agents=3, client=client)
+    for agent_id in (valid, "../../outside", absolute):
+        client.hset(backend._agents_key, agent_id, json.dumps(_decoder_row(agent_id)))
+        client.rpush(backend._order_key, agent_id)
+    assert [e.agent_id for e in backend.alive_agents()] == [valid]
+    backend.save()
+    assert not os.path.exists(os.path.join(tmp, "outside"))
+    assert not os.path.exists(absolute)
+    lineage = Path(base) / "lineages" / valid / "goal.json"
+    assert lineage.is_file()
+    for value in ("../../outside", absolute):
+        expect_raises(ValueError, lambda value=value: backend.lineage_dir(value))
+    expect_raises(ValueError, lambda: backend.register("../../outside", "linear"))
+    print("REDIS_LINEAGE_CONTAINMENT_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -517,4 +729,12 @@ if __name__ == "__main__":
     test_redis_save_skips_non_dict_rows(tempfile.mkdtemp())
     test_redis_capacity_count_tolerates_non_dict_row(tempfile.mkdtemp())
     test_redis_role_pool_tolerates_broken_rows(tempfile.mkdtemp())
+    test_decoder_requires_boolean_alive()
+    test_decoder_requires_string_checkpoint()
+    test_file_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
+    test_redis_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
+    test_redis_capacity_ignores_string_alive(tempfile.mkdtemp())
+    test_decoder_rejects_unsafe_agent_id()
+    test_file_backend_lineage_stays_inside(tempfile.mkdtemp())
+    test_redis_lineage_stays_inside(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
