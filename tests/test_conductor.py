@@ -1213,6 +1213,38 @@ with _mock.patch.object(sys, "argv", ["soak"]):
 assert (_sa.reset, _sa.resume) == ("none", True)
 print("RESET_MODES_OK")
 
+# --- #1277: torn rows must not kill startup under either reset mode ---
+import contextlib as _contextlib  # noqa: E402
+import io as _io  # noqa: E402
+
+for _mode in ("lineage", "cell"):
+    for _shape, _agents in (
+        ("dict", {"a": {"agent_id": "a", "agent_type": "linear"}}),
+        (
+            "list",
+            [
+                {
+                    "agent_id": "ok",
+                    "agent_type": "linear",
+                    "episodes": 1,
+                    "total_reward": 0.0,
+                },
+                "junk",
+            ],
+        ),
+    ):
+        _base = os.path.join(tmpdir, f"creset-{_mode}-{_shape}")
+        _rdir = os.path.join(_base, "registry")
+        os.makedirs(_rdir, exist_ok=True)
+        with open(os.path.join(_rdir, "registry.json"), "w") as _f:
+            json.dump({"agents": _agents}, _f)
+        with _contextlib.redirect_stdout(_io.StringIO()) as _out:
+            _cond = Conductor(_base, max_agents=3, resume=True, reset=_mode)
+        _message = _out.getvalue()
+        assert "Warning" in _message, _message
+        assert _cond.registry.snapshot()["total"] == (0 if _shape == "dict" else 1)
+print("RESET_CORRUPT_STARTUP_OK")
+
 # --- #290 disconnect != death: dropped sockets reconnect, never death-log ---
 import ml.conductor.supervisor as _sup  # noqa: E402
 

@@ -436,13 +436,26 @@ class Registry(RegistryBackend):
                 try:
                     with open(reg_path, encoding="utf-8") as f:
                         data = json.load(f)
-                    for a in data.get("agents", []):
-                        a["parent_id"] = None
-                    tmp = f"{reg_path}.tmp"
-                    with open(tmp, "w") as f:
-                        json.dump(data, f, indent=2)
-                    os.replace(tmp, reg_path)
-                except (OSError, ValueError):
+                    agents = data.get("agents", []) if isinstance(data, dict) else None
+                    if not isinstance(agents, list):
+                        print(
+                            f"Warning: {reg_path.name} has an unexpected shape; "
+                            "parent links not cleared"
+                        )
+                    else:
+                        for row in agents:
+                            if not isinstance(row, dict):
+                                print(
+                                    f"Warning: {reg_path.name}: skipping malformed "
+                                    "agent entry during reset"
+                                )
+                                continue
+                            row["parent_id"] = None
+                        tmp = f"{reg_path}.tmp"
+                        with open(tmp, "w") as f:
+                            json.dump(data, f, indent=2)
+                        os.replace(tmp, reg_path)
+                except (OSError, ValueError, TypeError):
                     pass
             if mode == "cell":
                 for entry in self._agents.values():
