@@ -7,12 +7,13 @@ and the Redis backend against a fake client. The optional redis package and
 a Redis server are never needed or contacted.
 """
 
+import io
 import json
 import os
 import sys
 import tempfile
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -517,6 +518,28 @@ def _decoder_row(agent_id, **overrides):
     return row
 
 
+def _reject_json_constant(value):
+    raise AssertionError(f"non-standard JSON token {value}")
+
+
+def _non_finite_rows():
+    rows = []
+    for field, value in (
+        ("total_reward", float("inf")),
+        ("total_reward", float("nan")),
+        ("episodes", float("inf")),
+        ("episodes", float("nan")),
+        ("mean_reward", float("inf")),
+        ("mean_reward", float("nan")),
+    ):
+        row = _decoder_row(f"{field}-{value}")
+        if field == "mean_reward":
+            row.pop("total_reward")
+        row[field] = value
+        rows.append(row)
+    return rows
+
+
 def test_decoder_requires_boolean_alive():
     """A string alive flag must never become a live entry (#1263)."""
     from ml.conductor import registry
@@ -614,6 +637,84 @@ def test_redis_backend_skips_malformed_decoder_rows(tmp):
     assert [a["agent_id"] for a in saved["agents"]] == ["good"]
     assert saved["alive"] == 1
     print("REDIS_DECODER_REGRESSIONS_OK")
+
+
+def test_redis_raw_rows_skip_malformed_checkpoints(tmp):
+    """Out-of-band object checkpoints must never reach os.path.isfile (#1272)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=3, client=client)
+    poisoned = {}
+    for agent_id, checkpoint in (
+        ("dict-checkpoint", {"path": "ck.pt"}),
+        ("list-checkpoint", ["ck.pt"]),
+    ):
+        row = _decoder_row(
+            agent_id, checkpoint=checkpoint, goal={"w_score": 1.0}, parent_id="root"
+        )
+        client.hset(backend._agents_key, agent_id, json.dumps(row))
+        poisoned[agent_id] = row
+
+    for agent_id in poisoned:
+        assert backend.save_lineage(agent_id) is False
+        assert not (backend.lineage_dir(agent_id) / "goal.json").exists()
+
+    assert backend.reset_state("cell") == []
+    for agent_id, row in poisoned.items():
+        assert json.loads(client.hget(backend._agents_key, agent_id)) == row
+
+    ckpt = Path(tmp) / "good.pt"
+    ckpt.write_text("weights", encoding="utf-8")
+    good = _decoder_row("good", checkpoint=str(ckpt), parent_id="root")
+    client.hset(backend._agents_key, "good", json.dumps(good))
+    assert backend.save_lineage("good") is True
+    assert (backend.lineage_dir("good") / "ckpt").is_file()
+    assert str(ckpt) in backend.reset_state("cell")
+
+
+def test_file_backend_skips_non_finite_rows(tmp):
+    """Inf and NaN fields are skipped before save can write invalid JSON (#1274)."""
+    path = os.path.join(tmp, "registry.json")
+    rows = [_decoder_row("good", total_reward=1.5)] + _non_finite_rows()
+    with open(path, "w") as f:
+        json.dump({"agents": rows}, f)
+    reg = Registry(tmp, max_agents=7)
+    with redirect_stdout(io.StringIO()) as out:
+        reg.load(path)
+    message = out.getvalue()
+    assert message.count("skipping malformed agent entry") == 6, message
+    assert [e.agent_id for e in reg.alive_agents()] == ["good"]
+    saved = os.path.join(tmp, "saved.json")
+    reg.save(saved)
+    with open(saved) as f:
+        data = json.loads(f.read(), parse_constant=_reject_json_constant)
+    assert [a["agent_id"] for a in data["agents"]] == ["good"]
+    assert data["agents"][0]["mean_reward"] == 1.5
+    print("FILE_NON_FINITE_SKIPPED_OK")
+
+
+def test_redis_hash_skips_non_finite_rows(tmp):
+    """A Redis hash with non-finite fields must not poison the snapshot (#1274)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=7, client=client)
+    client.hset(
+        backend._agents_key,
+        "good",
+        json.dumps(_decoder_row("good", total_reward=1.5)),
+    )
+    for row in _non_finite_rows():
+        client.hset(backend._agents_key, row["agent_id"], json.dumps(row))
+    assert [e.agent_id for e in backend.alive_agents()] == ["good"]
+    path = os.path.join(tmp, "registry.json")
+    backend.save(path)
+    with open(path) as f:
+        data = json.loads(f.read(), parse_constant=_reject_json_constant)
+    assert [a["agent_id"] for a in data["agents"]] == ["good"]
+    assert data["agents"][0]["mean_reward"] == 1.5
+    print("REDIS_NON_FINITE_SKIPPED_OK")
 
 
 def test_redis_capacity_ignores_string_alive(tmp):
@@ -733,6 +834,9 @@ if __name__ == "__main__":
     test_decoder_requires_string_checkpoint()
     test_file_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
     test_redis_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
+    test_redis_raw_rows_skip_malformed_checkpoints(tempfile.mkdtemp())
+    test_file_backend_skips_non_finite_rows(tempfile.mkdtemp())
+    test_redis_hash_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_capacity_ignores_string_alive(tempfile.mkdtemp())
     test_decoder_rejects_unsafe_agent_id()
     test_file_backend_lineage_stays_inside(tempfile.mkdtemp())

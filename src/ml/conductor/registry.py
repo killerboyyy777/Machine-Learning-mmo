@@ -9,6 +9,7 @@ When experimental outperforms stable over a window, it gets promoted.
 """
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -31,7 +32,12 @@ REGISTRY_HISTORY_CAP = 512
 
 
 def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _is_safe_agent_id(agent_id):
