@@ -8,6 +8,7 @@ path, and the per-receiver trust updates. No live server is started.
 """
 
 import asyncio
+import copy
 import json
 import os
 import sys
@@ -44,6 +45,9 @@ async def main():
             "CLAIM_ROWS": srv.CLAIM_ROWS,
             "CLAIM_SEQ": srv.CLAIM_SEQ,
             "TRUST_ROWS": srv.TRUST_ROWS,
+            "_REPORTED_OUTCOMES": srv._REPORTED_OUTCOMES,
+            "save_claims": srv.save_claims,
+            "save_trust": srv.save_trust,
             "CLAIM_RNG": srv.CLAIM_RNG,
             "send": srv.send,
             "GUILDS": srv.GUILDS,
@@ -80,6 +84,7 @@ async def main():
         srv.CLAIM_ROWS = []
         srv.CLAIM_SEQ = 0
         srv.TRUST_ROWS = {}
+        srv._REPORTED_OUTCOMES = set()
         srv.CLAIM_RNG = srv.random.Random(1234)
         srv.GUILDS_FILE = os.path.join(tmp, "guilds.json")
         srv.GUILDS = {}
@@ -271,7 +276,7 @@ async def main():
             assert srv._trust_score("dana", "bob") is None
             inbox.clear()
             await srv.cmd_claim(
-                aria, {"action": "outcome", "id": 1, "source": "Bob", "honest": True}
+                aria, {"action": "outcome", "id": 2, "source": "Bob", "honest": True}
             )
             assert inbox[-1]["type"] == "claim" and inbox[-1]["action"] == "outcome"
             assert inbox[-1]["score"] == 2 / 3
@@ -304,6 +309,221 @@ async def main():
             assert srv.save_trust(trust_db) is True
             assert read_json(trust_db)["version"] == srv.TRUST_VERSION
             print("STORE_VERSION_FALLBACK_OK")
+
+            # An outcome must name a stored claim, carry the claim sender as
+            # its source, take a real JSON boolean and be reported only once
+            # per receiver and claim.
+            trust_snapshot = copy.deepcopy(srv.TRUST_ROWS)
+            inbox.clear()
+            await srv.cmd_claim(
+                bob,
+                {
+                    "action": "outcome",
+                    "id": 999999,
+                    "source": "arbitrary-name",
+                    "honest": "false",
+                },
+            )
+            assert texts(inbox) == [
+                "An outcome needs a claim id, a source and a boolean honest value."
+            ], texts(inbox)
+            assert srv.TRUST_ROWS == trust_snapshot
+            inbox.clear()
+            await srv.cmd_claim(
+                bob,
+                {"action": "outcome", "id": 999999, "source": "aria", "honest": True},
+            )
+            assert texts(inbox) == ["No claim with id 999999."], texts(inbox)
+            assert srv.TRUST_ROWS == trust_snapshot
+            inbox.clear()
+            await srv.cmd_claim(
+                bob, {"action": "outcome", "id": 1, "source": "cid", "honest": True}
+            )
+            assert texts(inbox) == ["Claim 1 was not sent by cid."], texts(inbox)
+            assert srv.TRUST_ROWS == trust_snapshot
+            for forged in ("false", 1, None):
+                inbox.clear()
+                await srv.cmd_claim(
+                    bob,
+                    {"action": "outcome", "id": 1, "source": "aria", "honest": forged},
+                )
+                assert texts(inbox) == [
+                    "An outcome needs a claim id, a source and a boolean honest value."
+                ], texts(inbox)
+                assert srv.TRUST_ROWS == trust_snapshot
+            inbox.clear()
+            await srv.cmd_claim(
+                bob, {"action": "outcome", "id": 1, "source": "Aria", "honest": True}
+            )
+            assert inbox[-1]["type"] == "claim" and inbox[-1]["action"] == "outcome"
+            assert inbox[-1]["source"] == "aria"
+            assert inbox[-1]["score"] == 1.0
+            assert srv._trust_score("bob", "aria") == 1.0
+            assert ("bob", 1) in srv._REPORTED_OUTCOMES
+            trusted = copy.deepcopy(srv.TRUST_ROWS)
+            inbox.clear()
+            await srv.cmd_claim(
+                bob, {"action": "outcome", "id": 1, "source": "aria", "honest": False}
+            )
+            assert texts(inbox) == ["You already reported claim 1."], texts(inbox)
+            assert srv.TRUST_ROWS == trusted
+            print("OUTCOME_VALIDATION_OK")
+
+            # Instanced dungeon rooms are not static world rooms: refuse the
+            # send before the fee, refuse the query, and never persist a row
+            # that the loader would discard on reload.
+            inbox.clear()
+            gold_before = bob.gold
+            rows_before = len(srv.CLAIM_ROWS)
+            seq_before = srv.CLAIM_SEQ
+            treasury_before = srv.tax_collected_lifetime
+            bob.room = "d_7_f1"
+            try:
+                await srv.cmd_claim(
+                    bob, {"action": "send", "kind": "loot", "value": "sword"}
+                )
+                assert texts(inbox) == [
+                    "Claims cannot be sent from room 'd_7_f1'."
+                ], texts(inbox)
+                assert bob.gold == gold_before, bob.gold
+                assert len(srv.CLAIM_ROWS) == rows_before
+                assert srv.CLAIM_SEQ == seq_before
+                assert srv.tax_collected_lifetime == treasury_before
+                assert not any(r["room"] == "d_7_f1" for r in srv.CLAIM_ROWS)
+                inbox.clear()
+                await srv.cmd_claim(bob, {"action": "query"})
+                assert texts(inbox) == ["No room 'd_7_f1' in the world."], texts(inbox)
+            finally:
+                bob.room = "market"
+            dungeon_db = os.path.join(tmp, "dungeon_claims.json")
+            with open(dungeon_db, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "version": srv.CLAIM_VERSION,
+                        "seq": 1,
+                        "claims": [
+                            {
+                                "id": 1,
+                                "sender": "bob",
+                                "kind": "loot",
+                                "room": "d_7_f1",
+                                "value": "sword",
+                                "ts": time.time(),
+                                "cost": 1,
+                                "nonce": 1,
+                            }
+                        ],
+                    },
+                    handle,
+                )
+            assert srv.load_claims(dungeon_db) == ([], 1)
+            print("DUNGEON_ROOM_OK")
+
+            # A malformed room value must be rejected before the ROOMS
+            # membership test, with the claim channel off or on.
+            srv.CLAIMS_ENABLED = False
+            try:
+                for index, bad_room in enumerate(([], {}, ["market"], {"x": 1})):
+                    path = os.path.join(tmp, f"bad_room_{index}.json")
+                    with open(path, "w", encoding="utf-8") as handle:
+                        json.dump(
+                            {
+                                "version": srv.CLAIM_VERSION,
+                                "seq": 1,
+                                "claims": [
+                                    {
+                                        "id": 1,
+                                        "sender": "aria",
+                                        "kind": "route",
+                                        "room": bad_room,
+                                        "value": "north",
+                                        "ts": time.time(),
+                                        "cost": 1,
+                                        "nonce": 1,
+                                    }
+                                ],
+                            },
+                            handle,
+                        )
+                    assert srv.load_claims(path) == ([], 1), bad_room
+            finally:
+                srv.CLAIMS_ENABLED = True
+            print("MALFORMED_ROOM_OK")
+
+            # A failed save rolls back the whole operation and reports an
+            # error. A retry after the writer recovers succeeds once.
+            assert srv.save_claims(db) is True
+            with open(db, "rb") as handle:
+                claims_blob = handle.read()
+            gold_before = aria.gold
+            rows_before = len(srv.CLAIM_ROWS)
+            seq_before = srv.CLAIM_SEQ
+            treasury_before = (
+                srv.tax_treasury,
+                srv.tax_collected_lifetime,
+                srv.tax_sunk_lifetime,
+            )
+            saved_claims_writer = srv.save_claims
+            srv.save_claims = lambda *args, **kwargs: False
+            try:
+                inbox.clear()
+                await srv.cmd_claim(
+                    aria,
+                    {"action": "send", "kind": "loot", "value": "sword", "worth": 100},
+                )
+            finally:
+                srv.save_claims = saved_claims_writer
+            assert texts(inbox) == ["The claim could not be saved; try again."], texts(
+                inbox
+            )
+            assert aria.gold == gold_before, aria.gold
+            assert len(srv.CLAIM_ROWS) == rows_before
+            assert srv.CLAIM_SEQ == seq_before
+            assert (
+                srv.tax_treasury,
+                srv.tax_collected_lifetime,
+                srv.tax_sunk_lifetime,
+            ) == treasury_before
+            with open(db, "rb") as handle:
+                assert handle.read() == claims_blob
+            inbox.clear()
+            await srv.cmd_claim(
+                aria, {"action": "send", "kind": "loot", "value": "sword", "worth": 100}
+            )
+            assert inbox[-1]["action"] == "send"
+            assert aria.gold == gold_before - 5, aria.gold
+            assert srv.CLAIM_SEQ == seq_before + 1
+            print("CLAIM_SAVE_FAILURE_OK")
+
+            with open(trust_db, "rb") as handle:
+                trust_blob = handle.read()
+            trust_snapshot = copy.deepcopy(srv.TRUST_ROWS)
+            reported_snapshot = set(srv._REPORTED_OUTCOMES)
+            saved_trust_writer = srv.save_trust
+            srv.save_trust = lambda *args, **kwargs: False
+            try:
+                inbox.clear()
+                await srv.cmd_claim(
+                    cid,
+                    {"action": "outcome", "id": 1, "source": "aria", "honest": True},
+                )
+            finally:
+                srv.save_trust = saved_trust_writer
+            assert texts(inbox) == [
+                "The outcome could not be saved; try again."
+            ], texts(inbox)
+            assert srv.TRUST_ROWS == trust_snapshot
+            assert srv._REPORTED_OUTCOMES == reported_snapshot
+            with open(trust_db, "rb") as handle:
+                assert handle.read() == trust_blob
+            inbox.clear()
+            await srv.cmd_claim(
+                cid, {"action": "outcome", "id": 1, "source": "aria", "honest": True}
+            )
+            assert inbox[-1]["action"] == "outcome"
+            assert ("cid", 1) in srv._REPORTED_OUTCOMES
+            assert srv._trust_score("cid", "aria") == 1.0
+            print("TRUST_SAVE_FAILURE_OK")
         finally:
             for pl in players:
                 unplayer(pl)
