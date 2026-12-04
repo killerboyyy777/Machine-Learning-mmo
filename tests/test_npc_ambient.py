@@ -176,6 +176,22 @@ try:
     for i in range(srv.NPC_BARK_TRACK_CAP + 100):
         srv._npc_bark_due(f"leak_probe_{i}", 5000.0)
     assert len(srv._NPC_BARK_LAST) <= srv.NPC_BARK_TRACK_CAP
+
+    # At capacity a new id is deferred, not admitted by clearing the cache.
+    # Live cooldowns survive the overflow and still block their owners.
+    srv._NPC_BARK_LAST.clear()
+    for i in range(srv.NPC_BARK_TRACK_CAP):
+        assert srv._npc_bark_due(f"live_{i}", 1000.0) is True
+    assert len(srv._NPC_BARK_LAST) == srv.NPC_BARK_TRACK_CAP
+    assert srv._npc_bark_due("overflow", 1001.0) is False
+    assert "overflow" not in srv._NPC_BARK_LAST
+    assert len(srv._NPC_BARK_LAST) == srv.NPC_BARK_TRACK_CAP
+    assert srv._npc_bark_due("live_0", 1002.0) is False
+    assert srv._npc_bark_due("live_511", 1002.0) is False
+    assert srv._npc_bark_due("live_0", 1013.0) is True
+    assert srv._npc_bark_due("overflow", 1013.0) is True
+    assert len(srv._NPC_BARK_LAST) <= srv.NPC_BARK_TRACK_CAP
+    print("COOLDOWN_OVERFLOW_OK")
 finally:
     srv.all_npcs = saved["all_npcs"]
     srv.players_in_room = saved["players_in_room"]

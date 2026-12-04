@@ -6,6 +6,7 @@ Protocol is plain JSON over WebSocket. See README.md for the full list.
 """
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import itertools
@@ -1050,18 +1051,19 @@ def _note_npc_bark(npc):
 
 def _npc_bark_due(npc_id, now):
     last = _NPC_BARK_LAST.get(npc_id)
-    if last is not None and now - last < NPC_BARK_COOLDOWN_S:
-        return False
-    if last is None and len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
+    if last is not None:
+        if now - last < NPC_BARK_COOLDOWN_S:
+            return False
+    elif len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
         stale = [
             key
             for key, stamp in _NPC_BARK_LAST.items()
             if now - stamp >= NPC_BARK_COOLDOWN_S
         ]
+        if not stale:
+            return False
         for key in stale:
             del _NPC_BARK_LAST[key]
-        if len(_NPC_BARK_LAST) >= NPC_BARK_TRACK_CAP:
-            _NPC_BARK_LAST.clear()
     _NPC_BARK_LAST[npc_id] = now
     return True
 
@@ -4560,6 +4562,7 @@ def _load_versioned_state(path, version):
 CLAIM_ROWS = []
 CLAIM_SEQ = 0
 TRUST_ROWS = {}
+_REPORTED_OUTCOMES = set()
 
 
 def _valid_claim_row(row, seen):
@@ -4571,7 +4574,10 @@ def _valid_claim_row(row, seen):
     sender = row.get("sender")
     if not isinstance(sender, str) or not sender or len(sender) > MAX_NAME_LEN:
         return False
-    if row.get("kind") not in CLAIM_KINDS or row.get("room") not in ROOMS:
+    room = row.get("room")
+    if row.get("kind") not in CLAIM_KINDS or not isinstance(room, str):
+        return False
+    if room not in ROOMS:
         return False
     value = row.get("value")
     if not isinstance(value, str) or not value:
@@ -11123,6 +11129,7 @@ async def _claim_refuse(player, text):
 
 
 async def _claim_send(player, msg):
+    global CLAIM_SEQ, tax_treasury, tax_collected_lifetime, tax_sunk_lifetime
     record = _guild_for_member(player.name)
     if record is None:
         await _claim_refuse(player, CLAIM_NO_GUILD)
@@ -11130,6 +11137,9 @@ async def _claim_send(player, msg):
     kind = str(msg.get("kind") or "").strip().lower()
     if kind not in CLAIM_KINDS:
         await _claim_refuse(player, f"Unknown claim kind '{kind}'. {CLAIM_KIND_HINT}")
+        return
+    if player.room not in ROOMS:
+        await _claim_refuse(player, f"Claims cannot be sent from room '{player.room}'.")
         return
     subject = str(msg.get("subject") or "").strip().lower() or None
     value = str(msg.get("value") or "").strip()
@@ -11160,7 +11170,10 @@ async def _claim_send(player, msg):
     if player.gold < cost:
         await _claim_refuse(player, f"You need {cost} gold to send a claim.")
         return
-    global CLAIM_SEQ
+    gold_before = player.gold
+    treasury_before = (tax_treasury, tax_collected_lifetime, tax_sunk_lifetime)
+    seq_before = CLAIM_SEQ
+    rows_before = list(CLAIM_ROWS)
     player.gold -= cost
     _treasury_credit(cost)
     mark_scores_dirty()
@@ -11180,7 +11193,13 @@ async def _claim_send(player, msg):
     CLAIM_ROWS.append(row)
     if len(CLAIM_ROWS) > CLAIM_MAX_ENTRIES:
         del CLAIM_ROWS[: len(CLAIM_ROWS) - CLAIM_MAX_ENTRIES]
-    save_claims()
+    if not save_claims():
+        player.gold = gold_before
+        tax_treasury, tax_collected_lifetime, tax_sunk_lifetime = treasury_before
+        CLAIM_SEQ = seq_before
+        CLAIM_ROWS[:] = rows_before
+        await _claim_refuse(player, "The claim could not be saved; try again.")
+        return
     await send(
         player,
         {
@@ -11230,19 +11249,40 @@ async def _claim_query(player, msg):
 async def _claim_outcome(player, msg):
     source = str(msg.get("source") or "").strip().lower()
     cid = _finite_int(msg.get("id"), minimum=1)
-    if not source or cid is None:
-        await _claim_refuse(player, "An outcome needs a claim id and a source.")
+    honest = msg.get("honest")
+    if not source or cid is None or not isinstance(honest, bool):
+        await _claim_refuse(
+            player, "An outcome needs a claim id, a source and a boolean honest value."
+        )
         return
-    row = _trust_update(player.name, source, bool(msg.get("honest")))
-    save_trust()
+    claim = next((r for r in CLAIM_ROWS if r.get("id") == cid), None)
+    if claim is None:
+        await _claim_refuse(player, f"No claim with id {cid}.")
+        return
+    sender = str(claim.get("sender") or "").strip().lower()
+    if source != sender:
+        await _claim_refuse(player, f"Claim {cid} was not sent by {source}.")
+        return
+    key = (str(player.name).strip().lower(), cid)
+    if key in _REPORTED_OUTCOMES:
+        await _claim_refuse(player, f"You already reported claim {cid}.")
+        return
+    trust_before = copy.deepcopy(TRUST_ROWS)
+    row = _trust_update(player.name, sender, honest)
+    if not save_trust():
+        TRUST_ROWS.clear()
+        TRUST_ROWS.update(trust_before)
+        await _claim_refuse(player, "The outcome could not be saved; try again.")
+        return
+    _REPORTED_OUTCOMES.add(key)
     await send(
         player,
         {
             "type": "claim",
             "action": "outcome",
-            "source": source,
-            "score": _trust_score(player.name, source),
-            "text": f"Recorded {row['total']} observation(s) of {source}.",
+            "source": sender,
+            "score": _trust_score(player.name, sender),
+            "text": f"Recorded {row['total']} observation(s) of {sender}.",
         },
     )
 
