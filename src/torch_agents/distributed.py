@@ -257,7 +257,8 @@ class DistributedContext:
 
     def sync_q_gradients(self, q_module, best=None):
         if self.config.is_distributed:
-            return self.pg.all_reduce_grads(q_module.parameters(), best)
+            parameters = () if q_module is None else q_module.parameters()
+            return self.pg.all_reduce_grads(parameters, best)
         return best
 
     def reconcile_rnd(self, agent):
@@ -303,6 +304,14 @@ class StepSync:
         reduced_best = self.context.sync_q_gradients(module, best=best)
         self.collectives += 1
         return reduced_best
+
+    def flush_best(self, best):
+        """Reduce a final best as a step, so the shutdown check stays aligned."""
+        self.check_aligned()
+        self.reserve()
+        reduced = self.context.sync_q_gradients(None, best=best)
+        self.collectives += 1
+        return reduced
 
     def aligned(self):
         return self.collectives == self.steps
