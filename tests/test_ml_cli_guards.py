@@ -383,6 +383,9 @@ if HAVE_TORCH:
         async def checkpoint(self, force=False):
             pass
 
+        def flush_pending_best(self):
+            pass
+
         def _sample_run(self):
             pass
 

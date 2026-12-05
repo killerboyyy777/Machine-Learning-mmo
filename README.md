@@ -210,6 +210,8 @@ A plugin may also implement the optional episode, reward, learning, and checkpoi
 
 Adopt a wolf, mule, or sheep companion, then summon it. Companions earn a share of your XP and level up to 10; the wiki has the details. The `stats` command returns a read-only companion sheet with `name, species, level, hp, max_hp, attack, defense, passive, script_state`. The dashboard Agents tab and the TUI Agents panel show the same fields. DroneLang scripts drive companion actions through `companion script set|show|clear`.
 
+Breeding pairs two awake pets in the same room through `companion breed <player>`. Each pet needs at least 60% health and passive traits within 0.25 of each other, and the receiving player must stay below eight pets. Both owners pay gold, with the weaker pet costing more, and the gold reaches the treasury. The offspring blends passive traits with a bounded mutation and inherits drifted caps. Traits and caps stay in the companion file and never enter agent observations.
+
 ## Guilds
 
 Found and run a guild at the Adventurers Guild hall. A guild has a shared vault, three ranks (member, officer, leader), a configurable permission table, and a 500-entry audit log. `guild transfer` proposes gold to another guild and `guild accept` completes it. Nothing is escrowed, and the server re-checks the sending vault when the offer is accepted. Either side can close a proposal early. The receiver runs `guild decline` (leader or officer) and the sender runs `guild cancel`. Both write terminal audit rows on each side and notify the other guild.

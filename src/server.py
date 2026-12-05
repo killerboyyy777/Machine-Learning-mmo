@@ -30,6 +30,7 @@ from os.path import abspath, dirname, join
 import websockets
 
 import config_schema
+from ml import pet_breeding
 from ml.league import expected_score
 from ml.modes import BaseMode, ModeContext, isolate
 
@@ -2225,8 +2226,14 @@ async def scores_save_loop():
             _scores_dirty = False
 
 
-COMPANION_VERSION = 1
+COMPANION_VERSION = 2
+COMPANION_LOADABLE_VERSIONS = (1, 2)
 COMPANION_MAX_PER_PLAYER = 8
+COMPANION_PASSIVE_NAMES = frozenset(
+    str(spec.get("passive") or "")
+    for spec in COMPANIONS.values()
+    if isinstance(spec, dict) and spec.get("passive")
+)
 
 
 def _normalize_companion_record(rec):
@@ -2280,6 +2287,8 @@ def _normalize_companion_record(rec):
         downed_until = time.time() + COMPANION_DOWNED_SECONDS
     name = str(rec.get("name") or spec.get("name") or species).strip()[:40]
     script = str(rec.get("script") or "")[:2000]
+    traits = pet_breeding.normalize_traits(rec.get("traits"), COMPANION_PASSIVE_NAMES)
+    caps = pet_breeding.normalize_caps(rec.get("caps"))
     return {
         "species": species,
         "name": name or species,
@@ -2289,6 +2298,8 @@ def _normalize_companion_record(rec):
         "downed_until": downed_until,
         "script": script,
         "acquired_at": acquired_at,
+        "traits": traits,
+        "caps": caps,
     }
 
 
@@ -2306,13 +2317,17 @@ def load_companions(path=None):
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         print(f"Warning: could not load {os.path.basename(path)}: {e}")
         return {}
-    if not isinstance(data, dict) or data.get("version") != COMPANION_VERSION:
+    if (
+        not isinstance(data, dict)
+        or data.get("version") not in COMPANION_LOADABLE_VERSIONS
+    ):
         # Leave an unknown version on disk untouched so a newer server can
         # still read it after a rollback.
         if os.path.abspath(path) == os.path.abspath(COMPANIONS_FILE):
             COMPANION_FILE_BLOCKED = True
         print(
-            f"Warning: {os.path.basename(path)} version is not {COMPANION_VERSION}; not loaded"
+            f"Warning: {os.path.basename(path)} version is not in "
+            f"{COMPANION_LOADABLE_VERSIONS}; not loaded"
         )
         return {}
     raw_players = data.get("players")
@@ -4080,14 +4095,18 @@ def _inventory_cap(player):
     """Pack capacity with the active companion's mule bonus (#533)."""
     cap = INVENTORY_CAP
     if _companion_species(player) == "mule":
-        cap += COMPANION_MULE_CARRY_BONUS
+        rec = _companion_active(player.name)
+        potency = _companion_trait(rec, "carry_beast")
+        cap += int(round(COMPANION_MULE_CARRY_BONUS * potency))
     return cap
 
 
 def _gather_yield_bonus(player):
     """Extra harvest units from the active companion's mule bonus (#533)."""
     if _companion_species(player) == "mule":
-        return COMPANION_MULE_GATHER_YIELD_BONUS
+        rec = _companion_active(player.name)
+        potency = _companion_trait(rec, "carry_beast")
+        return int(round(COMPANION_MULE_GATHER_YIELD_BONUS * potency))
     return 0
 
 
@@ -5151,12 +5170,27 @@ def _companion_award_xp(owner, amount, reason=None):
     return leveled
 
 
+def _companion_trait(rec, name):
+    """Passive potency from the record; a pet saved before v2 is full strength."""
+    if not rec:
+        return 1.0
+    traits = rec.get("traits")
+    value = traits.get(name, 1.0) if isinstance(traits, dict) else 1.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 1.0
+    if not math.isfinite(value):
+        return 1.0
+    return min(1.0, max(0.0, float(value)))
+
+
 def _companion_attack_mult(rec):
     """Wolf pack_fervor: the pack hits harder while the wolf is engaged (#533)."""
     species = str(rec.get("species") or "")
     passive = COMPANIONS.get(species, {}).get("passive")
     if passive == "pack_fervor":
-        return COMPANION_WOLF_ATTACK_MULT
+        return 1.0 + (COMPANION_WOLF_ATTACK_MULT - 1.0) * _companion_trait(
+            rec, "pack_fervor"
+        )
     return 1.0
 
 
@@ -5165,7 +5199,9 @@ def _companion_xp_mult(rec):
     species = str(rec.get("species") or "")
     passive = COMPANIONS.get(species, {}).get("passive")
     if passive == "pack_fervor":
-        return COMPANION_WOLF_XP_MULT
+        return 1.0 + (COMPANION_WOLF_XP_MULT - 1.0) * _companion_trait(
+            rec, "pack_fervor"
+        )
     return 1.0
 
 
@@ -5182,7 +5218,10 @@ def _companion_species(player):
 def _companion_heal_mult(player):
     """Sheep gentle_blessing: heal and buff effect lasts 20% longer (#533)."""
     if _companion_species(player) == "sheep":
-        return COMPANION_SHEPHERD_HEAL_MULT
+        rec = _companion_active(player.name)
+        return 1.0 + (COMPANION_SHEPHERD_HEAL_MULT - 1.0) * _companion_trait(
+            rec, "gentle_blessing"
+        )
     return 1.0
 
 
@@ -12145,6 +12184,123 @@ async def cmd_companion(player, msg):
             },
         )
         return
+    if action == "breed":
+        if rec is None:
+            await send(
+                player, {"type": "error", "text": "You have no companion to breed."}
+            )
+            return
+        target = str(msg.get("target") or msg.get("with") or "").strip()
+        partner = _online_player(target)
+        if partner is None or partner.name.lower() == player.name.lower():
+            await send(
+                player,
+                {
+                    "type": "error",
+                    "text": "Breeding needs another online pet owner in your room.",
+                },
+            )
+            return
+        if partner.room != player.room:
+            await send(
+                player,
+                {
+                    "type": "error",
+                    "text": "Both pet owners must be in the same room.",
+                },
+            )
+            return
+        other = _companion_active(partner.name)
+        if other is None or _companion_is_downed(other) or _companion_is_downed(rec):
+            await send(
+                player, {"type": "error", "text": "Both pets must be awake to breed."}
+            )
+            return
+        store = _companion_store(player.name)
+        if (
+            store is None
+            or len(store.get("companions") or []) >= COMPANION_MAX_PER_PLAYER
+        ):
+            await send(
+                player, {"type": "error", "text": "You have reached the pet cap."}
+            )
+            return
+        energy = pet_breeding.readiness(rec.get("hp"), _companion_max_hp(rec))
+        other_energy = pet_breeding.readiness(other.get("hp"), _companion_max_hp(other))
+        if min(energy, other_energy) < pet_breeding.READINESS_MIN:
+            await send(
+                player,
+                {
+                    "type": "error",
+                    "text": (
+                        "Both pets need at least "
+                        f"{pet_breeding.READINESS_MIN:.0%} health to breed."
+                    ),
+                },
+            )
+            return
+        if not pet_breeding.traits_synced(rec.get("traits"), other.get("traits")):
+            await send(
+                player,
+                {"type": "error", "text": "The parents' traits are out of sync."},
+            )
+            return
+        cost = pet_breeding.parent_cost(rec.get("hp"), _companion_max_hp(rec))
+        other_cost = pet_breeding.parent_cost(other.get("hp"), _companion_max_hp(other))
+        if player.gold < cost or partner.gold < other_cost:
+            await send(
+                player,
+                {
+                    "type": "error",
+                    "text": (
+                        f"Breeding costs {cost}g from you and {other_cost}g from "
+                        f"{partner.name}."
+                    ),
+                },
+            )
+            return
+        stronger, weaker = (rec, other) if energy >= other_energy else (other, rec)
+        child_traits = pet_breeding.breed_traits(rec.get("traits"), other.get("traits"))
+        child_caps = pet_breeding.breed_caps(stronger.get("caps"))
+        species = str(stronger.get("species") or "")
+        child = _normalize_companion_record(
+            {
+                "species": species,
+                "name": COMPANIONS[species].get("name", species.capitalize()),
+                "level": 1,
+                "hp": COMPANIONS[species].get("base_hp", 20),
+                "acquired_at": time.time(),
+                "traits": child_traits,
+                "caps": child_caps,
+            }
+        )
+        if child is None:
+            await send(
+                player, {"type": "error", "text": "Could not breed those companions."}
+            )
+            return
+        player.gold -= cost
+        partner.gold -= other_cost
+        mark_scores_dirty()
+        sunk = _treasury_credit(cost + other_cost)
+        store["companions"].append(child)
+        store["updated_at"] = time.time()
+        mark_companions_dirty()
+        note = f" ({sunk:g} sunk by the reserve cap)" if sunk else ""
+        text = (
+            f"{stronger['name']} and {weaker['name']} bred a {child['name']}. "
+            f"You paid {cost}g, {partner.name} paid {other_cost}g{note}."
+        )
+        await send(player, {"type": "message", "text": text})
+        await send(
+            partner,
+            {
+                "type": "message",
+                "text": f"{player.name} bred with your {other['name']} ({other_cost}g paid).",
+            },
+        )
+        await send(player, stats_view(player))
+        return
     if rec is None:
         await send(player, {"type": "error", "text": "You have no companion."})
         return
@@ -12278,7 +12434,7 @@ async def cmd_companion(player, msg):
         player,
         {
             "type": "error",
-            "text": "companion action must be summon, dismiss, status, revive, adopt, or script.",
+            "text": "companion action must be summon, dismiss, status, revive, adopt, breed, or script.",
         },
     )
 
@@ -12298,7 +12454,7 @@ async def cmd_help(player, msg):
             "text": (
                 "Commands: login look move attack take gather drop equip use rest heal buy sell "
                 "bank [balance|deposit|withdraw] "
-                "craft [start|status|collect|cancel] companion [summon|dismiss|status|revive|adopt|script] "
+                "craft [start|status|collect|cancel] companion [summon|dismiss|status|revive|adopt|breed|script] "
                 "commission_post commission_list commission_fill commission_cancel "
                 "guild [create|info|invite|join|leave|kick|promote|demote|disband|vault|audit|"
                 "transfer|accept|decline|cancel] "
