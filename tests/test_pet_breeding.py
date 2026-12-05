@@ -1,17 +1,21 @@
-"""Gated pet breeding regressions (#304).
+"""Gated pet breeding and its consent and journal contracts (#304, #1284, #1285).
 
 Run from the repo root:  python tests/test_pet_breeding.py
 
 The command runs against in-memory players and companion stores. Every gate
-is exercised through cmd_companion, so the refusal order is covered too.
+is exercised through cmd_companion, so the refusal order is covered too. A
+breeding offer must never move gold or create a pet; only acceptance may, and
+it rechecks every gate before the journal records both file payloads.
 """
 
 import asyncio
 import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -79,13 +83,44 @@ def _pet(owner, species="wolf", hp=None, traits=None, caps=None):
     return rec
 
 
-def _breed(owner, partner):
+def _offer(owner, partner):
     INBOX.clear()
     asyncio.run(srv.cmd_companion(owner, {"action": "breed", "target": partner.name}))
     return INBOX[0]
 
 
+def _offer_id():
+    return list(srv.BREED_OFFERS)[-1]
+
+
+def _accept(target, oid=None):
+    INBOX.clear()
+    msg = {"action": "breed_accept"}
+    if oid:
+        msg["offer"] = oid
+    asyncio.run(srv.cmd_companion(target, msg))
+    return INBOX[0]
+
+
+def _decline(target, oid=None):
+    INBOX.clear()
+    msg = {"action": "breed_decline"}
+    if oid:
+        msg["offer"] = oid
+    asyncio.run(srv.cmd_companion(target, msg))
+    return INBOX[0]
+
+
+def _breed(owner, partner):
+    first = _offer(owner, partner)
+    if first["type"] == "error":
+        return first
+    return _accept(partner, _offer_id())
+
+
 def _pair(pid, gold=200):
+    for name in ("BreedOwnerA", "BreedOwnerB"):
+        srv.SCORES.pop(name.lower(), None)
     first = _player("BreedOwnerA", pid, gold)
     second = _player("BreedOwnerB", pid + 1, gold)
     return first, second
@@ -94,6 +129,7 @@ def _pair(pid, gold=200):
 def _clear(first, second):
     for pl in (first, second):
         srv.COMPANION_PLAYERS.pop(pl.name.lower(), None)
+        srv.BREED_OFFERS.clear()
         _drop(pl)
 
 
@@ -138,6 +174,129 @@ def test_cap_refusal():
         _clear(first, second)
 
 
+def test_offer_alone_has_no_effect():
+    first, second = _pair(91025, 200)
+    try:
+        _pet(first)
+        _pet(second, hp=16)
+        srv.tax_treasury = 0.0
+        msg = _offer(first, second)
+        assert msg["type"] == "message" and "offer sent" in msg["text"], msg
+        assert INBOX[-1]["type"] == "breed_offer", INBOX
+        assert INBOX[-1]["offer"] == _offer_id(), INBOX
+        assert INBOX[-1]["cost"] == 48, INBOX
+        assert (first.gold, second.gold) == (200, 200)
+        assert srv.tax_treasury == 0.0, srv.tax_treasury
+        assert len(srv.COMPANION_PLAYERS[first.name.lower()]["companions"]) == 1
+        assert not srv._load_breeding_journal(), "offer must not journal a breed"
+        print("OFFER_ALONE_NO_EFFECT_OK")
+    finally:
+        _clear(first, second)
+
+
+def test_decline_has_no_effect():
+    first, second = _pair(91027, 200)
+    try:
+        _pet(first)
+        _pet(second)
+        srv.tax_treasury = 0.0
+        _offer(first, second)
+        msg = _decline(second, _offer_id())
+        assert msg["type"] == "message" and "declined" in msg["text"], msg
+        assert (first.gold, second.gold) == (200, 200)
+        assert srv.tax_treasury == 0.0, srv.tax_treasury
+        assert len(srv.COMPANION_PLAYERS[first.name.lower()]["companions"]) == 1
+        assert not srv.BREED_OFFERS, srv.BREED_OFFERS
+        assert _accept(second)["type"] == "error", INBOX
+        print("DECLINE_NO_EFFECT_OK")
+    finally:
+        _clear(first, second)
+
+
+def test_expired_offer_has_no_effect():
+    first, second = _pair(91029, 200)
+    try:
+        _pet(first)
+        _pet(second)
+        srv.tax_treasury = 0.0
+        _offer(first, second)
+        srv.BREED_OFFERS[_offer_id()]["expires_at"] = time.time() - 1
+        msg = _accept(second, _offer_id())
+        assert msg["type"] == "error" and "No pending" in msg["text"], msg
+        assert (first.gold, second.gold) == (200, 200)
+        assert srv.tax_treasury == 0.0, srv.tax_treasury
+        assert len(srv.COMPANION_PLAYERS[first.name.lower()]["companions"]) == 1
+        assert not srv.BREED_OFFERS, srv.BREED_OFFERS
+        print("EXPIRED_OFFER_NO_EFFECT_OK")
+    finally:
+        _clear(first, second)
+
+
+def test_accept_revalidates_every_gate():
+    first, second = _pair(91033, 500)
+    try:
+        lead = _pet(first)
+        other = _pet(second, hp=16)
+        srv.tax_treasury = 0.0
+        _offer(first, second)
+        oid = _offer_id()
+
+        second.room = "elsewhere"
+        msg = _accept(second, oid)
+        assert msg["type"] == "error" and "same room" in msg["text"], msg
+        second.room = first.room
+
+        other["hp"] = 5
+        msg = _accept(second, oid)
+        assert msg["type"] == "error" and "health to breed" in msg["text"], msg
+        other["hp"] = 16
+
+        other["traits"]["pack_fervor"] = 0.0
+        msg = _accept(second, oid)
+        assert msg["type"] == "error" and "out of sync" in msg["text"], msg
+        other["traits"]["pack_fervor"] = 1.0
+
+        second.gold = 10
+        msg = _accept(second, oid)
+        assert msg["type"] == "error" and "Breeding costs" in msg["text"], msg
+        second.gold = 500
+
+        store = srv.COMPANION_PLAYERS[first.name.lower()]
+        store["companions"] = [dict(lead) for _ in range(srv.COMPANION_MAX_PER_PLAYER)]
+        msg = _accept(second, oid)
+        assert msg["type"] == "error" and "pet cap" in msg["text"], msg
+        store["companions"] = [lead]
+
+        assert (first.gold, second.gold) == (500, 500)
+        assert srv.tax_treasury == 0.0, srv.tax_treasury
+        assert len(store["companions"]) == 1
+        final = _accept(second, oid)
+        assert final["type"] == "message" and "bred" in final["text"], final
+        assert (first.gold, second.gold) == (460, 452)
+        assert srv.tax_treasury == 88.0, srv.tax_treasury
+        print("ACCEPT_REVALIDATES_OK")
+    finally:
+        _clear(first, second)
+
+
+def test_cost_drift_refuses_acceptance():
+    first, second = _pair(91035, 200)
+    try:
+        pet = _pet(first)
+        _pet(second, hp=16)
+        srv.tax_treasury = 0.0
+        _offer(first, second)
+        pet["hp"] = 16
+        msg = _accept(second, _offer_id())
+        assert msg["type"] == "error" and "costs changed" in msg["text"], msg
+        assert (first.gold, second.gold) == (200, 200)
+        assert srv.tax_treasury == 0.0, srv.tax_treasury
+        assert len(srv.COMPANION_PLAYERS[first.name.lower()]["companions"]) == 1
+        print("COST_DRIFT_REFUSAL_OK")
+    finally:
+        _clear(first, second)
+
+
 def test_two_parent_cost_split():
     first, second = _pair(91031)
     try:
@@ -149,18 +308,21 @@ def test_two_parent_cost_split():
             pet_breeding.parent_cost(16, 26),
         )
         assert expected == (40, 48), expected
-        msg = _breed(first, second)
+        _offer(first, second)
+        assert (first.gold, second.gold) == (200, 200)
+        msg = _accept(second, _offer_id())
         assert msg["type"] == "message" and "bred" in msg["text"], msg
         assert (first.gold, second.gold) == (160, 152)
         assert srv.tax_treasury == 88.0, srv.tax_treasury
-        assert INBOX[-3]["text"].startswith("Wolf and Wolf bred a ")
-        assert "You paid 40g, BreedOwnerB paid 48g" in INBOX[-3]["text"]
-        assert "48g paid" in INBOX[-2]["text"]
+        assert "You paid 48g, BreedOwnerA paid 40g" in msg["text"], msg
+        assert "You paid 40g, BreedOwnerB paid 48g" in INBOX[1]["text"], INBOX
         store = srv.COMPANION_PLAYERS[first.name.lower()]
         assert len(store["companions"]) == 2, store
         child = store["companions"][1]
         assert set(child["traits"]) == set(pet_breeding.DEFAULT_TRAIT_NAMES)
         assert all(0.0 <= value <= 1.0 for value in child["traits"].values())
+        assert srv.SCORES[first.name.lower()]["breeding_gold_spent"] == 40
+        assert srv.SCORES[second.name.lower()]["breeding_gold_spent"] == 48
         assert "traits" not in srv._companion_view(first)
         assert "caps" not in srv._companion_view(first)
         print("TWO_PARENT_COST_SPLIT_OK")
@@ -242,6 +404,243 @@ def test_version_migration_and_reload():
         print("RESTART_RELOAD_OK")
 
 
+def _isolate_journal(tmp):
+    saved = (
+        srv.SCORES_FILE,
+        srv.COMPANIONS_FILE,
+        srv.BREED_JOURNAL_FILE,
+        srv.BREED_JOURNAL_ORDER,
+        dict(srv.SCORES),
+        dict(srv.COMPANION_PLAYERS),
+        srv.tax_treasury,
+        srv.tax_collected_lifetime,
+        srv.tax_sunk_lifetime,
+        srv._scores_dirty,
+        srv._companions_dirty,
+    )
+    srv.SCORES_FILE = os.path.join(tmp, "scores.json")
+    srv.COMPANIONS_FILE = os.path.join(tmp, "companions.json")
+    srv.BREED_JOURNAL_FILE = os.path.join(tmp, "breeding_journal.json")
+    return saved
+
+
+def _restore_journal(saved):
+    (
+        srv.SCORES_FILE,
+        srv.COMPANIONS_FILE,
+        srv.BREED_JOURNAL_FILE,
+        srv.BREED_JOURNAL_ORDER,
+        scores,
+        companions,
+        srv.tax_treasury,
+        srv.tax_collected_lifetime,
+        srv.tax_sunk_lifetime,
+        srv._scores_dirty,
+        srv._companions_dirty,
+    ) = saved
+    srv.SCORES.clear()
+    srv.SCORES.update(scores)
+    srv.COMPANION_PLAYERS.clear()
+    srv.COMPANION_PLAYERS.update(companions)
+
+
+def _reload_split_state():
+    srv.SCORES = srv.load_scores()
+    srv.COMPANION_PLAYERS = srv.load_companions()
+
+
+def _journal_state():
+    with open(srv.BREED_JOURNAL_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _file_payload(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {} if default is None else default
+
+
+def test_journal_both_write_orders():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+            for oid, order in enumerate(("scores_first", "companions_first")):
+                srv.BREED_JOURNAL_ORDER = order
+                first = _player(f"JournalOwnerA{oid}", 93000 + oid * 2, 200)
+                second = _player(f"JournalOwnerB{oid}", 93001 + oid * 2, 200)
+                try:
+                    _pet(first)
+                    _pet(second, hp=16)
+                    srv.tax_treasury = 0.0
+                    _offer(first, second)
+                    assert _accept(second, _offer_id())["type"] == "message"
+                    scores = _file_payload(srv.SCORES_FILE)["scores"]
+                    pets = _file_payload(srv.COMPANIONS_FILE)["players"]
+                    assert scores[first.name.lower()]["breeding_gold_spent"] == 40
+                    assert scores[second.name.lower()]["breeding_gold_spent"] == 48
+                    assert len(pets[first.name.lower()]["companions"]) == 2, pets
+                    assert srv.tax_treasury == 88.0, srv.tax_treasury
+                    entries = _journal_state()["entries"]
+                    assert entries and all(
+                        e["state"] == "done" for e in entries
+                    ), entries
+                finally:
+                    _clear(first, second)
+            print("JOURNAL_BOTH_ORDERS_OK")
+        finally:
+            _restore_journal(saved)
+
+
+def test_journal_one_sided_failure_and_recovery():
+    for failed_path in ("scores", "companions"):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = _isolate_journal(tmp)
+            first = _player("CrashOwnerA", 93100, 200)
+            second = _player("CrashOwnerB", 93101, 200)
+            writer = srv._atomic_json_write
+            try:
+                _pet(first)
+                _pet(second, hp=16)
+                srv.tax_treasury = 0.0
+                assert srv.save_scores()
+                assert srv.save_companions()
+                target = (
+                    srv.SCORES_FILE if failed_path == "scores" else srv.COMPANIONS_FILE
+                )
+
+                def failing(path, payload, generations=1, target=target, writer=writer):
+                    if os.path.abspath(path) == os.path.abspath(target):
+                        return False
+                    return writer(path, payload, generations)
+
+                srv._atomic_json_write = failing
+                _offer(first, second)
+                msg = _accept(second, _offer_id())
+                assert msg["type"] == "error", msg
+                pending = [
+                    e for e in _journal_state()["entries"] if e["state"] == "pending"
+                ]
+                assert len(pending) == 1, pending
+                _reload_split_state()
+                if failed_path == "scores":
+                    behind = _file_payload(srv.SCORES_FILE).get("scores", {})
+                    assert not behind.get(first.name.lower(), {}).get(
+                        "breeding_gold_spent"
+                    ), "scores should be behind"
+                    assert (
+                        len(
+                            _file_payload(srv.COMPANIONS_FILE)["players"][
+                                first.name.lower()
+                            ]["companions"]
+                        )
+                        == 2
+                    )
+                else:
+                    assert (
+                        _file_payload(srv.SCORES_FILE)["scores"][first.name.lower()][
+                            "breeding_gold_spent"
+                        ]
+                        == 40
+                    )
+                    stale_pets = _file_payload(srv.COMPANIONS_FILE).get("players", {})
+                    assert (
+                        len(
+                            stale_pets.get(first.name.lower(), {}).get("companions", [])
+                        )
+                        == 1
+                    )
+                srv.SCORES["bystander"] = {
+                    "display_name": "Bystander",
+                    "breeding_gold_spent": 7,
+                    "last_seen": 1.0,
+                }
+                srv.COMPANION_PLAYERS["bystander"] = {
+                    "companions": [
+                        srv._normalize_companion_record(
+                            {"species": "wolf", "name": "Wolf", "level": 1, "hp": 26}
+                        )
+                    ],
+                    "active": 0,
+                    "updated_at": 1.0,
+                }
+                srv._atomic_json_write = writer
+                assert srv.reconcile_breeding_journal() == 1
+                assert srv.reconcile_breeding_journal() == 0
+                scores = _file_payload(srv.SCORES_FILE)["scores"]
+                pets = _file_payload(srv.COMPANIONS_FILE)["players"]
+                assert scores[first.name.lower()]["breeding_gold_spent"] == 40, scores
+                assert scores[second.name.lower()]["breeding_gold_spent"] == 48, scores
+                assert len(pets[first.name.lower()]["companions"]) == 2, pets
+                assert scores["bystander"]["breeding_gold_spent"] == 7, scores
+                assert len(pets["bystander"]["companions"]) == 1, pets
+                assert srv.tax_treasury == 88.0, srv.tax_treasury
+                assert all(
+                    e["state"] == "done" for e in _journal_state()["entries"]
+                ), _journal_state()
+            finally:
+                srv._atomic_json_write = writer
+                _clear(first, second)
+                _restore_journal(saved)
+            print(f"JOURNAL_RECOVERY_{failed_path.upper()}_OK")
+
+
+def test_startup_reconciliation_restores_treasury():
+    with tempfile.TemporaryDirectory() as tmp:
+        txid = "startup_reconcile_tx"
+        entry = {
+            "id": txid,
+            "state": "pending",
+            "created_at": 1.0,
+            "order": "scores_first",
+            "sender": "startera",
+            "target": "starterb",
+            "sender_cost": 40,
+            "target_cost": 40,
+            "treasury": {
+                "tax_treasury": 123.0,
+                "tax_collected_lifetime": 0.0,
+                "tax_sunk_lifetime": 0.0,
+            },
+            "child": {
+                "species": "wolf",
+                "name": "Wolf",
+                "level": 1,
+                "hp": 26,
+                "acquired_at": 1.0,
+                "breed_tx": txid,
+            },
+        }
+        with open(
+            os.path.join(tmp, "breeding_journal.json"), "w", encoding="utf-8"
+        ) as f:
+            json.dump({"version": srv.BREED_JOURNAL_VERSION, "entries": [entry]}, f)
+        with open(os.path.join(tmp, "scores.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": srv.SCORES_VERSION, "scores": {}}, f)
+        with open(os.path.join(tmp, "companions.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": srv.COMPANION_VERSION, "players": {}}, f)
+        env = dict(os.environ)
+        env["TEXTMMO_DATA_DIR"] = tmp
+        env["PYTHONPATH"] = ROOT
+        script = (
+            "import json, server as s; "
+            "print(s.tax_treasury, s.tax_collected_lifetime, s.tax_sunk_lifetime); "
+            "print(json.load(open(s.BREED_JOURNAL_FILE))['entries'][0]['state'])"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=os.path.dirname(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        assert lines[-2:] == ["123.0 0.0 0.0", "done"], result.stdout
+        print("STARTUP_RECONCILIATION_OK")
+
+
 def test_observation_contract():
     assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
     assert ml_env.N_ACTIONS == 69, ml_env.N_ACTIONS
@@ -251,26 +650,46 @@ def test_observation_contract():
 
 
 def main():
-    try:
-        test_threshold_refusal()
-        test_unsynced_traits()
-        test_cap_refusal()
-        test_two_parent_cost_split()
-        test_trait_blend_bounds()
-        test_traits_drive_passives()
-        test_version_migration_and_reload()
-        test_observation_contract()
-    finally:
-        srv.send = SAVED["send"]
-        srv.COMPANION_PLAYERS.clear()
-        srv.COMPANION_PLAYERS.update(SAVED["players"])
+    with tempfile.TemporaryDirectory() as tmp:
+        scores_file = srv.SCORES_FILE
+        companions_file = srv.COMPANIONS_FILE
+        journal_file = srv.BREED_JOURNAL_FILE
+        srv.SCORES_FILE = os.path.join(tmp, "scores.json")
+        srv.COMPANIONS_FILE = os.path.join(tmp, "companions.json")
+        srv.BREED_JOURNAL_FILE = os.path.join(tmp, "breeding_journal.json")
         srv.SCORES.clear()
-        srv.SCORES.update(SAVED["scores"])
-        srv.tax_treasury = SAVED["treasury"]
-        srv.tax_collected_lifetime = SAVED["collected"]
-        srv.tax_sunk_lifetime = SAVED["sunk"]
-        srv._companions_dirty = SAVED["comp_dirty"]
-        srv._scores_dirty = SAVED["score_dirty"]
+        srv.COMPANION_PLAYERS.clear()
+        try:
+            test_threshold_refusal()
+            test_unsynced_traits()
+            test_cap_refusal()
+            test_offer_alone_has_no_effect()
+            test_cost_drift_refuses_acceptance()
+            test_decline_has_no_effect()
+            test_expired_offer_has_no_effect()
+            test_accept_revalidates_every_gate()
+            test_two_parent_cost_split()
+            test_trait_blend_bounds()
+            test_traits_drive_passives()
+            test_version_migration_and_reload()
+            test_journal_both_write_orders()
+            test_journal_one_sided_failure_and_recovery()
+            test_startup_reconciliation_restores_treasury()
+            test_observation_contract()
+        finally:
+            srv.SCORES_FILE = scores_file
+            srv.COMPANIONS_FILE = companions_file
+            srv.BREED_JOURNAL_FILE = journal_file
+            srv.send = SAVED["send"]
+            srv.COMPANION_PLAYERS.clear()
+            srv.COMPANION_PLAYERS.update(SAVED["players"])
+            srv.SCORES.clear()
+            srv.SCORES.update(SAVED["scores"])
+            srv.tax_treasury = SAVED["treasury"]
+            srv.tax_collected_lifetime = SAVED["collected"]
+            srv.tax_sunk_lifetime = SAVED["sunk"]
+            srv._companions_dirty = SAVED["comp_dirty"]
+            srv._scores_dirty = SAVED["score_dirty"]
     print("PET_BREEDING_OK")
 
 

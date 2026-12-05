@@ -38,7 +38,7 @@ Environment variables are read at startup. A boolean option is enabled by `1`, `
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `TEXTMMO_GM_SEED` | `0` | World RNG seed and starting GM treasury. Set it for reproducible runs and the live tests. |
-| `TEXTMMO_DATA_DIR` | current directory | Directory for mutable state files and their backups (`scores.json`, `arena.json`, `guilds.json`, `freight.json`, `companions.json`, `intel.json`, `claims.json`, `trust.json`, `market.json`, `commissions.json`). Bundled inputs (`world.json`, `server_config.json`, `ml/ml_config.json`) stay with the installed package. |
+| `TEXTMMO_DATA_DIR` | current directory | Directory for mutable state files and their backups (`scores.json`, `arena.json`, `guilds.json`, `freight.json`, `companions.json`, `breeding_journal.json`, `intel.json`, `claims.json`, `trust.json`, `market.json`, `commissions.json`). Bundled inputs (`world.json`, `server_config.json`, `ml/ml_config.json`) stay with the installed package. |
 | `TEXTMMO_CLAIMS` | off | Enable the unverified claim channel. Accepts `1`, `true`, `yes` or `on` (case-insensitive); unset or any other value leaves it off. Guild members can then send claims for a sunk fee of 5 percent of the stated worth, at least 1 gold. Verified `intel` is unaffected. |
 | `TEXTMMO_GM_HOST` | `127.0.0.1` | Bind address for the GM stream on port 8767. That stream has no auth, so `0.0.0.0` opts into Docker-network reachability only; keep the port unpublished (see [SECURITY.md](SECURITY.md)). |
 | `TEXTMMO_HTTP_HOST` | `127.0.0.1` | Bind address for the dashboard on port 8766. The dashboard has no auth, so `0.0.0.0` opts into LAN exposure. Passing `--http-host` to `src/server.py` does the same (see [SECURITY.md](SECURITY.md)). |
@@ -68,6 +68,7 @@ The server keeps durable state in JSON files in `TEXTMMO_DATA_DIR`, which defaul
 | `market.json` | Open sell orders and escrowed standing bids. | Listed items and bid escrow are lost; restore the file or its `.1` backup. |
 | `commissions.json` | Open and recent bounties with their prepaid escrow. | Bounties and their escrow are lost; restore the file or its `.1` backup. |
 | `companions.json` | Player companions. | Companion progress is lost. |
+| `breeding_journal.json` | Pending and recent breeding transactions with their debit, treasury and offspring delta. | Recovery of a split debit and offspring write is lost; completed breeds keep their saved state. |
 | `intel.json` | Bot-cadence intel rows. | Intel history is lost. |
 | `claims.json` | Unverified claim rows and their id counter, written when a claim is sent. | Claims and the counter are lost; the next claim starts at id 1. |
 | `trust.json` | Honest and total counts recorded by `claim outcome`, keyed by receiver and source, and the claim ids each receiver already reported. | Trust history is lost; a receiver can report an old claim again. |
@@ -210,7 +211,7 @@ A plugin may also implement the optional episode, reward, learning, and checkpoi
 
 Adopt a wolf, mule, or sheep companion, then summon it. Companions earn a share of your XP and level up to 10; the wiki has the details. The `stats` command returns a read-only companion sheet with `name, species, level, hp, max_hp, attack, defense, passive, script_state`. The dashboard Agents tab and the TUI Agents panel show the same fields. DroneLang scripts drive companion actions through `companion script set|show|clear`.
 
-Breeding pairs two awake pets in the same room through `companion breed <player>`. Each pet needs at least 60% health and passive traits within 0.25 of each other, and the receiving player must stay below eight pets. Both owners pay gold, with the weaker pet costing more, and the gold reaches the treasury. The offspring blends passive traits with a bounded mutation and inherits drifted caps. Traits and caps stay in the companion file and never enter agent observations.
+`companion breed <player>` sends an offer. It charges nobody and creates no offspring until the target opts in. The target accepts with `companion breed_accept <offer id>` and declines with `companion breed_decline <offer id>`. The sender withdraws with `companion breed_cancel <offer id>`. Offers expire after 60 seconds, the queue holds 32, and a target can hold four. Acceptance rechecks both players online in the same room, both pets awake above 60% health, passive traits within 0.25 of each other, both balances, and both pet caps. Only acceptance debits both owners, credits the treasury, and adds the offspring to the sender's stable. The weaker pet costs more. The offspring blends passive traits with a bounded mutation and inherits drifted caps. A versioned journal in `breeding_journal.json` records the debit, treasury credit and offspring delta before either save; startup replays a pending entry so a restart cannot keep one side. Traits and caps stay in the companion file and never enter agent observations.
 
 ## Guilds
 

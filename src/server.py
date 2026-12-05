@@ -109,6 +109,18 @@ COMPANION_WOLF_XP_MULT = 1.10
 COMPANION_MULE_CARRY_BONUS = 2
 COMPANION_MULE_GATHER_YIELD_BONUS = 1
 COMPANION_SHEPHERD_HEAL_MULT = 1.20
+# A breeding offer carries no debit and no offspring. Both the queue and each
+# target's inbox are bounded, and an unanswered offer dies on its own clock.
+BREED_OFFER_TTL_SECONDS = 60.0
+BREED_OFFER_MAX = 32
+BREED_OFFER_MAX_PER_TARGET = 4
+# One journal entry holds both file payloads, so startup can replay a breed
+# whose debit and offspring write were split by a crash (#1285).
+BREED_JOURNAL_VERSION = 1
+BREED_JOURNAL_FILE = join(DATA_DIR, "breeding_journal.json")
+BREED_JOURNAL_MAX_ENTRIES = 16
+BREED_JOURNAL_ORDER = "scores_first"
+BREED_OFFERS = {}
 
 DRONELANG_MAX_CHARS = 2000
 DRONELANG_MAX_RULES = 32
@@ -1832,6 +1844,7 @@ CRAFT_SAVE_DEFAULT_TICKS = 5
 SCORE_INT_FIELDS = {
     "level": (1, SCORE_LEVEL_MAX),
     "gold_bank": (0, None),
+    "breeding_gold_spent": (0, None),
     "kills": (0, None),
     "deaths": (0, None),
     "trades_completed": (0, None),
@@ -1859,7 +1872,12 @@ SCORE_BOOL_FIELDS = (
     "starting_purse_claimed",
 )
 SCORE_STRING_FIELDS = ("display_name", "auth_token")
-SCORE_STRING_LIST_FIELDS = ("rooms_visited", "item_bank", "craft_discoveries")
+SCORE_STRING_LIST_FIELDS = (
+    "rooms_visited",
+    "item_bank",
+    "craft_discoveries",
+    "breeding_tx_ids",
+)
 SCORE_COUNT_MAPPINGS = (
     "crafts_by_recipe",
     "crafts_tier",
@@ -2300,6 +2318,7 @@ def _normalize_companion_record(rec):
         "acquired_at": acquired_at,
         "traits": traits,
         "caps": caps,
+        "breed_tx": str(rec.get("breed_tx") or "")[:32],
     }
 
 
@@ -2399,8 +2418,182 @@ async def companions_save_loop():
     global _companions_dirty
     while True:
         await asyncio.sleep(COMPANION_SAVE_SECONDS)
+        expire_breed_offers()
         if _companions_dirty and save_companions():
             _companions_dirty = False
+
+
+def _load_breeding_journal():
+    try:
+        with open(BREED_JOURNAL_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return []
+    if not isinstance(data, dict) or data.get("version") != BREED_JOURNAL_VERSION:
+        return []
+    raw = data.get("entries")
+    if not isinstance(raw, list):
+        return []
+    return [
+        entry
+        for entry in raw
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    ]
+
+
+def _write_breeding_journal(entries):
+    pending = [entry for entry in entries if entry.get("state") != "done"]
+    done = [entry for entry in entries if entry.get("state") == "done"]
+    if len(pending) > BREED_JOURNAL_MAX_ENTRIES:
+        pending = pending[-BREED_JOURNAL_MAX_ENTRIES:]
+    room = BREED_JOURNAL_MAX_ENTRIES - len(pending)
+    kept = pending + (done[-room:] if room > 0 else [])
+    return _atomic_json_write(
+        BREED_JOURNAL_FILE,
+        {"version": BREED_JOURNAL_VERSION, "entries": kept},
+        generations=0,
+    )
+
+
+def _treasury_preview(amount):
+    if amount <= 0:
+        return (tax_treasury, tax_collected_lifetime, tax_sunk_lifetime)
+    collected = round(tax_collected_lifetime + amount, 2)
+    banked = min(amount, max(0.0, TREASURY_RESERVE - tax_treasury))
+    sunk = round(amount - banked, 2)
+    return (
+        round(tax_treasury + banked, 2) if banked else tax_treasury,
+        collected,
+        round(tax_sunk_lifetime + sunk, 2) if sunk else tax_sunk_lifetime,
+    )
+
+
+def begin_breeding_journal(
+    txid, sender, target, sender_cost, target_cost, treasury_after, child, order
+):
+    """Record the mutation delta before either file is written."""
+    entry = {
+        "id": txid,
+        "state": "pending",
+        "created_at": time.time(),
+        "order": order,
+        "sender": sender.lower(),
+        "target": target.lower(),
+        "sender_cost": sender_cost,
+        "target_cost": target_cost,
+        "treasury": {
+            "tax_treasury": treasury_after[0],
+            "tax_collected_lifetime": treasury_after[1],
+            "tax_sunk_lifetime": treasury_after[2],
+        },
+        "child": child,
+    }
+    entries = _load_breeding_journal()
+    entries.append(entry)
+    if not _write_breeding_journal(entries):
+        return None
+    return entry
+
+
+def _treasury_keys():
+    return ("tax_treasury", "tax_collected_lifetime", "tax_sunk_lifetime")
+
+
+def apply_breeding_delta(entry):
+    """Apply one breed delta to live state. Each side applies at most once."""
+    global tax_treasury, tax_collected_lifetime, tax_sunk_lifetime
+    txid = entry.get("id")
+    sender = entry.get("sender")
+    target = entry.get("target")
+    if not txid or not sender or not target:
+        return False
+    for name, cost in (
+        (sender, entry.get("sender_cost")),
+        (target, entry.get("target_cost")),
+    ):
+        if not isinstance(cost, int) or cost <= 0:
+            return False
+        score = get_score_entry(name)
+        ids = score.setdefault("breeding_tx_ids", [])
+        if not isinstance(ids, list):
+            ids = score["breeding_tx_ids"] = []
+        if txid not in ids:
+            ids.append(txid)
+            if len(ids) > 32:
+                del ids[0]
+            score["breeding_gold_spent"] = score.get("breeding_gold_spent", 0) + cost
+    store = _companion_store(sender, create=True)
+    if store is None:
+        return False
+    records = store.setdefault("companions", [])
+    if not any(rec.get("breed_tx") == txid for rec in records if isinstance(rec, dict)):
+        child = _normalize_companion_record(entry.get("child"))
+        if child is None or child.get("breed_tx") != txid:
+            return False
+        records.append(child)
+        store["updated_at"] = time.time()
+    treasury = entry.get("treasury")
+    if isinstance(treasury, dict):
+        for key in _treasury_keys():
+            value = _finite_number(treasury.get(key))
+            if value is not None:
+                globals()[key] = value
+    mark_scores_dirty()
+    mark_companions_dirty()
+    return True
+
+
+def commit_breeding_journal(entry_id, order=None):
+    """Write current state to both files. Try both even if one writer fails."""
+    entries = _load_breeding_journal()
+    entry = next((row for row in entries if row.get("id") == entry_id), None)
+    if entry is None:
+        return False
+    order = order or entry.get("order") or "scores_first"
+    scores_payload = {"version": SCORES_VERSION, "scores": SCORES}
+    companions_payload = {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}
+    if order == "companions_first":
+        companions_ok = _atomic_json_write(
+            COMPANIONS_FILE, companions_payload, generations=0
+        )
+        scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
+    else:
+        scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
+        companions_ok = _atomic_json_write(
+            COMPANIONS_FILE, companions_payload, generations=0
+        )
+    return scores_ok and companions_ok
+
+
+def finish_breeding_journal(entry_id, done=True):
+    entries = _load_breeding_journal()
+    for entry in entries:
+        if entry.get("id") == entry_id:
+            entry["state"] = "done" if done else "pending"
+            return _write_breeding_journal(entries)
+    return False
+
+
+def reconcile_breeding_journal():
+    """Replay pending deltas onto current state so a restart keeps both sides."""
+    global _scores_dirty, _companions_dirty
+    entries = _load_breeding_journal()
+    replayed = 0
+    failed = 0
+    for entry in entries:
+        if entry.get("state") != "pending" or not apply_breeding_delta(entry):
+            continue
+        if not commit_breeding_journal(entry["id"]):
+            failed += 1
+            continue
+        entry["state"] = "done"
+        replayed += 1
+    if replayed:
+        _write_breeding_journal(entries)
+    if replayed and not failed:
+        _scores_dirty = False
+        _companions_dirty = False
+    return replayed
 
 
 GUILD_RANKS = ("leader", "officer", "member")
@@ -5075,6 +5268,9 @@ def _companion_active(name):
     if active < 0 or active >= len(records):
         active = 0
     return records[active]
+
+
+reconcile_breeding_journal()
 
 
 def _companion_max_hp(rec):
@@ -12097,6 +12293,300 @@ async def cmd_leaderboard(player, msg):
     )
 
 
+def expire_breed_offers(now=None):
+    now = now if now is not None else time.time()
+    for oid in [
+        oid for oid, offer in BREED_OFFERS.items() if offer["expires_at"] <= now
+    ]:
+        BREED_OFFERS.pop(oid, None)
+
+
+def _breed_gate(owner, partner, now=None):
+    """Shared eligibility check for the offer and for the later acceptance."""
+    rec = _companion_active(owner.name)
+    if rec is None:
+        return "You have no companion to breed."
+    if partner is None or partner.name.lower() == owner.name.lower():
+        return "Breeding needs another online pet owner in your room."
+    if partner.room != owner.room:
+        return "Both pet owners must be in the same room."
+    other = _companion_active(partner.name)
+    if (
+        other is None
+        or _companion_is_downed(other, now)
+        or _companion_is_downed(rec, now)
+    ):
+        return "Both pets must be awake to breed."
+    owner_store = _companion_store(owner.name)
+    partner_store = _companion_store(partner.name)
+    if (
+        owner_store is None
+        or partner_store is None
+        or len(owner_store.get("companions") or []) >= COMPANION_MAX_PER_PLAYER
+        or len(partner_store.get("companions") or []) >= COMPANION_MAX_PER_PLAYER
+    ):
+        return "You have reached the pet cap."
+    energy = pet_breeding.readiness(rec.get("hp"), _companion_max_hp(rec))
+    other_energy = pet_breeding.readiness(other.get("hp"), _companion_max_hp(other))
+    if min(energy, other_energy) < pet_breeding.READINESS_MIN:
+        return (
+            "Both pets need at least "
+            f"{pet_breeding.READINESS_MIN:.0%} health to breed."
+        )
+    if not pet_breeding.traits_synced(rec.get("traits"), other.get("traits")):
+        return "The parents' traits are out of sync."
+    cost = pet_breeding.parent_cost(rec.get("hp"), _companion_max_hp(rec))
+    other_cost = pet_breeding.parent_cost(other.get("hp"), _companion_max_hp(other))
+    if owner.gold < cost or partner.gold < other_cost:
+        return (
+            f"Breeding costs {cost}g from you and {other_cost}g from "
+            f"{partner.name}."
+        )
+    stronger, weaker = (rec, other) if energy >= other_energy else (other, rec)
+    return (
+        None,
+        rec,
+        other,
+        owner_store,
+        partner_store,
+        cost,
+        other_cost,
+        stronger,
+        weaker,
+    )
+
+
+def _breed_child(rec, other, stronger, txid):
+    child_traits = pet_breeding.breed_traits(rec.get("traits"), other.get("traits"))
+    child_caps = pet_breeding.breed_caps(stronger.get("caps"))
+    species = str(stronger.get("species") or "")
+    return _normalize_companion_record(
+        {
+            "species": species,
+            "name": COMPANIONS[species].get("name", species.capitalize()),
+            "level": 1,
+            "hp": COMPANIONS[species].get("base_hp", 20),
+            "acquired_at": time.time(),
+            "traits": child_traits,
+            "caps": child_caps,
+            "breed_tx": txid,
+        }
+    )
+
+
+def _pending_offer_for(player, msg):
+    oid = str(msg.get("offer") or msg.get("id") or "").strip().lower()
+    if oid:
+        offer = BREED_OFFERS.get(oid)
+        if offer is not None and offer["target"] == player.name.lower():
+            return offer
+        return None
+    matches = [
+        offer
+        for offer in BREED_OFFERS.values()
+        if offer["target"] == player.name.lower()
+    ]
+    return max(matches, key=lambda offer: offer["created_at"]) if matches else None
+
+
+async def _offer_breed(player, msg):
+    if _companion_active(player.name) is None:
+        await send(player, {"type": "error", "text": "You have no companion to breed."})
+        return
+    target = str(msg.get("target") or msg.get("with") or "").strip()
+    partner = _online_player(target)
+    checked = _breed_gate(player, partner)
+    if isinstance(checked, str):
+        await send(player, {"type": "error", "text": checked})
+        return
+    (_, _, other, _, _, cost, other_cost, _, _) = checked
+    expire_breed_offers()
+    if len(BREED_OFFERS) >= BREED_OFFER_MAX:
+        await send(
+            player, {"type": "error", "text": "Too many breeding offers pending."}
+        )
+        return
+    for offer in BREED_OFFERS.values():
+        if (
+            offer["target"] == partner.name.lower()
+            and offer["sender"] == player.name.lower()
+        ):
+            await send(
+                player,
+                {"type": "error", "text": "A breeding offer is already pending."},
+            )
+            return
+    if (
+        sum(
+            1
+            for offer in BREED_OFFERS.values()
+            if offer["target"] == partner.name.lower()
+        )
+        >= BREED_OFFER_MAX_PER_TARGET
+    ):
+        await send(
+            player,
+            {"type": "error", "text": "That player has too many breeding offers."},
+        )
+        return
+    now = time.time()
+    offer_id = secrets.token_hex(8)
+    BREED_OFFERS[offer_id] = {
+        "id": offer_id,
+        "sender": player.name.lower(),
+        "target": partner.name.lower(),
+        "created_at": now,
+        "expires_at": now + BREED_OFFER_TTL_SECONDS,
+        "sender_cost": cost,
+        "target_cost": other_cost,
+    }
+    await send(
+        player,
+        {
+            "type": "message",
+            "text": (
+                f"Breeding offer sent to {partner.name} (id {offer_id}). "
+                "Nothing is charged until they accept."
+            ),
+        },
+    )
+    await send(
+        partner,
+        {
+            "type": "breed_offer",
+            "offer": offer_id,
+            "sender": player.name,
+            "cost": other_cost,
+            "expires_at": BREED_OFFERS[offer_id]["expires_at"],
+            "text": (
+                f"{player.name} offers to breed with your {other['name']} for "
+                f"{other_cost}g. Accept with companion breed_accept {offer_id} "
+                "before the offer expires."
+            ),
+        },
+    )
+
+
+async def _accept_breed(player, msg):
+    global _scores_dirty, _companions_dirty
+    expire_breed_offers()
+    offer = _pending_offer_for(player, msg)
+    if offer is None:
+        await send(
+            player, {"type": "error", "text": "No pending breeding offer to accept."}
+        )
+        return
+    sender = _online_player(offer["sender"])
+    if sender is None:
+        await send(player, {"type": "error", "text": "The offer's owner is offline."})
+        return
+    checked = _breed_gate(sender, player)
+    if isinstance(checked, str):
+        await send(player, {"type": "error", "text": checked})
+        return
+    (_, rec, other, _, _, cost, other_cost, stronger, weaker) = checked
+    if (offer.get("sender_cost"), offer.get("target_cost")) != (cost, other_cost):
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": "Breeding costs changed; ask for a new offer.",
+            },
+        )
+        return
+    txid = secrets.token_hex(8)
+    child = _breed_child(rec, other, stronger, txid)
+    if child is None:
+        await send(
+            player, {"type": "error", "text": "Could not breed those companions."}
+        )
+        return
+    entry = begin_breeding_journal(
+        txid,
+        sender.name,
+        player.name,
+        cost,
+        other_cost,
+        _treasury_preview(cost + other_cost),
+        child,
+        BREED_JOURNAL_ORDER,
+    )
+    if entry is None:
+        await send(player, {"type": "error", "text": "Could not record the breeding."})
+        return
+    sender.gold -= cost
+    player.gold -= other_cost
+    sunk = _treasury_credit(cost + other_cost)
+    apply_breeding_delta(entry)
+    BREED_OFFERS.pop(offer["id"], None)
+    wrote = commit_breeding_journal(entry["id"])
+    finish_breeding_journal(entry["id"], done=wrote)
+    if wrote:
+        _scores_dirty = False
+        _companions_dirty = False
+        note = f" ({sunk:g} sunk by the reserve cap)" if sunk else ""
+        text = (
+            f"{stronger['name']} and {weaker['name']} bred a {child['name']}. "
+            f"You paid {other_cost}g, {sender.name} paid {cost}g{note}."
+        )
+        await send(player, {"type": "message", "text": text})
+        await send(
+            sender,
+            {
+                "type": "message",
+                "text": (
+                    f"{player.name} accepted your breeding offer. "
+                    f"You paid {cost}g, {player.name} paid {other_cost}g. "
+                    f"{child['name']} joined your stable."
+                ),
+            },
+        )
+        await send(player, stats_view(player))
+    else:
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": "Breeding is recorded but its files will be replayed on restart.",
+            },
+        )
+
+
+async def _end_breed_offer(player, msg, cancelled):
+    expire_breed_offers()
+    oid = str(msg.get("offer") or msg.get("id") or "").strip().lower()
+    offer = BREED_OFFERS.get(oid) if oid else None
+    if offer is None:
+        if cancelled:
+            offer = max(
+                (
+                    item
+                    for item in BREED_OFFERS.values()
+                    if item["sender"] == player.name.lower()
+                ),
+                key=lambda item: item["created_at"],
+                default=None,
+            )
+        else:
+            offer = _pending_offer_for(player, msg)
+    if offer is None or (
+        offer["sender"] != player.name.lower()
+        and offer["target"] != player.name.lower()
+    ):
+        await send(player, {"type": "error", "text": "No pending breeding offer."})
+        return
+    BREED_OFFERS.pop(offer["id"], None)
+    other_name = offer["target"] if cancelled else offer["sender"]
+    other = _online_player(other_name)
+    verb = "cancelled" if cancelled else "declined"
+    await send(player, {"type": "message", "text": f"Breeding offer {verb}."})
+    if other is not None:
+        await send(
+            other,
+            {"type": "message", "text": f"{player.name} {verb} your breeding offer."},
+        )
+
+
 async def cmd_companion(player, msg):
     action = str(msg.get("action") or "status").strip().lower()
     rec = _companion_active(player.name)
@@ -12185,121 +12675,16 @@ async def cmd_companion(player, msg):
         )
         return
     if action == "breed":
-        if rec is None:
-            await send(
-                player, {"type": "error", "text": "You have no companion to breed."}
-            )
-            return
-        target = str(msg.get("target") or msg.get("with") or "").strip()
-        partner = _online_player(target)
-        if partner is None or partner.name.lower() == player.name.lower():
-            await send(
-                player,
-                {
-                    "type": "error",
-                    "text": "Breeding needs another online pet owner in your room.",
-                },
-            )
-            return
-        if partner.room != player.room:
-            await send(
-                player,
-                {
-                    "type": "error",
-                    "text": "Both pet owners must be in the same room.",
-                },
-            )
-            return
-        other = _companion_active(partner.name)
-        if other is None or _companion_is_downed(other) or _companion_is_downed(rec):
-            await send(
-                player, {"type": "error", "text": "Both pets must be awake to breed."}
-            )
-            return
-        store = _companion_store(player.name)
-        if (
-            store is None
-            or len(store.get("companions") or []) >= COMPANION_MAX_PER_PLAYER
-        ):
-            await send(
-                player, {"type": "error", "text": "You have reached the pet cap."}
-            )
-            return
-        energy = pet_breeding.readiness(rec.get("hp"), _companion_max_hp(rec))
-        other_energy = pet_breeding.readiness(other.get("hp"), _companion_max_hp(other))
-        if min(energy, other_energy) < pet_breeding.READINESS_MIN:
-            await send(
-                player,
-                {
-                    "type": "error",
-                    "text": (
-                        "Both pets need at least "
-                        f"{pet_breeding.READINESS_MIN:.0%} health to breed."
-                    ),
-                },
-            )
-            return
-        if not pet_breeding.traits_synced(rec.get("traits"), other.get("traits")):
-            await send(
-                player,
-                {"type": "error", "text": "The parents' traits are out of sync."},
-            )
-            return
-        cost = pet_breeding.parent_cost(rec.get("hp"), _companion_max_hp(rec))
-        other_cost = pet_breeding.parent_cost(other.get("hp"), _companion_max_hp(other))
-        if player.gold < cost or partner.gold < other_cost:
-            await send(
-                player,
-                {
-                    "type": "error",
-                    "text": (
-                        f"Breeding costs {cost}g from you and {other_cost}g from "
-                        f"{partner.name}."
-                    ),
-                },
-            )
-            return
-        stronger, weaker = (rec, other) if energy >= other_energy else (other, rec)
-        child_traits = pet_breeding.breed_traits(rec.get("traits"), other.get("traits"))
-        child_caps = pet_breeding.breed_caps(stronger.get("caps"))
-        species = str(stronger.get("species") or "")
-        child = _normalize_companion_record(
-            {
-                "species": species,
-                "name": COMPANIONS[species].get("name", species.capitalize()),
-                "level": 1,
-                "hp": COMPANIONS[species].get("base_hp", 20),
-                "acquired_at": time.time(),
-                "traits": child_traits,
-                "caps": child_caps,
-            }
-        )
-        if child is None:
-            await send(
-                player, {"type": "error", "text": "Could not breed those companions."}
-            )
-            return
-        player.gold -= cost
-        partner.gold -= other_cost
-        mark_scores_dirty()
-        sunk = _treasury_credit(cost + other_cost)
-        store["companions"].append(child)
-        store["updated_at"] = time.time()
-        mark_companions_dirty()
-        note = f" ({sunk:g} sunk by the reserve cap)" if sunk else ""
-        text = (
-            f"{stronger['name']} and {weaker['name']} bred a {child['name']}. "
-            f"You paid {cost}g, {partner.name} paid {other_cost}g{note}."
-        )
-        await send(player, {"type": "message", "text": text})
-        await send(
-            partner,
-            {
-                "type": "message",
-                "text": f"{player.name} bred with your {other['name']} ({other_cost}g paid).",
-            },
-        )
-        await send(player, stats_view(player))
+        await _offer_breed(player, msg)
+        return
+    if action == "breed_accept":
+        await _accept_breed(player, msg)
+        return
+    if action == "breed_decline":
+        await _end_breed_offer(player, msg, cancelled=False)
+        return
+    if action == "breed_cancel":
+        await _end_breed_offer(player, msg, cancelled=True)
         return
     if rec is None:
         await send(player, {"type": "error", "text": "You have no companion."})
@@ -12434,7 +12819,10 @@ async def cmd_companion(player, msg):
         player,
         {
             "type": "error",
-            "text": "companion action must be summon, dismiss, status, revive, adopt, breed, or script.",
+            "text": (
+                "companion action must be summon, dismiss, status, revive, adopt, "
+                "breed, breed_accept, breed_decline, breed_cancel, or script."
+            ),
         },
     )
 
@@ -12454,7 +12842,8 @@ async def cmd_help(player, msg):
             "text": (
                 "Commands: login look move attack take gather drop equip use rest heal buy sell "
                 "bank [balance|deposit|withdraw] "
-                "craft [start|status|collect|cancel] companion [summon|dismiss|status|revive|adopt|breed|script] "
+                "craft [start|status|collect|cancel] companion [summon|dismiss|status|revive|adopt|"
+                "breed|breed_accept|breed_decline|breed_cancel|script] "
                 "commission_post commission_list commission_fill commission_cancel "
                 "guild [create|info|invite|join|leave|kick|promote|demote|disband|vault|audit|"
                 "transfer|accept|decline|cancel] "
