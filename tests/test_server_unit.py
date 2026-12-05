@@ -2126,12 +2126,14 @@ async def main():
         rec["downed_until"] = time.time() + 120
         assert srv.save_companions(comp_path)
         raw = await asyncio.to_thread(read_companion_file)
-        assert raw["version"] == 1
+        assert raw["version"] == srv.COMPANION_VERSION
         loaded = srv.load_companions(comp_path)
         loaded_rec = loaded["compowner"]["companions"][0]
         assert loaded_rec["hp"] == 0
         assert loaded_rec["downed_until"] == rec["downed_until"]
-        await asyncio.to_thread(write_companion_file, {"version": 2, "players": {}})
+        await asyncio.to_thread(
+            write_companion_file, {"version": srv.COMPANION_VERSION + 1, "players": {}}
+        )
         assert srv.load_companions(comp_path) == {}
         await asyncio.to_thread(
             write_companion_file,
