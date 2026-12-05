@@ -614,6 +614,10 @@ CLAIM_QUERY_DEFAULT_N = 10
 CLAIM_QUERY_MAX_N = 50
 # Private RNG: enabling claims must not shift the global world stream (#627).
 CLAIM_SEED_SALT = 0xA27
+# Breeding likewise keeps its own stream (#1290). A breed must also replay from
+# its parents after a restart, so its seed is a digest of this salt and the
+# parent data instead of a single process-wide sequence.
+BREED_SEED_SALT = 0xBEEF
 
 XP_BASE = 100
 XP_GROWTH = 1.5
@@ -2507,9 +2511,17 @@ def _treasury_keys():
     return ("tax_treasury", "tax_collected_lifetime", "tax_sunk_lifetime")
 
 
+def _apply_treasury_snapshot(snapshot):
+    if not isinstance(snapshot, dict):
+        return
+    for key in _treasury_keys():
+        value = _finite_number(snapshot.get(key))
+        if value is not None:
+            globals()[key] = value
+
+
 def apply_breeding_delta(entry):
     """Apply one breed delta to live state. Each side applies at most once."""
-    global tax_treasury, tax_collected_lifetime, tax_sunk_lifetime
     txid = entry.get("id")
     sender = entry.get("sender")
     target = entry.get("target")
@@ -2540,12 +2552,7 @@ def apply_breeding_delta(entry):
             return False
         records.append(child)
         store["updated_at"] = time.time()
-    treasury = entry.get("treasury")
-    if isinstance(treasury, dict):
-        for key in _treasury_keys():
-            value = _finite_number(treasury.get(key))
-            if value is not None:
-                globals()[key] = value
+    _apply_treasury_snapshot(entry.get("treasury"))
     mark_scores_dirty()
     mark_companions_dirty()
     return True
@@ -2596,6 +2603,21 @@ def finish_breeding_journal(entry_id, done=True):
     return False
 
 
+def _newest_breeding_treasury(entries):
+    """Pick the latest cumulative snapshot; pending rows are stored before done ones."""
+    newest = None
+    newest_at = None
+    for entry in entries:
+        snapshot = entry.get("treasury")
+        if not isinstance(snapshot, dict):
+            continue
+        when = _finite_number(entry.get("created_at"))
+        when = float("-inf") if when is None else when
+        if newest is None or when >= newest_at:
+            newest, newest_at = snapshot, when
+    return newest
+
+
 def reconcile_breeding_journal():
     """Replay pending deltas onto current state so a restart keeps both sides."""
     global _scores_dirty, _companions_dirty
@@ -2610,6 +2632,11 @@ def reconcile_breeding_journal():
             continue
         entry["state"] = "done"
         replayed += 1
+    # A later breed can be done while an older one stays pending. Each snapshot
+    # is cumulative, so replaying the old one must not undo the later credit.
+    newest = _newest_breeding_treasury(entries)
+    if newest is not None:
+        _apply_treasury_snapshot(newest)
     if replayed:
         _write_breeding_journal(entries)
     if replayed and not failed:
@@ -12378,9 +12405,34 @@ def _breed_gate(owner, partner, now=None):
     )
 
 
+def _breed_rng(rec, other, stronger):
+    """Seed one breed from the world seed and its parents, never the world stream."""
+    parents = [
+        {
+            "species": str(parent.get("species") or ""),
+            "traits": pet_breeding.normalize_traits(parent.get("traits")),
+            "caps": pet_breeding.normalize_caps(parent.get("caps")),
+        }
+        for parent in (rec, other)
+    ]
+    seed = {
+        "world": int(float(WORLD_SEED)),
+        "salt": BREED_SEED_SALT,
+        "parents": parents,
+        "stronger": str(stronger.get("species") or ""),
+    }
+    digest = hashlib.sha256(
+        json.dumps(seed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).digest()
+    return random.Random(int.from_bytes(digest, "big"))
+
+
 def _breed_child(rec, other, stronger, txid):
-    child_traits = pet_breeding.breed_traits(rec.get("traits"), other.get("traits"))
-    child_caps = pet_breeding.breed_caps(stronger.get("caps"))
+    rng = _breed_rng(rec, other, stronger)
+    child_traits = pet_breeding.breed_traits(
+        rec.get("traits"), other.get("traits"), rng
+    )
+    child_caps = pet_breeding.breed_caps(stronger.get("caps"), rng)
     species = str(stronger.get("species") or "")
     return _normalize_companion_record(
         {
