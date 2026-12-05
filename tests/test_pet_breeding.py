@@ -641,6 +641,142 @@ def test_startup_reconciliation_restores_treasury():
         print("STARTUP_RECONCILIATION_OK")
 
 
+def test_blocked_state_files_keep_their_bytes():
+    for path_kind, version in (("scores", 2), ("companions", 99)):
+        with tempfile.TemporaryDirectory() as tmp:
+            txid = f"blocked_{path_kind}_tx"
+            entry = {
+                "id": txid,
+                "state": "pending",
+                "created_at": 1.0,
+                "order": "scores_first",
+                "sender": "blockeda",
+                "target": "blockedb",
+                "sender_cost": 40,
+                "target_cost": 48,
+                "treasury": {
+                    "tax_treasury": 88.0,
+                    "tax_collected_lifetime": 88.0,
+                    "tax_sunk_lifetime": 0.0,
+                },
+                "child": {
+                    "species": "wolf",
+                    "name": "Wolf",
+                    "level": 1,
+                    "hp": 26,
+                    "acquired_at": 1.0,
+                    "breed_tx": txid,
+                },
+            }
+            with open(
+                os.path.join(tmp, "breeding_journal.json"), "w", encoding="utf-8"
+            ) as f:
+                json.dump({"version": srv.BREED_JOURNAL_VERSION, "entries": [entry]}, f)
+            scores_path = os.path.join(tmp, "scores.json")
+            companions_path = os.path.join(tmp, "companions.json")
+            victim = {"display_name": "Victim", "gold_bank": 999}
+            if path_kind == "scores":
+                blocked = scores_path
+                with open(blocked, "w", encoding="utf-8") as f:
+                    json.dump({"version": version, "scores": {"victim": victim}}, f)
+                with open(companions_path, "w", encoding="utf-8") as f:
+                    json.dump({"version": srv.COMPANION_VERSION, "players": {}}, f)
+                expected_flags = "True False"
+            else:
+                blocked = companions_path
+                with open(blocked, "w", encoding="utf-8") as f:
+                    json.dump({"version": version, "players": {"victim": victim}}, f)
+                with open(scores_path, "w", encoding="utf-8") as f:
+                    json.dump({"version": srv.SCORES_VERSION, "scores": {}}, f)
+                expected_flags = "False True"
+            with open(blocked, "rb") as f:
+                before = f.read()
+            env = dict(os.environ)
+            env["TEXTMMO_DATA_DIR"] = tmp
+            env["PYTHONPATH"] = ROOT
+            script = (
+                "import json, server as s; "
+                "print(s.SCORES_FILE_BLOCKED, s.COMPANION_FILE_BLOCKED); "
+                "print(json.load(open(s.BREED_JOURNAL_FILE))['entries'][0]['state'])"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=os.path.dirname(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            assert lines[-2:] == [expected_flags, "pending"], result.stdout
+            with open(blocked, "rb") as f:
+                assert f.read() == before, f"{path_kind} file was rewritten"
+            print(f"BLOCKED_{path_kind.upper()}_BYTES_OK")
+
+
+def test_pending_entries_survive_the_bound():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+            for i in range(16):
+                child = srv._normalize_companion_record(
+                    {
+                        "species": "wolf",
+                        "name": "Wolf",
+                        "level": 1,
+                        "hp": 26,
+                        "breed_tx": f"pending_tx_{i:02d}",
+                    }
+                )
+                assert srv.begin_breeding_journal(
+                    f"pending_tx_{i:02d}",
+                    f"sender{i}",
+                    f"target{i}",
+                    40,
+                    48,
+                    (100.0 + i, 0.0, 0.0),
+                    child,
+                    "scores_first",
+                )
+            assert (
+                srv.begin_breeding_journal(
+                    "pending_tx_16",
+                    "sender16",
+                    "target16",
+                    40,
+                    48,
+                    (116.0, 0.0, 0.0),
+                    child,
+                    "scores_first",
+                )
+                is None
+            )
+            rows = _journal_state()["entries"]
+            assert len(rows) == 16, rows
+            assert [row["id"] for row in rows] == [
+                f"pending_tx_{i:02d}" for i in range(16)
+            ], rows
+            assert all(row["state"] == "pending" for row in rows), rows
+            assert "sender16" not in srv.SCORES, srv.SCORES
+            assert srv.reconcile_breeding_journal() == 16
+            scores = _file_payload(srv.SCORES_FILE)["scores"]
+            pets = _file_payload(srv.COMPANIONS_FILE)["players"]
+            for i in range(16):
+                assert scores[f"sender{i}"]["breeding_gold_spent"] == 40, scores
+                assert len(pets[f"sender{i}"]["companions"]) == 1, pets
+                assert pets[f"sender{i}"]["companions"][0]["breed_tx"] == (
+                    f"pending_tx_{i:02d}"
+                ), pets
+            assert "sender16" not in scores, scores
+            assert srv.tax_treasury == 115.0, srv.tax_treasury
+            assert all(
+                row["state"] == "done" for row in _journal_state()["entries"]
+            ), _journal_state()
+            print("PENDING_ENTRIES_NOT_DROPPED_OK")
+        finally:
+            _restore_journal(saved)
+
+
 def test_observation_contract():
     assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
     assert ml_env.N_ACTIONS == 69, ml_env.N_ACTIONS
@@ -675,6 +811,8 @@ def main():
             test_journal_both_write_orders()
             test_journal_one_sided_failure_and_recovery()
             test_startup_reconciliation_restores_treasury()
+            test_blocked_state_files_keep_their_bytes()
+            test_pending_entries_survive_the_bound()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file
