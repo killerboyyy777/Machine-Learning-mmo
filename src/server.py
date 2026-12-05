@@ -2441,11 +2441,17 @@ def _load_breeding_journal():
     ]
 
 
+def _breeding_journal_full(entries=None):
+    entries = entries if entries is not None else _load_breeding_journal()
+    pending = sum(1 for entry in entries if entry.get("state") != "done")
+    return pending >= BREED_JOURNAL_MAX_ENTRIES
+
+
 def _write_breeding_journal(entries):
     pending = [entry for entry in entries if entry.get("state") != "done"]
     done = [entry for entry in entries if entry.get("state") == "done"]
-    if len(pending) > BREED_JOURNAL_MAX_ENTRIES:
-        pending = pending[-BREED_JOURNAL_MAX_ENTRIES:]
+    # A pending entry is the only copy of an unapplied delta. begin_breeding_journal
+    # refuses new work at the bound instead of dropping one here.
     room = BREED_JOURNAL_MAX_ENTRIES - len(pending)
     kept = pending + (done[-room:] if room > 0 else [])
     return _atomic_json_write(
@@ -2489,6 +2495,8 @@ def begin_breeding_journal(
         "child": child,
     }
     entries = _load_breeding_journal()
+    if _breeding_journal_full(entries):
+        return None
     entries.append(entry)
     if not _write_breeding_journal(entries):
         return None
@@ -2552,16 +2560,30 @@ def commit_breeding_journal(entry_id, order=None):
     order = order or entry.get("order") or "scores_first"
     scores_payload = {"version": SCORES_VERSION, "scores": SCORES}
     companions_payload = {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}
+    if SCORES_FILE_BLOCKED or COMPANION_FILE_BLOCKED:
+        print(
+            "Warning: a breeding state file is blocked by an unsupported "
+            "version; its journal entry stays pending",
+            flush=True,
+        )
+    # A blocked file keeps its on-disk bytes. The pending entry waits for a
+    # restart that can read the blocked version.
+    scores_ok = not SCORES_FILE_BLOCKED
+    companions_ok = not COMPANION_FILE_BLOCKED
     if order == "companions_first":
-        companions_ok = _atomic_json_write(
-            COMPANIONS_FILE, companions_payload, generations=0
-        )
-        scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
+        if companions_ok:
+            companions_ok = _atomic_json_write(
+                COMPANIONS_FILE, companions_payload, generations=0
+            )
+        if scores_ok:
+            scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
     else:
-        scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
-        companions_ok = _atomic_json_write(
-            COMPANIONS_FILE, companions_payload, generations=0
-        )
+        if scores_ok:
+            scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
+        if companions_ok:
+            companions_ok = _atomic_json_write(
+                COMPANIONS_FILE, companions_payload, generations=0
+            )
     return scores_ok and companions_ok
 
 
@@ -12512,7 +12534,12 @@ async def _accept_breed(player, msg):
         BREED_JOURNAL_ORDER,
     )
     if entry is None:
-        await send(player, {"type": "error", "text": "Could not record the breeding."})
+        text = (
+            "Breeding journal is full with pending breeds; retry after a restart."
+            if _breeding_journal_full()
+            else "Could not record the breeding."
+        )
+        await send(player, {"type": "error", "text": text})
         return
     sender.gold -= cost
     player.gold -= other_cost
