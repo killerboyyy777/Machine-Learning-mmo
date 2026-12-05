@@ -165,14 +165,25 @@ class TorchFarm:
             return None if self.args.steps <= 0 else self.args.steps
         return limit
 
-    def _distributed_sync(self, module, zero=False):
-        reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
-        self.pending_best = float("-inf")
+    def _apply_best(self, reduced):
         if reduced is not None and reduced > self.last_best_score:
             self.last_best_score = reduced
             self.agent.best_score = reduced
             if self.dist.should_write_checkpoints:
                 self.agent.save_weights(self.args.best_weights)
+
+    def _distributed_sync(self, module, zero=False):
+        reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
+        self.pending_best = float("-inf")
+        self._apply_best(reduced)
+
+    def flush_pending_best(self):
+        """Carry a final-step score to rank 0 before the process group closes."""
+        step_sync = getattr(self, "sync", None)
+        if step_sync is None:
+            return
+        self._apply_best(step_sync.flush_best(self.pending_best))
+        self.pending_best = float("-inf")
 
     def spawn_room_for(self, index):
         """Stable per-runner spread target. Index-based, not random: a
@@ -582,6 +593,7 @@ async def main_async(args):
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         try:
+            farm.flush_pending_best()
             await farm.checkpoint(force=True)
         except Exception as e:
             checkpoint_error = e

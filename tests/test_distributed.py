@@ -989,6 +989,109 @@ if HAVE_TORCH:
             assert "misaligned" in saved["error"]
         print("MISALIGNED_SHUTDOWN_OK")
 
+    class _BestHubPG(FakeProcessGroup):
+        """Shares the reduced best across ranks without a process group."""
+
+        def __init__(self, rank, world, hub):
+            super().__init__(rank, world)
+            self.hub = hub
+
+        def all_reduce_grads(self, parameters, best=None):
+            super().all_reduce_grads(list(parameters), best)
+            if best is None:
+                return None
+            self.hub[self.rank] = float(best)
+            return max(self.hub.values())
+
+    def _final_best_run(tmp, distributed, hub=None, rank=0):
+        from unittest.mock import patch
+
+        import torch
+        from ml_env import N_ACTIONS
+        from torch_farm import TextMMOEnv
+
+        tag = f"dist{rank}" if distributed else "local"
+        weights = os.path.join(tmp, f"w_{tag}.pt")
+        best = os.path.join(tmp, f"b_{tag}.pt")
+        args = _torch_args(weights, best)
+        args.agents = 1
+        args.steps = 2 if distributed else 1
+        args.run_record = True
+        args.runs_dir = os.path.join(tmp, "runs")
+        args.seed = None
+        config = (
+            DistributedConfig(True, rank, 2) if distributed else DistributedConfig()
+        )
+        pg = _BestHubPG(rank, 2, hub) if distributed else FakeProcessGroup()
+        farm = TorchFarm(args, dist_context=DistributedContext(config, pg))
+        obs = TextMMOEnv("stub")._build_obs()
+        obs.update(gold_raw=0.0, inv_names=[], own_orders=[], score_raw=0.0)
+        scored = dict(obs, score_raw=500.0)
+
+        class _ScoringEnv:
+            async def reset(self):
+                return dict(obs)
+
+            async def step(self, action):
+                return dict(scored), 1.0, False, {}
+
+            def valid_action_mask(self):
+                return [1] * N_ACTIONS
+
+            async def close(self):
+                pass
+
+        with (
+            patch("torch_farm.TorchFarm", return_value=farm),
+            patch("torch_farm.TextMMOEnv", return_value=_ScoringEnv()),
+        ):
+            rc = asyncio.run(main_async(args))
+        assert rc == 0, rc
+        saved = os.path.exists(best)
+        metrics = None if farm.run is None else farm.run.manifest["metrics"]
+        return {
+            "farm": farm,
+            "pg": pg,
+            "saved": saved,
+            "file_score": (
+                torch.load(best, weights_only=True)["best_score"] if saved else None
+            ),
+            "manifest_score": None if metrics is None else metrics["best_score"],
+        }
+
+    def test_final_step_best_is_flushed_in_distributed_mode():
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = {}
+            result = _final_best_run(tmp, True, hub, rank=0)
+            farm, pg = result["farm"], result["pg"]
+            assert farm.sync.aligned()
+            assert pg.grad_calls == 2, pg.grad_calls
+            assert farm.pending_best == float("-inf")
+            assert farm.last_best_score == 500.0
+            assert farm.agent.best_score == 500.0
+            assert result["saved"]
+            assert result["file_score"] == 500.0
+            assert result["manifest_score"] == 500.0
+
+            peer = _final_best_run(tmp, True, hub, rank=1)
+            assert peer["farm"].sync.aligned()
+            assert peer["pg"].grad_calls == 2
+            assert peer["pg"].best[1] == float("-inf")
+            assert not peer["saved"]
+            assert peer["farm"].run is None
+        print("FINAL_BEST_FLUSH_OK")
+
+    def test_final_step_best_matches_local_farm():
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            distributed = _final_best_run(tmp, True, {}, rank=0)
+            local = _final_best_run(tmp, False, rank=0)
+            assert distributed["saved"] and local["saved"]
+            assert distributed["file_score"] == local["file_score"] == 500.0
+            assert distributed["manifest_score"] == local["manifest_score"] == 500.0
+        print("FINAL_BEST_LOCAL_PARITY_OK")
+
 
 def main():
     test_default_path_ignores_torchrun_env()
@@ -1018,6 +1121,8 @@ def main():
         test_small_distributed_steps_rejected_by_cli()
         test_non_primary_best_score_is_saved_by_rank_zero()
         test_misaligned_shutdown_finishes_run_as_failed()
+        test_final_step_best_is_flushed_in_distributed_mode()
+        test_final_step_best_matches_local_farm()
     _restore_env()
     print("ALL_DISTRIBUTED_OK")
 
