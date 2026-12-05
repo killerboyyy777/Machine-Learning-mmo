@@ -777,6 +777,134 @@ def test_pending_entries_survive_the_bound():
             _restore_journal(saved)
 
 
+_RESTART_BREED_SCRIPT = """
+import asyncio, json, sys
+sys.path.insert(0, %r)
+import server as s
+async def send(*_args):
+    pass
+s.send = send
+def player(pid, name):
+    return s.Player(
+        ws=None, id=pid, name=name, logged_in=True, gold=200, room="town_square"
+    )
+a = player(1, "ReplayOwnerA")
+b = player(2, "ReplayOwnerB")
+s.players[1], s.players[2] = a, b
+s.add_member(a)
+s.add_member(b)
+for pl in (a, b):
+    spec = s.COMPANIONS["wolf"]
+    rec = s._normalize_companion_record({
+        "species": "wolf", "name": spec.get("name", "wolf"), "level": 1,
+        "hp": spec.get("base_hp", 20), "traits": {}, "caps": {},
+    })
+    s.COMPANION_PLAYERS[pl.name.lower()] = {
+        "companions": [rec], "active": 0, "updated_at": 0.0,
+    }
+asyncio.run(s.cmd_companion(a, {"action": "breed", "target": b.name}))
+oid = list(s.BREED_OFFERS)[-1]
+asyncio.run(s.cmd_companion(b, {"action": "breed_accept", "offer": oid}))
+print(json.dumps(s.COMPANION_PLAYERS["replayownera"]["companions"][-1]["traits"]))
+"""
+
+
+def test_breeding_keeps_world_rng_and_replays():
+    first, second = _pair(94001, 200)
+    saved_rng = random.getstate()
+    try:
+        _pet(first)
+        _pet(second)
+        random.seed(900)
+        before = random.getstate()
+        expected = random.randint(1, 100)
+        random.setstate(before)
+        assert _breed(first, second)["type"] == "message"
+        assert random.getstate() == before, "breed drew from the world RNG"
+        assert random.randint(1, 100) == expected, "breed shifted the next world roll"
+        traits = srv.COMPANION_PLAYERS[first.name.lower()]["companions"][-1]["traits"]
+        assert any(value != 1.0 for value in traits.values()), traits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["TEXTMMO_DATA_DIR"] = os.path.join(tmp, "restart")
+            os.makedirs(env["TEXTMMO_DATA_DIR"])
+            env["PYTHONPATH"] = ROOT
+            env["TEXTMMO_GM_SEED"] = str(srv.WORLD_SEED)
+            result = subprocess.run(
+                [sys.executable, "-c", _RESTART_BREED_SCRIPT % ROOT],
+                cwd=os.path.dirname(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            replayed = json.loads(result.stdout.strip().splitlines()[-1])
+            assert replayed == traits, (replayed, traits)
+        print("BREED_WORLD_RNG_ISOLATION_OK")
+    finally:
+        random.setstate(saved_rng)
+        _clear(first, second)
+
+
+def test_later_done_breed_keeps_treasury_after_replay():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        writer = srv._atomic_json_write
+        names = ("ReplayOwnerA", "ReplayOwnerB", "ReplayOwnerC", "ReplayOwnerD")
+        players = [_player(name, 94200 + i, 500) for i, name in enumerate(names)]
+        first, second, third, fourth = players
+        try:
+            _pet(first)
+            _pet(second, hp=16)
+            _pet(third)
+            _pet(fourth, hp=16)
+            srv.tax_treasury = 0.0
+            assert srv.save_scores()
+            assert srv.save_companions()
+
+            def fail_scores(path, payload, generations=1):
+                if os.path.abspath(path) == os.path.abspath(srv.SCORES_FILE):
+                    return False
+                return writer(path, payload, generations)
+
+            srv._atomic_json_write = fail_scores
+            _offer(first, second)
+            assert _accept(second, _offer_id())["type"] == "error"
+            srv._atomic_json_write = writer
+            _offer(third, fourth)
+            assert _accept(fourth, _offer_id())["type"] == "message"
+
+            states = [entry["state"] for entry in srv._load_breeding_journal()]
+            assert states == ["pending", "done"], states
+            assert srv.tax_treasury == 176.0, srv.tax_treasury
+
+            srv.tax_treasury = float(srv.WORLD_SEED)
+            srv.tax_collected_lifetime = 0.0
+            srv.tax_sunk_lifetime = 0.0
+            _reload_split_state()
+            assert srv.reconcile_breeding_journal() == 1
+            assert srv.tax_treasury == 176.0, srv.tax_treasury
+
+            scores = _file_payload(srv.SCORES_FILE)["scores"]
+            pets = _file_payload(srv.COMPANIONS_FILE)["players"]
+            spent = [scores[pl.name.lower()]["breeding_gold_spent"] for pl in players]
+            assert spent == [40, 48, 40, 48], spent
+            counts = [len(pets[pl.name.lower()]["companions"]) for pl in players]
+            assert counts == [2, 1, 2, 1], counts
+            assert all(
+                entry["state"] == "done" for entry in srv._load_breeding_journal()
+            ), srv._load_breeding_journal()
+            print("LATER_DONE_BREED_TREASURY_OK")
+        finally:
+            srv._atomic_json_write = writer
+            for pl in players:
+                srv.SCORES.pop(pl.name.lower(), None)
+            _clear(first, second)
+            _clear(third, fourth)
+            _restore_journal(saved)
+
+
 def test_observation_contract():
     assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
     assert ml_env.N_ACTIONS == 69, ml_env.N_ACTIONS
@@ -813,6 +941,8 @@ def main():
             test_startup_reconciliation_restores_treasury()
             test_blocked_state_files_keep_their_bytes()
             test_pending_entries_survive_the_bound()
+            test_breeding_keeps_world_rng_and_replays()
+            test_later_done_breed_keeps_treasury_after_replay()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file
