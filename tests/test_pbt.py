@@ -999,6 +999,7 @@ async def _pbt_soak_flow():
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(path, "w") as f:
                 f.write(self.weights)
+            return True
 
     def policy_factory(path, hparams):
         stub = StubPolicy(path)
@@ -1133,6 +1134,74 @@ async def _pbt_soak_flow():
     assert plain.status()["pbt"] is None
     assert not pbt_events[plain_boundary:], pbt_events[plain_boundary:]
     assert soak.count_metric_events(base, pbt_names, "plain-1") == zeros
+
+
+def _checkpoint_count_regression():
+    """#1312: a save that writes no file is not a checkpoint."""
+    from ml.conductor.supervisor import AgentTask
+    from ml.plugins import AgentPlugin
+
+    class SavingPlugin(AgentPlugin):
+        name = "ckpt-count"
+        agent_type = "scripted"
+
+        def __init__(self, writes):
+            super().__init__()
+            self.writes = writes
+
+        def save(self, path):
+            if not self.writes:
+                return False
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w") as f:
+                f.write("weights")
+            return True
+
+    base = os.path.join(tmpdir, "pbt-ckpt-count")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        pbt={"session_id": "ckpt-count"},
+        resume=False,
+    )
+    entry = cond.registry.register("cc1", "scripted")
+    path = entry.checkpoint_path
+
+    def count():
+        cond.metrics.flush()
+        return soak.count_metric_events(base, ("pbt_checkpoint",), "ckpt-count")[
+            "pbt_checkpoint"
+        ]
+
+    plugin = SavingPlugin(False)
+    cond.supervisor._tasks["cc1"] = AgentTask(
+        "cc1", _offline_env(0.0), lambda o, a: 0, learn_hook=plugin.learn
+    )
+    assert cond.supervisor.save_checkpoint("cc1", path) is False
+    assert not os.path.exists(path)
+    cond._save_pbt_checkpoint("cc1")
+    assert count() == 0
+
+    plugin = SavingPlugin(True)
+    cond.supervisor._tasks["cc1"].learn_hook = plugin.learn
+    assert cond.supervisor.save_checkpoint("cc1", path) is True
+    assert os.path.isfile(path)
+    cond._save_pbt_checkpoint("cc1")
+    assert count() == 1
+
+    os.remove(path)
+    cond.supervisor._tasks.clear()
+    cond._agent_saves["cc1"] = SavingPlugin(False).save
+    cond._save_pbt_checkpoint("cc1")
+    assert count() == 1
+    cond._agent_saves["cc1"] = SavingPlugin(True).save
+    cond._save_pbt_checkpoint("cc1")
+    assert count() == 2
+
+
+_checkpoint_count_regression()
+print("PBT_CHECKPOINT_COUNT_OK")
 
 
 def test_pbt_soak_offline():

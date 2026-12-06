@@ -227,8 +227,7 @@ class Conductor:
             if save is None:
                 return
             try:
-                save(entry.checkpoint_path)
-                saved = True
+                saved = bool(save(entry.checkpoint_path))
             except Exception:
                 pass
         if saved:
