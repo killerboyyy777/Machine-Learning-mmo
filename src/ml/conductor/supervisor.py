@@ -976,10 +976,9 @@ class Supervisor:
         if not callable(save):
             return False
         try:
-            save(path)
+            return bool(save(path))
         except Exception:
             return False
-        return True
 
     async def reap(self):
         """Stop tasks whose registry entry is dead or gone (churn deaths).
