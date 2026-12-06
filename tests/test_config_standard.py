@@ -1,0 +1,198 @@
+"""Single named-knob config standard (#315).
+
+Run from the repo root:  python tests/test_config_standard.py
+
+One Knob record is the contract for both config files. The loaders, the file
+writer and the editor read it, so a knob cannot be spelled one way in the
+schema and another in the file. The hash check lives here because
+config_hash hashes the raw config bytes into every checkpoint.
+"""
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+
+import config_schema  # noqa: E402
+import config_write  # noqa: E402
+from ml import versioning  # noqa: E402
+
+
+def test_registry():
+    declared = {}
+    for file_id, meta in config_schema.FILES.items():
+        for section, keys in meta["schema"].items():
+            for key, spec in keys.items():
+                declared[(file_id, section, key)] = spec
+    assert len(config_schema.KNOBS) == len(declared), "duplicate knob name"
+    for (file_id, section, key), spec in declared.items():
+        entry = config_schema.KNOBS[key]
+        assert (entry.file_id, entry.section, entry.spec) == (
+            file_id,
+            section,
+            spec,
+        ), key
+        assert config_schema.field_spec(file_id, section, key) is spec
+        assert config_schema.knob(file_id, section, key) is entry
+        assert config_schema.knob_by_name(file_id, key) is entry
+    assert config_schema.knob("ml", "reward_shaping", "TAX_RATE") is None
+    assert config_schema.knob_by_name("ml", "TAX_RATE") is None
+    for file_id, meta in config_schema.FILES.items():
+        assert config_schema.sections(file_id) == [
+            (section, list(keys)) for section, keys in meta["schema"].items()
+        ]
+    print("KNOB_REGISTRY_OK")
+
+
+def test_server_does_not_import_ml():
+    probe = (
+        "import sys; sys.path.insert(0, " + repr(str(SRC)) + "); import server; "
+        "print(int('ml.ml_env' in sys.modules or 'ml_env' in sys.modules))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=ROOT
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "0", out.stdout
+    print("SERVER_ML_SEPARATION_OK")
+
+
+def test_knob_coerce_keeps_type():
+    pct = config_schema.knob("server", "scoring", "DEATH_ITEM_DROP_PCT")
+    value, error = pct.validate("25")
+    assert error is None, error
+    assert pct.coerce(value, 100) == 25 and isinstance(pct.coerce(value, 100), int)
+    thresholds = config_schema.knob("ml", "curriculum", "CURRICULUM_THRESHOLDS")
+    value, error = thresholds.validate("[0, 5, 15, 30]")
+    assert error is None, error
+    assert thresholds.coerce(value, (0, 10, 30, 60)) == (0, 5, 15, 30)
+    print("KNOB_COERCE_OK")
+
+
+def test_noop_save_keeps_bytes_and_hash():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "ml").mkdir()
+        server_path = root / "server_config.json"
+        ml_path = root / "ml" / "ml_config.json"
+        shutil.copyfile(SRC / "server_config.json", server_path)
+        shutil.copyfile(SRC / "ml" / "ml_config.json", ml_path)
+        (root / "world.json").write_text("{}\n", encoding="utf-8")
+
+        before = (server_path.read_bytes(), ml_path.read_bytes())
+        before_hash = versioning.checkpoint_version(4, 2, root=str(root))["config_hash"]
+
+        ok, note, changed = config_write.write_edits(
+            str(server_path),
+            "server",
+            {"economy": {"TAX_RATE": 0.1, "INVENTORY_CAP": 24}},
+        )
+        assert ok and note == "no changes" and changed == [], (ok, note, changed)
+        ok, note, changed = config_write.write_edits(
+            str(ml_path),
+            "ml",
+            {
+                "reward_shaping": {
+                    "SOCIAL_PER_ALLY": 0.05,
+                    "FORMATION_BONUS": 0.5,
+                },
+                "curriculum": {"CURRICULUM_THRESHOLDS": [0, 10, 30, 60]},
+            },
+        )
+        assert ok and note == "no changes" and changed == [], (ok, note, changed)
+        assert (server_path.read_bytes(), ml_path.read_bytes()) == before
+        assert (
+            versioning.checkpoint_version(4, 2, root=str(root))["config_hash"]
+            == before_hash
+        ), "a no-op save moved the config hash"
+        print("NOOP_SAVE_HASH_STABLE_OK")
+
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": None}}
+        )
+        assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+        assert "TAX_RATE" not in json.loads(server_path.read_text())["economy"]
+        assert (
+            versioning.checkpoint_version(4, 2, root=str(root))["config_hash"]
+            != before_hash
+        ), "deleting an override did not change the file"
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": None}}
+        )
+        assert ok and note == "no changes" and changed == [], (ok, note, changed)
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": 0.1}}
+        )
+        assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+        assert json.loads(server_path.read_text())["economy"]["TAX_RATE"] == 0.1
+        print("OVERRIDE_DELETE_AND_RESTORE_OK")
+
+
+def test_loaders_apply_named_knobs():
+    import server as srv
+    import ml.ml_env as ml_env
+
+    server_keys = ("TAX_RATE", "DEATH_ITEM_DROP_PCT", "BANK_INTEREST_RATES")
+    saved_server = {key: getattr(srv, key) for key in server_keys}
+    ml_keys = ("SOCIAL_PER_ALLY", "CURRICULUM_THRESHOLDS")
+    saved_ml = {key: getattr(ml_env, key) for key in ml_keys}
+    old_server_path, old_ml_path = srv.CONFIG_FILE, ml_env._ML_CONFIG_FILE
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            server_path = Path(tmp) / "server_config.json"
+            server_path.write_text(
+                json.dumps(
+                    {
+                        "economy": {
+                            "TAX_RATE": 0.3,
+                            "BANK_INTEREST_RATES": [2.0, 1.0],
+                        },
+                        "scoring": {"DEATH_ITEM_DROP_PCT": 25},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            srv.CONFIG_FILE = str(server_path)
+            srv._apply_config()
+            assert srv.TAX_RATE == 0.3
+            assert srv.DEATH_ITEM_DROP_PCT == 25 and isinstance(
+                srv.DEATH_ITEM_DROP_PCT, int
+            )
+            assert srv.BANK_INTEREST_RATES == [2.0, 1.0]
+
+            ml_path = Path(tmp) / "ml_config.json"
+            ml_path.write_text(
+                json.dumps(
+                    {
+                        "reward_shaping": {"SOCIAL_PER_ALLY": 0.2},
+                        "curriculum": {"CURRICULUM_THRESHOLDS": [0, 5, 15, 30]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ml_env._ML_CONFIG_FILE = str(ml_path)
+            ml_env._apply_ml_config()
+            assert ml_env.SOCIAL_PER_ALLY == 0.2
+            assert ml_env.CURRICULUM_THRESHOLDS == (0, 5, 15, 30)
+    finally:
+        srv.CONFIG_FILE, ml_env._ML_CONFIG_FILE = old_server_path, old_ml_path
+        for key, value in saved_server.items():
+            setattr(srv, key, value)
+        for key, value in saved_ml.items():
+            setattr(ml_env, key, value)
+    print("LOADERS_ONE_STANDARD_OK")
+
+
+if __name__ == "__main__":
+    test_registry()
+    test_server_does_not_import_ml()
+    test_knob_coerce_keeps_type()
+    test_noop_save_keeps_bytes_and_hash()
+    test_loaders_apply_named_knobs()
+    print("ALL_CONFIG_STANDARD_OK")

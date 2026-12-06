@@ -142,6 +142,7 @@ jobs:
       - run: python tests/test_transcript.py
       - run: python tests/test_json_encoding.py
       - run: python tests/test_config_bounds.py
+      - run: python tests/test_config_standard.py
       - run: python tests/test_freight_identity.py
       - run: python tests/test_ground_bounds.py
       - run: python tests/test_scores_version.py

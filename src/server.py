@@ -650,10 +650,6 @@ def _apply_config():
         )
         return
     g = globals()
-    schema = {}
-    for section, keys in config_schema.sections("server"):
-        for key in keys:
-            schema[key] = (section, config_schema.field_spec("server", section, key))
     for section in cfg.values():
         if not isinstance(section, dict):
             continue
@@ -671,7 +667,8 @@ def _apply_config():
                         f"skipping {key}={val!r}; keeping default {g[key]!r}"
                     )
                 continue
-            if key not in schema or key not in g:
+            entry = config_schema.knob_by_name("server", key)
+            if entry is None or key not in g:
                 # Typo'd/wrong-nesting keys used to vanish silently (#241):
                 # warn like bad values do so operators notice.
                 print(
@@ -679,19 +676,17 @@ def _apply_config():
                     f"unknown key {key!r} ignored (check spelling/nesting)"
                 )
                 continue
-            # The editor's bounds are the loader's bounds too: an arbitrary
+            # The knob's bounds are the loader's bounds too: an arbitrary
             # global used to accept any coercible value, so a hand-edited
             # zero room cap could lock out every login (#981).
-            value, error = config_schema.validate("server", schema[key][0], key, val)
+            value, error = entry.validate(val)
             if error is not None:
                 print(
                     f"Warning: {os.path.basename(CONFIG_FILE)}: "
                     f"skipping {key}={val!r} ({error}); keeping default {g[key]!r}"
                 )
                 continue
-            # The schema validates a percentage as float even when the
-            # global is an int (DEATH_ITEM_DROP_PCT); keep the global's type.
-            g[key] = type(g[key])(value)
+            g[key] = entry.coerce(value, g[key])
     print(f"Config loaded from {os.path.basename(CONFIG_FILE)}")
 
 
