@@ -2590,7 +2590,9 @@ def _lineage_snapshot_from_summary(summary):
 
 def _write_breeding_journal(entries):
     pending = [entry for entry in entries if entry.get("state") != "done"]
-    done = [entry for entry in entries if entry.get("state") == "done"]
+    # Each begin/finish cycle puts the newest done row first in the file, so
+    # sort before slicing or the newest row would be pruned into the summary.
+    done = sorted(_done_lineage_entries(entries), key=_lineage_sort_key)
     # A pending entry is the only copy of an unapplied delta. begin_breeding_journal
     # refuses new work at the bound instead of dropping one here.
     room = BREED_JOURNAL_MAX_ENTRIES - len(pending)

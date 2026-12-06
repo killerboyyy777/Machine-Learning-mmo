@@ -984,10 +984,11 @@ def test_lineage_survives_journal_compaction():
                         "breed_tx": txid,
                     }
                 )
+                parent = "lineage-root" if i == 0 else f"lineage-player-{i - 1:02d}"
                 assert srv.begin_breeding_journal(
                     txid,
-                    f"lineage-sender-{i % 2}",
-                    f"lineage-target-{i % 3}",
+                    f"lineage-player-{i:02d}",
+                    parent,
                     1,
                     1,
                     (0.0, 0.0, 0.0),
@@ -1014,19 +1015,13 @@ def test_lineage_survives_journal_compaction():
             shot = srv._companion_lineage_snapshot()
             assert shot == srv.world_snapshot()["companion_lineage"]
             assert shot["breeds"] == total, shot
-            depths = {}
-            for i in range(total):
-                depth = 1 + i // 2
-                depths[depth] = depths.get(depth, 0) + 1
             assert shot["depth"] == [
-                {"depth": depth, "offspring": depths[depth]} for depth in sorted(depths)
+                {"depth": depth, "offspring": 1} for depth in range(1, total + 1)
             ], shot
-            assert shot["max_depth"] == 1 + (total - 1) // 2, shot
-            assert shot["parents"] == 5, shot
-            assert shot["prolific"][:2] == [
-                {"parent": "lineage-sender-0", "offspring": (total + 1) // 2},
-                {"parent": "lineage-sender-1", "offspring": total // 2},
-            ], shot
+            assert shot["max_depth"] == total, shot
+            assert shot["parents"] == total + 1, shot
+            assert len(shot["prolific"]) == 10, shot
+            assert all(row["offspring"] == 2 for row in shot["prolific"]), shot
 
             env = dict(os.environ)
             env["TEXTMMO_DATA_DIR"] = tmp
@@ -1068,8 +1063,8 @@ def test_lineage_uses_entry_time_order():
                     "id": "txB",
                     "state": "pending",
                     "created_at": 2.0,
-                    "sender": "alice",
-                    "target": "carol",
+                    "sender": "carol",
+                    "target": "alice",
                     "child": {"breed_tx": "txB"},
                 },
             ]
