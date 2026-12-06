@@ -965,8 +965,20 @@ def _offline_runner(reward):
 
 async def _pbt_soak_flow():
     """Offline two-agent soak for opt-in wiring and the default-path no-op."""
+    pbt_names = ("pbt_exploit", "pbt_reload", "pbt_checkpoint")
+    pbt_events = []
+
+    def track(cond):
+        original = cond.metrics.log
+
+        def log(event_type, **kwargs):
+            if event_type in pbt_names:
+                pbt_events.append((kwargs.get("session_id"), event_type))
+            return original(event_type, **kwargs)
+
+        cond.metrics.log = log
+
     base = os.path.join(tmpdir, "pbt-soak")
-    written = []
     counter = [0]
 
     class StubPolicy:
@@ -987,7 +999,6 @@ async def _pbt_soak_flow():
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(path, "w") as f:
                 f.write(self.weights)
-            written.append((path, self.weights))
 
     def policy_factory(path, hparams):
         stub = StubPolicy(path)
@@ -1017,6 +1028,7 @@ async def _pbt_soak_flow():
         pbt=pbt_kwargs("soak-1"),
         structured_log=StructuredLog(os.path.join(base, "structured.jsonl")),
     )
+    track(cond)
     reports = []
     original_report = cond.pbt.report
 
@@ -1032,11 +1044,15 @@ async def _pbt_soak_flow():
     episodes = sum(a["episodes"] for a in cond.registry.snapshot()["agents"])
     assert len(reports) == episodes and episodes > 1, (len(reports), episodes)
     assert all(set(v) == set(GOAL_AXES) for _, _, v in reports), reports
-    assert written, "per-agent checkpoints were never written"
-    by_path = {}
-    for path, content in written:
-        by_path.setdefault(path, set()).add(content)
-    assert any(len(contents) > 1 for contents in by_path.values()), by_path
+    checkpoint_contents = {}
+    for entry in cond.registry.alive_agents():
+        path = entry.checkpoint_path
+        if entry.agent_id in live and path and os.path.isfile(path):
+            with open(path) as f:
+                checkpoint_contents[path] = f.read()
+    assert len(set(checkpoint_contents.values())) < len(
+        checkpoint_contents
+    ), checkpoint_contents
 
     with open(os.path.join(base, "metrics.jsonl")) as f:
         events = [json.loads(line) for line in f]
@@ -1045,12 +1061,21 @@ async def _pbt_soak_flow():
     assert "pbt_checkpoint" in kinds, kinds
     exploits = [e for e in events if e["event"] == "pbt_exploit"]
     assert any(op.get("weights_copied") for e in exploits for op in e["ops"]), exploits
-    pbt_names = ("pbt_exploit", "pbt_reload", "pbt_checkpoint")
     assert all(
         e["session_id"] == "soak-1" for e in events if e["event"] in pbt_names
     ), events
     first_counts = soak.count_metric_events(base, pbt_names, "soak-1")
     assert any(first_counts.values()), first_counts
+    soak1_boundary = len(pbt_events)
+    captured = {
+        name: sum(
+            1
+            for sid, event in pbt_events[:soak1_boundary]
+            if sid == "soak-1" and event == name
+        )
+        for name in pbt_names
+    }
+    assert first_counts == captured, (first_counts, captured)
     with open(os.path.join(base, "structured.jsonl")) as f:
         actions = [json.loads(line)["action"] for line in f]
     assert "pbt_exploit" in actions and "pbt_reload" in actions, actions
@@ -1064,6 +1089,7 @@ async def _pbt_soak_flow():
         runners=runners(),
         pbt=pbt_kwargs("soak-2"),
     )
+    track(resumed)
     await resumed.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
     assert set(saved) <= set(resumed.pbt.snapshot()), resumed.pbt.snapshot()
 
@@ -1072,6 +1098,7 @@ async def _pbt_soak_flow():
     await resumed.supervisor.stop_agent(victim)
     await resumed.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
     assert victim not in resumed.pbt.snapshot(), resumed.pbt.snapshot()
+    soak2_boundary = len(pbt_events)
 
     third = Conductor(
         base,
@@ -1081,18 +1108,18 @@ async def _pbt_soak_flow():
         runners=runners(),
         pbt=pbt_kwargs("soak-3"),
     )
+    track(third)
     await third.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
-    assert soak.count_metric_events(base, pbt_names, "soak-1") == first_counts
-    assert any(soak.count_metric_events(base, pbt_names, "soak-2").values())
-    assert any(soak.count_metric_events(base, pbt_names, "soak-3").values())
+    soak3_boundary = len(pbt_events)
+    assert all(sid != "soak-1" for sid, _ in pbt_events[soak1_boundary:]), pbt_events[
+        soak1_boundary:
+    ]
+    assert any(sid == "soak-2" for sid, _ in pbt_events[soak1_boundary:soak2_boundary])
+    assert any(sid == "soak-3" for sid, _ in pbt_events[soak2_boundary:soak3_boundary])
     zeros = {name: 0 for name in pbt_names}
     assert soak.count_metric_events(base, pbt_names, "absent") == zeros
 
-    def pbt_event_count():
-        with open(os.path.join(base, "metrics.jsonl")) as f:
-            return sum(1 for line in f if json.loads(line).get("event") in pbt_names)
-
-    before_plain = pbt_event_count()
+    plain_boundary = len(pbt_events)
     plain = Conductor(
         base,
         max_agents=2,
@@ -1101,9 +1128,10 @@ async def _pbt_soak_flow():
         runners=runners(),
         pbt=None,
     )
+    track(plain)
     await plain.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
     assert plain.status()["pbt"] is None
-    assert pbt_event_count() == before_plain
+    assert not pbt_events[plain_boundary:], pbt_events[plain_boundary:]
     assert soak.count_metric_events(base, pbt_names, "plain-1") == zeros
 
 

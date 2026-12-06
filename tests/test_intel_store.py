@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -242,13 +243,15 @@ with tempfile.TemporaryDirectory() as tmp:
             assert value == 0, (key, value)
         assert empty["ages"] == {"oldest_age_s": None, "median_age_s": None}
         assert isinstance(empty["since"], float)
-        assert 0 < empty["since"] <= time.time()
-        assert time.time() - empty["since"] < 3600
+        assert empty["since"] == srv.START_TIME
+        assert 0 < empty["since"]
 
-        srv.INTEL_ROWS = [_row(1, ts=now), _row(2, ts=now - 600)]
-        snap = srv._intel_snapshot()
-        assert 599 <= snap["ages"]["oldest_age_s"] <= 601, snap["ages"]
-        assert 299 <= snap["ages"]["median_age_s"] <= 301, snap["ages"]
+        pinned = time.time()
+        srv.INTEL_ROWS = [_row(1, ts=pinned), _row(2, ts=pinned - 600)]
+        with patch.object(time, "time", return_value=pinned):
+            snap = srv._intel_snapshot()
+        expected_ages = {"oldest_age_s": 600.0, "median_age_s": 300.0}
+        assert snap["ages"] == expected_ages, snap["ages"]
         print("SNAPSHOT_OK")
 
         # --- both read surfaces serve the same block ---------------------
