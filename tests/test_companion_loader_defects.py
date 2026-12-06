@@ -168,6 +168,51 @@ def test_backup_rotation_and_recovery(tmp):
         srv.COMPANION_PLAYERS = saved_players
 
 
+def test_backup_survives_save_after_recovery(tmp):
+    path = os.path.join(tmp, "companions.json")
+    rec = _rec()
+    rec["xp"] = 12.5
+    players = {"alice": {"companions": [rec], "active": 0, "updated_at": 1.0}}
+    saved_players = srv.COMPANION_PLAYERS
+    saved_file = srv.COMPANIONS_FILE
+    saved_blocked = srv.COMPANION_FILE_BLOCKED
+    srv.COMPANIONS_FILE = path
+    srv.COMPANION_FILE_BLOCKED = False
+    srv.COMPANION_PLAYERS = players
+    try:
+        for stale in (path, path + ".1"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        assert srv.save_companions()
+        assert srv.save_companions()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{corrupt")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            recovered = srv.load_companions()
+        assert recovered["alice"]["companions"][0]["xp"] == 12.5, recovered
+        assert "recovered from companions.json.1" in out.getvalue(), out.getvalue()
+
+        srv.COMPANION_PLAYERS = recovered
+        assert srv.save_companions()
+        with open(path + ".1", encoding="utf-8") as f:
+            backup = json.load(f)
+        assert backup["players"] == players, backup
+        assert backup["players"]["alice"]["companions"][0]["xp"] == 12.5
+        with open(path, encoding="utf-8") as f:
+            assert json.load(f)["players"] == recovered
+
+        assert srv.save_companions()
+        with open(path + ".1", encoding="utf-8") as f:
+            rotated = json.load(f)
+        assert rotated["players"] == recovered, rotated
+        print("COMPANION_BACKUP_SURVIVES_RECOVERY_SAVE_OK")
+    finally:
+        srv.COMPANION_PLAYERS = saved_players
+        srv.COMPANIONS_FILE = saved_file
+        srv.COMPANION_FILE_BLOCKED = saved_blocked
+
+
 def test_unknown_version_backup_and_failed_write(tmp):
     path = os.path.join(tmp, "companions.json")
     players = {"alice": {"companions": [_rec()], "active": 0, "updated_at": 1.0}}
@@ -203,6 +248,7 @@ def main():
             test_non_list_companions(tmp)
             test_far_future_downed(tmp)
             test_backup_rotation_and_recovery(tmp)
+            test_backup_survives_save_after_recovery(tmp)
             test_unknown_version_backup_and_failed_write(tmp)
     finally:
         _restore()

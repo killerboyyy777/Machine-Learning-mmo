@@ -2331,10 +2331,12 @@ def _normalize_companion_record(rec):
 
 
 COMPANION_FILE_BLOCKED = False
+_COMPANIONS_RECOVERED_FROM_BACKUP = False
 
 
 def load_companions(path=None):
-    global COMPANION_FILE_BLOCKED
+    global COMPANION_FILE_BLOCKED, _COMPANIONS_RECOVERED_FROM_BACKUP
+    _COMPANIONS_RECOVERED_FROM_BACKUP = False
     path = path or COMPANIONS_FILE
     loaded_from = None
     for candidate in (path, path + ".1"):
@@ -2368,6 +2370,7 @@ def load_companions(path=None):
                 f"Warning: {os.path.basename(path)} missing/corrupt, "
                 f"recovered from {os.path.basename(candidate)}"
             )
+            _COMPANIONS_RECOVERED_FROM_BACKUP = True
         break
     if loaded_from is None:
         return {}
@@ -2410,12 +2413,21 @@ def load_companions(path=None):
 
 
 def save_companions(path=None):
+    global _COMPANIONS_RECOVERED_FROM_BACKUP
     if path is None and COMPANION_FILE_BLOCKED:
         return False
     path = path or COMPANIONS_FILE
-    return _atomic_json_write(
-        path, {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    generations = 0 if _COMPANIONS_RECOVERED_FROM_BACKUP else 1
+    ok = _atomic_json_write(
+        path,
+        {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS},
+        generations,
     )
+    if ok:
+        _COMPANIONS_RECOVERED_FROM_BACKUP = False
+    return ok
 
 
 COMPANION_PLAYERS = load_companions()
@@ -2523,15 +2535,7 @@ def _lineage_sort_key(entry):
     )
 
 
-def _accumulate_lineage(summary, entry):
-    txid = str(entry.get("id") or "")
-    child = entry.get("child")
-    if not txid or not isinstance(child, dict):
-        return False
-    if str(child.get("breed_tx") or "") != txid:
-        return False
-    sender = str(entry.get("sender") or "").strip().lower()
-    target = str(entry.get("target") or "").strip().lower()
+def _lineage_apply(summary, sender, target):
     # Depth is the sender's chain length. The target has no accumulated chain
     # of its own; only the offspring owner carries one forward.
     depth = 1 + max(
@@ -2546,7 +2550,46 @@ def _accumulate_lineage(summary, entry):
     for parent in (sender, target):
         if parent:
             summary["parents"][parent] = summary["parents"].get(parent, 0) + 1
+
+
+def _lineage_fact(entry):
+    when = _finite_number(entry.get("created_at"))
+    return {
+        "id": str(entry.get("id") or ""),
+        "created_at": 0.0 if when is None else when,
+        "sender": str(entry.get("sender") or "").strip().lower(),
+        "target": str(entry.get("target") or "").strip().lower(),
+    }
+
+
+def _entry_lineage_fact(entry):
+    txid = str(entry.get("id") or "")
+    child = entry.get("child")
+    if not txid or not isinstance(child, dict):
+        return None
+    if str(child.get("breed_tx") or "") != txid:
+        return None
+    return _lineage_fact(entry)
+
+
+def _accumulate_lineage(summary, entry):
+    fact = _entry_lineage_fact(entry)
+    if fact is None:
+        return False
+    _lineage_apply(summary, fact["sender"], fact["target"])
     return True
+
+
+def _normalize_lineage_facts(raw):
+    if not isinstance(raw, list):
+        return []
+    facts = []
+    for item in raw:
+        if not isinstance(item, dict) or not str(item.get("id") or ""):
+            continue
+        fact = _lineage_fact(item)
+        facts.append(fact)
+    return facts
 
 
 def _lineage_copy(summary):
@@ -2560,15 +2603,44 @@ def _lineage_copy(summary):
     }
 
 
-def _lineage_with_window(base, entries):
+def _lineage_state(payload):
+    entries = payload.get("entries", []) if payload is not None else []
+    if payload is None or "lineage_rows" in payload:
+        facts = (
+            _normalize_lineage_facts(payload.get("lineage_rows"))
+            if payload is not None
+            else []
+        )
+        return _new_lineage_summary(), facts, entries
+    base = (
+        _normalize_lineage_summary(payload.get("lineage"))
+        if payload is not None
+        else None
+    )
+    if base is None:
+        base = _new_lineage_summary()
+    return base, None, entries
+
+
+def _lineage_with_window(base, entries, facts=None):
     """Lifetime history plus the bounded done rows, in their original time order.
 
-    The bounded rows are never folded into the durable summary, so a breed that
-    finishes after a newer one still gets its depth from the earlier breed.
+    Folded rows keep a compact record of who bred whom and when. Replaying those
+    records before the retained rows lets a breed that finishes after a newer
+    one still take its depth from the earlier chain.
     """
     summary = _lineage_copy(base)
-    for entry in sorted(_done_lineage_entries(entries), key=_lineage_sort_key):
-        _accumulate_lineage(summary, entry)
+    if not facts:
+        for entry in sorted(_done_lineage_entries(entries), key=_lineage_sort_key):
+            _accumulate_lineage(summary, entry)
+        return summary
+    rows = list(facts)
+    for entry in _done_lineage_entries(entries):
+        fact = _entry_lineage_fact(entry)
+        if fact is not None:
+            rows.append(fact)
+    for row in sorted(rows, key=_lineage_sort_key):
+        _lineage_apply(summary, row["sender"], row["target"])
     return summary
 
 
@@ -2611,27 +2683,22 @@ def _write_breeding_journal(entries):
     pruned_done = done[:-room] if room > 0 else done
     kept = pending + kept_done
     payload = _load_breeding_journal_payload()
-    base = (
-        _normalize_lineage_summary(payload.get("lineage"))
-        if payload is not None
-        else None
-    )
-    if base is None:
-        base = _new_lineage_summary()
-    # Rows leaving the bounded journal are the oldest ones. Folding them into
-    # the durable summary in time order keeps sender depths intact for the
-    # rows that stay. Both changes land in this one atomic write.
-    for entry in sorted(pruned_done, key=_lineage_sort_key):
-        _accumulate_lineage(base, entry)
-    return _atomic_json_write(
-        BREED_JOURNAL_FILE,
-        {
-            "version": BREED_JOURNAL_VERSION,
-            "entries": kept,
-            "lineage": base,
-        },
-        generations=0,
-    )
+    base, facts, _ = _lineage_state(payload)
+    result = {
+        "version": BREED_JOURNAL_VERSION,
+        "entries": kept,
+    }
+    if facts is None:
+        # Journals written before compact rows existed only have the summary.
+        # Keep their folding rule; their folded rows cannot be replayed.
+        for entry in sorted(pruned_done, key=_lineage_sort_key):
+            _accumulate_lineage(base, entry)
+        result["lineage"] = base
+    else:
+        facts.extend(_lineage_fact(entry) for entry in pruned_done)
+        result["lineage"] = _lineage_with_window(base, [], facts)
+        result["lineage_rows"] = facts
+    return _atomic_json_write(BREED_JOURNAL_FILE, result, generations=0)
 
 
 def _treasury_preview(amount):
@@ -16302,25 +16369,17 @@ def _dungeon_clears_snapshot():
 
 
 def _companion_lineage_snapshot():
-    """Lifetime breeding aggregates from the durable summary (#1299).
+    """Lifetime breeding aggregates from the durable summary (#1299, #1310).
 
-    The recovery journal keeps only the newest 16 done entries. Older breeds
-    are held as a compact cumulative summary in the same file, and the retained
-    rows are replayed in their original time order on top of it. That keeps
-    lifetime counts and sender depths across compaction and restart, and keeps
-    a breed that finished early from being counted by a later one's depth.
-    A journal written before the summary existed works from its retained rows.
+    The recovery journal keeps only the newest 16 done entries. Folded rows
+    stay as compact records in the same file, and every row is replayed in its
+    original time order. That keeps lifetime counts and sender depths across
+    compaction and restart, including when an older row finishes after a newer
+    one was folded. A journal written before compact rows existed works from
+    its summary and retained rows.
     """
-    payload = _load_breeding_journal_payload()
-    base = (
-        _normalize_lineage_summary(payload.get("lineage"))
-        if payload is not None
-        else None
-    )
-    if base is None:
-        base = _new_lineage_summary()
-    entries = payload.get("entries", []) if payload is not None else []
-    return _lineage_snapshot_from_summary(_lineage_with_window(base, entries))
+    base, facts, entries = _lineage_state(_load_breeding_journal_payload())
+    return _lineage_snapshot_from_summary(_lineage_with_window(base, entries, facts))
 
 
 def world_snapshot():

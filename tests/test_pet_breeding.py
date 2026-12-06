@@ -1121,6 +1121,99 @@ def test_lineage_reflects_pending_state():
         print("LINEAGE_PENDING_STATE_OK")
 
 
+def test_lineage_pending_finishes_after_compaction():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+            assert srv.save_scores()
+            assert srv.save_companions()
+
+            def entry(txid, state, created_at, sender, target):
+                return {
+                    "id": txid,
+                    "state": state,
+                    "created_at": created_at,
+                    "order": "scores_first",
+                    "sender": sender,
+                    "target": target,
+                    "sender_cost": 1,
+                    "target_cost": 1,
+                    "treasury": {
+                        "tax_treasury": 0.0,
+                        "tax_collected_lifetime": 0.0,
+                        "tax_sunk_lifetime": 0.0,
+                    },
+                    "child": srv._normalize_companion_record(
+                        {
+                            "species": "wolf",
+                            "name": "Wolf",
+                            "level": 1,
+                            "hp": 26,
+                            "breed_tx": txid,
+                        }
+                    ),
+                }
+
+            # The first newer row was already folded while the older row was
+            # pending. The oldest done row is kept, not the one just finished.
+            newer = [
+                entry(
+                    f"new_{i:02d}",
+                    "done",
+                    float(i + 1),
+                    "b" if i == 1 else f"sender{i:02d}",
+                    "a" if i == 1 else f"target{i:02d}",
+                )
+                for i in range(1, 17)
+            ]
+            first_fact = srv._lineage_fact(newer[0])
+            payload = {
+                "version": srv.BREED_JOURNAL_VERSION,
+                "entries": [entry("old", "pending", 1.0, "a", "a")] + newer[1:],
+                "lineage": {
+                    "version": srv.LINEAGE_SUMMARY_VERSION,
+                    "breeds": 1,
+                    "max_depth": 1,
+                    "depth": {"1": 1},
+                    "parents": {"b": 1, "a": 1},
+                    "owner_depth": {"b": 1},
+                },
+                "lineage_rows": [first_fact],
+            }
+            srv._atomic_json_write(srv.BREED_JOURNAL_FILE, payload, generations=0)
+
+            assert srv.reconcile_breeding_journal() == 1
+            state = _journal_state()
+            assert len(state["entries"]) == srv.BREED_JOURNAL_MAX_ENTRIES, state
+            shot = srv._companion_lineage_snapshot()
+            assert shot["breeds"] == 17, shot
+            assert shot["max_depth"] == 2, shot
+            assert shot["depth"] == [
+                {"depth": 1, "offspring": 16},
+                {"depth": 2, "offspring": 1},
+            ], shot
+
+            env = dict(os.environ)
+            env["TEXTMMO_DATA_DIR"] = tmp
+            env["PYTHONPATH"] = ROOT
+            script = (
+                "import json, server as s; "
+                "print(json.dumps(s.world_snapshot()['companion_lineage']))"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=os.path.dirname(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout.strip().splitlines()[-1]) == shot
+        finally:
+            _restore_journal(saved)
+        print("LINEAGE_LATE_PENDING_DEPTH_OK")
+
+
 def test_observation_contract():
     assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
     assert ml_env.N_ACTIONS == 69, ml_env.N_ACTIONS
@@ -1163,6 +1256,7 @@ def main():
             test_lineage_survives_journal_compaction()
             test_lineage_uses_entry_time_order()
             test_lineage_reflects_pending_state()
+            test_lineage_pending_finishes_after_compaction()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file
