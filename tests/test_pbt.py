@@ -15,6 +15,7 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
+from ml.conductor import soak
 from ml.conductor.conductor import Conductor
 from ml.conductor.metrics import MetricsLogger
 from ml.conductor.pbt import PBTManager
@@ -992,8 +993,13 @@ async def _pbt_soak_flow():
         stub = StubPolicy(path)
         return stub.make_policy(), stub.learn, None
 
-    def pbt_kwargs():
-        return {"min_episodes": 1, "min_delta": 0.01, "interval": 0.5}
+    def pbt_kwargs(session_id):
+        return {
+            "min_episodes": 1,
+            "min_delta": 0.01,
+            "interval": 0.5,
+            "session_id": session_id,
+        }
 
     def runners():
         return [
@@ -1008,7 +1014,7 @@ async def _pbt_soak_flow():
         mean_lifetime_episodes=10**9,
         runners=runners(),
         resume=False,
-        pbt=pbt_kwargs(),
+        pbt=pbt_kwargs("soak-1"),
         structured_log=StructuredLog(os.path.join(base, "structured.jsonl")),
     )
     reports = []
@@ -1039,6 +1045,12 @@ async def _pbt_soak_flow():
     assert "pbt_checkpoint" in kinds, kinds
     exploits = [e for e in events if e["event"] == "pbt_exploit"]
     assert any(op.get("weights_copied") for e in exploits for op in e["ops"]), exploits
+    pbt_names = ("pbt_exploit", "pbt_reload", "pbt_checkpoint")
+    assert all(
+        e["session_id"] == "soak-1" for e in events if e["event"] in pbt_names
+    ), events
+    first_counts = soak.count_metric_events(base, pbt_names, "soak-1")
+    assert any(first_counts.values()), first_counts
     with open(os.path.join(base, "structured.jsonl")) as f:
         actions = [json.loads(line)["action"] for line in f]
     assert "pbt_exploit" in actions and "pbt_reload" in actions, actions
@@ -1050,7 +1062,7 @@ async def _pbt_soak_flow():
         arrivals_per_minute=0,
         mean_lifetime_episodes=10**9,
         runners=runners(),
-        pbt=pbt_kwargs(),
+        pbt=pbt_kwargs("soak-2"),
     )
     await resumed.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
     assert set(saved) <= set(resumed.pbt.snapshot()), resumed.pbt.snapshot()
@@ -1061,22 +1073,38 @@ async def _pbt_soak_flow():
     await resumed.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
     assert victim not in resumed.pbt.snapshot(), resumed.pbt.snapshot()
 
-    plain_base = base + "-default"
-    plain = Conductor(
-        plain_base,
+    third = Conductor(
+        base,
         max_agents=2,
         arrivals_per_minute=0,
         mean_lifetime_episodes=10**9,
         runners=runners(),
-        resume=False,
+        pbt=pbt_kwargs("soak-3"),
+    )
+    await third.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
+    assert soak.count_metric_events(base, pbt_names, "soak-1") == first_counts
+    assert any(soak.count_metric_events(base, pbt_names, "soak-2").values())
+    assert any(soak.count_metric_events(base, pbt_names, "soak-3").values())
+    zeros = {name: 0 for name in pbt_names}
+    assert soak.count_metric_events(base, pbt_names, "absent") == zeros
+
+    def pbt_event_count():
+        with open(os.path.join(base, "metrics.jsonl")) as f:
+            return sum(1 for line in f if json.loads(line).get("event") in pbt_names)
+
+    before_plain = pbt_event_count()
+    plain = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        runners=runners(),
         pbt=None,
-        structured_log=StructuredLog(os.path.join(plain_base, "structured.jsonl")),
     )
     await plain.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
     assert plain.status()["pbt"] is None
-    with open(os.path.join(plain_base, "metrics.jsonl")) as f:
-        plain_events = [json.loads(line)["event"] for line in f]
-    assert not [e for e in plain_events if e.startswith("pbt_")], plain_events
+    assert pbt_event_count() == before_plain
+    assert soak.count_metric_events(base, pbt_names, "plain-1") == zeros
 
 
 def test_pbt_soak_offline():

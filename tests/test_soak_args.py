@@ -7,8 +7,10 @@ seeding or conductor construction.
 
 import contextlib
 import io
+import json
 import os
 import sys
+import tempfile
 from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -106,6 +108,30 @@ def test_pbt_is_opt_in():
     print("SOAK_PBT_OPT_IN_OK")
 
 
+def test_pbt_event_counts_are_session_scoped():
+    """A reused base directory keeps earlier runs out of the report (#1300)."""
+    base = tempfile.mkdtemp()
+    with open(os.path.join(base, "metrics.jsonl"), "w") as f:
+        for event, session_id in (
+            ("pbt_exploit", "old"),
+            ("pbt_reload", "old"),
+            ("pbt_exploit", "new"),
+        ):
+            f.write(json.dumps({"event": event, "session_id": session_id}) + "\n")
+    names = ("pbt_exploit", "pbt_reload", "pbt_checkpoint")
+    assert soak.count_metric_events(base, names, "new") == {
+        "pbt_exploit": 1,
+        "pbt_reload": 0,
+        "pbt_checkpoint": 0,
+    }
+    assert soak.count_metric_events(base, names, "old") == {
+        "pbt_exploit": 1,
+        "pbt_reload": 1,
+        "pbt_checkpoint": 0,
+    }
+    print("SOAK_PBT_EVENT_SCOPING_OK")
+
+
 def test_help_documents_opt_in_pbt():
     with (
         mock.patch.object(soak, "seed_everything") as seed,
@@ -128,5 +154,6 @@ if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
     test_pbt_is_opt_in()
+    test_pbt_event_counts_are_session_scoped()
     test_help_documents_opt_in_pbt()
     print("ALL_SOAK_ARGS_OK")

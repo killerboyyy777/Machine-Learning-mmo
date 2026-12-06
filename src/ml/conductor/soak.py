@@ -374,8 +374,12 @@ def count_server_errors(log_path):
     }
 
 
-def count_metric_events(base_dir, names):
-    """Count named metric events in the run's JSONL log for the report."""
+def count_metric_events(base_dir, names, session_id):
+    """Count this session's named metric events for the report.
+
+    MetricsLogger appends, and a soak reuses its base directory by default,
+    so filtering by session_id keeps earlier runs out of the counters.
+    """
     counts = {name: 0 for name in names}
     try:
         with open(os.path.join(base_dir, "metrics.jsonl"), errors="replace") as f:
@@ -385,7 +389,7 @@ def count_metric_events(base_dir, names):
                 except ValueError:
                     continue
                 name = event.get("event")
-                if name in counts:
+                if name in counts and event.get("session_id") == session_id:
                     counts[name] += 1
     except OSError:
         pass
@@ -453,6 +457,7 @@ async def main():
                 "policy_timeout": args.policy_timeout or None,
             }
         ]
+    session_id = new_session_id()
     cond = Conductor(
         args.base_dir,
         max_agents=args.agents,
@@ -466,7 +471,7 @@ async def main():
         telemetry=telemetry,
         reload=reload_dir,
         structured_log=structured_log,
-        pbt={} if args.pbt else None,
+        pbt={"session_id": session_id} if args.pbt else None,
     )
     if args.reset == "all":
         # Registry tree is wiped by reset_state; metrics live outside
@@ -491,7 +496,6 @@ async def main():
             pbt=args.pbt,
         )
     run = None
-    session_id = new_session_id()
     if args.run_record:
         run = start_run(
             "soak",
@@ -548,7 +552,9 @@ async def main():
         pbt_snap = st.get("pbt")
         pbt_members = len(pbt_snap) if pbt_snap else 0
         pbt_counts = count_metric_events(
-            args.base_dir, ("pbt_exploit", "pbt_reload", "pbt_checkpoint")
+            args.base_dir,
+            ("pbt_exploit", "pbt_reload", "pbt_checkpoint"),
+            session_id,
         )
         print(f"[soak] tables: {tables}", flush=True)
         print(f"[soak] server_log_errors: {log_errors}", flush=True)

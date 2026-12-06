@@ -184,14 +184,23 @@ class Conductor:
         self._agent_slots = {}  # agent_id -> login-wrapped env factory
         # PBT is opt-in: pass a dict of PBTManager kwargs (e.g. {}) to
         # enable exploit/explore rounds, or None to run without a population.
-        # `interval` is a conductor seam, not a manager kwarg; the default
-        # keeps the five-minute round cadence.
+        # `interval` is a conductor seam, not a manager kwarg. `session_id`
+        # tags the manager's metric events for the report. The default keeps
+        # the five-minute round cadence.
         pbt_cfg = dict(pbt) if pbt is not None else None
         self._pbt_interval = (
             float(pbt_cfg.pop("interval", 300.0)) if pbt_cfg is not None else 300.0
         )
+        self._pbt_session_id = (
+            pbt_cfg.pop("session_id", None) if pbt_cfg is not None else None
+        )
         self.pbt = (
-            PBTManager(self.registry, self.metrics, **pbt_cfg)
+            PBTManager(
+                self.registry,
+                self.metrics,
+                session_id=self._pbt_session_id,
+                **pbt_cfg,
+            )
             if pbt_cfg is not None
             else None
         )
@@ -224,7 +233,10 @@ class Conductor:
                 pass
         if saved:
             self.metrics.log(
-                "pbt_checkpoint", agent_id=agent_id, path=entry.checkpoint_path
+                "pbt_checkpoint",
+                agent_id=agent_id,
+                path=entry.checkpoint_path,
+                session_id=self._pbt_session_id,
             )
 
     def _next_slot(self):
@@ -543,7 +555,10 @@ class Conductor:
                     )
                     try:
                         self.metrics.log(
-                            "pbt_reload", agent_id=op["loser"], restarted=restarted
+                            "pbt_reload",
+                            agent_id=op["loser"],
+                            restarted=restarted,
+                            session_id=self._pbt_session_id,
                         )
                         if self.structured_log is not None:
                             self.structured_log.log(

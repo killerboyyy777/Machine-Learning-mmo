@@ -32,9 +32,11 @@ class PBTManager:
         min_delta=0.01,
         perturb=(0.8, 1.2),
         mutate_keys=None,
+        session_id=None,
     ):
         self.registry = registry
         self.metrics = metrics
+        self.session_id = session_id
         self.exploit_frac = exploit_frac
         self.min_episodes = min_episodes
         self.min_delta = min_delta
@@ -82,7 +84,7 @@ class PBTManager:
         for aid in dropped:
             del self._members[aid]
         if dropped and self.metrics is not None:
-            self.metrics.log("pbt_prune", agents=dropped)
+            self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
         return dropped
 
     def hparams_for(self, agent_id):
@@ -157,7 +159,7 @@ class PBTManager:
             }
             ops.append(op)
         if ops and self.metrics is not None:
-            self.metrics.log("pbt_exploit", ops=ops)
+            self.metrics.log("pbt_exploit", ops=ops, session_id=self.session_id)
         return ops
 
     def snapshot(self):
