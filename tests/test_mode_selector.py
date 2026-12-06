@@ -118,7 +118,7 @@ print("SELECTOR_CONFIG_OK")
 with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
     path = os.path.join(tmp, "modes.json")
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump({"arena": {"kill_points": 12}, "not_a_dict": 4}, handle)
+        json.dump({"ARENA": {"kill_points": 12}, "not_a_dict": 4}, handle)
     loaded = load_config(path)
     assert loaded == {"arena": {"kill_points": 12}}, loaded
     assert select("arena", loaded).kill_points == 12.0

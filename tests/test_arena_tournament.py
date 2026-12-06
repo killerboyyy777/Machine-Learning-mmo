@@ -178,6 +178,18 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     assert migrated["history"] == [] and migrated["ratings"]["p1"]["matches"] == 9
 
     with open(path, "w", encoding="utf-8") as handle:
+        json.dump(
+            {"version": t.STATE_VERSION, "tournaments": [{"id": 5, "season": 2}]},
+            handle,
+        )
+    numbered = t.load_state(path)
+    assert numbered["next_tournament"] == 6, numbered["next_tournament"]
+    new_bracket, _ = t.run_tournament(
+        numbered, POPULATION, seed=3, outcome=fixed_result
+    )
+    assert new_bracket["id"] == 6, new_bracket["id"]
+
+    with open(path, "w", encoding="utf-8") as handle:
         json.dump({"version": t.STATE_VERSION + 1, "ratings": {"p1": {}}}, handle)
     assert t.load_state(path) == t.new_state(), "future version was trusted"
     with open(path, "w", encoding="utf-8") as handle:

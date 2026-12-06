@@ -260,7 +260,9 @@ def load_config(path):
         print(f"Warning: mode config {path} must be a JSON object, ignoring.")
         return {}
     return {
-        str(key): dict(value) for key, value in data.items() if isinstance(value, dict)
+        str(key).strip().lower(): dict(value)
+        for key, value in data.items()
+        if isinstance(value, dict)
     }
 
 

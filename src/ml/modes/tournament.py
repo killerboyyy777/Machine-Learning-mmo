@@ -106,7 +106,8 @@ def _migrate(data):
         if isinstance(value, list):
             state[field] = [row for row in value if isinstance(row, dict)][-cap:]
     state["clamps"] = _count(data.get("clamps"))
-    state["next_tournament"] = max(1, _count(data.get("next_tournament")))
+    highest = max((_count(row.get("id")) for row in state["tournaments"]), default=0)
+    state["next_tournament"] = max(1, _count(data.get("next_tournament")), highest + 1)
     return state
 
 
