@@ -88,6 +88,10 @@ def _materialize_slot(slot, url):
             # method of a per-agent instance -- it is the slot's shared
             # plugin, matching learn_hook above.
             "reward_hook": plugin.reward,
+            # Per-agent weight snapshots feed PBT exploit copies.
+            "save_hook": (
+                plugin.save if callable(getattr(plugin, "save", None)) else None
+            ),
             "step_timeout": slot.get("step_timeout"),
             "policy_timeout": slot.get("policy_timeout"),
         }
@@ -97,9 +101,10 @@ def _materialize_slot(slot, url):
         "label": slot.get("label", "custom"),
         "env_factory": slot["env_factory"],
         "policy_fn": slot["policy_fn"],
-        "policy_factory": None,  # raw runners have no checkpoint to reload
-        "learn_hook": None,  # raw runners don't learn per step
-        "reward_hook": None,  # raw runners supply their own env reward
+        "policy_factory": slot.get("policy_factory"),
+        "learn_hook": slot.get("learn_hook"),
+        "reward_hook": slot.get("reward_hook"),
+        "save_hook": slot.get("save_hook"),
         "step_timeout": slot.get("step_timeout"),
         "policy_timeout": slot.get("policy_timeout"),
     }
@@ -162,10 +167,11 @@ class Conductor:
             max_concurrent=max_agents,
             mixer=self.mixer,
             metrics=self.metrics,
-            episode_hook=self.churn.report_episode,
+            episode_hook=self._on_episode,
             transcript_dir=transcript_dir,
             structured_log=structured_log,
         )
+        self._agent_saves = {}
         # Slots (#152): weighted round-robin over agent kinds. `runners`
         # is a list of slot specs (plugin or raw); legacy `runner` is one
         # slot. Empty = track-only mode (no supervised tasks).
@@ -178,12 +184,60 @@ class Conductor:
         self._agent_slots = {}  # agent_id -> login-wrapped env factory
         # PBT is opt-in: pass a dict of PBTManager kwargs (e.g. {}) to
         # enable exploit/explore rounds, or None to run without a population.
+        # `interval` is a conductor seam, not a manager kwarg. `session_id`
+        # tags the manager's metric events for the report. The default keeps
+        # the five-minute round cadence.
+        pbt_cfg = dict(pbt) if pbt is not None else None
+        self._pbt_interval = (
+            float(pbt_cfg.pop("interval", 300.0)) if pbt_cfg is not None else 300.0
+        )
+        self._pbt_session_id = (
+            pbt_cfg.pop("session_id", None) if pbt_cfg is not None else None
+        )
         self.pbt = (
-            PBTManager(self.registry, self.metrics, **pbt) if pbt is not None else None
+            PBTManager(
+                self.registry,
+                self.metrics,
+                session_id=self._pbt_session_id,
+                **pbt_cfg,
+            )
+            if pbt_cfg is not None
+            else None
         )
 
         self._running = False
         self._start_time = None
+
+    def _on_episode(self, agent_id, event):
+        """Charge churn, then feed PBT exactly one fitness per episode."""
+        retired = self.churn.report_episode(agent_id, event)
+        if self.pbt is not None:
+            self.pbt.report(agent_id, event["reward"], vector=event.get("vector"))
+            self._save_pbt_checkpoint(agent_id)
+        return retired
+
+    def _save_pbt_checkpoint(self, agent_id):
+        """Persist one agent's weights so an exploit can copy them."""
+        entry = self.registry.get(agent_id)
+        if entry is None or not entry.checkpoint_path:
+            return
+        saved = self.supervisor.save_checkpoint(agent_id, entry.checkpoint_path)
+        if not saved:
+            save = self._agent_saves.get(agent_id)
+            if save is None:
+                return
+            try:
+                save(entry.checkpoint_path)
+                saved = True
+            except Exception:
+                pass
+        if saved:
+            self.metrics.log(
+                "pbt_checkpoint",
+                agent_id=agent_id,
+                path=entry.checkpoint_path,
+                session_id=self._pbt_session_id,
+            )
 
     def _next_slot(self):
         """Next slot in weighted round-robin order (None when slotless).
@@ -228,6 +282,9 @@ class Conductor:
             # agent_id when the entry carries no character (pool full or
             # pre-#291 rows): identical to the old behavior.
             login = (entry.character if entry is not None else None) or agent_id
+            # Enroll before the task starts so its first episode has a member.
+            self.enroll_pbt(agent_id)
+            self._agent_saves[agent_id] = slot.get("save_hook")
             base_factory = slot["env_factory"]
             if login != agent_id:
 
@@ -236,19 +293,39 @@ class Conductor:
 
             else:
                 env_factory = base_factory
+            policy_fn = slot["policy_fn"]
+            learn_hook = slot.get("learn_hook")
+            reward_hook = slot.get("reward_hook")
+            policy_factory = slot.get("policy_factory")
+            if self.pbt is not None and policy_factory is not None:
+                # PBT needs weights per agent. A slot-wide policy would write
+                # identical checkpoints for every member, so copying one
+                # would never change the loser.
+                try:
+                    built = policy_factory(
+                        entry.checkpoint_path if entry is not None else None,
+                        self.pbt.hparams_for(agent_id),
+                    )
+                    if callable(built):
+                        policy_fn = built
+                    else:
+                        policy_fn, learn_hook, reward_hook = built
+                except Exception:
+                    pass
             started = await self.supervisor.start_agent(
                 agent_id,
                 env_factory,
-                slot["policy_fn"],
+                policy_fn,
                 step_timeout=slot.get("step_timeout"),
                 policy_timeout=slot.get("policy_timeout"),
-                policy_factory=slot.get("policy_factory"),
-                learn_hook=slot.get("learn_hook"),
-                reward_hook=slot.get("reward_hook"),
+                policy_factory=policy_factory,
+                learn_hook=learn_hook,
+                reward_hook=reward_hook,
                 episode_offset=episode_offset,
                 telemetry=self.telemetry,
             )
             if not started:
+                self._agent_saves.pop(agent_id, None)
                 self.registry.mark_dead(agent_id)
                 return False
             self._agent_slots[agent_id] = env_factory
@@ -429,7 +506,6 @@ class Conductor:
         # Main loop: churn + rebalance + PBT exploit/explore
         end_time = self._start_time + duration_seconds
         rebalance_interval = 60.0  # seconds between rebalance checks
-        pbt_interval = 300.0  # seconds between PBT exploit/explore rounds
         last_rebalance = time.time()
         last_pbt = time.time()
 
@@ -468,7 +544,8 @@ class Conductor:
                 last_rebalance = now
 
             # Periodic PBT exploit/explore (no-op when disabled)
-            if self.pbt is not None and now - last_pbt >= pbt_interval:
+            if self.pbt is not None and now - last_pbt >= self._pbt_interval:
+                self.pbt.prune(e.agent_id for e in self.registry.alive_agents())
                 ops = self.pbt.step()
                 for op in ops:
                     # Reload the loser's task so the copied weights +
@@ -478,8 +555,17 @@ class Conductor:
                     )
                     try:
                         self.metrics.log(
-                            "pbt_reload", agent_id=op["loser"], restarted=restarted
+                            "pbt_reload",
+                            agent_id=op["loser"],
+                            restarted=restarted,
+                            session_id=self._pbt_session_id,
                         )
+                        if self.structured_log is not None:
+                            self.structured_log.log(
+                                "pbt_reload",
+                                ids=[op["loser"]],
+                                restarted=restarted,
+                            )
                     except Exception:
                         pass
                 if ops:
@@ -488,6 +574,11 @@ class Conductor:
                         + ", ".join(f"{o['loser']}<-{o['winner']}" for o in ops)
                     )
                     if self.structured_log is not None:
+                        self.structured_log.log(
+                            "pbt_exploit",
+                            ids=[o["loser"] for o in ops],
+                            ops=ops,
+                        )
                         self.structured_log.log(
                             "promotion",
                             ids=[o["loser"] for o in ops],

@@ -32,9 +32,11 @@ class PBTManager:
         min_delta=0.01,
         perturb=(0.8, 1.2),
         mutate_keys=None,
+        session_id=None,
     ):
         self.registry = registry
         self.metrics = metrics
+        self.session_id = session_id
         self.exploit_frac = exploit_frac
         self.min_episodes = min_episodes
         self.min_delta = min_delta
@@ -70,6 +72,20 @@ class PBTManager:
                 fitness = goal_reward(vector, goal)
         m["fitness"] = float(fitness)
         m["episodes"] += episodes
+
+    def prune(self, alive_ids):
+        """Drop members whose agent is gone; return the removed ids.
+
+        Membership is in memory only, so churn-killed agents would rank
+        forever without this. Called by the conductor before each round.
+        """
+        alive = set(alive_ids)
+        dropped = [aid for aid in self._members if aid not in alive]
+        for aid in dropped:
+            del self._members[aid]
+        if dropped and self.metrics is not None:
+            self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
+        return dropped
 
     def hparams_for(self, agent_id):
         """Return a copy of an enrolled member's current hparams, else None."""
@@ -143,7 +159,7 @@ class PBTManager:
             }
             ops.append(op)
         if ops and self.metrics is not None:
-            self.metrics.log("pbt_exploit", ops=ops)
+            self.metrics.log("pbt_exploit", ops=ops, session_id=self.session_id)
         return ops
 
     def snapshot(self):

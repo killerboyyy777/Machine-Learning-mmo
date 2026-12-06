@@ -15,10 +15,12 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
+from ml.conductor import soak
 from ml.conductor.conductor import Conductor
 from ml.conductor.metrics import MetricsLogger
 from ml.conductor.pbt import PBTManager
 from ml.conductor.registry import Registry
+from ml.structured_log import StructuredLog
 
 tmpdir = tempfile.mkdtemp()
 reg = Registry(os.path.join(tmpdir, "reg"), max_agents=10)
@@ -173,20 +175,21 @@ assert pbt3._members["gx"]["fitness"] == 7.5
 pbt3.report("ghost", 9.0, episodes=1, vector=v)  # unknown id: safe no-op
 print("PBT_RAW_FITNESS_OK")
 
-# --- #984: docs must not advertise PBT through the shipped soak CLI ---
+# --- #1226: docs advertise opt-in PBT; the default soak stays a no-op ---
 import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 _ROOT = Path(__file__).resolve().parent.parent
 _SOAK = (_ROOT / "src" / "ml" / "conductor" / "soak.py").read_text(encoding="utf-8")
-assert "--pbt" not in _SOAK
-assert not re.search(r"\bpbt\s*=", _SOAK), "soak passes pbt to Conductor"
+assert "--pbt" in _SOAK
+assert re.search(r"\bpbt\s*=", _SOAK), "soak never passes pbt to Conductor"
 _README = (_ROOT / "README.md").read_text(encoding="utf-8")
-assert "with curiosity and PBT" not in _README
+assert "soak.py --pbt" in _README
 assert any(
-    "PBT" in line and "soak.py" in line and "does not" in line
-    for line in _README.splitlines()
-), "README must say the soak CLI has no PBT rounds"
+    "PBT" in line and "does not enroll" in line for line in _README.splitlines()
+), "README must state the default soak has no PBT rounds"
+_CONTRIBUTING = (_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+assert "--pbt" in _CONTRIBUTING
 print("PBT_DOC_CLAIM_OK")
 
 # --- #39: goal-conditioned Q learning with hindsight replay -------------------
@@ -923,5 +926,192 @@ test_gcrl_her_reaching_transition_gets_credit()
 test_trainer_numeric_boundaries()
 test_gcrl_plugin_keeps_episode_goal()
 test_gcrl_farm_goals_stay_with_runner()
+
+
+def _offline_env(reward):
+    """One-step episodes with a full reward vector, so goal fitness is
+    proportional to the scalar reward whatever the sampled goal weights."""
+
+    class Env:
+        def __init__(self):
+            self._state = {}
+            self._n = 0
+
+        async def reset(self):
+            await asyncio.sleep(0)
+            self._n = 0
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            self._n += 1
+            return (
+                {"obs": self._n},
+                reward,
+                True,
+                {"reward_vector": {axis: reward for axis in GOAL_AXES}},
+            )
+
+    return Env()
+
+
+def _offline_runner(reward):
+    return {
+        "env_factory": lambda agent_id: _offline_env(reward),
+        "policy_fn": lambda obs, agent_id: 0,
+        "weight": 1,
+    }
+
+
+async def _pbt_soak_flow():
+    """Offline two-agent soak for opt-in wiring and the default-path no-op."""
+    base = os.path.join(tmpdir, "pbt-soak")
+    written = []
+    counter = [0]
+
+    class StubPolicy:
+        def __init__(self, path):
+            counter[0] += 1
+            self.weights = f"w{counter[0]}"
+            if path and os.path.isfile(path):
+                with open(path) as f:
+                    self.weights = f.read()
+
+        def make_policy(self):
+            return lambda obs, agent_id: 0
+
+        def learn(self, *args, **kwargs):
+            pass
+
+        def save(self, path):
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w") as f:
+                f.write(self.weights)
+            written.append((path, self.weights))
+
+    def policy_factory(path, hparams):
+        stub = StubPolicy(path)
+        return stub.make_policy(), stub.learn, None
+
+    def pbt_kwargs(session_id):
+        return {
+            "min_episodes": 1,
+            "min_delta": 0.01,
+            "interval": 0.5,
+            "session_id": session_id,
+        }
+
+    def runners():
+        return [
+            dict(_offline_runner(5.0), policy_factory=policy_factory),
+            dict(_offline_runner(1.0), policy_factory=policy_factory),
+        ]
+
+    cond = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        runners=runners(),
+        resume=False,
+        pbt=pbt_kwargs("soak-1"),
+        structured_log=StructuredLog(os.path.join(base, "structured.jsonl")),
+    )
+    reports = []
+    original_report = cond.pbt.report
+
+    def record(agent_id, fitness, episodes=1, vector=None):
+        reports.append((agent_id, fitness, vector))
+        return original_report(agent_id, fitness, episodes, vector=vector)
+
+    cond.pbt.report = record
+    await cond.run(duration_seconds=3, wave_size=10, wave_delay=0.01)
+
+    live = [e.agent_id for e in cond.registry.alive_agents()]
+    assert len(live) == 2 and set(live) == set(cond.pbt.snapshot()), live
+    episodes = sum(a["episodes"] for a in cond.registry.snapshot()["agents"])
+    assert len(reports) == episodes and episodes > 1, (len(reports), episodes)
+    assert all(set(v) == set(GOAL_AXES) for _, _, v in reports), reports
+    assert written, "per-agent checkpoints were never written"
+    by_path = {}
+    for path, content in written:
+        by_path.setdefault(path, set()).add(content)
+    assert any(len(contents) > 1 for contents in by_path.values()), by_path
+
+    with open(os.path.join(base, "metrics.jsonl")) as f:
+        events = [json.loads(line) for line in f]
+    kinds = [e["event"] for e in events]
+    assert "pbt_exploit" in kinds and "pbt_reload" in kinds, kinds
+    assert "pbt_checkpoint" in kinds, kinds
+    exploits = [e for e in events if e["event"] == "pbt_exploit"]
+    assert any(op.get("weights_copied") for e in exploits for op in e["ops"]), exploits
+    pbt_names = ("pbt_exploit", "pbt_reload", "pbt_checkpoint")
+    assert all(
+        e["session_id"] == "soak-1" for e in events if e["event"] in pbt_names
+    ), events
+    first_counts = soak.count_metric_events(base, pbt_names, "soak-1")
+    assert any(first_counts.values()), first_counts
+    with open(os.path.join(base, "structured.jsonl")) as f:
+        actions = [json.loads(line)["action"] for line in f]
+    assert "pbt_exploit" in actions and "pbt_reload" in actions, actions
+
+    saved = sorted(live)
+    resumed = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        runners=runners(),
+        pbt=pbt_kwargs("soak-2"),
+    )
+    await resumed.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
+    assert set(saved) <= set(resumed.pbt.snapshot()), resumed.pbt.snapshot()
+
+    victim = saved[0]
+    resumed.registry.mark_dead(victim)
+    await resumed.supervisor.stop_agent(victim)
+    await resumed.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
+    assert victim not in resumed.pbt.snapshot(), resumed.pbt.snapshot()
+
+    third = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        runners=runners(),
+        pbt=pbt_kwargs("soak-3"),
+    )
+    await third.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
+    assert soak.count_metric_events(base, pbt_names, "soak-1") == first_counts
+    assert any(soak.count_metric_events(base, pbt_names, "soak-2").values())
+    assert any(soak.count_metric_events(base, pbt_names, "soak-3").values())
+    zeros = {name: 0 for name in pbt_names}
+    assert soak.count_metric_events(base, pbt_names, "absent") == zeros
+
+    def pbt_event_count():
+        with open(os.path.join(base, "metrics.jsonl")) as f:
+            return sum(1 for line in f if json.loads(line).get("event") in pbt_names)
+
+    before_plain = pbt_event_count()
+    plain = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        runners=runners(),
+        pbt=None,
+    )
+    await plain.run(duration_seconds=2, wave_size=10, wave_delay=0.01)
+    assert plain.status()["pbt"] is None
+    assert pbt_event_count() == before_plain
+    assert soak.count_metric_events(base, pbt_names, "plain-1") == zeros
+
+
+def test_pbt_soak_offline():
+    asyncio.run(_pbt_soak_flow())
+    print("PBT_SOAK_OFFLINE_OK")
+
+
+test_pbt_soak_offline()
 
 print("ALL_PBT_OK")

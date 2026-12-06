@@ -251,6 +251,13 @@ def parse_args():
         default=True,
         help="do not write a run record to the dashboard index (#65)",
     )
+    p.add_argument(
+        "--pbt",
+        action="store_true",
+        help="opt-in PBT (population-based training). Enroll agents, report "
+        "one fitness per episode, and run exploit/explore rounds "
+        "(off by default)",
+    )
     args = p.parse_args()
     _validate_args(p, args)
     # Before any agent is built: churn and the mixer both draw from random.
@@ -367,6 +374,28 @@ def count_server_errors(log_path):
     }
 
 
+def count_metric_events(base_dir, names, session_id):
+    """Count this session's named metric events for the report.
+
+    MetricsLogger appends, and a soak reuses its base directory by default,
+    so filtering by session_id keeps earlier runs out of the counters.
+    """
+    counts = {name: 0 for name in names}
+    try:
+        with open(os.path.join(base_dir, "metrics.jsonl"), errors="replace") as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                name = event.get("event")
+                if name in counts and event.get("session_id") == session_id:
+                    counts[name] += 1
+    except OSError:
+        pass
+    return counts
+
+
 async def main():
     args = parse_args()
     logf = setup_file_logging(args.base_dir)
@@ -428,6 +457,7 @@ async def main():
                 "policy_timeout": args.policy_timeout or None,
             }
         ]
+    session_id = new_session_id()
     cond = Conductor(
         args.base_dir,
         max_agents=args.agents,
@@ -441,6 +471,7 @@ async def main():
         telemetry=telemetry,
         reload=reload_dir,
         structured_log=structured_log,
+        pbt={"session_id": session_id} if args.pbt else None,
     )
     if args.reset == "all":
         # Registry tree is wiped by reset_state; metrics live outside
@@ -462,9 +493,9 @@ async def main():
             agents=args.agents,
             duration=args.duration,
             checkpoint=ckpt or "fresh",
+            pbt=args.pbt,
         )
     run = None
-    session_id = new_session_id()
     if args.run_record:
         run = start_run(
             "soak",
@@ -518,8 +549,16 @@ async def main():
         # until the snapshot version catches a real drift.
         tables = await gm_tables_snapshot(args.gm_url)
         log_errors = count_server_errors(args.server_log)
+        pbt_snap = st.get("pbt")
+        pbt_members = len(pbt_snap) if pbt_snap else 0
+        pbt_counts = count_metric_events(
+            args.base_dir,
+            ("pbt_exploit", "pbt_reload", "pbt_checkpoint"),
+            session_id,
+        )
         print(f"[soak] tables: {tables}", flush=True)
         print(f"[soak] server_log_errors: {log_errors}", flush=True)
+        print(f"[soak] pbt: {args.pbt} members={pbt_members}", flush=True)
         report = {
             "session_id": session_id,
             "run_id": run.run_id if run is not None else "",
@@ -540,6 +579,25 @@ async def main():
             },
             "tables": tables,
             "server_log_errors": log_errors,
+            "pbt": {
+                "enabled": args.pbt,
+                "members": pbt_members,
+                "exploits": pbt_counts["pbt_exploit"],
+                "reloads": pbt_counts["pbt_reload"],
+                "checkpoints": pbt_counts["pbt_checkpoint"],
+                "fitness": (
+                    {
+                        aid: (
+                            round(m["fitness"], 4)
+                            if math.isfinite(m["fitness"])
+                            else None
+                        )
+                        for aid, m in pbt_snap.items()
+                    }
+                    if pbt_snap
+                    else {}
+                ),
+            },
         }
         report_path = os.path.join(args.base_dir, "soak_report.json")
         with open(report_path, "w") as f:

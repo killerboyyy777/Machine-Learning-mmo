@@ -284,6 +284,7 @@ class AgentTask:
                     )
                 self.reconnects = 0
                 episode_reward = 0.0
+                episode_vector = {}
                 for step in range(self.max_steps):
                     if self.done.is_set():
                         break
@@ -351,6 +352,19 @@ class AgentTask:
                         )
                         break
                     episode_reward += reward
+                    # Per-step axes ride in info from the env; summing them
+                    # here lets selection rank by goal-weighted fitness.
+                    vector = (
+                        info.get("reward_vector") if isinstance(info, dict) else None
+                    )
+                    if isinstance(vector, dict):
+                        for axis, value in vector.items():
+                            try:
+                                episode_vector[axis] = episode_vector.get(
+                                    axis, 0.0
+                                ) + float(value)
+                            except (TypeError, ValueError):
+                                pass
                     if self.telemetry is not None:
                         self.telemetry.record(
                             "agent_step_ms",
@@ -395,12 +409,15 @@ class AgentTask:
                         break
                 self.episodes += 1
                 self.total_reward += episode_reward
-                yield {
+                event = {
                     "agent_id": self.agent_id,
                     "episode": self.episodes,
                     "reward": episode_reward,
                     "steps": self.steps,
                 }
+                if episode_vector:
+                    event["vector"] = episode_vector
+                yield event
         except Exception:
             # Record, then re-raise: an escaping exception is a task-killing
             # crash, and the supervisor (not this generator) owns the
@@ -943,6 +960,26 @@ class Supervisor:
                 entry.alive = False
             self._drop_specs((agent_id,))
         return started
+
+    def save_checkpoint(self, agent_id, path):
+        """Write one agent's live policy weights to path.
+
+        A PBT rebuild gives each agent its own plugin instance, so the
+        owner of the task's learn hook is that agent's policy, not the
+        slot-wide instance that only exists before the first rebuild.
+        """
+        at = self._tasks.get(agent_id)
+        if at is None:
+            return False
+        owner = getattr(at.learn_hook, "__self__", None)
+        save = getattr(owner, "save", None)
+        if not callable(save):
+            return False
+        try:
+            save(path)
+        except Exception:
+            return False
+        return True
 
     async def reap(self):
         """Stop tasks whose registry entry is dead or gone (churn deaths).
