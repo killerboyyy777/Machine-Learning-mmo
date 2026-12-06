@@ -1,0 +1,146 @@
+"""Named mode selector and run isolation (issue #66).
+
+Run from the repo root:  python tests/test_mode_selector.py
+
+The seam already had passthrough hooks, a per-player mode and a session
+ledger. This pins the shipped selector that turns a config value or a CLI
+flag into a mode instance, and checks that choosing none stays inert and
+that mode config cannot cross between modes or runs.
+"""
+
+import json
+import os
+import random
+import sys
+import tempfile
+
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+)
+
+import server as srv
+import ml.modes as modes
+from ml import ml_env
+from ml.modes import (
+    BaseMode,
+    available,
+    config_for,
+    get,
+    instantiate,
+    load_config,
+    select,
+)
+
+
+def rejects(exc, call, label):
+    try:
+        call()
+    except exc:
+        return
+    raise SystemExit(f"FAIL: {label}: no raise, want {exc.__name__}")
+
+
+# --- The default is the passthrough mode -----------------------------------
+for chosen in (None, "", "base", " BASE "):
+    mode = select(chosen)
+    assert isinstance(mode, BaseMode) and mode.name == "base", mode
+    assert mode.initial_state() == {}, mode.initial_state()
+assert isinstance(srv.DEFAULT_MODE, BaseMode) and srv.DEFAULT_MODE.name == "base"
+assert srv.parse_args([]).mode is None
+assert srv.parse_args(["--mode", "arena"]).mode == "arena"
+assert srv.parse_args(["--mode-config", "modes.json"]).mode_config == "modes.json"
+print("SELECTOR_DEFAULT_OK")
+
+# --- The selector goes through the seam, not a private copy of it ----------
+calls = []
+real_available, real_get, real_instantiate = (
+    modes.available,
+    modes.get,
+    modes.instantiate,
+)
+
+
+def spy_available():
+    calls.append("available")
+    return real_available()
+
+
+def spy_get(name):
+    calls.append("get")
+    return real_get(name)
+
+
+def spy_instantiate(name, **config):
+    calls.append("instantiate")
+    return real_instantiate(name, **config)
+
+
+modes.available, modes.get, modes.instantiate = (
+    spy_available,
+    spy_get,
+    spy_instantiate,
+)
+try:
+    built = modes.select("arena")
+finally:
+    modes.available, modes.get, modes.instantiate = (
+        real_available,
+        real_get,
+        real_instantiate,
+    )
+assert calls[:3] == ["available", "get", "instantiate"], calls
+assert set(calls) == {"available", "get", "instantiate"}, calls
+assert built.name == "arena" and built.kill_points == 5.0, built
+assert "arena" in available() and get("arena") is built.__class__
+assert instantiate("arena", kill_points=3).kill_points == 3.0
+print("SELECTOR_SEAM_OK")
+
+# --- Config is keyed by mode, so one mode cannot poison another ------------
+first = select("arena", {"arena": {"kill_points": 9}})
+sibling = select("arena", {"base": {"kill_points": 99}, "arena": {"kill_points": 5}})
+plain = select("arena")
+assert first.kill_points == 9.0, first.kill_points
+assert sibling.kill_points == 5.0 and plain.kill_points == 5.0
+assert config_for("arena")["kill_points"]["default"] == 5.0
+assert config_for(None) == {} and config_for("base") == {}
+rejects(
+    ValueError,
+    lambda: select("arena", {"arena": {"no_such_knob": 1}}),
+    "unknown mode knob accepted by the selector",
+)
+rejects(ValueError, lambda: select("no_such_mode"), "unknown mode accepted")
+try:
+    select("no_such_mode")
+except ValueError as e:
+    assert "available" in str(e) and "arena" in str(e), str(e)
+print("SELECTOR_CONFIG_OK")
+
+with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
+    path = os.path.join(tmp, "modes.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"ARENA": {"kill_points": 12}, "not_a_dict": 4}, handle)
+    loaded = load_config(path)
+    assert loaded == {"arena": {"kill_points": 12}}, loaded
+    assert select("arena", loaded).kill_points == 12.0
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("{bad json")
+    assert load_config(path) == {}
+    assert load_config(os.path.join(tmp, "missing.json")) == {}
+    assert load_config(None) == {}
+print("MODE_CONFIG_FILE_OK")
+
+# --- Choosing a mode never consumes the world RNG stream -------------------
+random.seed(4242)
+before = random.getstate()
+mode = select("arena", {"arena": {"kill_points": 7}})
+mode.initial_state()
+assert random.getstate() == before, "mode selection moved the global RNG"
+print("RNG_STREAM_OK")
+
+# --- Contract constants are unchanged by the mode work --------------------
+assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
+assert len(ml_env.ACTIONS) == 69, len(ml_env.ACTIONS)
+assert srv.PROTOCOL_VERSION == 2, srv.PROTOCOL_VERSION
+print("CONTRACT_CONSTANTS_OK")
+
+print("ALL_MODE_SELECTOR_OK")
