@@ -46,6 +46,7 @@ print("PROBE " + json.dumps({
     "mutable": {name: getattr(srv, name) for name in mutable},
     "bundled": {name: getattr(srv, name) for name in bundled},
     "backups": [srv.SCORES_FILE + ".1", srv.SCORES_FILE + ".2",
+                srv.COMPANIONS_FILE + ".1",
                 srv.GUILDS_FILE + ".1", srv.INTEL_FILE + ".1",
                 srv.FREIGHT_FILE + ".1", srv.ARENA_FILE + ".1",
                 srv.MARKET_FILE + ".1", srv.COMMISSIONS_FILE + ".1"],
