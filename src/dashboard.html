@@ -482,6 +482,26 @@
     <div id="agentActivity"></div>
   </div>
   <div class="panel">
+    <h2>Companion breeding <span class="legend">retained journal; depth follows players, not individual pets</span></h2>
+    <div class="statrow">
+      <div class="stat"><div class="v" id="lin-breeds">-</div><div class="l">offspring recorded</div></div>
+      <div class="stat"><div class="v" id="lin-maxdepth">-</div><div class="l">deepest breed chain</div></div>
+      <div class="stat"><div class="v" id="lin-parents">-</div><div class="l">parents seen</div></div>
+    </div>
+    <h3 style="margin-top:10px">Breed depth distribution</h3>
+    <div class="tscroll"><table data-sort="lineageDepth">
+      <thead><tr><th>depth</th><th>offspring</th></tr></thead>
+      <tbody id="lineageDepth"></tbody>
+    </table></div>
+    <p class="empty" id="noLineageDepth" style="display:none">No breeds recorded yet.</p>
+    <h3 style="margin-top:10px">Prolific parents</h3>
+    <div class="tscroll"><table data-sort="lineageParents">
+      <thead><tr><th>parent</th><th>offspring</th></tr></thead>
+      <tbody id="lineageParents"></tbody>
+    </table></div>
+    <p class="empty" id="noLineageParents" style="display:none">No parents recorded yet.</p>
+  </div>
+  <div class="panel">
     <h2>Start training <span class="legend" id="trainState">-</span></h2>
     <p class="empty" id="trainAbout">-</p>
     <div id="trainPresets"></div>
@@ -1916,6 +1936,24 @@ function renderAgents(players) {
     </div>`).join("") || `<span class="empty">No tracked actions yet.</span>`);
 }
 
+function renderCompanionLineage(l) {
+  const d = l || {};
+  const depths = d.depth || [];
+  const parents = d.prolific || [];
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v ?? 0; };
+  set("lin-breeds", d.breeds);
+  set("lin-maxdepth", d.max_depth);
+  set("lin-parents", d.parents);
+  $("noLineageDepth").style.display = depths.length ? "none" : "";
+  setHTML("lineageDepth", sortRows("lineageDepth", depths,
+    [g => g.depth, g => g.offspring], 0, 1).map(g => `
+    <tr><td>${g.depth}</td><td>${g.offspring}</td></tr>`).join(""));
+  $("noLineageParents").style.display = parents.length ? "none" : "";
+  setHTML("lineageParents", sortRows("lineageParents", parents,
+    [p => p.parent, p => p.offspring], 1, -1).map(p => `
+    <tr><td>${esc(p.parent)}</td><td>${p.offspring}</td></tr>`).join(""));
+}
+
 // Seconds-epoch to compact age ("3m", "2h", "4d"); future/unknown -> "-".
 function fmtAge(ts) {
   if (!ts) return "-";
@@ -2749,7 +2787,10 @@ const TAB_SECTIONS = {
     ["dungeons", s => renderDungeons(s.dungeons || [])],
   ],
   arena: [["arena", s => renderArena(s.arena || {})]],
-  agents: [["agents", s => renderAgents(s.players || [])]],
+  agents: [
+    ["agents", s => renderAgents(s.players || [])],
+    ["companion lineage", s => renderCompanionLineage(s.companion_lineage || {})],
+  ],
   plugins: [],
   quests: [
     ["quests", s => renderQuests(s.quests || {})],

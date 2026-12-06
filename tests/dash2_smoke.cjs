@@ -234,6 +234,40 @@ vm.runInContext("renderMarket", sandbox)(live.market);
 const oDesc = els["orders"]._html;
 if (!oDesc.includes(">9<") || !oDesc.includes(">12<") ||
     oDesc.indexOf(">9<") < oDesc.indexOf(">12<")) { failed++; console.error("FAIL orders flip not price-desc"); }
+// Breeding widgets (#317): depth rows ascend, prolific rows rank by
+// count, a parent name cannot inject markup, and missing data is safe.
+const LINEAGE_FIXTURE = {
+  breeds: 3, parents: 2, max_depth: 2,
+  depth: [{depth: 2, offspring: 1}, {depth: 1, offspring: 2}],
+  prolific: [{parent: "Alice", offspring: 2}, {parent: "Bob <&>", offspring: 1}],
+};
+vm.runInContext("renderCompanionLineage(" + JSON.stringify(LINEAGE_FIXTURE) + ")", sandbox);
+const depthHtml = els["lineageDepth"]._html;
+const depthRows = [...depthHtml.matchAll(/<tr><td>(\d+)<\/td><td>(\d+)<\/td><\/tr>/g)]
+  .map(m => [Number(m[1]), Number(m[2])]);
+if (JSON.stringify(depthRows) !== JSON.stringify([[1, 2], [2, 1]])) {
+  failed++; console.error("FAIL breeding depth order: " + JSON.stringify(depthRows));
+}
+const parHtml = els["lineageParents"]._html;
+if (parHtml.indexOf("Alice") > parHtml.indexOf("Bob")) {
+  failed++; console.error("FAIL prolific parent order");
+}
+if (!parHtml.includes("Bob &lt;&amp;&gt;") || parHtml.includes("Bob <&>")) {
+  failed++; console.error("FAIL prolific parent escaping");
+}
+if (els["lin-breeds"]._text !== "3" || els["lin-maxdepth"]._text !== "2") {
+  failed++; console.error("FAIL breeding stat readouts");
+}
+for (const emptyArg of ["null", "{}"]) {
+  vm.runInContext("renderCompanionLineage(" + emptyArg + ")", sandbox);
+  if (els["lineageDepth"]._html !== "" || els["lineageParents"]._html !== "" ||
+      els["lin-breeds"]._text !== "0" ||
+      els["noLineageDepth"].style.display !== "" ||
+      els["noLineageParents"].style.display !== "") {
+    failed++; console.error("FAIL missing-data lineage: " + emptyArg);
+  }
+}
+
 // Recipe spec: ingredients column last + result-asc default. Scoped to
 // the recipe table: other tables (e.g. craft history) may reuse the
 // "result" header word without affecting the recipe spec.
