@@ -2336,26 +2336,40 @@ COMPANION_FILE_BLOCKED = False
 def load_companions(path=None):
     global COMPANION_FILE_BLOCKED
     path = path or COMPANIONS_FILE
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {}
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-        print(f"Warning: could not load {os.path.basename(path)}: {e}")
-        return {}
-    if (
-        not isinstance(data, dict)
-        or data.get("version") not in COMPANION_LOADABLE_VERSIONS
-    ):
-        # Leave an unknown version on disk untouched so a newer server can
-        # still read it after a rollback.
-        if os.path.abspath(path) == os.path.abspath(COMPANIONS_FILE):
-            COMPANION_FILE_BLOCKED = True
-        print(
-            f"Warning: {os.path.basename(path)} version is not in "
-            f"{COMPANION_LOADABLE_VERSIONS}; not loaded"
-        )
+    loaded_from = None
+    for candidate in (path, path + ".1"):
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
+            continue
+        loaded_from = candidate
+        if (
+            not isinstance(data, dict)
+            or data.get("version") not in COMPANION_LOADABLE_VERSIONS
+        ):
+            # Leave an unknown version on disk untouched so a newer server can
+            # still read it after a rollback. A stale backup must never block
+            # a healthy primary.
+            if loaded_from == path and os.path.abspath(path) == os.path.abspath(
+                COMPANIONS_FILE
+            ):
+                COMPANION_FILE_BLOCKED = True
+            print(
+                f"Warning: {os.path.basename(candidate)} version is not in "
+                f"{COMPANION_LOADABLE_VERSIONS}; not loaded"
+            )
+            return {}
+        if candidate != path:
+            print(
+                f"Warning: {os.path.basename(path)} missing/corrupt, "
+                f"recovered from {os.path.basename(candidate)}"
+            )
+        break
+    if loaded_from is None:
         return {}
     raw_players = data.get("players")
     if not isinstance(raw_players, dict):
@@ -2399,18 +2413,9 @@ def save_companions(path=None):
     if path is None and COMPANION_FILE_BLOCKED:
         return False
     path = path or COMPANIONS_FILE
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump({"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}, f)
-        os.replace(tmp, path)
-    except (OSError, TypeError, ValueError):
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False
-    return True
+    return _atomic_json_write(
+        path, {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}
+    )
 
 
 COMPANION_PLAYERS = load_companions()
