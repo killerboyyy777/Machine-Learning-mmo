@@ -7,7 +7,7 @@
 
 A small, hackable text MMORPG engine. It needs Python 3.12 or newer; CI covers 3.12 and 3.14. Rooms, NPCs, items, loot, respawns, parties, a player market, instanced dungeons, and 1v1 and 2v2 arena matches all run over WebSocket with plain JSON messages. Because the protocol is just JSON, a human, a bot, and an LLM agent look identical to the server on the game port; GM control is a separate loopback-only surface.
 
-On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions), linear and DQN agents with curiosity, scripted baselines, a 50-agent conductor, and deterministic evaluation. Population-based training (PBT) is a conductor library API only: the shipped `soak.py` CLI does not enroll agents or report fitness, so it produces no exploit/explore rounds.
+On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions), linear and DQN agents with curiosity, scripted baselines, a 50-agent conductor, and deterministic evaluation. Population-based training (PBT) is opt-in. `soak.py --pbt` enrolls agents, reports one fitness per episode, and runs exploit/explore rounds. The default soak does not enroll or report fitness, so liveness and replay stay comparable.
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
 

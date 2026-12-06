@@ -98,8 +98,15 @@ def test_invalid_values_fail_before_startup():
     print("SOAK_ARGS_INVALID_OK")
 
 
-def test_help_does_not_claim_pbt():
-    """The shipped soak builds Conductor without PBT (#1224)."""
+def test_pbt_is_opt_in():
+    """--pbt is the only way the shipped soak enables PBT (#1226)."""
+    with mock.patch.object(soak, "seed_everything"):
+        assert _parse().pbt is False
+        assert _parse(["--pbt"]).pbt is True
+    print("SOAK_PBT_OPT_IN_OK")
+
+
+def test_help_documents_opt_in_pbt():
     with (
         mock.patch.object(soak, "seed_everything") as seed,
         contextlib.redirect_stdout(io.StringIO()) as out,
@@ -111,14 +118,15 @@ def test_help_does_not_claim_pbt():
         else:
             raise AssertionError("--help did not exit")
     assert seed.call_count == 0
-    text = out.getvalue()
+    text = " ".join(out.getvalue().split())
     assert "--max-steps" in text and "mixer/status" in text
-    assert "PBT" not in text and "pbt" not in text
-    print("SOAK_HELP_NO_PBT_OK")
+    assert "--pbt" in text and "PBT" in text and "off by default" in text
+    print("SOAK_HELP_PBT_OK")
 
 
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
-    test_help_does_not_claim_pbt()
+    test_pbt_is_opt_in()
+    test_help_documents_opt_in_pbt()
     print("ALL_SOAK_ARGS_OK")

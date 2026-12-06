@@ -145,7 +145,13 @@ def test_agent_task_records_steps_without_changing_episode_event():
                     break
             assert len(events) == 2
             first = events[0]
-            assert set(first) == {"agent_id", "episode", "reward", "steps"}, first
+            assert set(first) == {
+                "agent_id",
+                "episode",
+                "reward",
+                "steps",
+                "vector",
+            }, first
             assert first["agent_id"] == "a1"
             assert first["reward"] == 2.0
             rows = read_transcript(path)

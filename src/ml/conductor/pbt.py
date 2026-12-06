@@ -71,6 +71,20 @@ class PBTManager:
         m["fitness"] = float(fitness)
         m["episodes"] += episodes
 
+    def prune(self, alive_ids):
+        """Drop members whose agent is gone; return the removed ids.
+
+        Membership is in memory only, so churn-killed agents would rank
+        forever without this. Called by the conductor before each round.
+        """
+        alive = set(alive_ids)
+        dropped = [aid for aid in self._members if aid not in alive]
+        for aid in dropped:
+            del self._members[aid]
+        if dropped and self.metrics is not None:
+            self.metrics.log("pbt_prune", agents=dropped)
+        return dropped
+
     def hparams_for(self, agent_id):
         """Return a copy of an enrolled member's current hparams, else None."""
         m = self._members.get(agent_id)
