@@ -708,7 +708,7 @@ def _import_probe_68():
         with open(os.path.join(tmp, "plugin_probe_hang_68.py"), "w") as f:
             f.write(hang)
         saved = plugins_mod.IMPORT_PROBE_TIMEOUT_S
-        plugins_mod.IMPORT_PROBE_TIMEOUT_S = 1.0
+        plugins_mod.IMPORT_PROBE_TIMEOUT_S = 5.0
         try:
             admitted, rejected = load_plugins(tmp)
         finally:

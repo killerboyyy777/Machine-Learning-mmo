@@ -1311,7 +1311,12 @@ def test_runs_extra_repolls_while_active():
         for _ in range(20):
             app._tick(_FakeLive())
         assert client.runs_calls - early <= 1, "must not fetch on every render tick"
+        app._next_runs_poll = float("inf")
+        assert pump_until(app, lambda: not app.poller._extra_pending)
+        app._tick(_FakeLive())
+        second = app.extras["runs"]["runs"][0]["run_id"]
         client.fail = True
+        app.request_tab_extra()
         assert pump_until(app, lambda: "runs index unavailable" in _plain(app.frame()))
         assert (
             app.extras["runs"]["runs"][0]["run_id"] == second

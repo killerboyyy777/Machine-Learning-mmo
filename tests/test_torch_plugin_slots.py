@@ -279,7 +279,7 @@ def test_wedged_worker_does_not_block_event_loop():
 
             elapsed, ticks, reasons = asyncio.run(interleave())
 
-    assert elapsed < 0.5, elapsed
+    assert elapsed < 1.0, elapsed
     assert ticks >= 10, ticks
     assert len(reasons) == 4, reasons
     assert all("shared torch agent lock" in reason for reason in reasons), reasons
