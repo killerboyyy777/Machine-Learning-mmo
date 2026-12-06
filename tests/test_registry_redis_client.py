@@ -5,7 +5,7 @@ Run from the repo root with redis-py installed:
     python tests/test_registry_redis_client.py
 
 A RESP peer runs in this process, so no Redis service is needed. Redis-py stays
-opt-in: the module skips with REDIS_CLIENT_SKIPPED when it is not installed.
+opt-in, and the module skips with REDIS_CLIENT_SKIPPED when it is not installed.
 """
 
 import hashlib
