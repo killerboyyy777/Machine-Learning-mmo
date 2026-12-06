@@ -22,6 +22,7 @@ default. A mode is therefore never able to break another player's tick, and
 never able to break the server into a restart loop either.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -232,6 +233,63 @@ def get(name):
 def instantiate(name, **config):
     """Build a mode instance from name + config kwargs."""
     return get(name)(**config)
+
+
+def config_for(name):
+    """Config schema for a mode name, or {} for the omitted/base mode."""
+    if not name or name == BaseMode.name:
+        return {}
+    return get(name).config_schema()
+
+
+def load_config(path):
+    """Read {mode: {knob: value}} from a JSON file, or {} when unusable.
+
+    A mode config is keyed by mode name so settings for one mode cannot reach
+    another that happens to declare the same knob.
+    """
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        print(f"Warning: could not load mode config {path}: {e}")
+        return {}
+    if not isinstance(data, dict):
+        print(f"Warning: mode config {path} must be a JSON object, ignoring.")
+        return {}
+    return {
+        str(key): dict(value) for key, value in data.items() if isinstance(value, dict)
+    }
+
+
+def select(name=None, config=None):
+    """Build the named mode, or BaseMode when the operator chose none.
+
+    An unknown name fails here rather than silently falling back to base: a
+    typo in a CLI flag or config value must be visible at startup, not hidden
+    in an open world that merely looks unchanged.
+    """
+    if not name:
+        return BaseMode()
+    chosen = str(name).strip().lower()
+    if chosen == BaseMode.name:
+        return BaseMode()
+    known = available()
+    if chosen not in known:
+        raise ValueError(f"unknown mode {name!r} (available: {known})")
+    cls = get(chosen)
+    mode_config = (config or {}).get(chosen) or {}
+    if not isinstance(mode_config, dict):
+        raise ValueError(f"mode config for {chosen!r} must be an object")
+    unknown = set(mode_config) - set(cls.config_schema())
+    if unknown:
+        raise ValueError(
+            f"unknown config {sorted(unknown)} for mode {chosen!r} "
+            f"(schema: {sorted(cls.config_schema())})"
+        )
+    return instantiate(chosen, **mode_config)
 
 
 def isolate(store, name):

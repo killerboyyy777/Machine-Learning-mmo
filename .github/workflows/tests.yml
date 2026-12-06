@@ -84,6 +84,8 @@ jobs:
       - run: python tests/test_mcp_client.py
       - run: python tests/test_modes.py
       - run: python tests/test_mode_seam.py
+      - run: python tests/test_mode_selector.py
+      - run: python tests/test_arena_tournament.py
       - run: python tests/test_arena_match.py
       - run: python tests/test_arena_ratings.py
       - run: python tests/test_arena_spectator_edges.py

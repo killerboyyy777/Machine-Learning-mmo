@@ -32,7 +32,13 @@ import websockets
 import config_schema
 from ml import pet_breeding
 from ml.league import expected_score
-from ml.modes import BaseMode, ModeContext, isolate
+from ml.modes import (
+    BaseMode,
+    ModeContext,
+    isolate,
+    load_config as load_mode_config,
+    select as select_mode,
+)
 
 # Mutable state must not land in site-packages for a wheel install. Bundled
 # inputs (world.json, server_config.json, ml config) stay with the package.
@@ -18598,6 +18604,19 @@ def parse_args(argv=None):
         "so soak/test runs can point at an overlay without "
         "touching the prod file.",
     )
+    ap.add_argument(
+        "--mode",
+        default=None,
+        help="ruleset for every session (default: base, the passthrough "
+        "mode). TEXTMMO_MODE supplies the same value when no flag is "
+        "given. An unknown name fails at startup.",
+    )
+    ap.add_argument(
+        "--mode-config",
+        default=None,
+        help="JSON file of {mode: {knob: value}} overrides used by --mode. "
+        "Keys are mode names, so settings cannot cross between modes.",
+    )
     return ap.parse_args(argv)
 
 
@@ -18616,6 +18635,13 @@ if __name__ == "__main__":
         _apply_config()
         _sync_extra_spawns()
         _refresh_quests()
+    _mode_name = _args.mode or os.environ.get("TEXTMMO_MODE")
+    if _mode_name:
+        try:
+            DEFAULT_MODE = select_mode(_mode_name, load_mode_config(_args.mode_config))
+        except ValueError as e:
+            print(f"Could not start server: {e}")
+            raise SystemExit(2) from None
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, OSError) as e:
