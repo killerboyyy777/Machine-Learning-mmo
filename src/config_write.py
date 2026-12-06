@@ -24,7 +24,7 @@ import os
 import re
 import tempfile
 
-from config_schema import field_spec, format_value
+from config_schema import format_value, knob
 
 # One scalar per line: "KEY": value, with the value running to the line end.
 # Anchored on the full line so a key whose name is a prefix of another
@@ -135,7 +135,7 @@ def _apply_section(lines, file_id, section, edits):
                 have = _ABSENT
             if _json_equal(have, pending[key]):
                 continue
-            spec = field_spec(file_id, section, key)
+            spec = knob(file_id, section, key).spec
             comma = lines[index].rstrip().endswith(",")
             lines[index] = _indent_of(lines[index]) + _rendered(
                 key, spec, pending[key], comma
@@ -156,7 +156,7 @@ def _apply_section(lines, file_id, section, edits):
                     close + offset,
                     indent
                     + _rendered(
-                        key, field_spec(file_id, section, key), pending[key], not last
+                        key, knob(file_id, section, key).spec, pending[key], not last
                     ),
                 )
     return True, ""
@@ -181,7 +181,7 @@ def write_edits(path, file_id, edits):
     wanted = {}
     for section, keys in edits.items():
         for key, value in keys.items():
-            if field_spec(file_id, section, key) is None:
+            if knob(file_id, section, key) is None:
                 return False, f"unknown key {section}.{key}", []
             wanted[(section, key)] = value
 

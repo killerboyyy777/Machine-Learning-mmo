@@ -12,6 +12,10 @@ are rejected only where they are structurally impossible (a negative count,
 a percentage over 100, a growth rate below 1). Widening them is a tuning
 decision and belongs to the operator.
 
+Every operator-editable value is one named knob in KNOBS below. Both config
+loaders, the file writer and the editor read the same Knob, so a knob's name,
+placement, bounds and help have a single contract.
+
 Defaults are deliberately absent for server_config.json. The default for a
 key is the module global it overrides, and duplicating those numbers here is
 how a schema rots: `server.py` resolves them from `globals()`, so a default
@@ -20,8 +24,7 @@ can never drift from the code it came from.
 The ML keys are the exception, and only because the server cannot resolve
 them: reading ml_env's globals would import the whole env (and its torch
 side) into the game server for six numbers. ML_DEFAULTS below is pinned
-against ml_env by tests/test_config_editor.py, which fails if the module
-moves.
+against ml_env by tests/test_server_unit.py, which fails if the module moves.
 """
 
 from decimal import Decimal
@@ -77,6 +80,31 @@ def _list_upto(count, minimum, maximum, help_text):
     spec = _list(count, minimum, maximum, help_text)
     spec["min_count"] = 1
     return spec
+
+
+class Knob:
+    """One named operator value: its name, file, section and spec."""
+
+    __slots__ = ("name", "file_id", "section", "spec")
+
+    def __init__(self, name, file_id, section, spec):
+        self.name = name
+        self.file_id = file_id
+        self.section = section
+        self.spec = spec
+
+    def validate(self, raw):
+        """Check one submitted value against this knob's bounds."""
+        return validate(self.file_id, self.section, self.name, raw)
+
+    def coerce(self, value, default):
+        """Apply a validated value without changing the target global's type.
+
+        A percent spec over an int global stays int, and a tuple curriculum
+        default stays a tuple. type(default) is what both loaders did before
+        the registry existed, so applying a knob cannot move a global's type.
+        """
+        return type(default)(value)
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +345,35 @@ FILES = {
     },
 }
 
+
+def _build_knobs():
+    registry = {}
+    for file_id, meta in FILES.items():
+        for section, keys in meta["schema"].items():
+            for name, spec in keys.items():
+                registry[name] = Knob(name, file_id, section, spec)
+    return registry
+
+
+KNOBS = _build_knobs()
+
+
+def knob(file_id, section, name):
+    """The named knob at a file/section/key, or None when it is not one."""
+    found = KNOBS.get(name)
+    if found is not None and found.file_id == file_id and found.section == section:
+        return found
+    return None
+
+
+def knob_by_name(file_id, name):
+    """The named knob in a file, ignoring nesting (the server's loader)."""
+    found = KNOBS.get(name)
+    if found is not None and found.file_id == file_id:
+        return found
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Presets. Each is a value set, not a rule change: applying one stages values
 # into the form for review. Nothing is written until the operator saves.
@@ -392,16 +449,17 @@ ML_DEFAULTS = {
 
 def field_spec(file_id, section, key):
     """Spec for one key, or None when the key is not in the schema."""
-    entry = FILES.get(file_id, {}).get("schema", {}).get(section, {})
-    return entry.get(key)
+    found = knob(file_id, section, key)
+    return found.spec if found is not None else None
 
 
 def sections(file_id):
     """Ordered [(section, [key, ...])] for a file."""
-    return [
-        (section, list(keys))
-        for section, keys in FILES.get(file_id, {}).get("schema", {}).items()
-    ]
+    grouped = {}
+    for found in KNOBS.values():
+        if found.file_id == file_id:
+            grouped.setdefault(found.section, []).append(found.name)
+    return list(grouped.items())
 
 
 def validate(file_id, section, key, raw):
