@@ -120,6 +120,9 @@ BREED_JOURNAL_VERSION = 1
 BREED_JOURNAL_FILE = join(DATA_DIR, "breeding_journal.json")
 BREED_JOURNAL_MAX_ENTRIES = 16
 BREED_JOURNAL_ORDER = "scores_first"
+# Lifetime lineage lives beside the bounded recovery entries in the same atomic
+# write, so a done transition and its aggregate cannot split across a crash.
+LINEAGE_SUMMARY_VERSION = 1
 BREED_OFFERS = {}
 
 DRONELANG_MAX_CHARS = 2000
@@ -2422,15 +2425,22 @@ async def companions_save_loop():
             _companions_dirty = False
 
 
-def _load_breeding_journal():
+def _load_breeding_journal_payload():
     try:
         with open(BREED_JOURNAL_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
-        return []
+        return None
     if not isinstance(data, dict) or data.get("version") != BREED_JOURNAL_VERSION:
+        return None
+    return data
+
+
+def _load_breeding_journal():
+    payload = _load_breeding_journal_payload()
+    if payload is None:
         return []
-    raw = data.get("entries")
+    raw = payload.get("entries")
     if not isinstance(raw, list):
         return []
     return [
@@ -2446,6 +2456,107 @@ def _breeding_journal_full(entries=None):
     return pending >= BREED_JOURNAL_MAX_ENTRIES
 
 
+def _new_lineage_summary():
+    return {
+        "version": LINEAGE_SUMMARY_VERSION,
+        "breeds": 0,
+        "max_depth": 0,
+        "depth": {},
+        "parents": {},
+        "owner_depth": {},
+    }
+
+
+def _normalize_lineage_summary(raw):
+    if not isinstance(raw, dict) or raw.get("version") != LINEAGE_SUMMARY_VERSION:
+        return None
+    breeds = _finite_int(raw.get("breeds"), minimum=0)
+    max_depth = _finite_int(raw.get("max_depth"), minimum=0)
+    depth = raw.get("depth")
+    parents = raw.get("parents")
+    owner_depth = raw.get("owner_depth")
+    if breeds is None or max_depth is None:
+        return None
+    if not all(isinstance(part, dict) for part in (depth, parents, owner_depth)):
+        return None
+    clean_depth = {}
+    for level, count in depth.items():
+        key = _finite_int(level, minimum=1)
+        value = _finite_int(count, minimum=1)
+        if key is not None and value is not None:
+            clean_depth[str(key)] = value
+    clean_parents = {}
+    for name, count in parents.items():
+        value = _finite_int(count, minimum=1)
+        if isinstance(name, str) and name and value is not None:
+            clean_parents[name] = value
+    clean_owners = {}
+    for name, level in owner_depth.items():
+        value = _finite_int(level, minimum=1)
+        if isinstance(name, str) and value is not None:
+            clean_owners[name] = value
+    return {
+        "version": LINEAGE_SUMMARY_VERSION,
+        "breeds": breeds,
+        "max_depth": max_depth,
+        "depth": clean_depth,
+        "parents": clean_parents,
+        "owner_depth": clean_owners,
+    }
+
+
+def _lineage_sort_key(entry):
+    return (
+        _finite_number(entry.get("created_at")) or 0,
+        str(entry.get("id") or ""),
+    )
+
+
+def _accumulate_lineage(summary, entry):
+    txid = str(entry.get("id") or "")
+    child = entry.get("child")
+    if not txid or not isinstance(child, dict):
+        return False
+    if str(child.get("breed_tx") or "") != txid:
+        return False
+    sender = str(entry.get("sender") or "").strip().lower()
+    target = str(entry.get("target") or "").strip().lower()
+    # Depth is the sender's chain length. The target has no accumulated chain
+    # of its own; only the offspring owner carries one forward.
+    depth = 1 + max(
+        summary["owner_depth"].get(sender, 0),
+        summary["owner_depth"].get(target, 0),
+    )
+    summary["breeds"] += 1
+    summary["owner_depth"][sender] = max(summary["owner_depth"].get(sender, 0), depth)
+    key = str(depth)
+    summary["depth"][key] = summary["depth"].get(key, 0) + 1
+    summary["max_depth"] = max(summary["max_depth"], depth)
+    for parent in (sender, target):
+        if parent:
+            summary["parents"][parent] = summary["parents"].get(parent, 0) + 1
+    return True
+
+
+def _lineage_snapshot_from_summary(summary):
+    depth_counts = {int(level): count for level, count in summary["depth"].items()}
+    return {
+        "breeds": summary["breeds"],
+        "parents": len(summary["parents"]),
+        "max_depth": summary["max_depth"],
+        "depth": [
+            {"depth": level, "offspring": depth_counts[level]}
+            for level in sorted(depth_counts)
+        ],
+        "prolific": [
+            {"parent": name, "offspring": count}
+            for name, count in sorted(
+                summary["parents"].items(), key=lambda item: (-item[1], item[0])
+            )[:10]
+        ],
+    }
+
+
 def _write_breeding_journal(entries):
     pending = [entry for entry in entries if entry.get("state") != "done"]
     done = [entry for entry in entries if entry.get("state") == "done"]
@@ -2453,9 +2564,33 @@ def _write_breeding_journal(entries):
     # refuses new work at the bound instead of dropping one here.
     room = BREED_JOURNAL_MAX_ENTRIES - len(pending)
     kept = pending + (done[-room:] if room > 0 else [])
+    payload = _load_breeding_journal_payload()
+    summary = (
+        _normalize_lineage_summary(payload.get("lineage"))
+        if payload is not None
+        else None
+    )
+    trusted = summary is not None
+    if summary is None:
+        summary = _new_lineage_summary()
+    # A counted marker travels with the retained entry, so the aggregate grows
+    # once per breed even after older entries have been pruned. Both land in
+    # this one atomic write with the done transition that triggered it.
+    uncounted = (
+        row
+        for row in kept
+        if row.get("state") == "done" and not (trusted and row.get("lineage_counted"))
+    )
+    for entry in sorted(uncounted, key=_lineage_sort_key):
+        if _accumulate_lineage(summary, entry):
+            entry["lineage_counted"] = True
     return _atomic_json_write(
         BREED_JOURNAL_FILE,
-        {"version": BREED_JOURNAL_VERSION, "entries": kept},
+        {
+            "version": BREED_JOURNAL_VERSION,
+            "entries": kept,
+            "lineage": summary,
+        },
         generations=0,
     )
 
@@ -16128,57 +16263,33 @@ def _dungeon_clears_snapshot():
 
 
 def _companion_lineage_snapshot():
-    """Read-only breeding aggregates from applied journal entries (#317).
+    """Lifetime breeding aggregates from the durable summary (#1299).
 
-    Depth follows player names because a child stores no parent pet id. It is a
-    chain length, not pet ancestry, so the journal is read in time order and
-    each owner keeps the deepest chain they have reached so far.
+    The recovery journal keeps only the newest 16 done entries, so deriving the
+    widgets from that window loses old breeds and shortens later chains. Each
+    breed is folded into the summary when its journal entry commits, and the
+    summary carries the counts and sender depths across compaction and restart.
+    A journal written before the summary existed is folded in here instead.
     """
-    entries = [
-        entry for entry in _load_breeding_journal() if entry.get("state") == "done"
-    ]
-    entries.sort(
-        key=lambda e: (
-            _finite_number(e.get("created_at")) or 0,
-            str(e.get("id") or ""),
-        )
+    payload = _load_breeding_journal_payload()
+    summary = (
+        _normalize_lineage_summary(payload.get("lineage"))
+        if payload is not None
+        else None
     )
-    owner_depth = {}
-    chain_depth = {}
-    parent_counts = {}
-    for entry in entries:
-        txid = str(entry.get("id") or "")
-        child = entry.get("child")
-        if not txid or not isinstance(child, dict):
+    trusted = summary is not None
+    if summary is None:
+        summary = _new_lineage_summary()
+    entries = [
+        entry
+        for entry in (payload.get("entries", []) if payload is not None else [])
+        if isinstance(entry, dict) and entry.get("state") == "done"
+    ]
+    for entry in sorted(entries, key=_lineage_sort_key):
+        if trusted and entry.get("lineage_counted"):
             continue
-        if str(child.get("breed_tx") or "") != txid:
-            continue
-        sender = str(entry.get("sender") or "").strip().lower()
-        target = str(entry.get("target") or "").strip().lower()
-        depth = 1 + max(owner_depth.get(sender, 0), owner_depth.get(target, 0))
-        chain_depth[txid] = depth
-        owner_depth[sender] = max(owner_depth.get(sender, 0), depth)
-        for parent in (sender, target):
-            if parent:
-                parent_counts[parent] = parent_counts.get(parent, 0) + 1
-    depth_counts = {}
-    for depth in chain_depth.values():
-        depth_counts[depth] = depth_counts.get(depth, 0) + 1
-    return {
-        "breeds": len(chain_depth),
-        "parents": len(parent_counts),
-        "max_depth": max(chain_depth.values(), default=0),
-        "depth": [
-            {"depth": depth, "offspring": depth_counts[depth]}
-            for depth in sorted(depth_counts)
-        ],
-        "prolific": [
-            {"parent": name, "offspring": count}
-            for name, count in sorted(
-                parent_counts.items(), key=lambda item: (-item[1], item[0])
-            )[:10]
-        ],
-    }
+        _accumulate_lineage(summary, entry)
+    return _lineage_snapshot_from_summary(summary)
 
 
 def world_snapshot():

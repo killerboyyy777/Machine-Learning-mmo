@@ -966,6 +966,91 @@ def test_lineage_snapshot():
     print("LINEAGE_SNAPSHOT_OK")
 
 
+def test_lineage_survives_journal_compaction():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+            assert srv.save_scores()
+            assert srv.save_companions()
+            total = srv.BREED_JOURNAL_MAX_ENTRIES + 1
+            for i in range(total):
+                txid = f"lineage_compact_tx_{i:02d}"
+                child = srv._normalize_companion_record(
+                    {
+                        "species": "wolf",
+                        "name": "Wolf",
+                        "level": 1,
+                        "hp": 26,
+                        "breed_tx": txid,
+                    }
+                )
+                assert srv.begin_breeding_journal(
+                    txid,
+                    f"lineage-sender-{i % 2}",
+                    f"lineage-target-{i % 3}",
+                    1,
+                    1,
+                    (0.0, 0.0, 0.0),
+                    child,
+                    "scores_first",
+                )
+                assert srv.commit_breeding_journal(txid)
+                assert srv.finish_breeding_journal(txid)
+
+            state = _journal_state()
+            assert len(state["entries"]) == srv.BREED_JOURNAL_MAX_ENTRIES, state
+            summary = state["lineage"]
+            assert set(summary) == {
+                "version",
+                "breeds",
+                "max_depth",
+                "depth",
+                "parents",
+                "owner_depth",
+            }, summary
+            assert summary["version"] == srv.LINEAGE_SUMMARY_VERSION
+            assert summary["breeds"] == total, summary
+
+            shot = srv._companion_lineage_snapshot()
+            assert shot == srv.world_snapshot()["companion_lineage"]
+            assert shot["breeds"] == total, shot
+            depths = {}
+            for i in range(total):
+                depth = 1 + i // 2
+                depths[depth] = depths.get(depth, 0) + 1
+            assert shot["depth"] == [
+                {"depth": depth, "offspring": depths[depth]} for depth in sorted(depths)
+            ], shot
+            assert shot["max_depth"] == 1 + (total - 1) // 2, shot
+            assert shot["parents"] == 5, shot
+            assert shot["prolific"][:2] == [
+                {"parent": "lineage-sender-0", "offspring": (total + 1) // 2},
+                {"parent": "lineage-sender-1", "offspring": total // 2},
+            ], shot
+
+            env = dict(os.environ)
+            env["TEXTMMO_DATA_DIR"] = tmp
+            env["PYTHONPATH"] = ROOT
+            script = (
+                "import json, server as s; "
+                "print(json.dumps(s.world_snapshot()['companion_lineage']))"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=os.path.dirname(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout.strip().splitlines()[-1]) == shot
+            assert srv.reconcile_breeding_journal() == 0
+            assert srv._companion_lineage_snapshot() == shot
+        finally:
+            _restore_journal(saved)
+        print("LINEAGE_COMPACTION_RESTART_OK")
+
+
 def test_observation_contract():
     assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
     assert ml_env.N_ACTIONS == 69, ml_env.N_ACTIONS
@@ -1005,6 +1090,7 @@ def main():
             test_breeding_keeps_world_rng_and_replays()
             test_later_done_breed_keeps_treasury_after_replay()
             test_lineage_snapshot()
+            test_lineage_survives_journal_compaction()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file
