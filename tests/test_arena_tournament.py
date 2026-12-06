@@ -198,4 +198,105 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     assert t.load_state(os.path.join(tmp, "absent.json")) == t.new_state()
 print("STATE_FILE_VERSION_OK")
 
+# --- Floor bouts conserve rating total and report applied changes (#1313) ---
+floored = t.new_state()
+floored["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 100})
+floored["ratings"]["b"] = t._rating_row("b", {"name": "B", "rating": 100})
+for seed in range(4):
+    before = {row["name"]: row["rating"] for row in floored["ratings"].values()}
+    bracket, _ = t.run_tournament(
+        floored,
+        ["A", "B"],
+        seed=seed,
+        outcome=lambda a, b, rng: 1.0 if a == "B" else 0.0,
+        matches_per_season=100,
+    )
+    match = bracket["rounds"][0]["matches"][0]
+    applied = tuple(
+        round(t.rating(floored, name) - before[name], 2)
+        for name in (match["a"], match["b"])
+    )
+    assert match["deltas"] == list(applied), match["deltas"]
+    assert sum(applied) == 0.0, applied
+    assert sum(row["rating"] for row in floored["ratings"].values()) == 200.0
+assert floored["clamps"] == 4, floored["clamps"]
+assert floored["history"][-1]["deltas"] == match["deltas"]
+
+draw = t.new_state()
+draw["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 100})
+draw["ratings"]["b"] = t._rating_row("b", {"name": "B", "rating": 100})
+assert t.record_match(draw, "A", "B", 0.5) == (0.0, 0.0)
+assert draw["clamps"] == 0 and draw["season_matches"] == 1
+
+partial = t.new_state()
+partial["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 110})
+partial["ratings"]["b"] = t._rating_row("b", {"name": "B", "rating": 100})
+assert t.record_match(partial, "A", "B", 0.0) == (-10.0, 10.0)
+assert partial["ratings"]["a"]["rating"] == 100.0
+assert partial["ratings"]["b"]["rating"] == 110.0
+assert partial["clamps"] == 1
+print("FLOOR_CLAMP_CONSERVATION_OK")
+
+# --- A closed season keeps the standings it had at close (#1314) ---
+history_state = t.new_state()
+t.record_match(history_state, "A", "B", 1.0)
+t.record_match(history_state, "A", "B", 1.0)
+history_state["season_matches"] = 24
+closed = t.rotate_season(history_state)
+assert closed is not None
+live_ids = {id(row) for row in history_state["ratings"].values()}
+assert all(id(row) not in live_ids for row in closed["standings"])
+closed_at_close = json.loads(json.dumps(closed["standings"], sort_keys=True))
+t.record_match(history_state, "A", "B", 0.0)
+t.record_match(history_state, "A", "B", 0.0)
+assert closed["standings"] == closed_at_close, closed["standings"]
+assert history_state["past_seasons"][0] == closed
+with tempfile.TemporaryDirectory(prefix="arena-history-") as tmp:
+    path = os.path.join(tmp, "arena_tournaments.json")
+    assert t.save_state(history_state, path)
+    saved = json.load(open(path, encoding="utf-8"))
+    assert saved["past_seasons"][0]["standings"] == closed_at_close
+
+legacy_rows = [{"name": "A", "rating": 1030.53}]
+migrated = t._migrate(
+    {
+        "version": t.STATE_VERSION,
+        "season": 2,
+        "past_seasons": [{"season": 1, "matches": 24, "standings": legacy_rows}],
+    }
+)
+assert migrated["past_seasons"][0]["standings"] == legacy_rows
+assert migrated["past_seasons"][0]["standings"] is not legacy_rows
+assert migrated["past_seasons"][0]["standings"][0] is not legacy_rows[0]
+print("CLOSED_SEASON_IMMUTABILITY_OK")
+
+# --- A bout rejects names that resolve to one row (#1315) ---
+collision = t.new_state()
+try:
+    t.record_match(collision, "Same", "same", 1.0)
+except ValueError as error:
+    assert "distinct" in str(error), error
+else:
+    raise AssertionError("same-key names were accepted")
+assert collision == t.new_state(), collision
+for first, second in (("Same", " SAME "), ("same", "Same")):
+    try:
+        t.record_match(collision, first, second, 0.5)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"same-key names were accepted: {first!r}, {second!r}")
+assert collision == t.new_state(), collision
+
+clean = t.new_state()
+deltas = t.record_match(clean, "Alpha", "Beta", 1.0)
+assert clean["ratings"]["alpha"]["rating"] == 1016.0
+assert clean["ratings"]["beta"]["rating"] == 984.0
+assert deltas == (16.0, -16.0), deltas
+assert deltas == (
+    round(clean["ratings"]["alpha"]["rating"] - t.DEFAULT_RATING, 2),
+    round(clean["ratings"]["beta"]["rating"] - t.DEFAULT_RATING, 2),
+)
+print("DISTINCT_COMPETITORS_OK")
+
 print("ALL_ARENA_TOURNAMENT_OK")
