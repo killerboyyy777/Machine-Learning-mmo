@@ -2538,6 +2538,37 @@ def _accumulate_lineage(summary, entry):
     return True
 
 
+def _lineage_copy(summary):
+    return {
+        "version": LINEAGE_SUMMARY_VERSION,
+        "breeds": summary["breeds"],
+        "max_depth": summary["max_depth"],
+        "depth": dict(summary["depth"]),
+        "parents": dict(summary["parents"]),
+        "owner_depth": dict(summary["owner_depth"]),
+    }
+
+
+def _lineage_with_window(base, entries):
+    """Lifetime history plus the bounded done rows, in their original time order.
+
+    The bounded rows are never folded into the durable summary, so a breed that
+    finishes after a newer one still gets its depth from the earlier breed.
+    """
+    summary = _lineage_copy(base)
+    for entry in sorted(_done_lineage_entries(entries), key=_lineage_sort_key):
+        _accumulate_lineage(summary, entry)
+    return summary
+
+
+def _done_lineage_entries(entries):
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("state") == "done"
+    ]
+
+
 def _lineage_snapshot_from_summary(summary):
     depth_counts = {int(level): count for level, count in summary["depth"].items()}
     return {
@@ -2563,33 +2594,28 @@ def _write_breeding_journal(entries):
     # A pending entry is the only copy of an unapplied delta. begin_breeding_journal
     # refuses new work at the bound instead of dropping one here.
     room = BREED_JOURNAL_MAX_ENTRIES - len(pending)
-    kept = pending + (done[-room:] if room > 0 else [])
+    kept_done = done[-room:] if room > 0 else []
+    pruned_done = done[:-room] if room > 0 else done
+    kept = pending + kept_done
     payload = _load_breeding_journal_payload()
-    summary = (
+    base = (
         _normalize_lineage_summary(payload.get("lineage"))
         if payload is not None
         else None
     )
-    trusted = summary is not None
-    if summary is None:
-        summary = _new_lineage_summary()
-    # A counted marker travels with the retained entry, so the aggregate grows
-    # once per breed even after older entries have been pruned. Both land in
-    # this one atomic write with the done transition that triggered it.
-    uncounted = (
-        row
-        for row in kept
-        if row.get("state") == "done" and not (trusted and row.get("lineage_counted"))
-    )
-    for entry in sorted(uncounted, key=_lineage_sort_key):
-        if _accumulate_lineage(summary, entry):
-            entry["lineage_counted"] = True
+    if base is None:
+        base = _new_lineage_summary()
+    # Rows leaving the bounded journal are the oldest ones. Folding them into
+    # the durable summary in time order keeps sender depths intact for the
+    # rows that stay. Both changes land in this one atomic write.
+    for entry in sorted(pruned_done, key=_lineage_sort_key):
+        _accumulate_lineage(base, entry)
     return _atomic_json_write(
         BREED_JOURNAL_FILE,
         {
             "version": BREED_JOURNAL_VERSION,
             "entries": kept,
-            "lineage": summary,
+            "lineage": base,
         },
         generations=0,
     )
@@ -16265,31 +16291,23 @@ def _dungeon_clears_snapshot():
 def _companion_lineage_snapshot():
     """Lifetime breeding aggregates from the durable summary (#1299).
 
-    The recovery journal keeps only the newest 16 done entries, so deriving the
-    widgets from that window loses old breeds and shortens later chains. Each
-    breed is folded into the summary when its journal entry commits, and the
-    summary carries the counts and sender depths across compaction and restart.
-    A journal written before the summary existed is folded in here instead.
+    The recovery journal keeps only the newest 16 done entries. Older breeds
+    are held as a compact cumulative summary in the same file, and the retained
+    rows are replayed in their original time order on top of it. That keeps
+    lifetime counts and sender depths across compaction and restart, and keeps
+    a breed that finished early from being counted by a later one's depth.
+    A journal written before the summary existed works from its retained rows.
     """
     payload = _load_breeding_journal_payload()
-    summary = (
+    base = (
         _normalize_lineage_summary(payload.get("lineage"))
         if payload is not None
         else None
     )
-    trusted = summary is not None
-    if summary is None:
-        summary = _new_lineage_summary()
-    entries = [
-        entry
-        for entry in (payload.get("entries", []) if payload is not None else [])
-        if isinstance(entry, dict) and entry.get("state") == "done"
-    ]
-    for entry in sorted(entries, key=_lineage_sort_key):
-        if trusted and entry.get("lineage_counted"):
-            continue
-        _accumulate_lineage(summary, entry)
-    return _lineage_snapshot_from_summary(summary)
+    if base is None:
+        base = _new_lineage_summary()
+    entries = payload.get("entries", []) if payload is not None else []
+    return _lineage_snapshot_from_summary(_lineage_with_window(base, entries))
 
 
 def world_snapshot():

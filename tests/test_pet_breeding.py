@@ -1009,7 +1009,7 @@ def test_lineage_survives_journal_compaction():
                 "owner_depth",
             }, summary
             assert summary["version"] == srv.LINEAGE_SUMMARY_VERSION
-            assert summary["breeds"] == total, summary
+            assert summary["breeds"] == total - srv.BREED_JOURNAL_MAX_ENTRIES, summary
 
             shot = srv._companion_lineage_snapshot()
             assert shot == srv.world_snapshot()["companion_lineage"]
@@ -1049,6 +1049,81 @@ def test_lineage_survives_journal_compaction():
         finally:
             _restore_journal(saved)
         print("LINEAGE_COMPACTION_RESTART_OK")
+
+
+def test_lineage_uses_entry_time_order():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+            entries = [
+                {
+                    "id": "txA",
+                    "state": "pending",
+                    "created_at": 1.0,
+                    "sender": "alice",
+                    "target": "bob",
+                    "child": {"breed_tx": "txA"},
+                },
+                {
+                    "id": "txB",
+                    "state": "pending",
+                    "created_at": 2.0,
+                    "sender": "alice",
+                    "target": "carol",
+                    "child": {"breed_tx": "txB"},
+                },
+            ]
+            srv._atomic_json_write(
+                srv.BREED_JOURNAL_FILE,
+                {"version": srv.BREED_JOURNAL_VERSION, "entries": entries},
+                generations=0,
+            )
+            assert srv.finish_breeding_journal("txB")
+            assert srv.finish_breeding_journal("txA")
+            shot = srv._companion_lineage_snapshot()
+            assert shot["breeds"] == 2, shot
+            assert shot["max_depth"] == 2, shot
+            assert shot["depth"] == [
+                {"depth": 1, "offspring": 1},
+                {"depth": 2, "offspring": 1},
+            ], shot
+        finally:
+            _restore_journal(saved)
+        print("LINEAGE_TIME_ORDER_OK")
+
+
+def test_lineage_reflects_pending_state():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+            child = srv._normalize_companion_record(
+                {
+                    "species": "wolf",
+                    "name": "Wolf",
+                    "level": 1,
+                    "hp": 26,
+                    "breed_tx": "pending_tx",
+                }
+            )
+            assert srv.begin_breeding_journal(
+                "pending_tx",
+                "alice",
+                "bob",
+                1,
+                1,
+                (0.0, 0.0, 0.0),
+                child,
+                "scores_first",
+            )
+            assert srv.finish_breeding_journal("pending_tx")
+            assert srv._companion_lineage_snapshot()["breeds"] == 1
+            assert srv.finish_breeding_journal("pending_tx", done=False)
+            assert srv._companion_lineage_snapshot()["breeds"] == 0
+            assert srv.finish_breeding_journal("pending_tx")
+            assert srv._companion_lineage_snapshot()["breeds"] == 1
+        finally:
+            _restore_journal(saved)
+        print("LINEAGE_PENDING_STATE_OK")
 
 
 def test_observation_contract():
@@ -1091,6 +1166,8 @@ def main():
             test_later_done_breed_keeps_treasury_after_replay()
             test_lineage_snapshot()
             test_lineage_survives_journal_compaction()
+            test_lineage_uses_entry_time_order()
+            test_lineage_reflects_pending_state()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file
