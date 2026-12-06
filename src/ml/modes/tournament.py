@@ -52,6 +52,10 @@ def _count(value, cap=1000000):
     return max(0, min(int(_number(value, 0.0)), cap))
 
 
+def _copy_rows(rows):
+    return [dict(row) for row in rows if isinstance(row, dict)]
+
+
 def _rating_row(key, rec):
     if not isinstance(rec, dict):
         return None
@@ -104,7 +108,12 @@ def _migrate(data):
     for field, cap in _CAPS.items():
         value = data.get(field)
         if isinstance(value, list):
-            state[field] = [row for row in value if isinstance(row, dict)][-cap:]
+            rows = _copy_rows(value)[-cap:]
+            if field == "past_seasons":
+                for row in rows:
+                    if isinstance(row.get("standings"), list):
+                        row["standings"] = _copy_rows(row["standings"])
+            state[field] = rows
     state["clamps"] = _count(data.get("clamps"))
     highest = max((_count(row.get("id")) for row in state["tournaments"]), default=0)
     state["next_tournament"] = max(1, _count(data.get("next_tournament")), highest + 1)
@@ -178,11 +187,28 @@ def record_match(state, a, b, score_a):
     score_a = _number(score_a, 0.5)
     if not 0.0 <= score_a <= 1.0:
         raise ValueError(f"score_a must be between 0 and 1, got {score_a!r}")
+    left_key, right_key = str(a or "").strip().lower(), str(b or "").strip().lower()
+    if not left_key or not right_key:
+        raise ValueError("a competitor needs a name")
+    if left_key == right_key:
+        raise ValueError("a bout needs two distinct competitor names")
     left, right = _row(state, a), _row(state, b)
     before_a, before_b = left["rating"], right["rating"]
     delta = K_FACTOR * (score_a - expected_score(before_a, before_b))
-    after_a = max(RATING_FLOOR, round(before_a + delta, 2))
-    after_b = max(RATING_FLOOR, round(before_b - delta, 2))
+    if delta >= 0.0:
+        raw = round(before_b - delta, 2)
+        clamped = max(RATING_FLOOR, raw)
+        applied_b = round(clamped - before_b, 2)
+        applied_a = round(-applied_b, 2) if applied_b else 0.0
+    else:
+        raw = round(before_a + delta, 2)
+        clamped = max(RATING_FLOOR, raw)
+        applied_a = round(clamped - before_a, 2)
+        applied_b = round(-applied_a, 2) if applied_a else 0.0
+    if clamped != raw:
+        state["clamps"] += 1
+    after_a = round(before_a + applied_a, 2)
+    after_b = round(before_b + applied_b, 2)
     left["rating"], right["rating"] = after_a, after_b
     left["peak"] = round(max(left["peak"], after_a), 2)
     right["peak"] = round(max(right["peak"], after_b), 2)
@@ -195,10 +221,8 @@ def record_match(state, a, b, score_a):
             row["losses"] += 1
         else:
             row["draws"] += 1
-    if after_a == RATING_FLOOR or after_b == RATING_FLOOR:
-        state["clamps"] += 1
     state["season_matches"] += 1
-    return round(after_a - before_a, 2), round(after_b - before_b, 2)
+    return applied_a, applied_b
 
 
 def standings(state):
@@ -217,7 +241,7 @@ def rotate_season(state, matches_per_season=None):
     summary = {
         "season": state["season"],
         "matches": state["season_matches"],
-        "standings": standings(state),
+        "standings": _copy_rows(standings(state)),
     }
     state["past_seasons"].append(summary)
     state["past_seasons"] = state["past_seasons"][-MAX_PAST_SEASONS:]
