@@ -31,7 +31,11 @@ Usage::
     python src/ml/balance.py scale-evidence \
         --single balance/measurements-smoke-700.json \
         --multi balance/measurements-smoke-700-r1.json \
-        --single-ranks 1 --multi-ranks 4 --multi-total-steps 2000
+        --single-ranks 1 --multi-ranks 4 --multi-total-steps 2000 \
+        --single-actual-steps 500 --multi-actual-steps 500
+
+    Both actual step counts are required. A report without them is marked
+    incomplete instead of treating the requested budget as observed execution.
 
 Override the thresholds without editing code with ``--thresholds FILE``, a
 JSON object deep-merged over :data:`DEFAULT_THRESHOLDS`; profile overrides
@@ -1371,6 +1375,8 @@ SCALE_TOLERANCE_PCT = 5.0
 
 def per_agent_steps(total, ranks):
     """Per-rank budget, matching distributed.step_budget without importing torch."""
+    if isinstance(ranks, bool) or not isinstance(ranks, int) or ranks <= 0:
+        raise ValueError(f"ranks must be a positive integer, got {ranks!r}")
     if total is None or total <= 0:
         return None
     return total if ranks <= 1 else total // ranks
@@ -1437,10 +1443,26 @@ def distributed_scale_evidence(single, multi, tolerance_pct=SCALE_TOLERANCE_PCT)
             raise ValueError("scale evidence needs both runs on the same seed")
 
     budget = single["budget_per_agent"]
-    budget_match = budget is not None and budget == multi["budget_per_agent"]
+    multi_budget = multi["budget_per_agent"]
+    budget_match = budget is not None and budget == multi_budget
+    observed_single = single["steps_per_agent"]
+    observed_multi = multi["steps_per_agent"]
+    missing = [
+        name
+        for name, value in (("single", observed_single), ("multi", observed_multi))
+        if value is None
+    ]
     steps_match = None
-    if single["steps_per_agent"] is not None and multi["steps_per_agent"] is not None:
-        steps_match = single["steps_per_agent"] == multi["steps_per_agent"] == budget
+    if not missing:
+        steps_match = observed_single == observed_multi == budget == multi_budget
+    if steps_match is True:
+        reason = None
+    elif missing:
+        reason = "missing actual per-agent steps: " + ", ".join(missing)
+    elif budget is None or multi_budget is None:
+        reason = "no requested per-agent budget to compare against"
+    else:
+        reason = "observed per-agent steps differ from the requested budget"
 
     fingerprints = {
         "single": single["fingerprint"],
@@ -1482,6 +1504,8 @@ def distributed_scale_evidence(single, multi, tolerance_pct=SCALE_TOLERANCE_PCT)
         "step_budget": {
             "match": budget_match,
             "observed_match": steps_match,
+            "complete": steps_match is True,
+            "reason": reason,
             "per_agent": {
                 "single": budget,
                 "multi": multi["budget_per_agent"],
@@ -2686,15 +2710,24 @@ def cmd_scale_evidence(args):
         print(f"[balance] scale evidence: {exc}", file=sys.stderr)
         return 2
     determinism = report["determinism"]
+    step_budget = report["step_budget"]
     print(
         f"[balance] scale evidence seed={report['seed']} "
         f"fingerprint_match={determinism['fingerprint_match']} "
-        f"step_budget_match={report['step_budget']['match']} "
+        f"step_budget_match={step_budget['match']} "
+        f"step_budget_complete={step_budget['complete']} "
+        f"observed_match={step_budget['observed_match']} "
         f"throughput_ratio={report['throughput']['multi_over_single']}",
         flush=True,
     )
     _write_json(args.out, report)
     print(f"[balance] scale evidence: {args.out}")
+    if not step_budget["complete"]:
+        print(
+            f"[balance] scale evidence incomplete: {step_budget['reason']}",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 
@@ -2939,8 +2972,18 @@ def parse_args(argv=None):
         help="multi-rank total step budget, split by --multi-ranks "
         "(default: meta.max_steps)",
     )
-    scale.add_argument("--single-actual-steps", type=int, default=None)
-    scale.add_argument("--multi-actual-steps", type=int, default=None)
+    scale.add_argument(
+        "--single-actual-steps",
+        type=int,
+        default=None,
+        help="observed one-rank steps per agent (required for complete evidence)",
+    )
+    scale.add_argument(
+        "--multi-actual-steps",
+        type=int,
+        default=None,
+        help="observed multi-rank steps per agent (required for complete evidence)",
+    )
     scale.add_argument("--out", default="balance/distributed-scale-evidence.json")
 
     return parser.parse_args(argv)
