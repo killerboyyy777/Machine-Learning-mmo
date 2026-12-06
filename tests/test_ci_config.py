@@ -46,6 +46,10 @@ WORKFLOWS = (
     "docs.yml",
 )
 
+LYCHEE_PIN = "lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8"
+LYCHEE_OLD_PIN = "lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411"
+PYPI_PIN = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
+
 
 def _workflow(name):
     return (WF / name).read_text(encoding="utf-8")
@@ -193,6 +197,26 @@ def test_no_mutable_branch_refs():
     print("NO_MUTABLE_REFS_OK")
 
 
+def test_actions_are_pinned_to_shas():
+    sha = re.compile(r"^[0-9a-f]{40}$")
+    seen = 0
+    for name in WORKFLOWS:
+        for line in _workflow(name).splitlines():
+            match = re.search(r"\buses:\s+(\S+)(?:\s+#\s*(\S+))?\s*$", line)
+            if not match:
+                continue
+            ref = match.group(1)
+            if ref.startswith("./"):
+                continue
+            owner, sep, version = ref.partition("@")
+            assert sep and "/" in owner, (name, line)
+            assert sha.fullmatch(version), (name, line)
+            assert match.group(2), (name, line)
+            seen += 1
+    assert seen >= 56, seen
+    print("ACTIONS_PINNED_OK")
+
+
 def test_offline_covers_policy_budget_and_wheel():
     offline = _workflow("tests.yml").split("  live:", 1)[0]
     assert "python tests/test_policy_budget.py" in offline
@@ -229,13 +253,17 @@ def test_docs_check_names_and_pins():
     links = [
         step
         for step in jobs["links"]["steps"]
-        if any(line == "uses: lycheeverse/lychee-action@v2.9.0" for line in step)
+        if any(line == "uses: " + LYCHEE_PIN for line in step)
     ]
     assert len(links) == 1, "lychee step missing or duplicated"
     block = links[0]
     assert _lines(block, "uses: lycheeverse/lychee-action@") == [
-        "uses: lycheeverse/lychee-action@v2.9.0"
+        "uses: " + LYCHEE_PIN
     ], "lychee action pin"
+    assert (
+        text.count("uses: " + LYCHEE_PIN + " # v2.9.0") == 1
+    ), "lychee version comment"
+    assert "lycheeverse/lychee-action@v2.9.0" not in text, "lychee tag not pinned"
     assert _lines(block, "lycheeVersion:") == [
         "lycheeVersion: v0.24.2"
     ], "lychee version pin"
@@ -338,7 +366,7 @@ def test_docs_normalization_matches_yaml():
 def test_docs_guard_rejects_disabled_checks(root=None):
     base = Path(root) if root is not None else ROOT
     run_step = "      - run: codespell $(git ls-files '*.md')\n"
-    lychee_step = "      - uses: lycheeverse/lychee-action@v2.9.0\n"
+    lychee_step = "      - uses: " + LYCHEE_PIN + " # v2.9.0\n"
     install_step = "      - run: pip install codespell==2.4.1\n"
     render_step = "      - name: Render README to HTML\n"
     fail_line = "          fail: true\n"
@@ -361,7 +389,13 @@ def test_docs_guard_rejects_disabled_checks(root=None):
         ("lychee fail missing", fail_line, ""),
         ("offline flag removed", "--offline ", ""),
         ("anchor flag removed", "--include-fragments=anchor-only ", ""),
-        ("lychee action pin changed", "lychee-action@v2.9.0", "lychee-action@v2.8.0"),
+        ("lychee action pin changed", LYCHEE_PIN, LYCHEE_OLD_PIN),
+        (
+            "lychee version comment changed",
+            LYCHEE_PIN + " # v2.9.0",
+            LYCHEE_PIN + " # v2.8.0",
+        ),
+        ("lychee version comment removed", " # v2.9.0", ""),
         ("lychee version changed", "lycheeVersion: v0.24.2", "lycheeVersion: v0.23.0"),
         ("codespell pin changed", "codespell==2.4.1", "codespell==2.5.0"),
         ("markdown pin changed", "markdown==3.8", "markdown==3.7"),
@@ -494,7 +528,8 @@ def test_release_version_guard():
     assert text.count(guard) == 2, text.count(guard)
     assert text.rindex(guard) < text.index("python -m build")
     assert "id-token: write" in text
-    assert "pypa/gh-action-pypi-publish@release/v1" in text
+    assert "uses: " + PYPI_PIN + " # release/v1" in text
+    assert "pypa/gh-action-pypi-publish@release/v1" not in text
 
     # A fixed fixture keeps the check independent of the version currently
     # pinned in the repo, which is bumped before a release tag is cut.
@@ -599,6 +634,7 @@ if __name__ == "__main__":
     test_dependabot_ecosystems()
     test_labeler_area_ci()
     test_no_mutable_branch_refs()
+    test_actions_are_pinned_to_shas()
     test_offline_covers_policy_budget_and_wheel()
     test_every_test_script_is_wired()
     test_docs_check_names_and_pins()
