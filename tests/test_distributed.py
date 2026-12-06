@@ -1185,6 +1185,8 @@ def test_scale_budget_matches_distributed_rounding():
 def test_distributed_scale_evidence_records_comparisons():
     single = balance.scale_run(_balance_measurement(), 1, None, 500)
     multi = balance.scale_run(_balance_measurement(), 4, 2000, 500)
+    # The elapsed span comes from fixed UTC strings, not a live stopwatch.
+    assert single["elapsed_s"] == 600.0
     report = balance.distributed_scale_evidence(single, multi)
     assert report["schema"] == balance.SCALE_EVIDENCE_SCHEMA
     assert report["seed"] == 700

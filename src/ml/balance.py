@@ -47,6 +47,7 @@ away.
 
 import argparse
 import asyncio
+import calendar
 import copy
 import hashlib
 import json
@@ -1382,7 +1383,7 @@ def _elapsed_seconds(meta):
         finish = time.strptime(meta["finished_at_utc"], "%Y-%m-%dT%H:%M:%SZ")
     except (KeyError, TypeError, ValueError):
         return None
-    seconds = time.mktime(finish) - time.mktime(start)
+    seconds = calendar.timegm(finish) - calendar.timegm(start)
     return seconds if seconds > 0 else None
 
 
