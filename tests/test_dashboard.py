@@ -867,18 +867,18 @@ assert (
 ), "expected two carried-only ammo filters in the dashboard"
 print("AMMO_DOCS_OK")
 
-# --- #317 companion lineage: read-only generation and prolific-parent views ---
+# --- #317 companion breeding: read-only depth and prolific-parent views ---
 for wid in (
     "lin-breeds",
-    "lin-maxgen",
+    "lin-maxdepth",
     "lin-parents",
-    "lineageGenerations",
-    "noLineageGenerations",
+    "lineageDepth",
+    "noLineageDepth",
     "lineageParents",
     "noLineageParents",
 ):
     assert f'id="{wid}"' in html, f"missing lineage widget {wid}"
-assert 'data-sort="lineageGenerations"' in html
+assert 'data-sort="lineageDepth"' in html
 assert 'data-sort="lineageParents"' in html
 assert "function renderCompanionLineage" in html
 assert "s.companion_lineage || {}" in html

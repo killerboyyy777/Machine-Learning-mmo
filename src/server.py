@@ -16133,10 +16133,11 @@ def _dungeon_clears_snapshot():
 
 
 def _companion_lineage_snapshot():
-    """Read-only lineage aggregates from applied breeding journal entries (#317).
+    """Read-only breeding aggregates from applied journal entries (#317).
 
-    Generations follow the journal in time order, so an owner's depth is already
-    known when a later entry uses it; no parent pet id is stored on a child.
+    Depth follows player names because a child stores no parent pet id. It is a
+    chain length, not pet ancestry, so the journal is read in time order and
+    each owner keeps the deepest chain they have reached so far.
     """
     entries = [
         entry for entry in _load_breeding_journal() if entry.get("state") == "done"
@@ -16148,7 +16149,7 @@ def _companion_lineage_snapshot():
         )
     )
     owner_depth = {}
-    child_depth = {}
+    chain_depth = {}
     parent_counts = {}
     for entry in entries:
         txid = str(entry.get("id") or "")
@@ -16160,21 +16161,21 @@ def _companion_lineage_snapshot():
         sender = str(entry.get("sender") or "").strip().lower()
         target = str(entry.get("target") or "").strip().lower()
         depth = 1 + max(owner_depth.get(sender, 0), owner_depth.get(target, 0))
-        child_depth[txid] = depth
+        chain_depth[txid] = depth
         owner_depth[sender] = max(owner_depth.get(sender, 0), depth)
         for parent in (sender, target):
             if parent:
                 parent_counts[parent] = parent_counts.get(parent, 0) + 1
-    gen_counts = {}
-    for depth in child_depth.values():
-        gen_counts[depth] = gen_counts.get(depth, 0) + 1
+    depth_counts = {}
+    for depth in chain_depth.values():
+        depth_counts[depth] = depth_counts.get(depth, 0) + 1
     return {
-        "breeds": len(child_depth),
+        "breeds": len(chain_depth),
         "parents": len(parent_counts),
-        "max_generation": max(child_depth.values(), default=0),
-        "generations": [
-            {"generation": depth, "offspring": gen_counts[depth]}
-            for depth in sorted(gen_counts)
+        "max_depth": max(chain_depth.values(), default=0),
+        "depth": [
+            {"depth": depth, "offspring": depth_counts[depth]}
+            for depth in sorted(depth_counts)
         ],
         "prolific": [
             {"parent": name, "offspring": count}

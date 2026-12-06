@@ -482,18 +482,18 @@
     <div id="agentActivity"></div>
   </div>
   <div class="panel">
-    <h2>Companion lineage <span class="legend">from the retained breeding journal</span></h2>
+    <h2>Companion breeding <span class="legend">retained journal; depth follows players, not individual pets</span></h2>
     <div class="statrow">
       <div class="stat"><div class="v" id="lin-breeds">-</div><div class="l">offspring recorded</div></div>
-      <div class="stat"><div class="v" id="lin-maxgen">-</div><div class="l">deepest generation</div></div>
+      <div class="stat"><div class="v" id="lin-maxdepth">-</div><div class="l">deepest breed chain</div></div>
       <div class="stat"><div class="v" id="lin-parents">-</div><div class="l">parents seen</div></div>
     </div>
-    <h3 style="margin-top:10px">Generation distribution</h3>
-    <div class="tscroll"><table data-sort="lineageGenerations">
-      <thead><tr><th>generation</th><th>offspring</th></tr></thead>
-      <tbody id="lineageGenerations"></tbody>
+    <h3 style="margin-top:10px">Breed depth distribution</h3>
+    <div class="tscroll"><table data-sort="lineageDepth">
+      <thead><tr><th>depth</th><th>offspring</th></tr></thead>
+      <tbody id="lineageDepth"></tbody>
     </table></div>
-    <p class="empty" id="noLineageGenerations" style="display:none">No breeds recorded yet.</p>
+    <p class="empty" id="noLineageDepth" style="display:none">No breeds recorded yet.</p>
     <h3 style="margin-top:10px">Prolific parents</h3>
     <div class="tscroll"><table data-sort="lineageParents">
       <thead><tr><th>parent</th><th>offspring</th></tr></thead>
@@ -1936,19 +1936,18 @@ function renderAgents(players) {
     </div>`).join("") || `<span class="empty">No tracked actions yet.</span>`);
 }
 
-// Companion lineage (#317): read-only views of applied breeding journal rows.
 function renderCompanionLineage(l) {
   const d = l || {};
-  const gens = d.generations || [];
+  const depths = d.depth || [];
   const parents = d.prolific || [];
   const set = (id, v) => { const el = $(id); if (el) el.textContent = v ?? 0; };
   set("lin-breeds", d.breeds);
-  set("lin-maxgen", d.max_generation);
+  set("lin-maxdepth", d.max_depth);
   set("lin-parents", d.parents);
-  $("noLineageGenerations").style.display = gens.length ? "none" : "";
-  setHTML("lineageGenerations", sortRows("lineageGenerations", gens,
-    [g => g.generation, g => g.offspring], 0, 1).map(g => `
-    <tr><td>${g.generation}</td><td>${g.offspring}</td></tr>`).join(""));
+  $("noLineageDepth").style.display = depths.length ? "none" : "";
+  setHTML("lineageDepth", sortRows("lineageDepth", depths,
+    [g => g.depth, g => g.offspring], 0, 1).map(g => `
+    <tr><td>${g.depth}</td><td>${g.offspring}</td></tr>`).join(""));
   $("noLineageParents").style.display = parents.length ? "none" : "";
   setHTML("lineageParents", sortRows("lineageParents", parents,
     [p => p.parent, p => p.offspring], 1, -1).map(p => `

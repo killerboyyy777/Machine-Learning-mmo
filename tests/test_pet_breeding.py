@@ -950,10 +950,10 @@ def test_lineage_snapshot():
     shot = srv._companion_lineage_snapshot()
     assert shot["breeds"] == 3, shot
     assert shot["parents"] == 4, shot
-    assert shot["max_generation"] == 2, shot
-    assert shot["generations"] == [
-        {"generation": 1, "offspring": 2},
-        {"generation": 2, "offspring": 1},
+    assert shot["max_depth"] == 2, shot
+    assert shot["depth"] == [
+        {"depth": 1, "offspring": 2},
+        {"depth": 2, "offspring": 1},
     ], shot
     assert shot["prolific"] == [
         {"parent": "alice", "offspring": 2},
