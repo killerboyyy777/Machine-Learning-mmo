@@ -1182,6 +1182,24 @@ def test_scale_budget_matches_distributed_rounding():
     print("SCALE_BUDGET_OK")
 
 
+def test_scale_ranks_are_positive_integers():
+    for ranks in (0, -1, 1.5, True, "4"):
+        try:
+            balance.per_agent_steps(2000, ranks)
+        except ValueError as exc:
+            assert "positive integer" in str(exc)
+        else:
+            raise AssertionError(f"rank {ranks!r} was not rejected")
+    try:
+        balance.scale_run(_balance_measurement(), 0, 2000, 500)
+    except ValueError as exc:
+        assert "positive integer" in str(exc)
+    else:
+        raise AssertionError("scale_run accepted zero ranks")
+    assert balance.per_agent_steps(2000, 4) == 500
+    print("SCALE_RANKS_OK")
+
+
 def test_distributed_scale_evidence_records_comparisons():
     single = balance.scale_run(_balance_measurement(), 1, None, 500)
     multi = balance.scale_run(_balance_measurement(), 4, 2000, 500)
@@ -1193,6 +1211,9 @@ def test_distributed_scale_evidence_records_comparisons():
     assert report["determinism"]["fingerprint_match"] is True
     assert report["step_budget"]["match"] is True
     assert report["step_budget"]["observed_match"] is True
+    assert report["step_budget"]["complete"] is True
+    assert report["step_budget"]["reason"] is None
+    assert report["step_budget"]["observed"] == {"single": 500, "multi": 500}
     assert report["step_budget"]["per_agent"] == {"single": 500, "multi": 500}
     assert report["determinism"]["within_tolerance"]["episodes"] is True
     # The throughput ratio is evidence for review, never a timing assertion.
@@ -1212,12 +1233,19 @@ def test_distributed_scale_evidence_records_comparisons():
     assert changed["step_budget"]["match"] is True
 
     short = balance.scale_run(_balance_measurement(), 4, 2000, 499)
-    assert (
-        balance.distributed_scale_evidence(single, short)["step_budget"][
-            "observed_match"
-        ]
-        is False
-    )
+    short_report = balance.distributed_scale_evidence(single, short)
+    assert short_report["step_budget"]["observed_match"] is False
+    assert short_report["step_budget"]["complete"] is False
+    assert "differ" in short_report["step_budget"]["reason"]
+
+    blind_single = balance.scale_run(_balance_measurement(), 1)
+    blind_multi = balance.scale_run(_balance_measurement(), 4, 2000)
+    blind = balance.distributed_scale_evidence(blind_single, blind_multi)
+    assert blind["step_budget"]["match"] is True
+    assert blind["step_budget"]["observed"] == {"single": None, "multi": None}
+    assert blind["step_budget"]["observed_match"] is None
+    assert blind["step_budget"]["complete"] is False
+    assert "missing" in blind["step_budget"]["reason"]
 
     other_seed = balance.scale_run(_balance_measurement(seed=701), 4, 2000, 500)
     try:
@@ -1258,34 +1286,73 @@ def test_scale_evidence_cli_writes_json():
             with open(path, "w", encoding="ascii") as handle:
                 json.dump(_balance_measurement(), handle)
             paths.append(path)
+
+        def argv_for(single_path, output, actual=None, ranks=(1, 4)):
+            argv = [
+                "scale-evidence",
+                "--single",
+                single_path,
+                "--multi",
+                paths[1],
+                "--single-ranks",
+                str(ranks[0]),
+                "--multi-ranks",
+                str(ranks[1]),
+                "--multi-total-steps",
+                "2000",
+                "--out",
+                output,
+            ]
+            if actual is not None:
+                argv += [
+                    "--single-actual-steps",
+                    str(actual[0]),
+                    "--multi-actual-steps",
+                    str(actual[1]),
+                ]
+            return argv
+
         out = os.path.join(tmp, "evidence.json")
-        argv = [
-            "scale-evidence",
-            "--single",
-            paths[0],
-            "--multi",
-            paths[1],
-            "--single-ranks",
-            "1",
-            "--multi-ranks",
-            "4",
-            "--multi-total-steps",
-            "2000",
-            "--out",
-            out,
-        ]
-        assert balance.main(argv) == 0
+        assert balance.main(argv_for(paths[0], out, (500, 500))) == 0
         with open(out, encoding="utf-8") as handle:
             report = json.load(handle)
         assert report["schema"] == balance.SCALE_EVIDENCE_SCHEMA
         assert report["determinism"]["fingerprint_match"] is True
-        assert report["step_budget"]["match"] is True
+        budget = report["step_budget"]
+        assert budget["match"] is True
+        assert budget["observed"] == {"single": 500, "multi": 500}
+        assert budget["observed_match"] is True
+        assert budget["complete"] is True
+        assert budget["reason"] is None
+
+        missing_out = os.path.join(tmp, "missing.json")
+        assert balance.main(argv_for(paths[0], missing_out)) == 2
+        with open(missing_out, encoding="utf-8") as handle:
+            missing_report = json.load(handle)
+        assert missing_report["step_budget"]["match"] is True
+        assert missing_report["step_budget"]["observed"] == {
+            "single": None,
+            "multi": None,
+        }
+        assert missing_report["step_budget"]["observed_match"] is None
+        assert missing_report["step_budget"]["complete"] is False
+        assert "missing" in missing_report["step_budget"]["reason"]
+
+        wrong_out = os.path.join(tmp, "wrong.json")
+        assert balance.main(argv_for(paths[0], wrong_out, (500, 499))) == 2
+        with open(wrong_out, encoding="utf-8") as handle:
+            wrong_report = json.load(handle)
+        assert wrong_report["step_budget"]["observed_match"] is False
+        assert wrong_report["step_budget"]["complete"] is False
+        assert "differ" in wrong_report["step_budget"]["reason"]
+
+        bad_ranks = os.path.join(tmp, "bad-ranks.json")
+        assert balance.main(argv_for(paths[0], bad_ranks, (500, 500), (0, 4))) == 2
 
         mismatch = os.path.join(tmp, "other.json")
         with open(mismatch, "w", encoding="ascii") as handle:
             json.dump(_balance_measurement(seed=701), handle)
-        argv[4] = mismatch
-        assert balance.main(argv) == 2
+        assert balance.main(argv_for(mismatch, out, (500, 500))) == 2
     print("SCALE_EVIDENCE_CLI_OK")
 
 
@@ -1321,6 +1388,7 @@ def main():
         test_final_step_best_matches_local_farm()
     test_fingerprint_separates_wall_clock()
     test_scale_budget_matches_distributed_rounding()
+    test_scale_ranks_are_positive_integers()
     test_distributed_scale_evidence_records_comparisons()
     test_gate_seed_skip_and_repeat_default_unchanged()
     test_scale_evidence_cli_writes_json()
