@@ -27,6 +27,12 @@ Usage::
     python src/ml/balance.py baseline --seed 700 --commit 8f7453 \
         --out balance/baseline-08f7453.json
 
+    # Opt-in scale evidence: one rank vs four ranks at the same seed
+    python src/ml/balance.py scale-evidence \
+        --single balance/measurements-smoke-700.json \
+        --multi balance/measurements-smoke-700-r1.json \
+        --single-ranks 1 --multi-ranks 4 --multi-total-steps 2000
+
 Override the thresholds without editing code with ``--thresholds FILE``, a
 JSON object deep-merged over :data:`DEFAULT_THRESHOLDS`; profile overrides
 in :data:`PROFILES` only relax checks a shorter profile cannot exercise.
@@ -41,6 +47,8 @@ away.
 
 import argparse
 import asyncio
+import calendar
+import copy
 import hashlib
 import json
 import math
@@ -60,6 +68,7 @@ if _ROOT not in sys.path:
 
 REPORT_SCHEMA = "balance_report/v1"
 BASELINE_SCHEMA = "balance_baseline/v1"
+SCALE_EVIDENCE_SCHEMA = "ml_distributed_scale_evidence/v1"
 
 # The reference capture from issue #537 section 1. Later runs compare
 # against the stored file, never against a freshly run scenario.
@@ -1285,6 +1294,7 @@ def derive(samples, ledger=None, telemetry=None):
             "final_tables": final_tables,
             "episodes": int(episode_samples[-1]) if episode_samples else None,
             "fingerprint": fingerprint(final_tables, episode_samples[-1:]),
+            "wall_clock": wall_clock_tables(final_tables),
         },
         "stability": {
             "economic_slope": _slope(stability_economy) if stability_economy else None,
@@ -1299,14 +1309,201 @@ def derive(samples, ledger=None, telemetry=None):
     }
 
 
+# gm_tables carries gauges read from time.time() in the server. Two identical
+# runs in separate processes disagree on those gauges, so the reproducibility
+# fingerprint hashes the simulation view only. The gauges stay in the stored
+# measurements as evidence; they are never fed to the hash.
+WALL_CLOCK_TABLE_PATHS = (
+    ("bank", "last_tick"),
+    ("npc_ai", "since"),
+    ("intel", "since"),
+    ("intel", "ages"),
+)
+ACQUISITION_WALL_CLOCK_KEY = "first_earn_at"
+
+
+def _split_wall_clock(tables):
+    """Return (simulation view, wall-clock gauges) for one gm_tables snapshot."""
+    state = copy.deepcopy(tables or {})
+    gauges = {}
+    for path in WALL_CLOCK_TABLE_PATHS:
+        parent = state
+        for key in path[:-1]:
+            parent = parent.get(key) if isinstance(parent, dict) else None
+        if isinstance(parent, dict) and path[-1] in parent:
+            gauges[".".join(path)] = parent.pop(path[-1])
+    sources = state.get("acquisition")
+    if isinstance(sources, dict):
+        earned = {}
+        for name, row in (sources.get("sources") or {}).items():
+            if isinstance(row, dict) and ACQUISITION_WALL_CLOCK_KEY in row:
+                earned[name] = row.pop(ACQUISITION_WALL_CLOCK_KEY)
+        if earned:
+            gauges["acquisition.sources.first_earn_at"] = earned
+    return state, gauges
+
+
+def simulation_tables(tables):
+    """Copy of a gm_tables snapshot with wall-clock gauges removed."""
+    return _split_wall_clock(tables)[0]
+
+
+def wall_clock_tables(tables):
+    """Wall-clock gauges separated out of a gm_tables snapshot."""
+    return _split_wall_clock(tables)[1]
+
+
 def fingerprint(tables, episodes):
-    """Stable hash of the end state; same seed + scenario must reproduce it."""
+    """Hash simulation state only; wall-clock gauges cannot change the digest."""
     payload = json.dumps(
-        {"tables": tables or {}, "episodes": episodes or []},
+        {"tables": simulation_tables(tables), "episodes": episodes or []},
         sort_keys=True,
         default=str,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+# Evidence layer for the distributed scale gate. It records comparisons
+# beside the release measurements; it adds no gate check and asserts no
+# absolute timing.
+SCALE_TOLERANCE_PCT = 5.0
+
+
+def per_agent_steps(total, ranks):
+    """Per-rank budget, matching distributed.step_budget without importing torch."""
+    if total is None or total <= 0:
+        return None
+    return total if ranks <= 1 else total // ranks
+
+
+def _elapsed_seconds(meta):
+    """Wall-clock span of a recorded run from its UTC meta timestamps."""
+    try:
+        start = time.strptime(meta["started_at_utc"], "%Y-%m-%dT%H:%M:%SZ")
+        finish = time.strptime(meta["finished_at_utc"], "%Y-%m-%dT%H:%M:%SZ")
+    except (KeyError, TypeError, ValueError):
+        return None
+    seconds = calendar.timegm(finish) - calendar.timegm(start)
+    return seconds if seconds > 0 else None
+
+
+def _scale_score(measurements):
+    for sample in reversed(measurements.get("samples") or []):
+        value = (sample.get("state") or {}).get("total_score")
+        if value is not None:
+            return _num(value)
+    return None
+
+
+def scale_run(measurements, ranks, total_steps=None, actual_steps=None):
+    """Normalize one balance measurement into a scale-evidence run row."""
+    meta = measurements.get("meta") or {}
+    derived = measurements.get("derived") or {}
+    determinism = derived.get("determinism") or {}
+    liveness = derived.get("liveness") or {}
+    requested = meta.get("max_steps") if total_steps is None else total_steps
+    return {
+        "seed": meta.get("seed"),
+        "ranks": ranks,
+        "budget_per_agent": per_agent_steps(requested, ranks),
+        "steps_per_agent": _num(actual_steps),
+        "fingerprint": determinism.get("fingerprint"),
+        "episodes": _num(determinism.get("episodes")),
+        "score": _scale_score(measurements),
+        "survival": _num(liveness.get("final_alive")),
+        "elapsed_s": _elapsed_seconds(meta),
+    }
+
+
+def _within_tolerance(single, multi, tolerance_pct):
+    """Relative gap test for two observations, or None if either is missing."""
+    if single is None or multi is None:
+        return None
+    base = max(abs(single), abs(multi))
+    if base == 0:
+        return single == multi
+    return abs(single - multi) / base * 100.0 <= tolerance_pct
+
+
+def distributed_scale_evidence(single, multi, tolerance_pct=SCALE_TOLERANCE_PCT):
+    """Compare one-rank and multi-rank fixed-seed runs at equal step budget.
+
+    Both inputs come from :func:`scale_run`. Determinism, step budget and
+    throughput are recorded as evidence, never as gate checks. The throughput
+    ratio is for human review; no absolute timing value is asserted.
+    """
+    if single["seed"] is not None and multi["seed"] is not None:
+        if single["seed"] != multi["seed"]:
+            raise ValueError("scale evidence needs both runs on the same seed")
+
+    budget = single["budget_per_agent"]
+    budget_match = budget is not None and budget == multi["budget_per_agent"]
+    steps_match = None
+    if single["steps_per_agent"] is not None and multi["steps_per_agent"] is not None:
+        steps_match = single["steps_per_agent"] == multi["steps_per_agent"] == budget
+
+    fingerprints = {
+        "single": single["fingerprint"],
+        "multi": multi["fingerprint"],
+    }
+    fingerprint_match = None
+    if fingerprints["single"] and fingerprints["multi"]:
+        fingerprint_match = fingerprints["single"] == fingerprints["multi"]
+
+    deltas = {}
+    within = {}
+    for field in ("episodes", "score", "survival"):
+        left, right = single[field], multi[field]
+        deltas[field] = None if left is None or right is None else right - left
+        within[field] = _within_tolerance(left, right, tolerance_pct)
+
+    def _rate(run):
+        if run["elapsed_s"] is None or run["episodes"] is None:
+            return None
+        return round(run["episodes"] / run["elapsed_s"], 6)
+
+    rates = {"single": _rate(single), "multi": _rate(multi)}
+    ratio = None
+    if rates["single"] and rates["multi"]:
+        ratio = round(rates["multi"] / rates["single"], 4)
+
+    return {
+        "schema": SCALE_EVIDENCE_SCHEMA,
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "seed": single["seed"],
+        "tolerance_pct": tolerance_pct,
+        "runs": {"single": single, "multi": multi},
+        "determinism": {
+            "fingerprint_match": fingerprint_match,
+            "fingerprints": fingerprints,
+            "within_tolerance": within,
+            "deltas": deltas,
+        },
+        "step_budget": {
+            "match": budget_match,
+            "observed_match": steps_match,
+            "per_agent": {
+                "single": budget,
+                "multi": multi["budget_per_agent"],
+            },
+            "observed": {
+                "single": single["steps_per_agent"],
+                "multi": multi["steps_per_agent"],
+            },
+        },
+        "throughput": {
+            "single_episodes_per_s": rates["single"],
+            "multi_episodes_per_s": rates["multi"],
+            "multi_over_single": ratio,
+            "informational": True,
+        },
+        "accepted_nondeterminism": [
+            "Wall-clock gauges are excluded from the fingerprint and kept as evidence.",
+            "Asynchronous environment scheduling can shift episode, score and "
+            "survival counts; compare those within tolerance_pct.",
+            "Throughput is a wall-clock comparison for review, not a gate check.",
+        ],
+    }
 
 
 def _min_alive(samples):
@@ -2378,6 +2575,7 @@ async def collect(args, profile, seed):
             "seed": seed,
             "agents": args.agents or spec["agents"],
             "duration_s": duration,
+            "max_steps": args.max_steps,
             "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
             "finished_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "slots": list(spec["slots"]),
@@ -2453,6 +2651,50 @@ def cmd_matrix(args):
     print(
         f"\nbaseline: {DEFAULT_BASELINE} (reference commit {DEFAULT_REFERENCE_COMMIT})"
     )
+    return 0
+
+
+def cmd_scale_evidence(args):
+    """Write a machine-readable one-rank vs multi-rank comparison."""
+    try:
+        single = _load_json(args.single)
+        multi = _load_json(args.multi)
+    except (OSError, ValueError) as exc:
+        print(f"[balance] cannot load scale measurements: {exc}", file=sys.stderr)
+        return 2
+    for label, measurements in (("single", single), ("multi", multi)):
+        for field in REQUIRED_MEASUREMENT_FIELDS:
+            if field not in measurements:
+                print(f"[balance] {label} file missing {field!r}", file=sys.stderr)
+                return 2
+    try:
+        report = distributed_scale_evidence(
+            scale_run(
+                single,
+                args.single_ranks,
+                args.single_total_steps,
+                args.single_actual_steps,
+            ),
+            scale_run(
+                multi,
+                args.multi_ranks,
+                args.multi_total_steps,
+                args.multi_actual_steps,
+            ),
+        )
+    except ValueError as exc:
+        print(f"[balance] scale evidence: {exc}", file=sys.stderr)
+        return 2
+    determinism = report["determinism"]
+    print(
+        f"[balance] scale evidence seed={report['seed']} "
+        f"fingerprint_match={determinism['fingerprint_match']} "
+        f"step_budget_match={report['step_budget']['match']} "
+        f"throughput_ratio={report['throughput']['multi_over_single']}",
+        flush=True,
+    )
+    _write_json(args.out, report)
+    print(f"[balance] scale evidence: {args.out}")
     return 0
 
 
@@ -2676,6 +2918,31 @@ def parse_args(argv=None):
     _add_run_args(baseline, "baseline")
     baseline.add_argument("--out", default=DEFAULT_BASELINE)
 
+    scale = sub.add_parser(
+        "scale-evidence",
+        help="compare one-rank and multi-rank fixed-seed measurements (opt-in)",
+    )
+    scale.add_argument("--single", required=True, help="one-rank measurements JSON")
+    scale.add_argument("--multi", required=True, help="multi-rank measurements JSON")
+    scale.add_argument("--single-ranks", type=int, default=1)
+    scale.add_argument("--multi-ranks", type=int, default=2)
+    scale.add_argument(
+        "--single-total-steps",
+        type=int,
+        default=None,
+        help="one-rank total step budget (default: meta.max_steps)",
+    )
+    scale.add_argument(
+        "--multi-total-steps",
+        type=int,
+        default=None,
+        help="multi-rank total step budget, split by --multi-ranks "
+        "(default: meta.max_steps)",
+    )
+    scale.add_argument("--single-actual-steps", type=int, default=None)
+    scale.add_argument("--multi-actual-steps", type=int, default=None)
+    scale.add_argument("--out", default="balance/distributed-scale-evidence.json")
+
     return parser.parse_args(argv)
 
 
@@ -2685,6 +2952,8 @@ def main(argv=None):
         return cmd_matrix(args)
     if args.command == "evaluate":
         return cmd_evaluate(args)
+    if args.command == "scale-evidence":
+        return cmd_scale_evidence(args)
     if args.command == "run":
         return cmd_run(args)
     if args.command == "baseline":

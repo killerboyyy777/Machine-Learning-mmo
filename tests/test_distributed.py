@@ -9,6 +9,7 @@ installed and proves the rank-0-only checkpoint guard on the real farm.
 
 import argparse
 import asyncio
+import copy
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src" / "torch_agents"))
+sys.path.insert(0, str(ROOT / "src"))
 
 from distributed import (  # noqa: E402
     ENV_FLAG,
@@ -1093,6 +1095,200 @@ if HAVE_TORCH:
         print("FINAL_BEST_LOCAL_PARITY_OK")
 
 
+# --- scale evidence (#1238) -------------------------------------------------
+# Pure layer: no torch, no server, no timing assertions. The wall-clock
+# comparison is recorded for review, never asserted as a test.
+
+import ml.balance as balance  # noqa: E402
+
+
+def _balance_measurement(
+    seed=700,
+    fingerprint="abc123",
+    episodes=70,
+    alive=8,
+    score=1000,
+    max_steps=500,
+):
+    return {
+        "meta": {
+            "seed": seed,
+            "agents": 10,
+            "duration_s": 600.0,
+            "max_steps": max_steps,
+            "started_at_utc": "2026-11-24T13:50:51Z",
+            "finished_at_utc": "2026-11-24T14:00:51Z",
+        },
+        "samples": [{"state": {"total_score": score}}],
+        "derived": {
+            "determinism": {"fingerprint": fingerprint, "episodes": episodes},
+            "liveness": {"final_alive": alive},
+        },
+    }
+
+
+def test_fingerprint_separates_wall_clock():
+    tables = {
+        "treasury": 700.0,
+        "bank": {"last_tick": 100.0, "total": 50},
+        "npc_ai": {"since": 10.0, "aggro_acquired": 4},
+        "intel": {
+            "since": 5.0,
+            "ages": {"oldest_age_s": 3.0},
+            "counters": {"logged": 2},
+        },
+        "acquisition": {
+            "sources": {
+                "boss": {
+                    "earned": 1,
+                    "first_earn_at": 20.0,
+                    "first_earn_s": 15.0,
+                }
+            }
+        },
+    }
+    shifted = copy.deepcopy(tables)
+    shifted["bank"]["last_tick"] = 999.0
+    shifted["npc_ai"]["since"] = 888.0
+    shifted["intel"]["since"] = 777.0
+    shifted["intel"]["ages"] = {"oldest_age_s": 1.0}
+    shifted["acquisition"]["sources"]["boss"]["first_earn_at"] = 666.0
+    assert balance.fingerprint(tables, [70]) == balance.fingerprint(shifted, [70])
+
+    changed = copy.deepcopy(tables)
+    changed["treasury"] = 701.0
+    assert balance.fingerprint(tables, [70]) != balance.fingerprint(changed, [70])
+
+    gauges = balance.wall_clock_tables(tables)
+    assert gauges["bank.last_tick"] == 100.0
+    assert gauges["npc_ai.since"] == 10.0
+    assert gauges["intel.since"] == 5.0
+    assert gauges["acquisition.sources.first_earn_at"] == {"boss": 20.0}
+    state = balance.simulation_tables(tables)
+    assert "last_tick" not in state["bank"]
+    assert "ages" not in state["intel"]
+    assert state["intel"]["counters"] == {"logged": 2}
+    boss = state["acquisition"]["sources"]["boss"]
+    assert "first_earn_at" not in boss
+    assert boss["first_earn_s"] == 15.0
+    print("SCALE_FINGERPRINT_OK")
+
+
+def test_scale_budget_matches_distributed_rounding():
+    for total in (0, 1, 10, 500, 2000):
+        for ranks in (1, 2, 4):
+            config = DistributedConfig(ranks > 1, 0, ranks)
+            assert balance.per_agent_steps(total, ranks) == step_budget(total, config)
+    print("SCALE_BUDGET_OK")
+
+
+def test_distributed_scale_evidence_records_comparisons():
+    single = balance.scale_run(_balance_measurement(), 1, None, 500)
+    multi = balance.scale_run(_balance_measurement(), 4, 2000, 500)
+    # The elapsed span comes from fixed UTC strings, not a live stopwatch.
+    assert single["elapsed_s"] == 600.0
+    report = balance.distributed_scale_evidence(single, multi)
+    assert report["schema"] == balance.SCALE_EVIDENCE_SCHEMA
+    assert report["seed"] == 700
+    assert report["determinism"]["fingerprint_match"] is True
+    assert report["step_budget"]["match"] is True
+    assert report["step_budget"]["observed_match"] is True
+    assert report["step_budget"]["per_agent"] == {"single": 500, "multi": 500}
+    assert report["determinism"]["within_tolerance"]["episodes"] is True
+    # The throughput ratio is evidence for review, never a timing assertion.
+    assert report["throughput"]["informational"] is True
+    assert isinstance(report["throughput"]["multi_over_single"], (int, float))
+    assert report["accepted_nondeterminism"]
+
+    drifted = balance.scale_run(
+        _balance_measurement(fingerprint="deadbeef", episodes=40, alive=2, score=400),
+        4,
+        2000,
+        500,
+    )
+    changed = balance.distributed_scale_evidence(single, drifted)
+    assert changed["determinism"]["fingerprint_match"] is False
+    assert changed["determinism"]["within_tolerance"]["episodes"] is False
+    assert changed["step_budget"]["match"] is True
+
+    short = balance.scale_run(_balance_measurement(), 4, 2000, 499)
+    assert (
+        balance.distributed_scale_evidence(single, short)["step_budget"][
+            "observed_match"
+        ]
+        is False
+    )
+
+    other_seed = balance.scale_run(_balance_measurement(seed=701), 4, 2000, 500)
+    try:
+        balance.distributed_scale_evidence(single, other_seed)
+    except ValueError as exc:
+        assert "same seed" in str(exc)
+    else:
+        raise AssertionError("seed mismatch was not rejected")
+    print("SCALE_EVIDENCE_OK")
+
+
+def test_gate_seed_skip_and_repeat_default_unchanged():
+    assert balance.parse_args(["run"]).repeats == 1
+    entries = [
+        {"seed": seed, "measurements": _balance_measurement(seed=seed)}
+        for seed in (700, 701, 702)
+    ]
+    report = balance.evaluate_profile(
+        entries, balance.load_thresholds(profile="gate"), "gate"
+    )
+    rows = {
+        check["id"]: check
+        for check in report["checks"]
+        if check["id"].startswith("determinism.same_seed.")
+    }
+    for seed in (700, 701, 702):
+        row = rows[f"determinism.same_seed.{seed}"]
+        assert row["status"] == "skip", row
+        assert "repeats 2" in row["detail"], row
+    print("GATE_SKIP_UNCHANGED_OK")
+
+
+def test_scale_evidence_cli_writes_json():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for name in ("single", "multi"):
+            path = os.path.join(tmp, f"{name}.json")
+            with open(path, "w", encoding="ascii") as handle:
+                json.dump(_balance_measurement(), handle)
+            paths.append(path)
+        out = os.path.join(tmp, "evidence.json")
+        argv = [
+            "scale-evidence",
+            "--single",
+            paths[0],
+            "--multi",
+            paths[1],
+            "--single-ranks",
+            "1",
+            "--multi-ranks",
+            "4",
+            "--multi-total-steps",
+            "2000",
+            "--out",
+            out,
+        ]
+        assert balance.main(argv) == 0
+        with open(out, encoding="utf-8") as handle:
+            report = json.load(handle)
+        assert report["schema"] == balance.SCALE_EVIDENCE_SCHEMA
+        assert report["determinism"]["fingerprint_match"] is True
+        assert report["step_budget"]["match"] is True
+
+        mismatch = os.path.join(tmp, "other.json")
+        with open(mismatch, "w", encoding="ascii") as handle:
+            json.dump(_balance_measurement(seed=701), handle)
+        argv[4] = mismatch
+        assert balance.main(argv) == 2
+    print("SCALE_EVIDENCE_CLI_OK")
+
+
 def main():
     test_default_path_ignores_torchrun_env()
     test_enabled_rank_derivation()
@@ -1123,6 +1319,11 @@ def main():
         test_misaligned_shutdown_finishes_run_as_failed()
         test_final_step_best_is_flushed_in_distributed_mode()
         test_final_step_best_matches_local_farm()
+    test_fingerprint_separates_wall_clock()
+    test_scale_budget_matches_distributed_rounding()
+    test_distributed_scale_evidence_records_comparisons()
+    test_gate_seed_skip_and_repeat_default_unchanged()
+    test_scale_evidence_cli_writes_json()
     _restore_env()
     print("ALL_DISTRIBUTED_OK")
 
