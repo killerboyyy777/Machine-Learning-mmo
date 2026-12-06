@@ -867,4 +867,31 @@ assert (
 ), "expected two carried-only ammo filters in the dashboard"
 print("AMMO_DOCS_OK")
 
+# --- #317 companion lineage: read-only generation and prolific-parent views ---
+for wid in (
+    "lin-breeds",
+    "lin-maxgen",
+    "lin-parents",
+    "lineageGenerations",
+    "noLineageGenerations",
+    "lineageParents",
+    "noLineageParents",
+):
+    assert f'id="{wid}"' in html, f"missing lineage widget {wid}"
+assert 'data-sort="lineageGenerations"' in html
+assert 'data-sort="lineageParents"' in html
+assert "function renderCompanionLineage" in html
+assert "s.companion_lineage || {}" in html
+for tok in (
+    '"companion_lineage": _companion_lineage_snapshot()',
+    "def _companion_lineage_snapshot",
+):
+    assert tok in _srv, f"server: lineage token {tok} missing"
+_lin = re.search(r"function renderCompanionLineage\(l\) \{(.*?)\n\}", html, re.DOTALL)
+assert _lin, "renderCompanionLineage not found"
+assert ".textContent" in _lin.group(1), "lineage stats not text-only"
+assert "innerHTML" not in _lin.group(1), "lineage stats risk layout shift"
+assert "esc(p.parent)" in _lin.group(1), "lineage parent not escaped"
+print("LINEAGE_WIDGETS_OK")
+
 print("ALL_DASHBOARD_OK")

@@ -234,6 +234,31 @@ vm.runInContext("renderMarket", sandbox)(live.market);
 const oDesc = els["orders"]._html;
 if (!oDesc.includes(">9<") || !oDesc.includes(">12<") ||
     oDesc.indexOf(">9<") < oDesc.indexOf(">12<")) { failed++; console.error("FAIL orders flip not price-desc"); }
+// Lineage widgets (#317): generation rows ascend, prolific rows rank by
+// count, and a parent name cannot inject markup or scripts.
+const LINEAGE_FIXTURE = {
+  breeds: 3, parents: 2, max_generation: 2,
+  generations: [{generation: 2, offspring: 1}, {generation: 1, offspring: 2}],
+  prolific: [{parent: "Alice", offspring: 2}, {parent: "Bob <&>", offspring: 1}],
+};
+vm.runInContext("renderCompanionLineage(" + JSON.stringify(LINEAGE_FIXTURE) + ")", sandbox);
+const genHtml = els["lineageGenerations"]._html;
+const genRows = [...genHtml.matchAll(/<tr><td>(\d+)<\/td><td>(\d+)<\/td><\/tr>/g)]
+  .map(m => [Number(m[1]), Number(m[2])]);
+if (JSON.stringify(genRows) !== JSON.stringify([[1, 2], [2, 1]])) {
+  failed++; console.error("FAIL lineage generation order: " + JSON.stringify(genRows));
+}
+const parHtml = els["lineageParents"]._html;
+if (parHtml.indexOf("Alice") > parHtml.indexOf("Bob")) {
+  failed++; console.error("FAIL prolific parent order");
+}
+if (!parHtml.includes("Bob &lt;&amp;&gt;") || parHtml.includes("Bob <&>")) {
+  failed++; console.error("FAIL prolific parent escaping");
+}
+if (els["lin-breeds"]._text !== "3" || els["lin-maxgen"]._text !== "2") {
+  failed++; console.error("FAIL lineage stat readouts");
+}
+
 // Recipe spec: ingredients column last + result-asc default. Scoped to
 // the recipe table: other tables (e.g. craft history) may reuse the
 // "result" header word without affecting the recipe spec.

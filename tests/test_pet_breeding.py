@@ -905,6 +905,67 @@ def test_later_done_breed_keeps_treasury_after_replay():
             _restore_journal(saved)
 
 
+def test_lineage_snapshot():
+    srv._atomic_json_write(
+        srv.BREED_JOURNAL_FILE,
+        {
+            "version": srv.BREED_JOURNAL_VERSION,
+            "entries": [
+                {
+                    "id": "tx1",
+                    "state": "done",
+                    "created_at": 1.0,
+                    "sender": "alice",
+                    "target": "bob",
+                    "child": {"breed_tx": "tx1"},
+                },
+                {
+                    "id": "tx2",
+                    "state": "done",
+                    "created_at": 2.0,
+                    "sender": "alice",
+                    "target": "carol",
+                    "child": {"breed_tx": "tx2"},
+                },
+                {
+                    "id": "tx3",
+                    "state": "pending",
+                    "created_at": 3.0,
+                    "sender": "dave",
+                    "target": "erin",
+                    "child": {"breed_tx": "tx3"},
+                },
+                {
+                    "id": "tx4",
+                    "state": "done",
+                    "created_at": 4.0,
+                    "sender": "bob",
+                    "target": "erin",
+                    "child": {"breed_tx": "tx4"},
+                },
+            ],
+        },
+        generations=0,
+    )
+    shot = srv._companion_lineage_snapshot()
+    assert shot["breeds"] == 3, shot
+    assert shot["parents"] == 4, shot
+    assert shot["max_generation"] == 2, shot
+    assert shot["generations"] == [
+        {"generation": 1, "offspring": 2},
+        {"generation": 2, "offspring": 1},
+    ], shot
+    assert shot["prolific"] == [
+        {"parent": "alice", "offspring": 2},
+        {"parent": "bob", "offspring": 2},
+        {"parent": "carol", "offspring": 1},
+        {"parent": "erin", "offspring": 1},
+    ], shot
+    assert srv.world_snapshot()["companion_lineage"] == shot
+    assert len(srv._load_breeding_journal()) == 4, "snapshot changed the journal"
+    print("LINEAGE_SNAPSHOT_OK")
+
+
 def test_observation_contract():
     assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
     assert ml_env.N_ACTIONS == 69, ml_env.N_ACTIONS
@@ -943,6 +1004,7 @@ def main():
             test_pending_entries_survive_the_bound()
             test_breeding_keeps_world_rng_and_replays()
             test_later_done_breed_keeps_treasury_after_replay()
+            test_lineage_snapshot()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file

@@ -16132,6 +16132,59 @@ def _dungeon_clears_snapshot():
     }
 
 
+def _companion_lineage_snapshot():
+    """Read-only lineage aggregates from applied breeding journal entries (#317).
+
+    Generations follow the journal in time order, so an owner's depth is already
+    known when a later entry uses it; no parent pet id is stored on a child.
+    """
+    entries = [
+        entry for entry in _load_breeding_journal() if entry.get("state") == "done"
+    ]
+    entries.sort(
+        key=lambda e: (
+            _finite_number(e.get("created_at")) or 0,
+            str(e.get("id") or ""),
+        )
+    )
+    owner_depth = {}
+    child_depth = {}
+    parent_counts = {}
+    for entry in entries:
+        txid = str(entry.get("id") or "")
+        child = entry.get("child")
+        if not txid or not isinstance(child, dict):
+            continue
+        if str(child.get("breed_tx") or "") != txid:
+            continue
+        sender = str(entry.get("sender") or "").strip().lower()
+        target = str(entry.get("target") or "").strip().lower()
+        depth = 1 + max(owner_depth.get(sender, 0), owner_depth.get(target, 0))
+        child_depth[txid] = depth
+        owner_depth[sender] = max(owner_depth.get(sender, 0), depth)
+        for parent in (sender, target):
+            if parent:
+                parent_counts[parent] = parent_counts.get(parent, 0) + 1
+    gen_counts = {}
+    for depth in child_depth.values():
+        gen_counts[depth] = gen_counts.get(depth, 0) + 1
+    return {
+        "breeds": len(child_depth),
+        "parents": len(parent_counts),
+        "max_generation": max(child_depth.values(), default=0),
+        "generations": [
+            {"generation": depth, "offspring": gen_counts[depth]}
+            for depth in sorted(gen_counts)
+        ],
+        "prolific": [
+            {"parent": name, "offspring": count}
+            for name, count in sorted(
+                parent_counts.items(), key=lambda item: (-item[1], item[0])
+            )[:10]
+        ],
+    }
+
+
 def world_snapshot():
     rooms = []
     player_list = list(players.values())
@@ -16334,6 +16387,7 @@ def world_snapshot():
         "craft_history": list(craft_feed)[-20:],
         "commission_history": list(comm_feed)[-20:],
         "dungeon_clears": _dungeon_clears_snapshot(),
+        "companion_lineage": _companion_lineage_snapshot(),
         "recipes": RECIPE_VIEWS,
         "catalog": {
             "players": sorted([p.name for p in player_list if p.logged_in]),
