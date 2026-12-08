@@ -537,6 +537,58 @@ def test_startup_recovery_order():
     print("STARTUP_RECOVERY_ORDER_OK")
 
 
+MARKET_PROBE = r"""
+import json
+import server as srv
+
+entry = srv.get_score_entry("MarketSeller")
+print("PROBE " + json.dumps({
+    "items": entry.get("item_bank", []),
+    "gathered": entry.get("gathered_units", {}),
+    "order_ids": [row["id"] for row in srv.market_orders],
+}))
+"""
+
+
+def test_market_startup_recovery_order():
+    """A rejected gathered order banks its harvest credit during import (#1432)."""
+    with tempfile.TemporaryDirectory() as data:
+        row = {
+            "id": 1,
+            "seller": "MarketSeller",
+            "item": "arrow",
+            "price": 10,
+            "ts": 1.0,
+            "gathered": True,
+        }
+        # The first row keeps id 1. The duplicate is rejected and refunded, and
+        # its gathered marker must still reach _credit_gathered.
+        _write(
+            os.path.join(data, "market.json"),
+            {"version": srv.MARKET_VERSION, "orders": [row, dict(row)], "bids": []},
+        )
+        env = dict(os.environ)
+        env["TEXTMMO_DATA_DIR"] = data
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [sys.executable, "-c", MARKET_PROBE],
+            cwd=data,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+        assert len(lines) == 1, proc.stdout
+        info = json.loads(lines[0][len("PROBE ") :])
+    assert info == {
+        "items": ["arrow"],
+        "gathered": {"arrow": 1},
+        "order_ids": [1],
+    }, info
+    print("MARKET_STARTUP_RECOVERY_ORDER_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,6 +596,7 @@ def main():
             test_invalid_utf8_recovery(tmp)
             test_score_rows_survive_login(tmp)
             test_startup_recovery_order()
+            test_market_startup_recovery_order()
     finally:
         _restore()
     print("ALL_LOADER_ROBUSTNESS_OK")

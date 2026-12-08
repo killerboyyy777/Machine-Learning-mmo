@@ -5434,7 +5434,6 @@ async def commissions_save_loop():
             _commissions_dirty = False
 
 
-market_orders, market_bids = load_market()
 _commissions = load_commissions()
 WORLD_SEED = os.environ.get("TEXTMMO_GM_SEED", 0) or 0
 tax_treasury = float(WORLD_SEED)
@@ -13370,10 +13369,11 @@ _refresh_quests()
 INTEL_ROWS, INTEL_SEQ = load_intel()
 # Loaded HERE, after every helper their recovery paths call: a rejected row
 # banks property through get_score_entry/_credit_gathered, which used to be
-# undefined when these ran at their own sections (#1380).
+# undefined when these ran at their own sections (#1380, #1432).
 FREIGHT = load_freight()
 GUILDS, GUILD_TOMBSTONES = load_guilds()
 _rebuild_guild_index()
+market_orders, market_bids = load_market()
 
 
 def quest_delver_ready(entry):
