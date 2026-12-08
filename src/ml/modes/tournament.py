@@ -75,6 +75,19 @@ def _rating_row(key, rec):
     }
 
 
+def _merge_rating_rows(current, incoming):
+    """Fold a colliding row into one entry without dropping either record."""
+    if incoming["matches"] > current["matches"] or (
+        incoming["matches"] == current["matches"]
+        and incoming["rating"] > current["rating"]
+    ):
+        current, incoming = incoming, current
+    for field in ("wins", "losses", "draws", "matches"):
+        current[field] = _count(current[field] + incoming[field])
+    current["peak"] = round(max(current["peak"], incoming["peak"]), 2)
+    return current
+
+
 def new_state():
     """An empty state with no shared containers."""
     return {
@@ -103,8 +116,14 @@ def _migrate(data):
     if isinstance(raw, dict):
         for key, rec in raw.items():
             row = _rating_row(key, rec)
-            if row is not None:
-                state["ratings"][str(key).lower()] = row
+            if row is None:
+                continue
+            normalized = str(key).strip().lower() or row["name"].lower()
+            current = state["ratings"].get(normalized)
+            if current is None:
+                state["ratings"][normalized] = row
+            else:
+                state["ratings"][normalized] = _merge_rating_rows(current, row)
     for field, cap in _CAPS.items():
         value = data.get(field)
         if isinstance(value, list):
@@ -138,13 +157,20 @@ def load_state(path=None):
     if not isinstance(data, dict):
         print(f"Warning: tournament state {path} is not an object; starting fresh")
         return new_state()
-    version = data.get("version")
-    if version is not None and _number(version, 0.0) > STATE_VERSION:
-        print(
-            f"Warning: tournament state {path} version {version} is newer; "
-            "starting fresh"
-        )
-        return new_state()
+    if "version" in data:
+        version = data["version"]
+        if isinstance(version, bool) or not isinstance(version, int):
+            print(
+                f"Warning: tournament state {path} version {version!r} is not an "
+                "integer; starting fresh"
+            )
+            return new_state()
+        if version > STATE_VERSION:
+            print(
+                f"Warning: tournament state {path} version {version} is newer; "
+                "starting fresh"
+            )
+            return new_state()
     return _migrate(data)
 
 
