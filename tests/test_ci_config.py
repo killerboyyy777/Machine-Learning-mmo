@@ -2,10 +2,10 @@
 
 Run from the repo root:  python tests/test_ci_config.py
 
-Uses only the standard library. PyYAML is not a declared dependency, so most
-checks are text and regex assertions rather than a YAML parse; the offline CI
-job installs it for the docs.yml checks, which fail rather than skip in CI
-when it is missing. The checks cover the
+Uses only the standard library for the text checks; PyYAML is not a declared
+dependency, so the docs.yml checks parse YAML only when it is installed. The
+offline CI job installs it, and those checks fail rather than skip in CI when
+it is missing. The checks cover the
 remainder of #748: job timeouts, test/** push triggers, Dependabot ecosystems,
 the area:ci label rule, and the absence of mutable default-branch action refs.
 #982 adds a check that the offline job runs the policy budget suite and builds
@@ -229,6 +229,21 @@ def test_offline_covers_policy_budget_and_wheel():
         r"pip install[^\n]*build==[^\n]*setuptools==", offline
     ), "wheel backend not installed"
     print("OFFLINE_COVERAGE_OK")
+
+
+def test_persistence_runs_torch_halves():
+    workflow = _workflow("tests.yml")
+    persistence = workflow.split("  persistence:", 1)[1].split("\n  audit:", 1)[0]
+    assert "pip install -r requirements-train.txt" in persistence
+    for script in (
+        "test_training_health.py",
+        "test_ml_cli_guards.py",
+        "test_farm_resume.py",
+        "test_training_loops.py",
+        "test_audit_fixes.py",
+    ):
+        assert f"python tests/{script}" in persistence, script
+    print("PERSISTENCE_TORCH_COVERAGE_OK")
 
 
 def test_every_test_script_is_wired():
@@ -690,6 +705,7 @@ if __name__ == "__main__":
     test_no_mutable_branch_refs()
     test_actions_are_pinned_to_shas()
     test_offline_covers_policy_budget_and_wheel()
+    test_persistence_runs_torch_halves()
     test_every_test_script_is_wired()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
