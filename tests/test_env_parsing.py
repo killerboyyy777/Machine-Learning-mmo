@@ -867,6 +867,21 @@ def test_readme_ml_dimensions_match_env():
     print("README_ML_DIMENSIONS_OK")
 
 
+def test_arena_room_uses_guild_hall_bucket():
+    # #1320: match rooms are created at runtime, so they have no fixed bit.
+    e = TextMMOEnv("ArenaObs")
+    e._state["room_id"] = "a_0"
+    arena_obs = flatten_obs(e._build_obs())
+    assert len(arena_obs) == OBS_SIZE
+    e._state["room_id"] = srv.GUILD_ROOM
+    guild_hall_obs = flatten_obs(e._build_obs())
+    assert arena_obs == guild_hall_obs, "arena room must reuse the guild hall bucket"
+    assert sum(arena_obs[: len(ml_env.ROOM_LIST)]) == 1.0
+    assert "a_0" not in ml_env.ROOM_LIST
+    assert len(ml_env.ACTIONS) == N_ACTIONS == 69
+    print("ARENA_ROOM_OBS_OK")
+
+
 def test_reader_survives_recursion_error():
     class FakeWS:
         def __init__(self, frames):
@@ -889,6 +904,7 @@ def test_reader_survives_recursion_error():
 
 
 test_reader_survives_recursion_error()
+test_arena_room_uses_guild_hall_bucket()
 test_readme_ml_dimensions_match_env()
 test_discounted_commission_parses()
 test_pack_masks_from_server_count()

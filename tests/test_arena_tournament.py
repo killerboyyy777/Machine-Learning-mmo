@@ -198,6 +198,54 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     assert t.load_state(os.path.join(tmp, "absent.json")) == t.new_state()
 print("STATE_FILE_VERSION_OK")
 
+# --- Migrated keys are canonical and unknown markers are refused (#1319/#1321) ---
+with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
+    path = os.path.join(tmp, "arena_tournaments.json")
+
+    def write_state(payload):
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+    write_state(
+        {
+            "version": 1,
+            "ratings": {" A ": {"name": "A", "rating": 1234.5, "matches": 9}},
+        }
+    )
+    padded = t.load_state(path)
+    assert list(padded["ratings"]) == ["a"], padded["ratings"]
+    assert t.rating(padded, "A") == 1234.5
+    t._row(padded, "A")
+    assert list(padded["ratings"]) == ["a"], padded["ratings"]
+
+    write_state(
+        {
+            "version": 1,
+            "ratings": {
+                " A ": {"name": "A", "rating": 1234.5, "matches": 9},
+                "a": {"name": "A", "rating": 1100.0, "matches": 3},
+            },
+        }
+    )
+    collided = t.load_state(path)
+    assert list(collided["ratings"]) == ["a"], collided["ratings"]
+    assert t.rating(collided, "A") == 1234.5
+    assert collided["ratings"]["a"]["matches"] == 12
+
+    write_state(
+        {
+            "version": "v-next",
+            "ratings": {"a": {"name": "A", "rating": 1500, "matches": 3}},
+        }
+    )
+    assert t.load_state(path) == t.new_state(), "non-integer version was trusted"
+    write_state({"version": None, "ratings": {"a": {"name": "A", "rating": 1500}}})
+    assert t.load_state(path) == t.new_state(), "null version was trusted"
+    assert t.save_state(t.new_state(), path)
+    with open(path, encoding="utf-8") as handle:
+        assert json.load(handle)["version"] == t.STATE_VERSION
+print("LOADER_CANONICAL_KEYS_OK")
+
 # --- Floor bouts conserve rating total and report applied changes (#1313) ---
 floored = t.new_state()
 floored["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 100})

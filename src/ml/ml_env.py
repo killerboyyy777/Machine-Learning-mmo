@@ -3135,7 +3135,12 @@ class TextMMOEnv:
 
     def _build_obs(self):
         s = self._state
-        room_onehot = [1.0 if rid == s["room_id"] else 0.0 for rid in ROOM_LIST]
+        # Match rooms get ids at runtime and have no fixed vocab bit. Arena
+        # mode stages bouts in the guild hall, so reuse that one-hot slot.
+        room_id = s["room_id"]
+        if isinstance(room_id, str) and room_id.startswith("a_"):
+            room_id = getattr(srv, "GUILD_ROOM", "guild_hall")
+        room_onehot = [1.0 if rid == room_id else 0.0 for rid in ROOM_LIST]
         is_dungeon = 1.0 if s["is_dungeon"] else 0.0
         floor_norm = min(s["dungeon_floor"], 20) / 20.0
 
