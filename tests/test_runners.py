@@ -147,6 +147,63 @@ _gold, _loot, _pnl, _qr0, _qi0, _rnd0 = _tr.transition_targets(
 assert _qr0 == 0.0
 print("TORCH_QUEST_TARGETS_OK")
 
+# --- #1421: market aux P&L credits a vanished order only when gold paid ---
+from ml_env import market_net  # noqa: E402
+
+_net = market_net(10)
+
+
+def _market_runner():
+    runner = TorchRunner(0, _farm)
+    runner.prev_gold = 100.0
+    runner.prev_orders = [{"id": 7, "price": 10, "net": _net}]
+    runner.market_pending_gold = 0.0
+    return runner
+
+
+def _market_pnl(runner, gold_raw, info, action):
+    _, _, pnl, _, _, _ = runner.transition_targets(
+        {"gold_raw": gold_raw, "inv_names": ["Sword"]}, [], info, action
+    )
+    return pnl
+
+
+# A cancel (or expiry) returns the item, not gold: it must book nothing.
+assert _market_pnl(_market_runner(), 100.0, {"own_orders": []}, "market_cancel") == 0.0
+# A fill pays the after-tax net into the purse.
+assert _market_pnl(_market_runner(), 100.0 + _net, {"own_orders": []}, "attack") == _net
+# The fill and the snapshot that reveals it land on different steps, so the
+# gold carries forward instead of being dropped.
+_early = _market_runner()
+assert (
+    _market_pnl(
+        _early, 100.0 + _net, {"own_orders": [{"id": 7, "price": 10}]}, "attack"
+    )
+    == 0.0
+)
+assert _market_pnl(_early, 100.0 + _net, {"own_orders": []}, "market_list") == _net
+# A buy through a standing bid is a real cost, not a silent step.
+assert (
+    _market_pnl(
+        _market_runner(),
+        88.0,
+        {"market_fill": {"side": "buy", "cost": 12.0}, "own_orders": []},
+        "market_buy_order",
+    )
+    == -12.0
+)
+# A sale on the same step as a buy is not hidden by the net outflow.
+assert (
+    _market_pnl(
+        _market_runner(),
+        100.0 + _net - 12.0,
+        {"market_fill": {"side": "buy", "cost": 12.0}, "own_orders": []},
+        "market_buy",
+    )
+    == _net - 12.0
+)
+print("TORCH_MARKET_TARGETS_OK")
+
 # --- torch plugin learn stores the done key (ported from #382): without
 # it, TorchDQNAgent.learn() raises KeyError: 'done' once the batch fills ---
 try:

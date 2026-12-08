@@ -10,11 +10,14 @@ Four farms under torchrun, with identical arguments on every rank:
     torchrun --nproc_per_node=4 src/torch_agents/torch_farm.py --distributed ...
 
 The layer uses gloo gradient all-reduce, so a CPU install is enough and no
-package beyond torch is needed. All ranks must launch the same argument set.
-Each reserved farm step contributes exactly one collective. Per-rank budgets
-are equal, so an uneven --steps total cannot leave one rank short. A step with
-no learn, such as a lost connection, contributes a zero gradient instead of
-skipping its collective. LOCAL_RANK stays inert because gloo binds no device.
+package beyond torch is needed. gloo reduces only CPU tensors, so a distributed
+run on a CUDA host trains on CPU unless the backend is nccl (see
+agent_device()). Under nccl the model stays on its rank's GPU and the scalar
+collectives are allocated there too. All ranks must launch the same argument
+set. Each reserved farm step contributes exactly one collective. Per-rank
+budgets are equal, so an uneven --steps total cannot leave one rank short. A
+step with no learn, such as a lost connection, contributes a zero gradient
+instead of skipping its collective.
 
 A rank or runner failure invalidates the run. Restart the full torchrun group
 rather than resuming from a checkpoint. A local alignment check raises before
@@ -103,6 +106,21 @@ def step_budget(total, config):
     return total // config.world_size
 
 
+def agent_device(config):
+    """Device the model must use for a distributed launch.
+
+    gloo reduces only CPU tensors, so a CUDA host has to train on CPU or the
+    first gradient all-reduce fails. nccl reduces only CUDA tensors, so there
+    the model stays on its rank's GPU. None leaves the agent's own choice
+    alone, which keeps a plain launch unchanged.
+    """
+    if not config.is_distributed:
+        return None
+    if config.backend == "nccl":
+        return f"cuda:{config.local_rank}"
+    return "cpu"
+
+
 def episode_id(runner_index, episode_count, config):
     """HER episode key. The rank prefix stops cross-rank suffix links."""
     if not config.is_distributed:
@@ -152,6 +170,16 @@ class TorchProcessGroup(ProcessGroup):
         )
         self._open = True
 
+    def _device(self):
+        """Device for scalar collectives: the backend decides, not the host.
+
+        gloo reduces only CPU tensors and nccl only CUDA ones. Under
+        torchrun each process owns one GPU, named by its local rank.
+        """
+        if self.config.backend == "nccl":
+            return f"cuda:{self.config.local_rank}"
+        return "cpu"
+
     def is_primary(self):
         return self.config.is_primary
 
@@ -192,6 +220,7 @@ class TorchProcessGroup(ProcessGroup):
         import torch
 
         world = self.config.world_size
+        grad_device = None
         for param in parameters:
             grad = param.grad
             missing = grad is None
@@ -199,12 +228,17 @@ class TorchProcessGroup(ProcessGroup):
                 # A missing gradient still needs a collective. Skipping it
                 # would shift every later all-reduce out of order on this rank.
                 grad = torch.zeros_like(param)
+            if grad_device is None:
+                grad_device = getattr(grad, "device", None)
             self._dist.all_reduce(grad, op=self._dist.ReduceOp.SUM)
             grad.div_(world)
             if missing:
                 param.grad = grad
         if best is not None:
-            value = torch.tensor([float(best)], dtype=torch.float64)
+            # A CPU scalar is rejected by an nccl reduce and a CUDA one by
+            # gloo: follow the gradients, else the backend's device.
+            device = grad_device if grad_device is not None else self._device()
+            value = torch.tensor([float(best)], dtype=torch.float64, device=device)
             self._dist.all_reduce(value, op=self._dist.ReduceOp.MAX)
             best = float(value[0])
         return best
@@ -213,7 +247,9 @@ class TorchProcessGroup(ProcessGroup):
         import torch
 
         values = torch.tensor(
-            [float(first), float(second) + float(first) ** 2], dtype=torch.float64
+            [float(first), float(second) + float(first) ** 2],
+            dtype=torch.float64,
+            device=self._device(),
         )
         self._dist.all_reduce(values, op=self._dist.ReduceOp.SUM)
         values /= self.config.world_size

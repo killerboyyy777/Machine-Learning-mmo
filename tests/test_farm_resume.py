@@ -9,6 +9,7 @@ steps and best_score survive restart (torch-gated, skips without torch).
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -102,19 +103,53 @@ if HAVE_TORCH:
             w = os.path.join(tmp, "farm.pt")
             b = os.path.join(tmp, "farm_best.pt")
             farm = TorchFarm(_torch_args(w, b))
-            farm.steps = 42
+            farm.steps = 2500
             farm.agent.t_step = 2500
             farm.agent.best_score = 12.5
             farm.last_best_score = 12.5
             asyncio.run(farm.checkpoint(force=True))
             resumed = TorchFarm(_torch_args(w, b))
-            assert resumed.steps == 42, resumed.steps
-            assert resumed.last_save_step == 42, resumed.last_save_step
+            assert resumed.steps == 2500, resumed.steps
+            assert resumed.last_save_step == 2500, resumed.last_save_step
             assert resumed.agent.t_step == 2500, resumed.agent.t_step
             assert resumed.agent.best_score == 12.5, resumed.agent.best_score
             assert resumed.last_best_score == 12.5, resumed.last_best_score
-            print("TORCHFARM_RESUME_OK (steps=42 t_step=2500 best=12.5)")
+            print("TORCHFARM_RESUME_OK (steps=2500 t_step=2500 best=12.5)")
+
+    def test_torchfarm_ignores_sidecar_without_weights():
+        # A sidecar that outlived its weights used to stop the farm on the
+        # first reserve_step, training nothing (#1418).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            with open(w + ".farm.json", "w") as f:
+                json.dump({"steps": 1_000_000, "last_save_step": 999_990}, f)
+            fresh = TorchFarm(_torch_args(w, b))
+            assert (fresh.steps, fresh.last_save_step) == (0, -1), (
+                fresh.steps,
+                fresh.last_save_step,
+            )
+            assert fresh.reserve_step()
+            print("TORCHFARM_STALE_SIDECAR_OK")
+
+    def test_torchfarm_model_lifetime_is_a_floor():
+        # When the sidecar lags the model it is stale: its save mark would
+        # also suppress the next checkpoint (#1418).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            farm = TorchFarm(_torch_args(w, b))
+            farm.agent.t_step = 7
+            asyncio.run(farm.checkpoint(force=True))
+            with open(w + ".farm.json", "w") as f:
+                json.dump({"steps": 3, "last_save_step": 3}, f)
+            resumed = TorchFarm(_torch_args(w, b))
+            assert resumed.steps == 7, resumed.steps
+            assert resumed.last_save_step == -1, resumed.last_save_step
+            print("TORCHFARM_LIFETIME_FLOOR_OK")
 
     test_torchfarm_resume()
+    test_torchfarm_ignores_sidecar_without_weights()
+    test_torchfarm_model_lifetime_is_a_floor()
 
 print("ALL_FARM_RESUME_OK")

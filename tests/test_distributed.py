@@ -27,6 +27,7 @@ from distributed import (  # noqa: E402
     DistributedContext,
     StepSync,
     TorchProcessGroup,
+    agent_device,
     config_from_env,
     step_budget,
 )
@@ -177,6 +178,7 @@ class _FakeTorch:
 
     def __init__(self, dist):
         self.distributed = dist
+        self.devices = []
 
     def zeros_like(self, param):
         size = 1
@@ -184,7 +186,8 @@ class _FakeTorch:
             size *= dim
         return _FakeTensor([0.0] * size)
 
-    def tensor(self, values, dtype=None):
+    def tensor(self, values, dtype=None, device=None):
+        self.devices.append(device)
         return _FakeTensor(list(values))
 
 
@@ -279,6 +282,13 @@ def test_uneven_step_budgets_are_equal():
     assert step_budget(0, DistributedConfig(True, 0, 4)) is None
     assert step_budget(10, DistributedConfig()) == 10
     print("EVEN_BUDGET_OK")
+
+
+def test_agent_device_follows_backend():
+    assert agent_device(DistributedConfig()) is None
+    assert agent_device(DistributedConfig(True, 1, 2, 1, "gloo")) == "cpu"
+    assert agent_device(DistributedConfig(True, 1, 2, 1, "nccl")) == "cuda:1"
+    print("AGENT_DEVICE_OK")
 
 
 def test_zero_buffer_all_reduce_keeps_collective_order():
@@ -413,7 +423,35 @@ def test_torch_group_uses_pooled_variance():
         mean, variance = group.average_pair(1.0, 4.0)
         group.close()
     assert (mean, variance) == (2.0, 7.0)
+    # gloo reduces only CPU tensors, so the scalar must be built on the CPU.
+    assert fake_torch.devices == ["cpu"], fake_torch.devices
     print("POOLED_VARIANCE_OK")
+
+
+def test_scalar_collectives_follow_backend_device():
+    from unittest.mock import patch
+
+    for backend, local_rank, expected in (
+        ("gloo", 3, "cpu"),
+        ("nccl", 3, "cuda:3"),
+    ):
+        fake_dist = _FakeDist()
+        fake_torch = _FakeTorch(fake_dist)
+        config = DistributedConfig(True, local_rank, 4, local_rank, backend)
+        with patch.dict(
+            sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}
+        ):
+            group = TorchProcessGroup(config)
+            grad = _FakeTensor([1.0])
+            grad.device = expected
+            group.all_reduce_grads([_ShapeParam([1], grad)], best=2.0)
+            group.average_pair(1.0, 4.0)
+            group.close()
+        assert fake_torch.devices == [expected, expected], (
+            backend,
+            fake_torch.devices,
+        )
+    print("SCALAR_DEVICE_OK")
 
 
 def test_missing_gradient_receives_reduced_buffer():
@@ -511,7 +549,25 @@ if HAVE_TORCH:
             assert os.path.exists(weights + ".farm.json")
         print("FARM_RANK_ZERO_WRITES_OK")
 
-    def test_checkpoint_rejects_misaligned_farm():
+    def test_farm_forces_cpu_on_gloo_even_when_cuda_is_available():
+        import torch
+        from unittest.mock import patch
+
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            context = DistributedContext(
+                DistributedConfig(True, 0, 2), FakeProcessGroup(0, 2)
+            )
+            # A CUDA host used to move the model to the GPU while gloo can only
+            # reduce CPU tensors, so the first collective failed (#1417).
+            with patch.object(torch.cuda, "is_available", return_value=True):
+                farm = TorchFarm(_torch_args(weights, best), dist_context=context)
+            assert farm.agent.device.type == "cpu", farm.agent.device
+        print("FARM_DISTRIBUTED_CPU_OK")
+
+    def test_checkpoint_saves_without_collectives_when_misaligned():
         _set_env()
         with tempfile.TemporaryDirectory() as tmp:
             weights = os.path.join(tmp, "misaligned.pt")
@@ -520,16 +576,14 @@ if HAVE_TORCH:
             context = DistributedContext(DistributedConfig(True, 0, 2), pg)
             farm = TorchFarm(_torch_args(weights, best), dist_context=context)
             farm.sync.reserve()
-            try:
-                asyncio.run(farm.checkpoint(force=True))
-            except RuntimeError as exc:
-                assert "misaligned" in str(exc)
-            else:
-                raise AssertionError("misaligned checkpoint did not raise")
-            assert not os.path.exists(weights)
+            # A reserved step with no collective must not block the save: the
+            # group is going away, so no further collective is safe (#1419).
+            asyncio.run(farm.checkpoint(force=True))
+            assert os.path.exists(weights)
+            assert os.path.exists(weights + ".farm.json")
             assert pg.pair_calls == 0
-            assert pg.close_calls == 1
-        print("CHECKPOINT_ALIGNMENT_OK")
+            assert pg.close_calls == 0
+        print("MISALIGNED_CHECKPOINT_SAVED_OK")
 
     def test_sync_between_backward_and_optimizer_step():
         import torch
@@ -957,7 +1011,7 @@ if HAVE_TORCH:
             assert saved["best_score"] == 42.0
         print("GLOBAL_BEST_SAVED_OK")
 
-    def test_misaligned_shutdown_finishes_run_as_failed():
+    def test_misaligned_shutdown_still_saves_checkpoint():
         from unittest.mock import patch
 
         from runlog import start_run
@@ -974,6 +1028,8 @@ if HAVE_TORCH:
             pg = FakeProcessGroup(0, 2)
             context = DistributedContext(DistributedConfig(True, 0, 2), pg)
             farm = TorchFarm(args, dist_context=context)
+            # The state a cancelled runner leaves: a reserved step whose
+            # collective never ran. The shutdown must save, not fail (#1419).
             farm.sync.reserve()
             run = start_run("torch_farm", root=runs_dir, seed=None, hparams=vars(args))
             with (
@@ -981,15 +1037,15 @@ if HAVE_TORCH:
                 patch("torch_farm.open_run", return_value=run),
             ):
                 rc = asyncio.run(main_async(args))
-            assert rc == 1
+            assert rc == 0, rc
             assert pg.close_calls == 1
-            assert run.manifest["status"] == "failed"
-            assert "misaligned" in run.manifest["error"]
+            assert pg.pair_calls == 0
+            assert os.path.exists(weights)
+            assert run.manifest["status"] == "finished", run.manifest
             with open(os.path.join(run.path, "run.json")) as handle:
                 saved = json.load(handle)
-            assert saved["status"] == "failed"
-            assert "misaligned" in saved["error"]
-        print("MISALIGNED_SHUTDOWN_OK")
+            assert saved["status"] == "finished", saved
+        print("MISALIGNED_SHUTDOWN_SAVES_OK")
 
     class _BestHubPG(FakeProcessGroup):
         """Shares the reduced best across ranks without a process group."""
@@ -1364,16 +1420,19 @@ def main():
     test_rnd_stats_reconciled()
     test_rank_zero_only_writes_with_fakes()
     test_uneven_step_budgets_are_equal()
+    test_agent_device_follows_backend()
     test_zero_buffer_all_reduce_keeps_collective_order()
     test_two_farms_uneven_steps_stay_paired()
     test_misaligned_sync_fails_before_collective()
     test_torch_group_uses_pooled_variance()
+    test_scalar_collectives_follow_backend_device()
     test_missing_gradient_receives_reduced_buffer()
     if HAVE_TORCH:
         test_farm_default_path_unchanged()
         test_farm_rank_one_skips_writes()
         test_farm_rank_zero_writes()
-        test_checkpoint_rejects_misaligned_farm()
+        test_farm_forces_cpu_on_gloo_even_when_cuda_is_available()
+        test_checkpoint_saves_without_collectives_when_misaligned()
         test_sync_between_backward_and_optimizer_step()
         test_early_replay_warmup_applies_update()
         test_lost_connection_applies_update()
@@ -1383,7 +1442,7 @@ def main():
         test_small_step_budgets_stop_instead_of_running_forever()
         test_small_distributed_steps_rejected_by_cli()
         test_non_primary_best_score_is_saved_by_rank_zero()
-        test_misaligned_shutdown_finishes_run_as_failed()
+        test_misaligned_shutdown_still_saves_checkpoint()
         test_final_step_best_is_flushed_in_distributed_mode()
         test_final_step_best_matches_local_farm()
     test_fingerprint_separates_wall_clock()

@@ -119,7 +119,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert old.load_weights(path)
 print("RND_BACKWARD_COMPAT_OK")
 
-# --- a predictor-only checkpoint keeps the fresh frozen target ---
+# --- a predictor-only checkpoint keeps the fresh frozen target, and the
+# predictor, its optimizer and the running stats stay fresh with it (#1420):
+# they were fit against a target that no longer exists.
 with tempfile.TemporaryDirectory() as tmp:
     path = os.path.join(tmp, "old_target.pt")
     torch.save(
@@ -128,6 +130,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "target_state_dict": agent.target.state_dict(),
             "optimizer_state_dict": agent.optimizer.state_dict(),
             "rnd_pred_state_dict": agent.rnd_pred.state_dict(),
+            "rnd_opt_state_dict": agent.rnd_opt.state_dict(),
             "rnd_mean": agent._rnd_mean,
             "rnd_var": agent._rnd_var,
             "training_steps": 0,
@@ -137,11 +140,45 @@ with tempfile.TemporaryDirectory() as tmp:
         },
         path,
     )
-    legacy = TorchDQNAgent()
+    legacy = TorchDQNAgent(rnd_lambda=0.1)
     kept_target = {k: v.clone() for k, v in legacy.rnd_target.state_dict().items()}
+    kept_pred = {k: v.clone() for k, v in legacy.rnd_pred.state_dict().items()}
     assert legacy.load_weights(path)
     for k, v in kept_target.items():
         assert torch.equal(legacy.rnd_target.state_dict()[k], v), k
+    for k, v in kept_pred.items():
+        assert torch.equal(legacy.rnd_pred.state_dict()[k], v), k
+    assert (legacy._rnd_mean, legacy._rnd_var) == (0.0, 1.0)
 print("RND_TARGET_BACKWARD_COMPAT_OK")
+
+# --- a target that fails to load (shape change) also keeps the predictor
+# and stats fresh instead of pairing them with the new target (#1420).
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "bad_target.pt")
+    bad_target = {k: v.clone() for k, v in agent.rnd_target.state_dict().items()}
+    bad_target[next(iter(bad_target))] = torch.zeros(1)
+    torch.save(
+        {
+            "q_state_dict": agent.q.state_dict(),
+            "target_state_dict": agent.target.state_dict(),
+            "optimizer_state_dict": agent.optimizer.state_dict(),
+            "rnd_pred_state_dict": agent.rnd_pred.state_dict(),
+            "rnd_target_state_dict": bad_target,
+            "rnd_mean": 5.0,
+            "rnd_var": 6.0,
+            "training_steps": 0,
+            "learn_step": 0,
+            "best_score": 0.0,
+            "obs_size": OBS_SIZE,
+        },
+        path,
+    )
+    mismatch = TorchDQNAgent(rnd_lambda=0.1)
+    kept_pred = {k: v.clone() for k, v in mismatch.rnd_pred.state_dict().items()}
+    assert mismatch.load_weights(path)
+    for k, v in kept_pred.items():
+        assert torch.equal(mismatch.rnd_pred.state_dict()[k], v), k
+    assert (mismatch._rnd_mean, mismatch._rnd_var) == (0.0, 1.0)
+print("RND_TARGET_MISMATCH_OK")
 
 print("ALL_RND_OK")

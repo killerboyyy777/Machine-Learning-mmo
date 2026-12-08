@@ -72,8 +72,8 @@ from ml_env import (
     QUEST_REWARD_POINTS,
     QUESTS,
     TextMMOEnv,
+    attribute_market_pnl,
     flatten_obs,
-    market_net,
     quest_charm_cost,
     quest_charm_net,
     reset_with_retry,
@@ -259,10 +259,15 @@ class TorchDQNAgent:
         her: bool = False,  # goal-conditioned Q + hindsight replay (#39)
         her_social: bool = False,  # add social goals; needs a real party
         goal=None,  # explicit goal dict; paired eval shares one per seed
+        device: str | None = None,  # override the cuda-if-available default
     ):
         self.name = name
         self.url = url
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = (
+            torch.device(device)
+            if device
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
 
         self.her = bool(her)
         self.her_axes = GROUP_AXES if her_social else None
@@ -368,10 +373,11 @@ class TorchDQNAgent:
 
         # Market tracking state
         self._bought_items: int = 0
-        # Own standing sell orders from the last step (env info), used to
-        # spot fills: a vanished order means someone bought it, netting us
-        # market_net(price) after the server's tax cut.
+        # Own standing sell orders from the last step (env info) plus gold
+        # received since the last snapshot: a vanished order is a sale only
+        # when that gold covers its after-tax net (#1421).
         self._prev_own_orders: list = []
+        self._market_pending_gold: float = 0.0
 
     def _epsilon(self) -> float:
         progress = min(1.0, self.t_step / max(1, self.epsilon_decay_steps))
@@ -823,16 +829,16 @@ class TorchDQNAgent:
                 self.target.load_state_dict(self.q.state_dict())
             if "optimizer_state_dict" in ckpt:
                 self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-            # RND state: absent in pre-curiosity checkpoints (keep fresh),
-            # shape-mismatched after RND resizing (keep fresh, warn below).
-            if "rnd_pred_state_dict" in ckpt:
-                try:
-                    self.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
-                except RuntimeError as e:
-                    print(f"RND predictor shape changed, starting fresh: {e}")
+            # RND state: the predictor, its Adam state and the running stats
+            # only mean anything against the frozen target they were fit to.
+            # Load the target first, and when it is absent or mismatched keep
+            # the whole RND state fresh instead of pairing an old predictor
+            # with a new target (#1420).
+            rnd_target_ok = False
             if "rnd_target_state_dict" in ckpt:
                 try:
                     self.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
+                    rnd_target_ok = True
                 except RuntimeError as e:
                     print(f"RND target shape changed, starting fresh: {e}")
             else:
@@ -840,13 +846,21 @@ class TorchDQNAgent:
                     f"Checkpoint {path} predates RND target state; the fresh "
                     f"target defines a new novelty feature space."
                 )
-            if "rnd_opt_state_dict" in ckpt:
+            rnd_pred_ok = False
+            if rnd_target_ok and "rnd_pred_state_dict" in ckpt:
+                try:
+                    self.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
+                    rnd_pred_ok = True
+                except RuntimeError as e:
+                    print(f"RND predictor shape changed, starting fresh: {e}")
+            if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
                 try:
                     self.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
                 except (RuntimeError, ValueError, KeyError):
                     pass
-            self._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
-            self._rnd_var = float(ckpt.get("rnd_var", 1.0))
+            if rnd_pred_ok:
+                self._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
+                self._rnd_var = float(ckpt.get("rnd_var", 1.0))
             self.ckpt_version = ckpt.get("version")
             notes = version_notes(self.ckpt_version, OBS_SIZE, N_ACTIONS)
             if notes:
@@ -936,6 +950,7 @@ class TorchDQNAgent:
         self._prev_inventory_ids = set(obs.get("inv_names", []) or [])
         self._bought_items = 0
         self._prev_own_orders = []
+        self._market_pending_gold = 0.0
         return obs
 
     async def train(self, total_steps: int, save_every: int = 500):
@@ -1024,21 +1039,23 @@ class TorchDQNAgent:
             # market P&L, tax-aware (server takes TAX_RATE with TAX_MINIMUM
             # floor, mirrored exactly by ml_env.market_net):
             # - buying: we pay full price -> negative P&L of the fill cost;
-            # - our listing filled by someone else: exact after-tax net of
-            #   each own order that vanished since the previous step.
-            action_name = _ACTIONS[action]
+            # - our listing filled by someone else: exact after-tax net,
+            #   credited only out of gold the purse actually received, so a
+            #   cancel or expiry is not booked as a sale (#1421).
             fill = (info or {}).get("market_fill") or {}
-            if action_name == "market_buy" and fill.get("cost", 0.0) > 0:
-                market_pnl = -float(fill["cost"])
+            buy_cost = 0.0
+            if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
+                buy_cost = float(fill["cost"])
                 self._bought_items += 1
-            else:
-                prev_ids = {o["id"]: o for o in (self._prev_own_orders or [])}
-                cur_ids = {o["id"]: o for o in (info.get("own_orders") or [])}
-                market_pnl = sum(
-                    market_net(o["price"])
-                    for i, o in prev_ids.items()
-                    if i not in cur_ids
-                )
+            sale_pnl, self._market_pending_gold = attribute_market_pnl(
+                self._prev_own_orders,
+                info.get("own_orders"),
+                # The buy outflow is known, so undo it before asking whether
+                # the purse rose: a sale can land on the same step as a buy.
+                gold_delta + buy_cost,
+                self._market_pending_gold,
+            )
+            market_pnl = sale_pnl - buy_cost
             self._prev_own_orders = info.get("own_orders") or []
 
             # quest reward target: each turn-in pays its fixed score points
