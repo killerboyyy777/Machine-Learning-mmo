@@ -475,4 +475,56 @@ if HAVE_TORCH:
     assert agent.stored[0]["next_mask"] == _masked, agent.stored[0]
     print("FARM_NEXT_MASK_OK")
 
+    # --- #1423: an interrupted train() closes the env and fails the run ---
+    import dqn_agent as _dqn_mod
+
+    class _InterruptEnv:
+        def __init__(self, *a, **k):
+            self.closed = False
+
+        def valid_action_mask(self):
+            return [True]
+
+        async def step(self, action):
+            raise _asyncio.CancelledError("interrupt")
+
+        async def close(self):
+            self.closed = True
+
+    class _Run:
+        def __init__(self):
+            self.manifest = {"status": "running"}
+            self.finished = []
+
+        def record(self, **metrics):
+            pass
+
+        def finish(self, status="finished", **extra):
+            self.manifest["status"] = status
+            self.finished.append((status, extra))
+
+    _ienv, _irun = _InterruptEnv(), _Run()
+    _iagent = TorchDQNAgent(replay_size=8, batch_size=4)
+    _iagent.run = _irun
+    _iagent.act = lambda feats, eps, mask: 0
+
+    async def _ireset(env):
+        return {"score_raw": 0.0, "gold_raw": 0.0, "inv_names": []}
+
+    _iagent.reset_env = _ireset
+    try:
+        with (
+            _patch.object(_dqn_mod, "TextMMOEnv", lambda *a, **k: _ienv),
+            _patch.object(_dqn_mod, "flatten_obs", lambda obs: [0.0] * OBS_SIZE),
+        ):
+            _asyncio.run(_iagent.train(total_steps=3))
+    except _asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("train() swallowed the interrupt")
+    assert _ienv.closed, "interrupted train() leaked the env"
+    assert _irun.manifest["status"] == "failed", _irun.manifest
+    assert _irun.finished and "CancelledError" in _irun.finished[0][1]["error"]
+    print("TRAIN_INTERRUPT_OK")
+
 print("ALL_TRAINING_LOOPS_OK")
