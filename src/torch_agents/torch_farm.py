@@ -423,16 +423,21 @@ class Runner:
             rnd_bonus,
         )
 
+    async def _reset_or_stop(self):
+        """Reset, or report a stop. reset_with_retry re-raises the error it
+        was retrying only once the farm is stopping; that exit is the stop,
+        not a failure. True when a fresh episode is ready (#1416)."""
+        try:
+            await self.reset()
+        except CONNECTION_ERRORS:
+            if not self.farm.should_stop():
+                raise
+            return False
+        return True
+
     async def run(self):
         try:
-            try:
-                await self.reset()
-            except CONNECTION_ERRORS:
-                # reset_with_retry re-raises the error it was retrying only
-                # once the farm is stopping; that exit is the stop, not a
-                # failure. Anything else keeps propagating (#1416).
-                if not self.farm.should_stop():
-                    raise
+            if not await self._reset_or_stop():
                 return
             while self.farm.reserve_step():
                 epsilon = self.farm.agent._epsilon()
@@ -461,7 +466,8 @@ class Runner:
                     # A lost step still owes one collective. Skipping it would
                     # pair this rank's next gradient with a peer's current one.
                     self.farm.agent.sync_gradients()
-                    await self.reset()
+                    if not await self._reset_or_stop():
+                        return
                     continue
                 next_features = flatten_obs(next_obs)
                 next_mask = self.env.valid_action_mask()
@@ -530,7 +536,8 @@ class Runner:
                 await self.farm.checkpoint()
 
                 if done:
-                    await self.reset()
+                    if not await self._reset_or_stop():
+                        return
         except asyncio.CancelledError:
             raise
         except Exception as e:
