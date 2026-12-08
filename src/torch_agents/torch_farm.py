@@ -37,15 +37,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
 
 from dqn_agent import TorchDQNAgent
 from ml_env import (
-    ACTIONS,
     CONNECTION_ERRORS,
     N_ACTIONS,
     QUEST_DELVER_REWARD_POINTS,
     QUEST_REWARD_POINTS,
     QUESTS,
     TextMMOEnv,
+    attribute_market_pnl,
     flatten_obs,
-    market_net,
     quest_charm_net,
     reset_with_retry,
     safe_spread_rooms,
@@ -59,7 +58,7 @@ from gcrl import (
     sample_goal,
     sparse_reward,
 )
-from distributed import StepSync, build_context, config_from_env
+from distributed import StepSync, agent_device, build_context, config_from_env
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
 
@@ -119,13 +118,18 @@ class TorchFarm:
             noop_penalty=getattr(args, "noop_penalty", 0.0),
             her=getattr(args, "her", False),
             her_social=getattr(args, "her_social", False),
+            # gloo collects on CPU, so a CUDA host must train there too;
+            # nccl keeps the model on its rank's GPU (#1417).
+            device=agent_device(self.dist.config),
         )
         if self.dist.config.is_distributed:
             self.sync = StepSync(self.dist)
             self.agent.gradient_sync = self._distributed_sync
         loaded = self.agent.load_weights(args.weights)
+        loaded_best = False
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
             loaded = self.agent.load_weights(args.best_weights)
+            loaded_best = loaded
         if loaded:
             # Seed from the restored peak: score > -inf is always true on
             # the first step, which used to clobber the best file with an
@@ -135,17 +139,27 @@ class TorchFarm:
         if self.dist.config.is_distributed:
             self.last_best_score = self.agent.best_score
         self._farm_state_path = args.weights + ".farm.json"
-        try:
-            with open(self._farm_state_path) as f:
-                _st = json.load(f)
-            if not isinstance(_st, dict):
-                raise TypeError("sidecar root must be an object")
-            # Persisted counters survive restarts: --steps is a lifetime
-            # total, so resume continues the count instead of restarting it.
-            self.steps = int(_st.get("steps", 0))
-            self.last_save_step = int(_st.get("last_save_step", -1))
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
+        self.steps = int(self.agent.t_step) if loaded else 0
+        if loaded and not loaded_best:
+            try:
+                with open(self._farm_state_path) as f:
+                    _st = json.load(f)
+                if not isinstance(_st, dict):
+                    raise TypeError("sidecar root must be an object")
+                saved = int(_st.get("steps", 0))
+                # Persisted counters survive restarts: --steps is a lifetime
+                # total, so resume continues the count instead of restarting
+                # it. The sidecar can outlive the weights it described, and a
+                # few reserved steps in flight at save time are normal.
+                # Beyond that window the model's own lifetime is the only
+                # honest count, and the stale save mark would suppress the
+                # next checkpoint.
+                window = max(1, int(getattr(args, "agents", 0)))
+                if 0 <= saved - int(self.agent.t_step) <= window:
+                    self.steps = saved
+                    self.last_save_step = int(_st.get("last_save_step", -1))
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
         # Spawn spread (#417): round-robin over the safe room pool so the
         # farm does not train 16 identical first observations. Computed once
         # (world.json is static for a process) and reported in the banner.
@@ -213,19 +227,26 @@ class TorchFarm:
             self.stop.set()
         return True
 
-    async def checkpoint(self, force=False):
+    async def checkpoint(self, force=False, collective=True):
         if not force and self.steps < self.args.save_every:
             return
         if not force and self.steps - self.last_save_step < self.args.save_every:
             return
-        # A misaligned rank must fail before the RND collective, otherwise a
-        # pending gradient all-reduce on a peer would mismatch it. Only rank 0
-        # writes the shared files.
+        # A misaligned rank must not enter another collective: a cancelled
+        # runner can hold a reserved step that never synced, so a final RND
+        # all-reduce would pair with a peer's different one. The weights are
+        # still written; only rank 0 writes the shared files.
         if force:
             step_sync = getattr(self, "sync", None)
-            if step_sync is not None:
-                step_sync.check_aligned()
-            _dist(self).reconcile_rnd(self.agent)
+            if collective and (step_sync is None or step_sync.aligned()):
+                _dist(self).reconcile_rnd(self.agent)
+            elif step_sync is not None:
+                print(
+                    "[torch-farm] saving without collectives: "
+                    f"{step_sync.collectives} synced for {step_sync.steps} "
+                    "reserved steps",
+                    flush=True,
+                )
         if not _dist(self).should_write_checkpoints:
             return
         saved_steps = self.steps
@@ -287,6 +308,9 @@ class Runner:
         self.prev_gold = 0.0
         self.prev_inventory = set()
         self.prev_orders = []
+        # Gold received since the last market snapshot, matched to vanished
+        # orders when the next snapshot arrives (#1421).
+        self.market_pending_gold = 0.0
         self.score = 0.0
         self.steps = 0
         # Training health (#418): a runner that wedges must say so. The
@@ -319,6 +343,7 @@ class Runner:
         self.prev_gold = float(self.obs.get("gold_raw", 0.0))
         self.prev_inventory = set(self.obs.get("inv_names", []) or [])
         self.prev_orders = []
+        self.market_pending_gold = 0.0
         self.episode_count += 1
         self.episode = _dist(self.farm).episode_id(self.index, self.episode_count)
         self.step_in_episode = 0
@@ -329,7 +354,7 @@ class Runner:
             self.env.goal = self.goal
         self.achieved = [0.0] * GOAL_DIM
 
-    def transition_targets(self, next_obs, next_features, info, action_name):
+    def transition_targets(self, next_obs, next_features, info):
         """Auxiliary targets mirroring single-agent train() (#234): the
         farm used to store count-loot, buy-only P&L, zero intrinsic and no
         curiosity, silently training a dumber objective."""
@@ -350,14 +375,18 @@ class Runner:
         self.prev_inventory = cur_inv
 
         fill = (info or {}).get("market_fill") or {}
-        if action_name == "market_buy" and fill.get("cost", 0.0) > 0:
-            market_pnl = -float(fill["cost"])
-        else:
-            prev_ids = {o["id"]: o for o in (self.prev_orders or [])}
-            cur_ids = {o["id"]: o for o in (info.get("own_orders") or [])}
-            market_pnl = sum(
-                market_net(o["price"]) for i, o in prev_ids.items() if i not in cur_ids
-            )
+        buy_cost = 0.0
+        if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
+            buy_cost = float(fill["cost"])
+        sale_pnl, self.market_pending_gold = attribute_market_pnl(
+            self.prev_orders,
+            info.get("own_orders"),
+            # Undo the known buy outflow: a sale can fill on the same step.
+            gold_delta + buy_cost,
+            self.market_pending_gold,
+            next_obs.get("inv_names"),
+        )
+        market_pnl = sale_pnl - buy_cost
         self.prev_orders = info.get("own_orders") or []
 
         by_quest = qinfo.get("by_quest") or {}
@@ -404,7 +433,6 @@ class Runner:
                 action_index = self.farm.agent.act(
                     self.features, epsilon, self.env.valid_action_mask()
                 )
-                action_name = ACTIONS[action_index]
                 try:
                     next_obs, reward, done, info = await self.env.step(action_index)
                 except CONNECTION_ERRORS as e:
@@ -436,7 +464,7 @@ class Runner:
                     quest_reward,
                     quest_intrinsic,
                     rnd_bonus,
-                ) = self.transition_targets(next_obs, next_features, info, action_name)
+                ) = self.transition_targets(next_obs, next_features, info)
 
                 next_achieved = self.achieved
                 train_reward = reward
@@ -593,8 +621,22 @@ async def main_async(args):
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            farm.flush_pending_best()
-            await farm.checkpoint(force=True)
+            # A cancelled runner can leave a reserved step without its
+            # collective, and ranks can disagree on their in-flight count.
+            # Write the local checkpoint before any final collective: if a
+            # peer already left the group the flush can block, but the
+            # weights are on disk (#1419). The best/RND reduces run only
+            # after a clean, aligned exit.
+            step_sync = getattr(farm, "sync", None)
+            if step_sync is None:
+                farm.flush_pending_best()
+                await farm.checkpoint(force=True)
+            else:
+                await farm.checkpoint(force=True, collective=False)
+                clean = not any(isinstance(result, BaseException) for result in results)
+                if clean and step_sync.aligned():
+                    farm.flush_pending_best()
+                    await farm.checkpoint(force=True)
         except Exception as e:
             checkpoint_error = e
         finally:
