@@ -10,6 +10,7 @@ and means every field it shows is already contract-tested by
 Rich-free on purpose, so the fetch path is testable without rich.
 """
 
+import http.client
 import json
 import queue
 import threading
@@ -73,7 +74,10 @@ class SnapshotClient:
                 body = resp.read()
         except HTTPError as exc:
             raise SnapshotError(f"{url} returned HTTP {exc.code}") from exc
-        except (URLError, OSError, ValueError) as exc:
+        except (URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            # HTTPException covers IncompleteRead, InvalidURL, BadStatusLine
+            # and friends, which urlopen/resp.read raise outside the OSError
+            # family and would otherwise kill the poller thread.
             raise SnapshotError(f"cannot reach {url}: {exc}") from exc
         try:
             data = json.loads(body.decode("utf-8", "replace"))
@@ -207,7 +211,15 @@ class SnapshotPoller:
                 forced = self._refresh_requested
                 self._refresh_requested = False
             if forced or not self._paused:
-                self.refresh()
+                try:
+                    self.refresh()
+                except Exception as exc:  # noqa: BLE001
+                    # A worker that dies is invisible: status() would keep
+                    # claiming live while nothing polls again. Record it and
+                    # keep the loop going instead.
+                    with self._lock:
+                        self._error = f"{type(exc).__name__}: {exc}"
+                        self._version += 1
             self._drain_extras()
             if self._stop.wait(self.interval):
                 break

@@ -65,6 +65,7 @@ class GameBridge:
         self._seq = 0
         self.cache = {"room": None, "stats": None}
         self._cache_at = {}
+        self.issued_token = None
 
     async def connect(self):
         """Open the socket and complete login (welcome + room + stats)."""
@@ -81,6 +82,12 @@ class GameBridge:
             )
         except (OSError, websockets.WebSocketException) as exc:
             raise BridgeError(f"connect failed: {exc}") from exc
+
+        # A reconnect reuses this bridge, so the previous login's room and
+        # stats must not satisfy the login-complete check below before the
+        # new frames arrive (#1338).
+        self.cache = {"room": None, "stats": None}
+        self._cache_at = {}
 
         login = {
             "cmd": "login",
@@ -104,6 +111,12 @@ class GameBridge:
                         f"login rejected: {frame.get('text', 'unknown reason')}"
                     )
                 if ftype == "welcome":
+                    if frame.get("auth_token"):
+                        # The server issues a token on a first tokenless
+                        # login and never shows it again; keep it for
+                        # reconnects and for the operator to persist (#1337).
+                        self._token = frame["auth_token"]
+                        self.issued_token = self._token
                     version = frame.get("protocol_version")
                     if version != PROTOCOL_VERSION:
                         raise LoginError(

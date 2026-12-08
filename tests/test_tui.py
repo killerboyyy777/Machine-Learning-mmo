@@ -21,6 +21,7 @@ and nowhere else, which is what keeps the engine websockets-only.
 """
 
 import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -652,6 +653,69 @@ class _StubClient:
     def fetch(self):
         self.calls += 1
         return snapshot_fixture()
+
+
+class _TruncatedHandler(http.server.BaseHTTPRequestHandler):
+    """Answers with a body shorter than the Content-Length it promised."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "100")
+        self.end_headers()
+        self.wfile.write(b'{"server":')
+        self.wfile.flush()
+        self.close_connection = True
+
+    def log_message(self, *args):
+        pass
+
+
+class _ExplodingClient:
+    """Client whose fetch raises outside the SnapshotError family."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def fetch(self):
+        self.calls += 1
+        raise http.client.IncompleteRead(b"{", 10)
+
+
+def test_client_survives_http_exceptions():
+    """#1327: HTTPException subclasses are errors, never a dead poller."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = SnapshotClient("127.0.0.1", server.server_address[1], timeout=2.0)
+        try:
+            client.fetch()
+            raise AssertionError("a truncated response must raise SnapshotError")
+        except SnapshotError as exc:
+            assert "cannot reach" in str(exc), exc
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    try:
+        SnapshotClient("bad host", 8766, timeout=1.0).fetch()
+        raise AssertionError("a whitespace host must raise SnapshotError")
+    except SnapshotError:
+        pass
+
+    exploding = _ExplodingClient()
+    poller = SnapshotPoller(exploding, interval=0.01)
+    poller.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while exploding.calls < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert poller._thread.is_alive(), "worker died on an unexpected exception"
+        assert exploding.calls >= 2, exploding.calls
+        assert "no snapshot:" in poller.status(), poller.status()
+    finally:
+        poller.stop()
+    print("HTTP_EXCEPTIONS_OK")
 
 
 def pump_until(app, predicate, timeout=2.0):
@@ -1454,6 +1518,7 @@ def main():
     test_tab_navigation()
     test_client_fetches_and_fails_cleanly()
     test_client_extra_paths()
+    test_client_survives_http_exceptions()
     test_poller_keeps_last_good_snapshot()
     test_engine_never_imports_rich()
     if HAVE_RICH:

@@ -256,11 +256,20 @@ class McpServer:
         self.bridge = bridge
 
     async def serve(self):
+        # MCP stdio messages are UTF-8 by spec. Reading the text wrapper
+        # would decode with the locale code page (cp1252 on Windows) and
+        # corrupt non-ASCII arguments, while a UTF-8 locale would raise on
+        # invalid bytes and kill the process.
+        stream = sys.stdin.buffer
         while True:
-            line = await asyncio.to_thread(sys.stdin.readline)
-            if line == "":
+            raw = await asyncio.to_thread(stream.readline)
+            if not raw:
                 return
-            line = line.strip()
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                self._write(_error(None, -32700, "parse error"))
+                continue
             if not line:
                 continue
             try:
