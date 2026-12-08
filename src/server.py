@@ -3376,9 +3376,6 @@ async def freight_save_loop():
             save_freight()
 
 
-FREIGHT = load_freight()
-
-
 GUILD_TRANSFERS = {}
 # Offers made in the last day, per target guild: what has been written to their
 # queue and their audit, which the wait cap above does not limit.
@@ -3640,9 +3637,7 @@ def save_guilds(path=None):
     return True
 
 
-GUILDS, GUILD_TOMBSTONES = load_guilds()
 GUILD_BY_MEMBER = {}
-_rebuild_guild_index()
 
 _guilds_dirty = False
 
@@ -13373,6 +13368,12 @@ _apply_config()
 _sync_extra_spawns()
 _refresh_quests()
 INTEL_ROWS, INTEL_SEQ = load_intel()
+# Loaded HERE, after every helper their recovery paths call: a rejected row
+# banks property through get_score_entry/_credit_gathered, which used to be
+# undefined when these ran at their own sections (#1380).
+FREIGHT = load_freight()
+GUILDS, GUILD_TOMBSTONES = load_guilds()
+_rebuild_guild_index()
 
 
 def quest_delver_ready(entry):

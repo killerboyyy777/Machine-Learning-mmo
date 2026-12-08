@@ -7,6 +7,7 @@ import asyncio
 import copy
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,6 +53,13 @@ def _freight_row(fid, posted_at=1.0):
 
 def _guild(gid, name, created_ts=1.0):
     return {"name": name, "founder": "founder", "created_ts": created_ts}
+
+
+def _vault_guild(gid, leader, gold, items):
+    row = srv.new_guild_record(gid, f"Guild {gid}", leader, 1.0)
+    row["vault_gold"] = gold
+    row["vault_items"] = items
+    return row
 
 
 def _intel_row(seq, ts=None, first_ts=None):
@@ -400,12 +408,142 @@ def test_score_rows_survive_login(tmp):
     print("SCORE_ROWS_OK")
 
 
+STARTUP_PROBE = r"""
+import json
+import server as srv
+
+
+def bank(name):
+    entry = srv.get_score_entry(name)
+    return {
+        "gold": entry.get("gold_bank", 0),
+        "items": sorted(entry.get("item_bank", [])),
+        "gathered": entry.get("gathered_units", {}),
+    }
+
+
+print("PROBE " + json.dumps({
+    "poster": bank("FreightPoster"),
+    "hauler": bank("FreightHauler"),
+    "founder": bank("GuildFounder"),
+    "freight_ids": sorted(srv.FREIGHT),
+    "guild_ids": sorted(srv.GUILDS),
+}))
+"""
+
+
+def test_startup_recovery_order():
+    """Import-time recovery banks property after every helper it calls exists (#1380)."""
+    with tempfile.TemporaryDirectory() as data:
+        _write(
+            os.path.join(data, "scores.json"),
+            {
+                "version": srv.SCORES_VERSION,
+                "scores": {"freightposter": {"gold_bank": 5, "item_bank": ["torch"]}},
+            },
+        )
+        _write(
+            os.path.join(data, "freight.json"),
+            {
+                "version": srv.FREIGHT_VERSION,
+                "contracts": [
+                    # Rejected for a nonzero refund on an open row. Recovery
+                    # still owes the fee and banks the gathered unit.
+                    {
+                        "id": 1,
+                        "poster": "FreightPoster",
+                        "poster_kind": "player",
+                        "hauler": None,
+                        "origin": "market",
+                        "destination": "smithy",
+                        "items": ["arrow"],
+                        "fee": 10,
+                        "deposit": 2,
+                        "bonus": 0,
+                        "bonus_until": 0,
+                        "posted_at": 1000,
+                        "expires_at": 2000,
+                        "state": "open",
+                        "refund": 5,
+                        "delivered_at": 0,
+                        "lost_at": 0,
+                        "gathered_items": ["arrow"],
+                    },
+                    # Carried row: the poster is owed fee, the hauler deposit.
+                    {
+                        "id": 2,
+                        "poster": "FreightPoster",
+                        "poster_kind": "player",
+                        "hauler": "FreightHauler",
+                        "origin": "market",
+                        "destination": "smithy",
+                        "items": ["shield"],
+                        "fee": 20,
+                        "deposit": 5,
+                        "bonus": 0,
+                        "bonus_until": 0,
+                        "posted_at": 1000,
+                        "expires_at": 2000,
+                        "state": "carried",
+                        "refund": 5,
+                        "delivered_at": 0,
+                        "lost_at": 0,
+                        "gathered_items": [],
+                    },
+                ],
+                "stats": {},
+            },
+        )
+        _write(
+            os.path.join(data, "guilds.json"),
+            {
+                "version": srv.GUILD_VERSION,
+                "guilds": {
+                    "7": _vault_guild(7, "GuildKeeper", 25, ["arrow"]),
+                    "007": _vault_guild(7, "GuildFounder", 40, ["shield"]),
+                },
+                "tombstones": [],
+                "transfers": {},
+                "transfer_incoming": {},
+            },
+        )
+        env = dict(os.environ)
+        env["TEXTMMO_DATA_DIR"] = data
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [sys.executable, "-c", STARTUP_PROBE],
+            cwd=data,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+        assert len(lines) == 1, proc.stdout
+        info = json.loads(lines[0][len("PROBE ") :])
+    assert info["freight_ids"] == [], info
+    assert info["guild_ids"] == [7], info
+    assert info["poster"] == {
+        "gold": 35,
+        "items": ["arrow", "shield", "torch"],
+        "gathered": {"arrow": 1},
+    }, info["poster"]
+    assert info["hauler"] == {"gold": 5, "items": [], "gathered": {}}, info["hauler"]
+    assert info["founder"] == {
+        "gold": 40,
+        "items": ["shield"],
+        "gathered": {},
+    }, info["founder"]
+    print("STARTUP_RECOVERY_ORDER_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             test_oversized_numbers(tmp)
             test_invalid_utf8_recovery(tmp)
             test_score_rows_survive_login(tmp)
+            test_startup_recovery_order()
     finally:
         _restore()
     print("ALL_LOADER_ROBUSTNESS_OK")
