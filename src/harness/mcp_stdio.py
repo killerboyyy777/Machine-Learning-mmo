@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import sys
+import threading
 import traceback
 
 from harness import __version__
@@ -11,6 +13,9 @@ from harness.bridge import BridgeError
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
 MINIMAL = {"type": "object", "properties": {}, "additionalProperties": False}
+# A successful no-op (rest, heal or use at full HP) answers with only a
+# message frame, so these commands must also settle on one (#1340).
+STATE_OR_MESSAGE = ("room", "stats", "death", "message")
 
 TOOLS = [
     {
@@ -261,9 +266,21 @@ class McpServer:
         # corrupt non-ASCII arguments, while a UTF-8 locale would raise on
         # invalid bytes and kill the process.
         stream = sys.stdin.buffer
+        loop = asyncio.get_running_loop()
+        lines = asyncio.Queue()
+
+        # A to_thread readline blocks executor shutdown, so Ctrl+C could not
+        # exit until stdin closed (#1341). The daemon reader thread is never
+        # joined; the queue hands its lines to the loop.
+        threading.Thread(
+            target=_feed_stdin,
+            args=(stream, loop, lines),
+            name="harness-stdin",
+            daemon=True,
+        ).start()
         while True:
-            raw = await asyncio.to_thread(stream.readline)
-            if not raw:
+            raw = await lines.get()
+            if raw is None:
                 return
             try:
                 line = raw.decode("utf-8").strip()
@@ -282,6 +299,18 @@ class McpServer:
                 self._write(response)
 
     async def _handle(self, request):
+        if isinstance(request, list):
+            if not request:
+                return _error(None, -32600, "invalid request")
+            responses = []
+            for entry in request:
+                if not isinstance(entry, dict):
+                    responses.append(_error(None, -32600, "invalid request"))
+                    continue
+                response = await self._handle(entry)
+                if response is not None:
+                    responses.append(response)
+            return responses or None
         if not isinstance(request, dict):
             return _error(None, -32600, "invalid request")
         request_id = request.get("id")
@@ -383,7 +412,7 @@ class McpServer:
                 "take", {"item": item}, expect=("room", "stats", "death")
             )
         elif name == "game_rest":
-            envelope = await self._call("rest", expect=("room", "stats", "death"))
+            envelope = await self._call("rest", expect=STATE_OR_MESSAGE)
         elif name == "game_buy":
             item = arguments.get("item")
             if not isinstance(item, str) or not item.strip():
@@ -409,9 +438,7 @@ class McpServer:
             item = arguments.get("item")
             if not isinstance(item, str) or not item.strip():
                 raise RpcError(-32602, "game_use takes a non-empty 'item'")
-            envelope = await self._call(
-                "use", {"item": item}, expect=("room", "stats", "death")
-            )
+            envelope = await self._call("use", {"item": item}, expect=STATE_OR_MESSAGE)
         elif name == "game_craft":
             recipe = arguments.get("recipe")
             if not isinstance(recipe, str) or not recipe.strip():
@@ -422,7 +449,7 @@ class McpServer:
         elif name == "game_gather":
             envelope = await self._call("gather", expect=("room", "stats", "death"))
         elif name == "game_heal":
-            envelope = await self._call("heal", expect=("room", "stats", "death"))
+            envelope = await self._call("heal", expect=STATE_OR_MESSAGE)
         elif name == "game_drop":
             item = arguments.get("item")
             if not isinstance(item, str) or not item.strip():
@@ -480,8 +507,10 @@ class McpServer:
 
     def _resources_read(self, params):
         uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise RpcError(-32602, "uri must be a non-empty string")
         if uri != "game://room":
-            raise RpcError(-32602, f"unknown resource: {uri}")
+            raise RpcError(-32002, f"resource not found: {uri}")
         payload = self.bridge.resource_room()
         return {
             "contents": [
@@ -496,6 +525,51 @@ class McpServer:
     def _write(self, response):
         sys.stdout.write(json.dumps(response, ensure_ascii=True) + "\n")
         sys.stdout.flush()
+
+
+def _feed_stdin(stream, loop, lines):
+    """Read stdin lines on a daemon thread and hand them to the loop.
+
+    Reading the raw fd avoids the buffered-reader lock that a blocked daemon
+    thread would still hold at interpreter shutdown (#1341).
+    """
+
+    def put(raw):
+        try:
+            loop.call_soon_threadsafe(lines.put_nowait, raw)
+        except RuntimeError:  # the loop closed first
+            return False
+        return True
+
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is None:
+        # In-memory test doubles have no descriptor; read through their API.
+        while True:
+            raw = stream.readline()
+            if not raw:
+                put(None)
+                return
+            if not put(raw):
+                return
+    pending = b""
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            if pending:
+                put(pending)
+            put(None)
+            return
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            if not put(line):
+                return
 
 
 def _error(request_id, code, message):

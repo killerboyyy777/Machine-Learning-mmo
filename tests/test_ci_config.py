@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 WF = ROOT / ".github" / "workflows"
@@ -628,6 +629,47 @@ def test_release_preflight_gates_publications(root=None):
     print("RELEASE_PREFLIGHT_GRAPH_OK")
 
 
+def test_bundle_target_architecture():
+    """#1344: a target must match the host architecture, not just its OS."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_bundle
+    finally:
+        sys.path.pop(0)
+    cases = (
+        ("Darwin", "x86_64", "macos-arm64", False),
+        ("Darwin", "arm64", "macos-arm64", True),
+        ("Windows", "AMD64", "windows-x86_64", True),
+        ("Linux", "aarch64", "linux-x86_64", False),
+        ("Linux", "x86_64", "linux-x86_64", True),
+    )
+    for system, machine, target, allowed in cases:
+        with (
+            patch.object(build_bundle.platform, "system", return_value=system),
+            patch.object(build_bundle.platform, "machine", return_value=machine),
+        ):
+            if allowed:
+                build_bundle.check_target(target)
+            else:
+                try:
+                    build_bundle.check_target(target)
+                except SystemExit as exc:
+                    assert "needs" in str(exc), exc
+                else:
+                    raise AssertionError(f"{system} {machine} accepted {target}")
+    print("BUNDLE_TARGET_ARCH_OK")
+
+
+def test_protection_script_resolves_ruleset():
+    """#1345: the ruleset is found by name, then updated or created."""
+    text = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
+    assert "23552101" not in text
+    assert 'gh api "repos/$REPO/rulesets?per_page=100"' in text
+    assert '--method PUT "repos/$REPO/rulesets/$RULESET_ID"' in text
+    assert '--method POST "repos/$REPO/rulesets"' in text
+    print("PROTECTION_SCRIPT_OK")
+
+
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
@@ -645,4 +687,6 @@ if __name__ == "__main__":
     test_release_version_guard()
     test_release_bundle_assets()
     test_release_preflight_gates_publications()
+    test_bundle_target_architecture()
+    test_protection_script_resolves_ruleset()
     print("CI_CONFIG_OK")

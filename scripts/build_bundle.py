@@ -40,6 +40,24 @@ EXPECTED_SYSTEM = {
     "macos-arm64": "Darwin",
 }
 
+EXPECTED_MACHINE = {
+    "linux-x86_64": "x86_64",
+    "windows-x86_64": "x86_64",
+    "macos-arm64": "arm64",
+}
+
+MACHINE_ALIASES = {
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+}
+
+
+def normalize_machine(machine):
+    machine = (machine or "").lower()
+    return MACHINE_ALIASES.get(machine, machine)
+
 
 def resolve_version():
     tag = os.environ.get("GITHUB_REF_NAME", "")
@@ -47,6 +65,18 @@ def resolve_version():
         return tag[1:]
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     return data["project"]["version"]
+
+
+def check_target(target):
+    expected = EXPECTED_SYSTEM[target]
+    if platform.system() != expected:
+        raise SystemExit(f"target {target} needs {expected}, got {platform.system()}")
+    expected_machine = EXPECTED_MACHINE[target]
+    machine = normalize_machine(platform.machine())
+    if machine != expected_machine:
+        raise SystemExit(
+            f"target {target} needs {expected_machine}, got {platform.machine()}"
+        )
 
 
 def build_exe():
@@ -115,11 +145,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=sorted(EXPECTED_SYSTEM))
     args = parser.parse_args()
-    expected = EXPECTED_SYSTEM[args.target]
-    if platform.system() != expected:
-        raise SystemExit(
-            f"target {args.target} needs {expected}, got {platform.system()}"
-        )
+    check_target(args.target)
     for rel, _ in ASSETS:
         if not (SRC / rel).is_file():
             raise SystemExit(f"missing bundle asset: {rel}")
