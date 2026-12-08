@@ -18,6 +18,7 @@ import math
 import os
 import sys
 import tempfile
+import urllib.error
 from types import SimpleNamespace
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -299,6 +300,43 @@ def test_derive_metrics():
     assert derived["liveness"]["final_alive"] == 8
     assert derived["determinism"]["fingerprint"]
     print("DERIVE_METRICS_OK")
+
+
+def test_score_slope_from_leaderboard():
+    # #1406: /api/state publishes leaderboard rows, not a total_score, so the
+    # score board sum is the measurable source for the decline check.
+    samples = make_samples()
+    for index, sample in enumerate(samples):
+        sample["state"]["scores"] = [
+            {"name": "alpha", "level": 1, "score": 100.0 + index},
+            {"name": "beta", "level": 1, "score": 50.0 + index},
+        ]
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert abs(derived["stability"]["score_slope"] - 4.0 / 2400.0) < 1e-9, derived[
+        "stability"
+    ]
+    assert bal._scale_score({"samples": samples}) == 154.0
+    # An empty score board is no measurement, not a measured zero: the
+    # stability band would otherwise fail a run that has no score rows.
+    assert (
+        bal.derive(make_samples(), LEDGER, TELEMETRY)["stability"]["score_slope"]
+        is None
+    )
+    assert bal._scale_score({"samples": make_samples()}) is None
+
+    measurements = make_measurements(profile="stability", alive=16)
+    for index, sample in enumerate(measurements["samples"]):
+        sample["state"]["scores"] = [
+            {"name": "alpha", "level": 1, "score": 100.0 - index}
+        ]
+    measurements["derived"] = bal.derive(
+        measurements["samples"], LEDGER, bal._telemetry(measurements["samples"])
+    )
+    report = bal.evaluate_run(
+        measurements, bal.load_thresholds(profile="stability"), "stability", 700
+    )
+    assert "stability.score_decline" in _failing(report), report["summary"]
+    print("SCORE_SLOPE_OK")
 
 
 def test_derive_without_players_does_not_crash():
@@ -887,6 +925,60 @@ def test_guild_absence_and_zero_world_fail_gate():
     print("GUILDS_ABSENCE_FAILS_OK")
 
 
+def test_probe_sample_recovery_never_raises():
+    # #1407: the retry hits the same dead GM stream; it must degrade to a
+    # minimal sample instead of losing the whole run. Fake probe modules keep
+    # websockets out of sys.modules (test_import_has_no_heavy_deps).
+    import types
+
+    class Cond:
+        def status(self):
+            return {"registry": {"alive": 2}, "by_type": {"bot": {"episodes": 4}}}
+
+    async def probe(*args, **kwargs):
+        return {"state": {"market": {}}, "problems": []}
+
+    def broken_gm(url):
+        raise urllib.error.URLError("gm stream down")
+
+    def fake_fetch(url, timeout=10.0):
+        return {"market": {}, "players": [], "server": {"players_online": 1}}
+
+    fake_guild = types.ModuleType("ml.guild_probe")
+    fake_guild.run_guild_probe = probe
+    fake_arena = types.ModuleType("ml.arena_probe")
+    fake_arena.run_arena_probe = probe
+    args = SimpleNamespace(url="ws://x", http_url="http://x", gm_url="ws://gm")
+    saved = (bal._gm_snapshot, bal.fetch_state)
+    saved_modules = (
+        sys.modules.get("ml.guild_probe"),
+        sys.modules.get("ml.arena_probe"),
+    )
+    bal._gm_snapshot = broken_gm
+    bal.fetch_state = fake_fetch
+    sys.modules["ml.guild_probe"] = fake_guild
+    sys.modules["ml.arena_probe"] = fake_arena
+    try:
+        guild = asyncio.run(bal._guild_sample(args, Cond(), 700, 0.0))
+        arena = asyncio.run(bal._arena_sample(args, Cond(), 700, 0.0))
+    finally:
+        bal._gm_snapshot, bal.fetch_state = saved
+        for name, module in zip(
+            ("ml.guild_probe", "ml.arena_probe"), saved_modules, strict=True
+        ):
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+    for sample in (guild, arena):
+        assert sample["alive"] == 2
+        assert sample["episodes"] == 4
+        assert sample["tables"] == {}
+    assert guild["state"]["guild_probe"]["problems"] == []
+    assert arena["state"]["arena_probe"]["problems"] == []
+    print("PROBE_SAMPLE_RECOVERY_OK")
+
+
 def test_profile_overrides_and_threshold_file():
     short = make_measurements()
     short["meta"]["duration_s"] = 600
@@ -999,6 +1091,28 @@ def test_determinism_repeats():
     )
     assert "determinism.same_seed.700" in _failing(different)
     assert different["summary"]["verdict"] == "FAIL"
+
+    # #1405: a repeat with no recorded fingerprint is not evidence of
+    # determinism; the blocking check must never pass on {None}.
+    blank = make_measurements(profile="gate", alive=16)
+    blank["derived"]["determinism"].pop("fingerprint")
+    details = []
+    for entries in (
+        [
+            {"seed": 700, "measurements": blank},
+            {"seed": 700, "measurements": copy.deepcopy(blank)},
+        ],
+        [
+            {"seed": 700, "measurements": measurements},
+            {"seed": 700, "measurements": copy.deepcopy(blank)},
+        ],
+    ):
+        no_fp = bal.evaluate_profile(entries, thresholds, "gate")
+        det = [c for c in no_fp["checks"] if c["id"] == "determinism.same_seed.700"]
+        assert len(det) == 1 and det[0]["status"] == "fail", det
+        details.append(det[0]["detail"])
+    assert details[0] == "no fingerprint recorded across 2 runs", details
+    assert "1 of 2 runs recorded no fingerprint" in details[1], details
     print("DETERMINISM_OK")
 
 
@@ -1287,6 +1401,25 @@ def test_baseline_comparison():
             "smoke",
             baseline=bal._load_baseline(path),
         )
+        # #1408: a native capture stores this build's derived block, so the
+        # distilled path is absent and the current path must be read.
+        native_path = os.path.join(tmp, "native-baseline.json")
+        with open(native_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema": bal.BASELINE_SCHEMA,
+                    "derived": copy.deepcopy(measurements["derived"]),
+                },
+                fh,
+            )
+        native = bal.compare_baseline(
+            {"measurements": measurements}, bal._load_baseline(native_path)
+        )
+    native_rows = {row["metric"]: row for row in native["deltas"]}
+    assert set(native_rows) == {row[0] for row in bal.BASELINE_METRICS}
+    for row in native_rows.values():
+        assert row["baseline"] == row["current"], row
+        assert row["delta_pct"] == (0.0 if row["current"] else None), row
     block = report["baseline"]
     assert block["meta"]["master_sha"] == "08f7453"
     rows = {row["metric"]: row for row in block["deltas"]}
@@ -1375,6 +1508,7 @@ def test_oversized_numbers_are_bad_samples():
 def main():
     test_conservation_identity()
     test_derive_metrics()
+    test_score_slope_from_leaderboard()
     test_derive_without_players_does_not_crash()
     test_zone_deaths_accumulate_deltas()
     test_missing_zone_counters_skip_not_fail()
@@ -1396,6 +1530,7 @@ def main():
     test_guilds_telemetry_survives_trim_and_derive()
     test_guild_telemetry_ignores_a_bot_founded_guild()
     test_guild_absence_and_zero_world_fail_gate()
+    test_probe_sample_recovery_never_raises()
     test_profile_overrides_and_threshold_file()
     test_stability_thresholds_are_resolvable_and_flip_verdicts()
     test_determinism_repeats()
