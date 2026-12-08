@@ -13,7 +13,7 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
    ```
    If you touched the protocol or the economy, also run the live suite against a fresh server. Clear `scores.json` with `echo '{}' > scores.json`, start the server with `TEXTMMO_GM_SEED=700`, then run `python tests/test_live.py && python tests/test_env.py`.
 4. **Keep the protocol stable.** The WebSocket JSON protocol is the contract between the server, dashboard, bots, and agents. If you change a command, event, or observation shape, say so in the PR and update `README.md`, `src/dashboard.html`, and the ML env in the same PR.
-5. **Ship docs with the change.** Every PR updates the docs it affects. Do not open a "docs later" PR. Use `README.md` and the wiki for behavior, the PR body for anything user-visible (release notes are written from it), docstrings for new modules and functions, and `.github/` docs for workflow changes. A PR with stale docs is not done.
+5. **Ship docs with the change.** Every PR updates the docs it affects. Do not open a "docs later" PR. Behavior belongs in `README.md`, the Learn section; task recipes in `docs/guides/`; interfaces in `docs/reference/`, with the entry updated when a signature changes; deep dives in the wiki; anything user-visible in the PR body, which release notes are written from; docstrings for new modules and functions; and `.github/` docs for workflow changes. Run `python scripts/check_docs.py` before pushing a docs change. A PR with stale docs is not done.
 6. **Install the pre-commit hooks once.** Run `pip install pre-commit && pre-commit install`. Black, ruff, mypy, and a fast test subset then run on every commit. See `.pre-commit-config.yaml`.
 
 ## Lane 1: non-coders (config, dashboard, balance)

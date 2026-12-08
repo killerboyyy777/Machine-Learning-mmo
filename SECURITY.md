@@ -17,3 +17,8 @@ Use **Security > Report a vulnerability** for those. Game balance problems, such
 ## What is not a defect
 
 The dashboard binds `127.0.0.1` by default and its reads have no auth. Setting `TEXTMMO_HTTP_HOST=0.0.0.0` or `--http-host 0.0.0.0` exposes those reads to the LAN, which is an exposure decision the operator makes, not a vulnerability. `/api/state` publishes player names, guild vault totals, and recent deaths. `/api/activity/stream` publishes the command log, refuses non-loopback peers, and caps each peer at four slots so one viewer cannot crowd out the dashboard. `/metrics` stays off until `TEXTMMO_METRICS` or `--metrics` is set. A remote scraper also needs the wildcard dashboard bind. The same goes for publishing the GM port. The peer gate still refuses anything that is not loopback.
+
+## See also
+
+- [The dashboard](README.md#the-dashboard) explains the bind addresses, the write gates, and the metrics route.
+- [Configuration](README.md#configuration) lists every environment variable named here.
