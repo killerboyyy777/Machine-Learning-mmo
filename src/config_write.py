@@ -111,7 +111,11 @@ def _create_section(lines, file_id, section, edits):
         return True, ""
     found = _root_close(lines)
     if found is None:
-        return False, f"section {section} not found in file"
+        if any(line.strip() for line in lines):
+            return False, f"section {section} not found in file"
+        # The reader already treats an empty file as {}, so create that root.
+        lines[:] = ["{", "}"]
+        found = _root_close(lines)
     index, col = found
     prefix, suffix = lines[index][:col], lines[index][col:]
 

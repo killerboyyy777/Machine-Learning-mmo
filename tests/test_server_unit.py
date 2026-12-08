@@ -346,6 +346,16 @@ def config_editor_check(folder):
     assert ok and note == "no changes" and changed == [], (ok, note, changed)
     assert read_bytes(path) == digest
 
+    # An empty file is read as {} and must accept the first section too.
+    path = os.path.join(folder, "empty.json")
+    with open(path, "w"):
+        pass
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
+    )
+    assert ok and changed == ["limits.MAX_PLAYERS_PER_ROOM"], (ok, note, changed)
+    assert json.loads(read_text(path)) == {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
+
     # A multi-line root keeps its shape: the new section goes in before the
     # closing brace, and the entry above it gains the separating comma.
     path = os.path.join(folder, "trimmed-pretty.json")
