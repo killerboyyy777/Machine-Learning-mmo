@@ -225,6 +225,11 @@ def report(name, scores):
     return mean, std
 
 
+def _fmt_num(value, spec):
+    """Format a statistic that is null when undefined (JSON-safe, #1425)."""
+    return "n/a" if value is None else format(value, spec)
+
+
 # Paired comparison statistics (#69). Same seeds => paired differences, so
 # a one-sample t-test on challenger-minus-baseline is the right tool.
 # Implemented exactly (regularized incomplete beta + bisection for the
@@ -315,7 +320,9 @@ def compare(champ_scores, base_scores, alpha=0.05, min_n=5, isolated=True):
 
     Returns a JSON-serializable dict with mean_diff, paired t statistic,
     two-sided p-value, Cohen's d (paired), 95% CI on the mean diff, and a
-    SIGNIFICANT/INCONCLUSIVE verdict. Fewer than min_n seeds (or a
+    SIGNIFICANT/INCONCLUSIVE verdict. A zero paired spread makes t and d
+    undefined, and those are stored as null so the record stays strict
+    JSON (#1425). Fewer than min_n seeds (or a
     length mismatch) yields INCONCLUSIVE without statistics. The
     comparative-only path (isolated=False) keeps the same schema with
     t/p_value/ci95 set to null, so consumers never KeyError on a
@@ -336,14 +343,13 @@ def compare(champ_scores, base_scores, alpha=0.05, min_n=5, isolated=True):
         # Shared persistent server: seeds don't isolate the world, so
         # the paired t-test is invalid. Descriptive stats only, no
         # p-value/CI and no SIGNIFICANT verdict.
-        if sd == 0.0:
-            out["cohen_d"] = (
-                0.0
-                if mean_d == 0.0
-                else (float("inf") if mean_d > 0 else float("-inf"))
-            )
+        # JSON has no Infinity: a zero spread leaves d undefined, so store
+        # null the way runlog does for a -inf best score (#1425). Identical
+        # scores keep the conventional 0.0, matching the isolated path.
+        if mean_d == 0.0:
+            out["cohen_d"] = 0.0
         else:
-            out["cohen_d"] = mean_d / sd
+            out["cohen_d"] = None if sd == 0.0 else mean_d / sd
         out["verdict"] = "COMPARATIVE"
         out["reason"] = (
             "shared persistent server without per-seed reset: "
@@ -354,12 +360,17 @@ def compare(champ_scores, base_scores, alpha=0.05, min_n=5, isolated=True):
         out.update(t=None, p_value=None, ci95=None)
         return out
     if sd == 0.0:
+        # A zero spread makes t and d infinite; keep the verdict but store
+        # null for the undefined values so the record stays strict JSON
+        # (#1425). mean_diff still carries the direction.
+        if mean_d == 0.0:
+            t_stat, d_stat = 0.0, 0.0
+        else:
+            t_stat, d_stat = None, None
         out.update(
-            t=math.copysign(float("inf"), mean_d) if mean_d != 0.0 else 0.0,
+            t=t_stat,
             p_value=0.0 if mean_d != 0.0 else 1.0,
-            cohen_d=(
-                float("inf") if mean_d > 0 else (float("-inf") if mean_d < 0 else 0.0)
-            ),
+            cohen_d=d_stat,
             ci95=[mean_d, mean_d],
         )
         out["verdict"] = "SIGNIFICANT" if mean_d != 0.0 else "INCONCLUSIVE"
@@ -424,7 +435,7 @@ def main():
             seeds,
             args.steps,
             args.reward_mode,
-            _run_tag(args.checkpoint),
+            _run_tag(args.checkpoint) + "-champ",
             reward_formula=args.reward_formula,
             run_id=evaluation_id,
             her=args.her,
@@ -459,7 +470,7 @@ def main():
                 seeds,
                 args.steps,
                 args.reward_mode,
-                _run_tag(args.baseline),
+                _run_tag(args.baseline) + "-base",
                 reward_formula=args.reward_formula,
                 run_id=evaluation_id,
                 her=args.her,
@@ -484,7 +495,7 @@ def main():
                 print(
                     f"comparative (shared server, no significance claim): "
                     f"mean_diff={comp['mean_diff']:+.2f} "
-                    f"d={comp['cohen_d']:.3f}"
+                    f"d={_fmt_num(comp['cohen_d'], '.3f')}"
                 )
             elif comp.get("reason"):
                 print(f"test: INCONCLUSIVE ({comp['reason']})")
@@ -492,8 +503,9 @@ def main():
                 lo, hi = comp["ci95"]
                 print(
                     f"test: {comp['verdict']} "
-                    f"(paired t={comp['t']:.3f}, p={comp['p_value']:.4f}, "
-                    f"d={comp['cohen_d']:.3f}, "
+                    f"(paired t={_fmt_num(comp['t'], '.3f')}, "
+                    f"p={comp['p_value']:.4f}, "
+                    f"d={_fmt_num(comp['cohen_d'], '.3f')}, "
                     f"95% CI [{lo:+.2f}, {hi:+.2f}])"
                 )
     if args.out:

@@ -400,6 +400,23 @@ else:
         torch.save(stale, legacy)
         old = TorchDQNAgent(name="HealthTest3")
         assert old.load_weights(legacy) is True
+        # #1422: storages in a checkpoint can live on another device (a
+        # CUDA-trained file on a CPU host), so the load must map them onto
+        # this agent's device instead of letting torch pick the saved one.
+        seen = {}
+        real_load = torch.load
+
+        def _spy(path, *a, **kw):
+            seen.update(kw)
+            return real_load(path, *a, **kw)
+
+        mapped = TorchDQNAgent(name="HealthTest4")
+        torch.load = _spy
+        try:
+            assert mapped.load_weights(path) is True
+        finally:
+            torch.load = real_load
+        assert seen.get("map_location") == mapped.device, seen
     print("TORCH_NO_SECOND_EXPLORATION_OK")
 
     class _Args:

@@ -809,7 +809,7 @@ class TorchDQNAgent:
             return False
         snapshot = self._load_snapshot()
         try:
-            ckpt = torch.load(path, weights_only=True)
+            ckpt = torch.load(path, map_location=self.device, weights_only=True)
             refusal = checkpoint_refusal(ckpt, self.her)
             saved_width = ckpt.get("policy_input_size")
             if not refusal and not self.her and saved_width is not None:
@@ -967,254 +967,279 @@ class TorchDQNAgent:
         base_steps = self.t_step
 
         env = TextMMOEnv(self.name, url=self.url, spawn_room=self.spawn_room)
-        obs = await self.reset_env(env)
-        features = flatten_obs(obs)
-        epsilon = self._epsilon()
-
-        total_reward = 0.0
-        recent_rewards: list[float] = []
-        action_counts: dict[int, int] = {i: 0 for i in range(N_ACTIONS)}
-        quest_turnins = 0
-        quest_accepts = 0
-        quest2_turnins = 0
-        quest2_accepts = 0
-        intrinsic_total = 0.0
-        achieved = [0.0] * GOAL_DIM
-        step_in_episode = 0
-
-        start_step = self.t_step
-        for offset in range(total_steps):
-            self.t_step = start_step + offset + 1
+        try:
+            obs = await self.reset_env(env)
+            features = flatten_obs(obs)
             epsilon = self._epsilon()
-            action = self.act(features, epsilon, env.valid_action_mask())
-            action_counts[action] += 1
-            try:
-                next_obs, reward, done, info = await env.step(action)
-            except CONNECTION_ERRORS as e:
-                # A refused write, a timed-out connect, or a send on the None
-                # socket a failed reconnect left behind. A clean server
-                # restart arrives as ConnectionClosed, which step() turns
-                # into done=True and the reset below handles. Either way
-                # there is no honest next_state, so store nothing and keep
-                # the remaining step budget (#418).
-                print(
-                    f"[torch] {self.name}: step lost the connection "
-                    f"({e}); reconnecting",
-                    flush=True,
-                )
-                obs = await self.reset_env(env)
-                features = flatten_obs(obs)
-                achieved = [0.0] * GOAL_DIM
-                step_in_episode = 0
-                continue
-            next_features = flatten_obs(next_obs)
 
-            next_achieved = achieved
-            train_reward = reward
-            if self.her:
-                next_achieved = add_vectors(
-                    achieved, flows_vector(info.get("reward_vector"))
-                )
-                train_reward = sparse_reward(next_achieved, self.goal)
+            total_reward = 0.0
+            recent_rewards: list[float] = []
+            action_counts: dict[int, int] = {i: 0 for i in range(N_ACTIONS)}
+            quest_turnins = 0
+            quest_accepts = 0
+            quest2_turnins = 0
+            quest2_accepts = 0
+            intrinsic_total = 0.0
+            achieved = [0.0] * GOAL_DIM
+            step_in_episode = 0
 
-            cur_gold = float(next_obs.get("gold_raw", self._prev_gold))
-            gold_delta = cur_gold - self._prev_gold
-            self._prev_gold = cur_gold
-
-            # loot: inventory value change, but quest-aware (step 2) --
-            # when this step crafted the Ancient Guardian Charm, regress
-            # toward the charm's gold-terms net (turn-in gold minus the
-            # merchant value of the consumed mats) instead of the naive
-            # proxy. The mats would sell for quest_charm_cost() gold while
-            # the turn-in pays QUEST_REWARD_GOLD, so the target is negative
-            # whenever the quest is gold-costly: the head learns the
-            # sell-mats-vs-quest profitability tradeoff, while the XP/score
-            # upside flows through the quest head and the real reward.
-            cur_inv = set(next_obs.get("inv_names", []) or [])
-            prev_inv = self._prev_inventory_ids or set()
-            new_items = cur_inv - prev_inv
-            qinfo_early = (info or {}).get("quest") or {}
-            if qinfo_early.get("crafted_charm"):
-                loot_delta = float(quest_charm_net())
-            else:
-                loot_delta = 0.0
-                if new_items:
-                    loot_delta = min(1.0, cur_gold) / max(1.0, len(new_items))
-            self._prev_inventory_ids = cur_inv
-
-            # market P&L, tax-aware (server takes TAX_RATE with TAX_MINIMUM
-            # floor, mirrored exactly by ml_env.market_net):
-            # - buying: we pay full price -> negative P&L of the fill cost;
-            # - our listing filled by someone else: exact after-tax net,
-            #   credited only out of gold the purse actually received, so a
-            #   cancel or expiry is not booked as a sale (#1421).
-            fill = (info or {}).get("market_fill") or {}
-            buy_cost = 0.0
-            if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
-                buy_cost = float(fill["cost"])
-                self._bought_items += 1
-            sale_pnl, self._market_pending_gold = attribute_market_pnl(
-                self._prev_own_orders,
-                info.get("own_orders"),
-                # The buy outflow is known, so undo it before asking whether
-                # the purse rose: a sale can land on the same step as a buy.
-                gold_delta + buy_cost,
-                self._market_pending_gold,
-                next_obs.get("inv_names"),
-            )
-            market_pnl = sale_pnl - buy_cost
-            self._prev_own_orders = info.get("own_orders") or []
-
-            # quest reward target: each turn-in pays its fixed score points
-            # via the server (already inside `reward` above); the quest head
-            # regresses toward the summed fixed value on turn-in steps so the
-            # trunk learns both quests' stage encoding.
-            qinfo = (info or {}).get("quest") or {}
-            byq = qinfo.get("by_quest") or {}
-            guard_turned = bool((byq.get("guard_charm") or {}).get("turned_in"))
-            delver_turned = bool((byq.get("delver") or {}).get("turned_in"))
-            guard_accepted = bool((byq.get("guard_charm") or {}).get("accepted"))
-            delver_accepted = bool((byq.get("delver") or {}).get("accepted"))
-            remedy_turned = bool((byq.get("remedy") or {}).get("turned_in"))
-            tonic_turned = bool((byq.get("tonic") or {}).get("turned_in"))
-            remedy_accepted = bool((byq.get("remedy") or {}).get("accepted"))
-            tonic_accepted = bool((byq.get("tonic") or {}).get("accepted"))
-            quest_reward = (
-                (float(QUEST_REWARD_POINTS) if guard_turned else 0.0)
-                + (float(QUEST_DELVER_REWARD_POINTS) if delver_turned else 0.0)
-                + (float(QUESTS["remedy"]["reward_points"]) if remedy_turned else 0.0)
-                + (float(QUESTS["tonic"]["reward_points"]) if tonic_turned else 0.0)
-            )
-            if guard_turned:
-                quest_turnins += 1
-            if delver_turned:
-                quest2_turnins += 1
-            if guard_accepted:
-                quest_accepts += 1
-            if delver_accepted:
-                quest2_accepts += 1
-
-            # quest-gated exploration bonus (step 1): accept and progress
-            # transitions only -- turn-ins already pay real score. The state
-            # machine enforces order (can't re-accept while active, can't
-            # re-craft while flagged), so the bonus bootstraps chains
-            # without becoming a farmable substitute for turn-ins.
-            quest_intrinsic = 0.0
-            if guard_accepted or delver_accepted or remedy_accepted or tonic_accepted:
-                quest_intrinsic += self.intrinsic_accept
-            if qinfo.get("crafted_charm") or qinfo.get("delver_became_ready"):
-                quest_intrinsic += self.intrinsic_progress
-            intrinsic_total += quest_intrinsic
-
-            # RND curiosity on the post-step observation (novel states pay
-            # more; the predictor fit in learn() makes them familiar).
-            rnd_bonus = self.rnd_bonus(next_features) if self._rnd_weight() > 0 else 0.0
-
-            transition = {
-                "state": features,
-                "action": action,
-                "reward": train_reward,
-                "next_state": next_features,
-                "next_mask": env.valid_action_mask(),
-                "done": done,
-                "gold_delta": gold_delta,
-                "loot_delta": loot_delta,
-                "market_pnl": market_pnl,
-                "quest_reward": quest_reward,
-                "quest_intrinsic": quest_intrinsic,
-                "rnd_bonus": rnd_bonus,
-            }
-            if self.her:
-                transition.update(
-                    goal=list(self.goal),
-                    achieved=list(achieved),
-                    next_achieved=list(next_achieved),
-                    score_reward=reward,
-                    episode=self.episode_count,
-                    step=step_in_episode,
-                )
-            self.store(transition)
-            achieved = next_achieved
-            step_in_episode += 1
-
-            total_reward += reward
-            recent_rewards.append(reward)
-            if len(recent_rewards) > 200:
-                recent_rewards.pop(0)
-
-            features, obs = next_features, next_obs
-
-            # Learning step (learn() self-gates on minibatch fill, #222).
-            losses = self.learn()
-
-            if self.t_step % 50 == 0:
-                avg_recent = sum(recent_rewards) / len(recent_rewards)
-                print(
-                    f"step {self.t_step:>6}  eps={epsilon:.3f}  score={obs['score_raw']:.2f}  "
-                    f"avg_reward(last {len(recent_rewards)})={avg_recent:+.4f}  "
-                    f"room={obs['room_id']}  quest={obs.get('quest_stage', '?')}/{obs.get('quest2_stage', '?')}  "
-                    f"quests(acc/turn)={quest_accepts}/{quest_turnins} "
-                    f"delver(acc/turn)={quest2_accepts}/{quest2_turnins} intr={intrinsic_total:.1f}  "
-                    f"losses(TD/Gold/Loot/Mkt/Qst/Rnd)={_fmt_loss(losses['td'])}/{_fmt_loss(losses['gold'])}/{_fmt_loss(losses['loot'])}/{_fmt_loss(losses['market'])}/{_fmt_loss(losses['quest'])}/{_fmt_loss(losses['rnd'])}"
-                )
-                if losses.get("adv_scale") is not None:
-                    print(
-                        f"         adv_scale={losses['adv_scale']:.4f}  "
-                        f"clipped={losses['adv_clip_frac'] * 100:.1f}% of batch"
-                    )
-                if self.run is not None:
-                    # The loss components are the only per-step numbers this
-                    # trainer produces, and they never reached disk before
-                    # (#65): a run comparison is loss curves or nothing.
-                    self.run.record(
-                        steps=self.t_step - base_steps,
-                        total_steps=self.t_step,
-                        score=obs["score_raw"],
-                        avg_reward=avg_recent,
-                        td_loss=_round_or_none(losses.get("td")),
-                        rnd_loss=_round_or_none(losses.get("rnd")),
-                    )
-
-            if self.t_step % save_every == 0:
-                self.save_weights()
-                if obs["score_raw"] > self.best_score:
-                    self.best_score = obs["score_raw"]
-                    self.save_weights(str(Path(__file__).with_name("ml_best.json")))
-                    print(
-                        f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
-                    )
-
-            if done:
-                obs = await self.reset_env(env)
-                features = flatten_obs(obs)
+            start_step = self.t_step
+            for offset in range(total_steps):
+                self.t_step = start_step + offset + 1
                 epsilon = self._epsilon()
-                achieved = [0.0] * GOAL_DIM
-                step_in_episode = 0
+                action = self.act(features, epsilon, env.valid_action_mask())
+                action_counts[action] += 1
+                try:
+                    next_obs, reward, done, info = await env.step(action)
+                except CONNECTION_ERRORS as e:
+                    # A refused write, a timed-out connect, or a send on the None
+                    # socket a failed reconnect left behind. A clean server
+                    # restart arrives as ConnectionClosed, which step() turns
+                    # into done=True and the reset below handles. Either way
+                    # there is no honest next_state, so store nothing and keep
+                    # the remaining step budget (#418).
+                    print(
+                        f"[torch] {self.name}: step lost the connection "
+                        f"({e}); reconnecting",
+                        flush=True,
+                    )
+                    obs = await self.reset_env(env)
+                    features = flatten_obs(obs)
+                    achieved = [0.0] * GOAL_DIM
+                    step_in_episode = 0
+                    continue
+                next_features = flatten_obs(next_obs)
 
-        self.save_weights()
-        print(f"\nTraining finished after {self.t_step} steps.")
-        print(f"Final score: {obs['score_raw']:.2f}  Total reward: {total_reward:.2f}")
-        print(f"Quest accepts: {quest_accepts}  Quest turn-ins: {quest_turnins}")
-        print(f"Delver accepts: {quest2_accepts}  Delver turn-ins: {quest2_turnins}")
-        print(f"Intrinsic exploration bonus total: {intrinsic_total:.1f}")
-        print(
-            "Action usage:", {_ACTIONS[i]: c for i, c in enumerate(action_counts) if c}
-        )
-        print(
-            "Weights saved to torch_agents/ml_weights.json (separate from ml/ml_weights.json)"
-        )
-        if self.run is not None:
-            self.run.finish(
-                steps=self.t_step - base_steps,
-                total_steps=self.t_step,
-                score=obs["score_raw"],
-                best_score=(
-                    None if self.best_score == float("-inf") else self.best_score
-                ),
-                total_reward=total_reward,
+                next_achieved = achieved
+                train_reward = reward
+                if self.her:
+                    next_achieved = add_vectors(
+                        achieved, flows_vector(info.get("reward_vector"))
+                    )
+                    train_reward = sparse_reward(next_achieved, self.goal)
+
+                cur_gold = float(next_obs.get("gold_raw", self._prev_gold))
+                gold_delta = cur_gold - self._prev_gold
+                self._prev_gold = cur_gold
+
+                # loot: inventory value change, but quest-aware (step 2) --
+                # when this step crafted the Ancient Guardian Charm, regress
+                # toward the charm's gold-terms net (turn-in gold minus the
+                # merchant value of the consumed mats) instead of the naive
+                # proxy. The mats would sell for quest_charm_cost() gold while
+                # the turn-in pays QUEST_REWARD_GOLD, so the target is negative
+                # whenever the quest is gold-costly: the head learns the
+                # sell-mats-vs-quest profitability tradeoff, while the XP/score
+                # upside flows through the quest head and the real reward.
+                cur_inv = set(next_obs.get("inv_names", []) or [])
+                prev_inv = self._prev_inventory_ids or set()
+                new_items = cur_inv - prev_inv
+                qinfo_early = (info or {}).get("quest") or {}
+                if qinfo_early.get("crafted_charm"):
+                    loot_delta = float(quest_charm_net())
+                else:
+                    loot_delta = 0.0
+                    if new_items:
+                        loot_delta = min(1.0, cur_gold) / max(1.0, len(new_items))
+                self._prev_inventory_ids = cur_inv
+
+                # market P&L, tax-aware (server takes TAX_RATE with TAX_MINIMUM
+                # floor, mirrored exactly by ml_env.market_net):
+                # - buying: we pay full price -> negative P&L of the fill cost;
+                # - our listing filled by someone else: exact after-tax net,
+                #   credited only out of gold the purse actually received, so a
+                #   cancel or expiry is not booked as a sale (#1421).
+                fill = (info or {}).get("market_fill") or {}
+                buy_cost = 0.0
+                if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
+                    buy_cost = float(fill["cost"])
+                    self._bought_items += 1
+                sale_pnl, self._market_pending_gold = attribute_market_pnl(
+                    self._prev_own_orders,
+                    info.get("own_orders"),
+                    # The buy outflow is known, so undo it before asking whether
+                    # the purse rose: a sale can land on the same step as a buy.
+                    gold_delta + buy_cost,
+                    self._market_pending_gold,
+                    next_obs.get("inv_names"),
+                )
+                market_pnl = sale_pnl - buy_cost
+                self._prev_own_orders = info.get("own_orders") or []
+
+                # quest reward target: each turn-in pays its fixed score points
+                # via the server (already inside `reward` above); the quest head
+                # regresses toward the summed fixed value on turn-in steps so the
+                # trunk learns both quests' stage encoding.
+                qinfo = (info or {}).get("quest") or {}
+                byq = qinfo.get("by_quest") or {}
+                guard_turned = bool((byq.get("guard_charm") or {}).get("turned_in"))
+                delver_turned = bool((byq.get("delver") or {}).get("turned_in"))
+                guard_accepted = bool((byq.get("guard_charm") or {}).get("accepted"))
+                delver_accepted = bool((byq.get("delver") or {}).get("accepted"))
+                remedy_turned = bool((byq.get("remedy") or {}).get("turned_in"))
+                tonic_turned = bool((byq.get("tonic") or {}).get("turned_in"))
+                remedy_accepted = bool((byq.get("remedy") or {}).get("accepted"))
+                tonic_accepted = bool((byq.get("tonic") or {}).get("accepted"))
+                quest_reward = (
+                    (float(QUEST_REWARD_POINTS) if guard_turned else 0.0)
+                    + (float(QUEST_DELVER_REWARD_POINTS) if delver_turned else 0.0)
+                    + (
+                        float(QUESTS["remedy"]["reward_points"])
+                        if remedy_turned
+                        else 0.0
+                    )
+                    + (float(QUESTS["tonic"]["reward_points"]) if tonic_turned else 0.0)
+                )
+                if guard_turned:
+                    quest_turnins += 1
+                if delver_turned:
+                    quest2_turnins += 1
+                if guard_accepted:
+                    quest_accepts += 1
+                if delver_accepted:
+                    quest2_accepts += 1
+
+                # quest-gated exploration bonus (step 1): accept and progress
+                # transitions only -- turn-ins already pay real score. The state
+                # machine enforces order (can't re-accept while active, can't
+                # re-craft while flagged), so the bonus bootstraps chains
+                # without becoming a farmable substitute for turn-ins.
+                quest_intrinsic = 0.0
+                if (
+                    guard_accepted
+                    or delver_accepted
+                    or remedy_accepted
+                    or tonic_accepted
+                ):
+                    quest_intrinsic += self.intrinsic_accept
+                if qinfo.get("crafted_charm") or qinfo.get("delver_became_ready"):
+                    quest_intrinsic += self.intrinsic_progress
+                intrinsic_total += quest_intrinsic
+
+                # RND curiosity on the post-step observation (novel states pay
+                # more; the predictor fit in learn() makes them familiar).
+                rnd_bonus = (
+                    self.rnd_bonus(next_features) if self._rnd_weight() > 0 else 0.0
+                )
+
+                transition = {
+                    "state": features,
+                    "action": action,
+                    "reward": train_reward,
+                    "next_state": next_features,
+                    "next_mask": env.valid_action_mask(),
+                    "done": done,
+                    "gold_delta": gold_delta,
+                    "loot_delta": loot_delta,
+                    "market_pnl": market_pnl,
+                    "quest_reward": quest_reward,
+                    "quest_intrinsic": quest_intrinsic,
+                    "rnd_bonus": rnd_bonus,
+                }
+                if self.her:
+                    transition.update(
+                        goal=list(self.goal),
+                        achieved=list(achieved),
+                        next_achieved=list(next_achieved),
+                        score_reward=reward,
+                        episode=self.episode_count,
+                        step=step_in_episode,
+                    )
+                self.store(transition)
+                achieved = next_achieved
+                step_in_episode += 1
+
+                total_reward += reward
+                recent_rewards.append(reward)
+                if len(recent_rewards) > 200:
+                    recent_rewards.pop(0)
+
+                features, obs = next_features, next_obs
+
+                # Learning step (learn() self-gates on minibatch fill, #222).
+                losses = self.learn()
+
+                if self.t_step % 50 == 0:
+                    avg_recent = sum(recent_rewards) / len(recent_rewards)
+                    print(
+                        f"step {self.t_step:>6}  eps={epsilon:.3f}  score={obs['score_raw']:.2f}  "
+                        f"avg_reward(last {len(recent_rewards)})={avg_recent:+.4f}  "
+                        f"room={obs['room_id']}  quest={obs.get('quest_stage', '?')}/{obs.get('quest2_stage', '?')}  "
+                        f"quests(acc/turn)={quest_accepts}/{quest_turnins} "
+                        f"delver(acc/turn)={quest2_accepts}/{quest2_turnins} intr={intrinsic_total:.1f}  "
+                        f"losses(TD/Gold/Loot/Mkt/Qst/Rnd)={_fmt_loss(losses['td'])}/{_fmt_loss(losses['gold'])}/{_fmt_loss(losses['loot'])}/{_fmt_loss(losses['market'])}/{_fmt_loss(losses['quest'])}/{_fmt_loss(losses['rnd'])}"
+                    )
+                    if losses.get("adv_scale") is not None:
+                        print(
+                            f"         adv_scale={losses['adv_scale']:.4f}  "
+                            f"clipped={losses['adv_clip_frac'] * 100:.1f}% of batch"
+                        )
+                    if self.run is not None:
+                        # The loss components are the only per-step numbers this
+                        # trainer produces, and they never reached disk before
+                        # (#65): a run comparison is loss curves or nothing.
+                        self.run.record(
+                            steps=self.t_step - base_steps,
+                            total_steps=self.t_step,
+                            score=obs["score_raw"],
+                            avg_reward=avg_recent,
+                            td_loss=_round_or_none(losses.get("td")),
+                            rnd_loss=_round_or_none(losses.get("rnd")),
+                        )
+
+                if self.t_step % save_every == 0:
+                    self.save_weights()
+                    if obs["score_raw"] > self.best_score:
+                        self.best_score = obs["score_raw"]
+                        self.save_weights(str(Path(__file__).with_name("ml_best.json")))
+                        print(
+                            f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
+                        )
+
+                if done:
+                    obs = await self.reset_env(env)
+                    features = flatten_obs(obs)
+                    epsilon = self._epsilon()
+                    achieved = [0.0] * GOAL_DIM
+                    step_in_episode = 0
+
+            self.save_weights()
+            print(f"\nTraining finished after {self.t_step} steps.")
+            print(
+                f"Final score: {obs['score_raw']:.2f}  Total reward: {total_reward:.2f}"
             )
-            print(f"[dqn] run {self.run.run_id} -> {self.run.manifest['status']}")
-        await env.close()
+            print(f"Quest accepts: {quest_accepts}  Quest turn-ins: {quest_turnins}")
+            print(
+                f"Delver accepts: {quest2_accepts}  Delver turn-ins: {quest2_turnins}"
+            )
+            print(f"Intrinsic exploration bonus total: {intrinsic_total:.1f}")
+            print(
+                "Action usage:",
+                {_ACTIONS[i]: c for i, c in enumerate(action_counts) if c},
+            )
+            print(
+                "Weights saved to torch_agents/ml_weights.json (separate from ml/ml_weights.json)"
+            )
+            if self.run is not None:
+                self.run.finish(
+                    steps=self.t_step - base_steps,
+                    total_steps=self.t_step,
+                    score=obs["score_raw"],
+                    best_score=(
+                        None if self.best_score == float("-inf") else self.best_score
+                    ),
+                    total_reward=total_reward,
+                )
+                print(f"[dqn] run {self.run.run_id} -> {self.run.manifest['status']}")
+        except BaseException as exc:
+            # Ctrl-C and CancelledError are BaseExceptions: an interrupted
+            # run must still close the env and stop reporting as running
+            # (#1423).
+            if self.run is not None and self.run.manifest.get("status") == "running":
+                self.run.finish("failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            await env.close()
 
 
 # ---------------------------------------------------------------------------

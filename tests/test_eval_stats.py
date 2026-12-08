@@ -107,11 +107,20 @@ second = _eval_character_name(tag, "run-two", 7)
 assert first != second and len(first) == len(second) == 24
 print("EVAL_TAG_OK")
 
-# --- #944: with zero paired variance the t sign must follow the mean ---
+# --- #944/#1425: zero paired variance keeps the direction in mean_diff ---
+# t and d are infinite there, and JSON has no Infinity, so they are null.
 c = compare([1] * 5, [2] * 5)
 assert c["mean_diff"] == -1.0, c
-assert c["t"] == float("-inf") and c["cohen_d"] == float("-inf"), c
+assert c["t"] is None and c["cohen_d"] is None, c
 assert c["p_value"] == 0.0 and c["verdict"] == "SIGNIFICANT", c
+json.dumps(c, allow_nan=False)  # strict JSON: no Infinity/NaN
+# --- #1425: the comparative path is strict-JSON clean too ---
+cn = compare([1] * 5, [2] * 5, isolated=False)
+assert cn["cohen_d"] is None and cn["mean_diff"] == -1.0, cn
+json.dumps(cn, allow_nan=False)
+cz = compare([3] * 5, [3] * 5, isolated=False)
+assert cz["cohen_d"] == 0.0 and cz["mean_diff"] == 0.0, cz
+json.dumps(cz, allow_nan=False)
 print("NEGATIVE_T_OK")
 
 # --- #944: a corrupt checkpoint warns and returns False, not a crash ---

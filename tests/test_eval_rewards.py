@@ -300,6 +300,39 @@ def test_main_threads_her_to_evaluate():
     print("EVAL_HER_THREAD_OK")
 
 
+def test_main_gives_champion_and_baseline_distinct_tags():
+    saved_eval = ev.evaluate
+    saved_report = ev.report
+    saved_argv = sys.argv
+    tags = []
+
+    async def fake_evaluate(*args, **kwargs):
+        tags.append(args[6])
+        return {"scores": [1.0], "rewards": [2.0]}
+
+    try:
+        ev.evaluate = fake_evaluate
+        ev.report = lambda name, scores: (0.0, 0.0)
+        sys.argv = [
+            "eval",
+            "--checkpoint",
+            "same.pt",
+            "--baseline",
+            "same.pt",
+            "--seeds",
+            "1",
+            "--test",
+            "none",
+        ]
+        ev.main()
+    finally:
+        ev.evaluate = saved_eval
+        ev.report = saved_report
+        sys.argv = saved_argv
+    assert len(tags) == 2 and tags[0] != tags[1], tags
+    print("EVAL_ROLE_TAGS_OK")
+
+
 class _GoalAct:
     def __init__(self):
         self.goal = []
@@ -364,5 +397,6 @@ if __name__ == "__main__":
     test_main_writes_rewards_and_formula_to_run_record()
     test_load_agent_refuses_unloaded_and_honors_her()
     test_main_threads_her_to_evaluate()
+    test_main_gives_champion_and_baseline_distinct_tags()
     test_evaluate_pairs_identical_goal_per_seed()
     print("ALL_EVAL_REWARDS_OK")
