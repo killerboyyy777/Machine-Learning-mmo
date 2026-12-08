@@ -54,11 +54,16 @@ except ImportError as exc:
     raise SystemExit(f"cannot import tui from {ROOT}: {exc}") from None
 
 try:
+    import rich  # noqa: F401
     from tui.app import KeyReader, TuiApp, build_parser, render_once
     from tui.panels import frame, render_panel, render_tab_bar, sparkline
 
     HAVE_RICH = True
-except ImportError:  # rich is ops-only tooling; the half that needs it skips
+except ModuleNotFoundError as exc:
+    # Only a missing rich may skip: a broken import inside tui/ is a real
+    # failure and must not read as "rich is not installed".
+    if exc.name != "rich":
+        raise
     HAVE_RICH = False
 
 

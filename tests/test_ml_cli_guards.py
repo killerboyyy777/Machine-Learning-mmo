@@ -360,7 +360,7 @@ if HAVE_TORCH:
         async def _checkpoint(_farm, force=False):
             pass
 
-        def _targets(_runner, _obs, _features, _info, _action):
+        def _targets(_runner, _obs, _features, _info):
             return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         with tempfile.TemporaryDirectory() as tmp:

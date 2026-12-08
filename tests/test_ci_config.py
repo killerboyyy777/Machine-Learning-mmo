@@ -2,8 +2,10 @@
 
 Run from the repo root:  python tests/test_ci_config.py
 
-Uses only the standard library. PyYAML is not a declared dependency, so these
-are text and regex assertions rather than a YAML parse. The checks cover the
+Uses only the standard library. PyYAML is not a declared dependency, so most
+checks are text and regex assertions rather than a YAML parse; the offline CI
+job installs it for the docs.yml checks, which fail rather than skip in CI
+when it is missing. The checks cover the
 remainder of #748: job timeouts, test/** push triggers, Dependabot ecosystems,
 the area:ci label rule, and the absence of mutable default-branch action refs.
 #982 adds a check that the offline job runs the policy budget suite and builds
@@ -298,11 +300,23 @@ def test_docs_check_names_and_pins():
     print("DOCS_CHECK_NAMES_OK")
 
 
-def test_docs_workflow_yaml():
+def _yaml_for(label):
+    """PyYAML for the docs workflow checks, but never a silent skip in CI."""
     try:
         import yaml
     except ImportError:
-        print("DOCS_YAML_PARSE_SKIPPED")
+        if os.environ.get("CI"):
+            raise AssertionError(
+                f"PyYAML is required in CI for {label}; the offline job installs it"
+            ) from None
+        print(f"{label}_SKIPPED")
+        return None
+    return yaml
+
+
+def test_docs_workflow_yaml():
+    yaml = _yaml_for("DOCS_YAML_PARSE")
+    if yaml is None:
         return
     data = yaml.safe_load(_workflow("docs.yml"))
     assert isinstance(data, dict)
@@ -318,10 +332,8 @@ def test_docs_workflow_yaml():
 
 
 def test_docs_normalization_matches_yaml():
-    try:
-        import yaml
-    except ImportError:
-        print("DOCS_NORMALIZATION_SKIPPED")
+    yaml = _yaml_for("DOCS_NORMALIZATION")
+    if yaml is None:
         return
     text = _workflow("docs.yml")
     jobs = _docs_jobs(text)

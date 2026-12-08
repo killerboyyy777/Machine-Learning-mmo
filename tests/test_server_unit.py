@@ -1161,33 +1161,45 @@ async def main():
     regen_player = srv.Player(ws=FakeWS(), id=9998, name="RegenTester", logged_in=True)
     regen_player.max_hp = 30
     regen_player.hp = 20
-    srv.add_member(regen_player)
-    regen_player.last_damage_ts = 0
-    regen_player.last_regen_ts = 0
+    saved_players = dict(srv.players)
+    srv.players.clear()
+    srv.players[regen_player.id] = regen_player
+    saved_send = srv.send
+    regen_sent = []
 
-    # Simulate time passage for regen to be ready (HP_REGEN_SECONDS = 10)
-    # We'll manipulate the timestamps directly to test the logic
-    old_time = time.time()
-    regen_player.last_regen_ts = old_time - srv.HP_REGEN_SECONDS - 1
-    regen_player.last_damage_ts = old_time - srv.HP_REGEN_DAMAGE_WINDOW - 1
+    async def capture_send(p, payload):
+        regen_sent.append((p, payload))
 
-    now = time.time()
-    if (
-        regen_player.logged_in
-        and regen_player.hp < regen_player.max_hp
-        and now - regen_player.last_regen_ts >= srv.HP_REGEN_SECONDS
-        and now - regen_player.last_damage_ts >= srv.HP_REGEN_DAMAGE_WINDOW
-    ):
-        old_hp = regen_player.hp
-        regen_player.hp = min(
-            regen_player.max_hp, regen_player.hp + srv.HP_REGEN_AMOUNT
-        )
-        if regen_player.hp > old_hp:
-            regen_player.last_regen_ts = now
+    srv.send = capture_send
+    try:
+        now = time.time()
+        regen_player.last_regen_ts = now - srv.HP_REGEN_SECONDS - 1
+        regen_player.last_damage_ts = now - srv.HP_REGEN_DAMAGE_WINDOW - 1
 
-    assert (
-        regen_player.hp == 22
-    ), f"Expected HP to be 22 after regen, got {regen_player.hp}"
+        await srv.regen_players(now)
+        assert regen_player.hp == 20 + srv.HP_REGEN_AMOUNT, regen_player.hp
+        assert regen_player.last_regen_ts == now, regen_player.last_regen_ts
+        assert regen_sent[-1][1] == {
+            "type": "message",
+            "text": f"You feel revitalized and recover {srv.HP_REGEN_AMOUNT} HP.",
+        }, regen_sent[-1]
+
+        # The regen timer restarts after a heal: an immediate second pass is a no-op.
+        await srv.regen_players(now)
+        assert regen_player.hp == 20 + srv.HP_REGEN_AMOUNT
+        assert len(regen_sent) == 1, regen_sent
+
+        # Recent damage blocks the heal even when the regen timer is ready.
+        regen_player.hp = 20
+        regen_player.last_regen_ts = now - srv.HP_REGEN_SECONDS - 1
+        regen_player.last_damage_ts = now
+        await srv.regen_players(now)
+        assert regen_player.hp == 20, regen_player.hp
+        assert len(regen_sent) == 1, regen_sent
+    finally:
+        srv.send = saved_send
+        srv.players.clear()
+        srv.players.update(saved_players)
     print("HP_REGEN_OK")
 
     # ACTION_WINDOW caps the recent-action ring variety scoring reads. It went
@@ -7263,23 +7275,35 @@ async def _test_predicates(srv):
     assert result is True
     print("DRONE_PRED_ROOM_NOT_OK")
 
+    owner.room = "town_square"
     result = srv_mod._dronelang_eval_predicate(
         owner, rec, {"name": "exit_exists", "args": ["east"]}, time.time()
     )
-    assert isinstance(result, bool)
+    assert result is True
+    result = srv_mod._dronelang_eval_predicate(
+        owner, rec, {"name": "exit_exists", "args": ["nowhere"]}, time.time()
+    )
+    assert result is False
     print("DRONE_PRED_EXIT_EXISTS_OK")
 
-    result = srv_mod._dronelang_eval_predicate(
-        owner, rec, {"name": "tick_mod", "args": [1]}, time.time()
-    )
-    assert result is True
-    result_even = srv_mod._dronelang_eval_predicate(
-        owner, rec, {"name": "tick_mod", "args": [2]}, time.time()
-    )
-    result_odd = srv_mod._dronelang_eval_predicate(
-        owner, rec, {"name": "tick_mod", "args": [2]}, time.time() + 0.5
-    )
-    assert isinstance(result_even, bool) and isinstance(result_odd, bool)
+    saved_tick = srv_mod.DRONELANG_TICK
+    try:
+        srv_mod.DRONELANG_TICK = 4
+        result = srv_mod._dronelang_eval_predicate(
+            owner, rec, {"name": "tick_mod", "args": [1]}, time.time()
+        )
+        assert result is True
+        result_even = srv_mod._dronelang_eval_predicate(
+            owner, rec, {"name": "tick_mod", "args": [2]}, time.time()
+        )
+        assert result_even is True
+        srv_mod.DRONELANG_TICK = 5
+        result_odd = srv_mod._dronelang_eval_predicate(
+            owner, rec, {"name": "tick_mod", "args": [2]}, time.time()
+        )
+        assert result_odd is False
+    finally:
+        srv_mod.DRONELANG_TICK = saved_tick
     print("DRONE_PRED_TICK_MOD_OK")
 
 
@@ -7554,7 +7578,7 @@ async def _test_actions(srv):
 
 
 async def _test_runtime_fallback(srv):
-    """Runtime error fallback tests."""
+    """A bad script latches an error; the next good tick clears it."""
 
     rec = {
         "name": "ErrorTestCompanion",
@@ -7563,7 +7587,7 @@ async def _test_runtime_fallback(srv):
         "max_hp": 20,
         "room": "town_square",
         "inventory": [],
-        "script": "if (invalid_pred) { attack }",
+        "script": "if (always) { idle };",
     }
 
     owner = type(
@@ -7580,41 +7604,24 @@ async def _test_runtime_fallback(srv):
 
     import server as srv_mod
 
-    srv_mod.npcs = getattr(srv_mod, "npcs", {})
-    srv_mod.npcs["test_hostile"] = {
-        "id": "test_hostile",
-        "name": "Test Hostile",
-        "room": "town_square",
-        "hp": 10,
-        "max_hp": 10,
-        "attack": 5,
-        "hostile": True,
-        "behavior": "idle",
-        "loot": [],
-        "gold": 0,
-        "respawn_seconds": 60,
-        "alive": True,
-        "respawn_at": None,
-        "contributors": {},
-    }
-
-    rec["script"] = "if (always) { attack }"
-
-    action_taken, error = await srv_mod.dronelang_tick(owner, rec, time.time())
-    assert isinstance(action_taken, bool) or error is None or isinstance(error, str)
-    print("DRONE_RUNTIME_FALLBACK_OK")
-
-    # Test fallback to default-assist on runtime error
-    rec["script"] = "if (always) { nonexistent_action }"
-
-    rec["script"] = "if (always) { attack }"
-
-    action_taken, error = await srv_mod.dronelang_tick(owner, rec, time.time())
-    assert isinstance(action_taken, bool)
+    assert await srv_mod.dronelang_tick(owner, rec, time.time()) == (True, None)
+    assert "_dronelang_error" not in rec
     print("DRONE_RUNTIME_ACTION_OK")
 
-    for key in ["test_hostile"]:
-        srv_mod.npcs.pop(key, None)
+    # An unknown action is rejected by the parser inside the tick: the tick
+    # reports it and latches it on the record instead of raising.
+    rec["script"] = "if (always) { nonexistent_action }"
+    assert await srv_mod.dronelang_tick(owner, rec, time.time()) == (
+        False,
+        "Unknown action: nonexistent_action",
+    )
+    assert rec["_dronelang_error"] == "Unknown action: nonexistent_action"
+    print("DRONE_RUNTIME_FALLBACK_OK")
+
+    rec["script"] = "if (always) { idle };"
+    assert await srv_mod.dronelang_tick(owner, rec, time.time()) == (True, None)
+    assert "_dronelang_error" not in rec
+    print("DRONE_RUNTIME_RECOVERY_OK")
 
 
 async def _test_commands(srv):

@@ -4,9 +4,9 @@ Run from the repo root:  python tests/test_env.py
 Covers: obs size, GM-seeded gear-up, party invite/accept/info, shared
 dungeon entry, first-guard attack, and market post/buy across two envs.
 
-Note: room-event timing can omit a freshly-arrived player from the
-`players` list, so the party step seeds visibility explicitly (a server
-timing quirk, not an env bug).
+The party step reads the room event: it waits until the server's room view
+names the freshly arrived player, so a stale broadcast cannot stand in for
+the invite target.
 """
 
 import asyncio
@@ -75,10 +75,12 @@ async def main():
     await e2.step(A2IDX["buy"])
     await e1.step(A2IDX["move_east"])
     await e2.step(A2IDX["move_east"])
+    await wait_state(e2, lambda s: s.get("room_id") == "town_square")
+    # Look again after EnvB arrived: the room event is computed per request,
+    # so a stale broadcast from before the arrival cannot pass for absence.
     await e1.step(A2IDX["look"])
+    await wait_state(e1, lambda s: "EnvB" in (s.get("player_names") or []))
     await e2.step(A2IDX["look"])
-    await asyncio.sleep(0.5)
-    e1._state["player_names"] = list(set(e1._state.get("player_names", [])) | {"EnvB"})
     await e1.step(A2IDX["party_invite"])
     await asyncio.sleep(0.4)
     await e2.step(A2IDX["party_accept"])
