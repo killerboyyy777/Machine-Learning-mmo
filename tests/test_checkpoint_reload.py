@@ -146,6 +146,43 @@ def test_conductor_restarts_only_matching_agents():
     print("SEAM_OK")
 
 
+def test_pbt_self_write_does_not_reload():
+    """A checkpoint the conductor wrote itself is not an external change (#1350)."""
+    with tempfile.TemporaryDirectory() as d:
+        watch_dir = os.path.join(d, "watch")
+        os.makedirs(watch_dir)
+        ckpt = os.path.join(watch_dir, "self.pt")
+        _write_checkpoint(ckpt, 0.0)
+
+        cond = Conductor(os.path.join(d, "run"), max_agents=2, pbt={}, reload=watch_dir)
+        cond.registry.register("self", "linear", checkpoint=ckpt)
+        cond._watcher.interval = 0.0
+        assert cond._watcher.poll() == []
+
+        class Saver:
+            def save(self, path):
+                _write_checkpoint(path, _HEAVY_MARKER)
+                return True
+
+        calls = []
+
+        class FakeSupervisor:
+            async def restart_agent(self, agent_id, hparams=None):
+                calls.append(agent_id)
+                return True
+
+        cond._agent_saves["self"] = Saver().save
+        cond._save_pbt_checkpoint("self")
+        cond.supervisor = FakeSupervisor()
+        asyncio.run(cond._reload_checkpoints())
+        assert calls == [], calls
+        # An externally modified checkpoint still reloads.
+        _write_checkpoint(ckpt, _HEAVY_MARKER + 1)
+        asyncio.run(cond._reload_checkpoints())
+        assert calls == ["self"], calls
+    print("PBT_SELF_WRITE_OK")
+
+
 def test_watcher_retries_after_transient_hash_error():
     import ml.conductor.reload as _reload
 
@@ -196,5 +233,6 @@ if __name__ == "__main__":
     test_watcher_interval_gate()
     test_watcher_retries_after_transient_hash_error()
     test_conductor_restarts_only_matching_agents()
+    test_pbt_self_write_does_not_reload()
     test_source_guard()
     print("ALL_CHECKPOINT_RELOAD_OK")

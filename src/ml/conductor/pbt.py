@@ -117,13 +117,23 @@ class PBTManager:
         if not winner or not loser:
             return False
         src, dst = winner.checkpoint_path, loser.checkpoint_path
-        if not src or not os.path.isfile(src):
+        # A resumed row may carry checkpoint=null (no saved weights yet):
+        # there is nothing to copy onto, and dirname(None) would raise.
+        if not src or not dst or not os.path.isfile(src):
             return False
+        tmp = f"{dst}.tmp"
         try:
             os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-            shutil.copyfile(src, dst)
+            # Copy beside the target then replace atomically: a watcher or a
+            # crash never sees a half-written checkpoint.
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
             return True
         except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             return False
 
     def step(self):

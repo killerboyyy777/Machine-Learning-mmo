@@ -141,11 +141,6 @@ class Conductor:
         self.registry = create_registry_backend(
             self.base_dir, max_agents, backend=registry_backend
         )
-        if reset != "none":
-            # Reset ladder (#290, slice 6/6): wipe persisted state BEFORE
-            # load. reset="all" deletes registry.json, so the load below
-            # is a no-op and the run starts fresh.
-            self.registry.reset_state(reset)
         self._pending_resume = []
         if resume:
             # Resume-by-default (#293, slice 4/6): pick up the previous
@@ -153,9 +148,17 @@ class Conductor:
             # starting empty. Missing registry.json (first run) is a
             # no-op; pass resume=False for a guaranteed-fresh population.
             self.registry.load()
+        if reset != "none":
+            # Reset ladder (#290, slice 6/6): wipe persisted state after
+            # load, so "cell" can see (and delete) the loaded checkpoint
+            # files; reset_state("all") clears memory too. On the Redis
+            # backend the rows exist regardless, and this keeps both
+            # backends behaving the same.
+            self.registry.reset_state(reset)
+        if resume:
             # Live entries have no task yet. run() restarts them before its
             # startup wave so they do not silently count against the cap
-            # (#995).
+            # (#995). Read after the reset: a wiped population has none.
             self._pending_resume = [a.agent_id for a in self.registry.alive_agents()]
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
         self.metrics = MetricsLogger(str(self.base_dir / "metrics.jsonl"))
@@ -231,6 +234,8 @@ class Conductor:
             except Exception:
                 pass
         if saved:
+            if self._watcher is not None:
+                self._watcher.note_write(entry.checkpoint_path)
             self.metrics.log(
                 "pbt_checkpoint",
                 agent_id=agent_id,
@@ -322,6 +327,9 @@ class Conductor:
                 reward_hook=reward_hook,
                 episode_offset=episode_offset,
                 telemetry=self.telemetry,
+                # Faults of a PBT-rebuilt policy are charged to the slot's
+                # shared closure, which _next_slot consults (#1355).
+                fault_policy_fn=slot["policy_fn"],
             )
             if not started:
                 self._agent_saves.pop(agent_id, None)
@@ -466,6 +474,36 @@ class Conductor:
         """
         self._running = True
         self._start_time = time.time()
+        try:
+            await self._run_loop(duration_seconds, wave_size, wave_delay)
+        finally:
+            # Ctrl-C under asyncio.run cancels this task, and a crash unwinds
+            # here too: both skip the loop exit, so the run's record (registry
+            # row, buffered metrics) is written from finally, not the happy
+            # path.
+            self._running = False
+            try:
+                await self.supervisor.stop_all()
+            finally:
+                # A second Ctrl-C can cancel stop_all itself: the record is
+                # written even then.
+                self.registry.save()
+                self.metrics.flush()
+        elapsed = time.time() - self._start_time
+        print(
+            f"[conductor] Run complete: {elapsed:.0f}s, "
+            f"{self.registry.snapshot()['alive']} agents alive"
+        )
+        if self.structured_log is not None:
+            self.structured_log.log(
+                "run_complete",
+                scope="conductor",
+                elapsed=round(elapsed, 3),
+                alive=self.registry.snapshot()["alive"],
+            )
+
+    async def _run_loop(self, duration_seconds, wave_size, wave_delay):
+        """Startup waves, then the churn/rebalance/PBT main loop."""
         target = self.registry.max_agents
 
         print(f"[conductor] Starting up to {target} agents in waves of {wave_size}...")
@@ -547,6 +585,12 @@ class Conductor:
                 self.pbt.prune(e.agent_id for e in self.registry.alive_agents())
                 ops = self.pbt.step()
                 for op in ops:
+                    if op.get("weights_copied") and self._watcher is not None:
+                        # The exploit copy is this process's own write, not
+                        # an external change (#1350).
+                        copied = self.registry.get(op["loser"])
+                        if copied is not None and copied.checkpoint_path:
+                            self._watcher.note_write(copied.checkpoint_path)
                     # Reload the loser's task so the copied weights +
                     # hparams actually take effect at runtime (#228).
                     restarted = await self.supervisor.restart_agent(
@@ -588,23 +632,6 @@ class Conductor:
             alive = len(self.registry.alive_agents())
             if alive < target * 0.8:
                 print(f"[conductor] Low agent count: {alive}/{target}")
-
-        self._running = False
-        await self.supervisor.stop_all()
-        self.registry.save()
-        self.metrics.flush()
-        elapsed = time.time() - self._start_time
-        print(
-            f"[conductor] Run complete: {elapsed:.0f}s, "
-            f"{self.registry.snapshot()['alive']} agents alive"
-        )
-        if self.structured_log is not None:
-            self.structured_log.log(
-                "run_complete",
-                scope="conductor",
-                elapsed=round(elapsed, 3),
-                alive=self.registry.snapshot()["alive"],
-            )
 
     def stop(self):
         self._running = False

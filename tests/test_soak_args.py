@@ -150,10 +150,34 @@ def test_help_documents_opt_in_pbt():
     print("SOAK_HELP_PBT_OK")
 
 
+def test_setup_file_logging_mirrors_the_console():
+    """The verdict must reach CI logs and soak.log (#1357)."""
+    import faulthandler
+
+    base = tempfile.mkdtemp()
+    console = io.StringIO()
+    real_out, real_err = sys.stdout, sys.stderr
+    real_hook = sys.excepthook
+    try:
+        with contextlib.redirect_stdout(console):
+            logf = soak.setup_file_logging(base)
+            print("[soak] PASS")
+        faulthandler.cancel_dump_traceback_later()
+    finally:
+        sys.stdout, sys.stderr = real_out, real_err
+        sys.excepthook = real_hook
+        logf.close()
+    assert "[soak] PASS" in console.getvalue(), console.getvalue()
+    with open(os.path.join(base, "soak.log")) as f:
+        assert "[soak] PASS" in f.read()
+    print("SOAK_LOGGING_MIRROR_OK")
+
+
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
     test_pbt_is_opt_in()
     test_pbt_event_counts_are_session_scoped()
     test_help_documents_opt_in_pbt()
+    test_setup_file_logging_mirrors_the_console()
     print("ALL_SOAK_ARGS_OK")

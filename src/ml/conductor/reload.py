@@ -53,6 +53,22 @@ class CheckpointWatcher:
                 found[path] = (st.st_mtime_ns, st.st_size)
         return found
 
+    def note_write(self, path):
+        """Record a file this process just wrote as the new baseline.
+
+        A self-written checkpoint is not an external change: without this
+        the next poll reports it and the conductor restarts the agent that
+        wrote it (#1350).
+        """
+        if self._baseline is None:
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            self._baseline.pop(path, None)
+            return
+        self._baseline[path] = (st.st_mtime_ns, st.st_size)
+
     def poll(self):
         now = time.monotonic()
         if self._baseline is not None and now - self._last_scan < self.interval:

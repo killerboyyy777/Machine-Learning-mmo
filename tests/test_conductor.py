@@ -1213,6 +1213,20 @@ with _mock.patch.object(sys, "argv", ["soak"]):
 assert (_sa.reset, _sa.resume) == ("none", True)
 print("RESET_MODES_OK")
 
+# --- #1349: --reset cell must see the loaded checkpoint and delete it ---
+_cbase = os.path.join(tmpdir, "creset-cell")
+_c1 = Conductor(_cbase, max_agents=2, resume=False)
+_ce = _c1.registry.register("keep", "linear")
+os.makedirs(os.path.dirname(_ce.checkpoint_path), exist_ok=True)
+with open(_ce.checkpoint_path, "w") as _f:
+    _f.write("weights")
+_c1.registry.save()
+assert os.path.isfile(_ce.checkpoint_path)
+_c2 = Conductor(_cbase, max_agents=2, reset="cell")  # resume defaults on
+assert _c2.registry.get("keep") is not None
+assert not os.path.isfile(_ce.checkpoint_path), "reset cell ran before load"
+print("RESET_CELL_AFTER_LOAD_OK")
+
 # --- #1277: torn rows must not kill startup under either reset mode ---
 import contextlib as _contextlib  # noqa: E402
 import io as _io  # noqa: E402
