@@ -173,6 +173,23 @@ assert env._state["guild_members"] == 2
 assert env._state["guild_vault_gold"] == 55
 print("GUILD_EVENT_OK")
 
+# --- a reconnect learns the rank from the roster, not just the leader ---
+env = fresh_env()
+env._apply_event(
+    {
+        "type": "guild",
+        "name": "Iron Pact",
+        "leader": "Aria",
+        "member_count": 2,
+        "members": [
+            {"name": "Aria", "rank": "leader"},
+            {"name": "guildbot", "rank": "officer"},
+        ],
+    }
+)
+assert env._state["guild_rank"] == "officer", env._state["guild_rank"]
+print("ROSTER_RANK_OK")
+
 # --- plan order: poor bots earn, rich bots walk to the hall ---
 env = fresh_env()
 env._state["npc_names"] = [hostile_name()]
@@ -300,6 +317,23 @@ env._apply_event(
 )
 assert env._state["guild_name"] == "Iron Pact", env._state["guild_name"]
 print("GUILD_ENDS_OK")
+
+# --- only the guild refusal names a guild, not any "already in" text ---
+env = fresh_env()
+env._apply_event(
+    {
+        "type": "error",
+        "text": "Alice is already in Wolves. Ask them to leave it first.",
+    }
+)
+assert env._state["guild_name"] == "", env._state["guild_name"]
+env._apply_event({"type": "error", "text": "You are already in a match."})
+assert env._state["guild_name"] == "", env._state["guild_name"]
+env._apply_event(
+    {"type": "error", "text": "You are already in Iron Pact. Leave it first."}
+)
+assert env._state["guild_name"] == "Iron Pact", env._state["guild_name"]
+print("ALREADY_IN_OK")
 
 # --- the info poll is periodic, not every step ---
 policy = GuildFounderPlugin()

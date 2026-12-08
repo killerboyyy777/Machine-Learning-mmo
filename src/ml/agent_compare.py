@@ -581,12 +581,15 @@ def _provenance(ckpt, load_error, version_fn, root):
     return {"ok": bool(ok), "detail": detail}
 
 
+_REQUIRED_WEIGHT_SECTIONS = ("weights", "bias", "q_state_dict", "target_state_dict")
+
+
 def _weight_health(ckpt, load_error, sections):
     bad, fields = 0, []
     for section in sections:
         state = ckpt.get(section)
         if state is None:
-            if section in ("weights", "bias"):
+            if section in _REQUIRED_WEIGHT_SECTIONS:
                 bad += 1
                 fields.append(f"{section}: missing")
             continue
@@ -644,6 +647,7 @@ def add_policy_health(
                 "q_state_dict",
                 "target_state_dict",
                 "rnd_pred_state_dict",
+                "rnd_target_state_dict",
                 "optimizer_state_dict",
                 "rnd_opt_state_dict",
             )

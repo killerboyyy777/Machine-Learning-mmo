@@ -86,8 +86,10 @@ def version_notes(saved, obs_size, n_actions, root=None):
     loaders enforce them structurally before this is ever called, so a
     dims note could never print. Checkpoints saved before world_hash
     existed carry no field and are assumed compatible; config_hash is
-    unchanged so their older provenance stays comparable."""
-    if not saved:
+    unchanged so their older provenance stays comparable. A non-dict
+    version (foreign or hand-edited checkpoint) has no comparable
+    fields, so it produces no notes instead of crashing."""
+    if not isinstance(saved, dict):
         return []
     cur = checkpoint_version(obs_size, n_actions, root=root)
     notes = []

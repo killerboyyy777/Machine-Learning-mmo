@@ -158,10 +158,18 @@ def test_linear_agent_passes_root():
     print("LINEAR_ROOT_OK")
 
 
+def test_non_dict_version_has_no_notes():
+    # #1397: a foreign or hand-edited version field must not crash the notes.
+    for saved in ("v1", ["v1"], 7):
+        assert versioning.version_notes(saved, 4, 2) == [], saved
+    print("NON_DICT_VERSION_OK")
+
+
 if __name__ == "__main__":
     test_world_change_is_reported()
     test_world_hash_is_canonical()
     test_missing_world_and_legacy_checkpoint()
     test_git_sha_uses_root_not_cwd()
     test_linear_agent_passes_root()
+    test_non_dict_version_has_no_notes()
     print("ALL_VERSIONING_OK")
