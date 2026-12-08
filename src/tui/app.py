@@ -88,6 +88,15 @@ except ImportError:  # pragma: no cover - non-POSIX
 else:
     HAS_TERMIOS = True
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
+# msvcrt reports arrows and other special keys as a NUL/E0 prefix plus a
+# scan code, never as the escape sequences a POSIX terminal sends.
+CONSOLE_KEYS = {"K": "left", "M": "right", "H": "up", "P": "down"}
+
 
 class KeyReader:
     """Blocking single-char stdin reader handing key names to a queue.
@@ -148,13 +157,48 @@ class KeyReader:
         except queue.Empty:
             return None
 
+    def _console_keys(self):
+        """True when stdin is a Windows console, where cbreak is unavailable."""
+        if msvcrt is None or HAS_TERMIOS:
+            return False
+        isatty = getattr(self.stream, "isatty", None)
+        try:
+            return bool(isatty and isatty())
+        except (OSError, ValueError):
+            return False
+
     def _run(self):
+        if self._console_keys():
+            self._run_console()
+            return
         with _cbreak(self.stream):
             while not self._stop:
                 char = self._read(1)
                 if not char:
                     self.queue.put("quit")
                     return
+                self.queue.put(self._key_name(char))
+
+    def _run_console(self):
+        """Read a Windows console raw: getwch needs no cbreak, no Enter."""
+        while not self._stop:
+            if not msvcrt.kbhit():
+                time.sleep(0.02)
+                continue
+            char = msvcrt.getwch()
+            if char in ("\x00", "\xe0"):
+                if msvcrt.kbhit():
+                    name = CONSOLE_KEYS.get(msvcrt.getwch())
+                    if name:
+                        self.queue.put(name)
+                continue
+            if char == ESC:
+                # Escape arrives alone here; arrows use the NUL/E0 prefix
+                # above, so never wait for an escape sequence.
+                self.queue.put("esc")
+            elif char == "\x03":
+                self.queue.put("ctrl+c")
+            else:
                 self.queue.put(self._key_name(char))
 
     def _key_name(self, char):
@@ -380,9 +424,9 @@ def render_once(poller, tab=DEFAULT_TAB, width=None, console=None):
     payload = load_extra(poller.client, tab)
     if payload is not None:
         extras[tab] = payload
-    out.print(
-        frame(tab, poller.snapshot(), poller.status(), poller.age(), extras=extras)
-    )
+    snapshot = poller.snapshot()
+    age = None if snapshot is None else poller.age()
+    out.print(frame(tab, snapshot, poller.status(), age, extras=extras))
     if not ok:
         print(f"tui: {poller.status()}", file=sys.stderr)
     return 0 if ok else 1

@@ -104,6 +104,7 @@ class SnapshotPoller:
         self.interval = interval
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread = None
         self._snapshot = None
         self._error = ""
@@ -121,6 +122,7 @@ class SnapshotPoller:
         """Begin polling. Safe to call twice; the second call is a no-op."""
         if self._thread is not None:
             return
+        self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="tui-snapshot", daemon=True
         )
@@ -129,9 +131,10 @@ class SnapshotPoller:
     def stop(self):
         """Stop polling and wait briefly for the thread to finish."""
         self._stop.set()
+        self._wake.set()
         thread, self._thread = self._thread, None
         if thread is not None:
-            thread.join(timeout=self.interval + 1.0)
+            thread.join(timeout=2.0)
 
     def refresh(self):
         """Fetch once. Returns True on success and records any error."""
@@ -153,6 +156,7 @@ class SnapshotPoller:
         """Ask the worker for a snapshot fetch without blocking the caller."""
         with self._lock:
             self._refresh_requested = True
+        self._wake.set()
 
     def request_extra(self, tab, loader):
         """Queue one tab-endpoint fetch; repeat calls collapse while pending.
@@ -165,6 +169,7 @@ class SnapshotPoller:
                 return False
             self._extra_pending.add(tab)
         self._jobs.put((tab, loader))
+        self._wake.set()
         return True
 
     def _drain_extras(self):
@@ -221,7 +226,9 @@ class SnapshotPoller:
                         self._error = f"{type(exc).__name__}: {exc}"
                         self._version += 1
             self._drain_extras()
-            if self._stop.wait(self.interval):
+            self._wake.wait(self.interval)
+            self._wake.clear()
+            if self._stop.is_set():
                 break
 
     def snapshot(self):

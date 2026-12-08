@@ -82,9 +82,17 @@ def render_tab_bar(active):
 
 def render_panel(tab, snapshot, rows=ACTIVITY_ROWS, extras=None):
     """Render a panel for `tab`; return a placeholder for unknown tabs."""
+    extras = extras or {}
+    # These three render their own endpoint payloads, so a missing
+    # /api/state snapshot must not hide data that already arrived.
+    if tab == "plugins":
+        return render_plugins(snapshot, rows, extras.get("plugins"))
+    if tab == "config":
+        return render_config(snapshot, rows, extras.get("config"))
+    if tab == "runs":
+        return render_runs(snapshot, rows, extras.get("runs"))
     if snapshot is None:
         return Text("waiting for the first snapshot...", style="dim italic")
-    extras = extras or {}
     if tab == "overview":
         return render_overview(snapshot, rows)
     if tab == "world":
@@ -99,18 +107,12 @@ def render_panel(tab, snapshot, rows=ACTIVITY_ROWS, extras=None):
         return render_arena(snapshot, rows)
     if tab == "agents":
         return render_agents(snapshot, rows)
-    if tab == "plugins":
-        return render_plugins(snapshot, rows, extras.get("plugins"))
     if tab == "quests":
         return render_quests(snapshot, rows)
     if tab == "crafting":
         return render_crafting(snapshot, rows)
     if tab == "guilds":
         return render_guilds(snapshot, rows)
-    if tab == "config":
-        return render_config(snapshot, rows, extras.get("config"))
-    if tab == "runs":
-        return render_runs(snapshot, rows, extras.get("runs"))
     if tab == "gm":
         return render_gm(snapshot, rows)
     return _placeholder(tab)
@@ -212,7 +214,7 @@ def _trends(snapshot, width=40):
 
 def sparkline(values, width=40):
     """ASCII sparkline, bucketed down to `width` columns."""
-    if not values:
+    if not values or width <= 0:
         return ""
     buckets = _bucket(values, width)
     low = min(buckets)

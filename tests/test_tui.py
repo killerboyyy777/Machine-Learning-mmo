@@ -718,6 +718,69 @@ def test_client_survives_http_exceptions():
     print("HTTP_EXCEPTIONS_OK")
 
 
+def test_poller_wakes_for_requests():
+    """#1332: queued extras and refreshes do not wait out the interval."""
+    poller = SnapshotPoller(_StubClient(), interval=30.0)
+    poller.start()
+    try:
+        started = time.monotonic()
+        poller.request_extra("overview", "fetch")
+        while poller.extra_state()[0] == 0 and time.monotonic() - started < 2.0:
+            time.sleep(0.01)
+        assert poller.extra_state()[0] > 0, "extra waited out a 30s interval"
+        seen = poller.version()
+        started = time.monotonic()
+        poller.request_refresh()
+        while poller.version() == seen and time.monotonic() - started < 2.0:
+            time.sleep(0.01)
+        assert poller.version() > seen, "refresh waited out a 30s interval"
+    finally:
+        poller.stop()
+    print("POLLER_WAKE_OK")
+
+
+def test_poller_stop_is_bounded():
+    """#1333: quit does not wait out a large --interval."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockingClient:
+        timeout = 0.2
+
+        def fetch(self):
+            entered.set()
+            release.wait(10.0)
+            return {"server": {}}
+
+    poller = SnapshotPoller(_BlockingClient(), interval=600.0)
+    poller.start()
+    try:
+        assert entered.wait(2.0), "worker never entered fetch"
+        stopped = threading.Event()
+        stopper = threading.Thread(target=lambda: (poller.stop(), stopped.set()))
+        stopper.start()
+        assert stopped.wait(3.0), "stop() waited on the 600s interval"
+        stopper.join(1.0)
+    finally:
+        release.set()
+        poller.stop()
+
+    restarted = SnapshotPoller(_StubClient(), interval=0.01)
+    restarted.start()
+    time.sleep(0.05)
+    restarted.stop()
+    before = restarted.client.calls
+    restarted.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while restarted.client.calls == before and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert restarted.client.calls > before, "start() after stop() must poll again"
+    finally:
+        restarted.stop()
+    print("POLLER_STOP_OK")
+
+
 def pump_until(app, predicate, timeout=2.0):
     """Drive app ticks until `predicate` holds, draining queued payloads."""
     live = _FakeLive()
@@ -836,6 +899,7 @@ def test_panels():
 
     assert sparkline([]) == ""
     assert sparkline([5, 5, 5]) == "+++", sparkline([5, 5, 5])
+    assert sparkline([1, 2], 0) == "" and sparkline([1, 2], -5) == ""
     ramp = sparkline(list(range(100)))
     assert len(ramp) == 40 and ramp[0] == SPARK_FIRST and ramp[-1] == SPARK_LAST, ramp
     assert len(sparkline([1, 2])) == 2
@@ -1101,6 +1165,22 @@ def test_panels_plugins():
     print("PLUGINS_OK")
 
 
+def test_extras_panels_without_snapshot():
+    """#1335: a tab's own payload renders before /api/state has answered."""
+    cases = (
+        ("config", config_fixture(), "server_config.json"),
+        ("runs", runs_fixture(), "20261001-091530"),
+        ("plugins", plugins_fixture(), "mybot"),
+    )
+    for tab, payload, marker in cases:
+        text = _plain(render_panel(tab, None, extras={tab: payload}))
+        assert marker in text, (tab, text)
+        assert "waiting" not in text, (tab, text)
+    waiting = _plain(render_panel("overview", None))
+    assert "waiting" in waiting.lower(), waiting
+    print("EXTRAS_WITHOUT_SNAPSHOT_OK")
+
+
 def test_all_tabs_have_panels():
     """Every dashboard tab renders real content, not a placeholder."""
     snap = snapshot_fixture()
@@ -1222,6 +1302,23 @@ def test_app_shell():
     print("APP_SHELL_OK")
 
 
+def test_render_once_without_snapshot():
+    """#1331: --once must not claim a 0.0s old snapshot that never arrived."""
+    from rich.console import Console
+
+    poller = SnapshotPoller(
+        SnapshotClient("127.0.0.1", dead_port(), timeout=1.0), interval=5.0
+    )
+    buf = io.StringIO()
+    code = render_once(
+        poller, "overview", 200, Console(file=buf, width=200, no_color=True)
+    )
+    text = buf.getvalue()
+    assert code == 1, code
+    assert "no data" in text and "0.0s old" not in text, text
+    print("RENDER_ONCE_NO_SNAPSHOT_OK")
+
+
 def test_key_reader_stop_restores_termios():
     """#964: stop() must release the blocked read so _cbreak restores state."""
     from tui import app as app_mod
@@ -1291,6 +1388,50 @@ def test_key_reader_stop_restores_termios():
         sink.close()
         src.close()
     print("KEY_READER_STOP_OK")
+
+
+def test_windows_console_keys():
+    """#1334: a Windows console is read raw with msvcrt, not cooked stdin."""
+    from tui import app as app_mod
+
+    class _FakeConsole:
+        def __init__(self):
+            self.pending = list("q\xe0M\x1b\x03")
+
+        def kbhit(self):
+            return bool(self.pending)
+
+        def getwch(self):
+            return self.pending.pop(0)
+
+    class _FakeStream:
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            return 0
+
+    saved_msvcrt = app_mod.msvcrt
+    saved_termios = app_mod.HAS_TERMIOS
+    app_mod.msvcrt = _FakeConsole()
+    app_mod.HAS_TERMIOS = False
+    try:
+        reader = KeyReader(_FakeStream())
+        reader.start()
+        keys = []
+        deadline = time.time() + 2.0
+        while time.time() < deadline and len(keys) < 4:
+            key = reader.poll()
+            if key is not None:
+                keys.append(key)
+            else:
+                time.sleep(0.01)
+        reader.stop()
+        assert keys == ["q", "right", "esc", "ctrl+c"], keys
+    finally:
+        app_mod.msvcrt = saved_msvcrt
+        app_mod.HAS_TERMIOS = saved_termios
+    print("WINDOWS_KEYS_OK")
 
 
 def test_app_extras():
@@ -1520,6 +1661,8 @@ def main():
     test_client_extra_paths()
     test_client_survives_http_exceptions()
     test_poller_keeps_last_good_snapshot()
+    test_poller_wakes_for_requests()
+    test_poller_stop_is_bounded()
     test_engine_never_imports_rich()
     if HAVE_RICH:
         test_panels()
@@ -1536,9 +1679,12 @@ def main():
         test_panels_runs()
         test_panels_runs_error()
         test_panels_plugins()
+        test_extras_panels_without_snapshot()
         test_all_tabs_have_panels()
         test_app_shell()
+        test_render_once_without_snapshot()
         test_key_reader_stop_restores_termios()
+        test_windows_console_keys()
         test_app_extras()
         test_parser_positive_ranges()
         test_runs_extra_repolls_while_active()
@@ -1558,9 +1704,12 @@ def main():
         print("RUNS_OK skipped (rich not installed)")
         print("RUNS_ERROR_OK skipped (rich not installed)")
         print("PLUGINS_OK skipped (rich not installed)")
+        print("EXTRAS_WITHOUT_SNAPSHOT_OK skipped (rich not installed)")
         print("TAB_PARITY_OK skipped (rich not installed)")
         print("APP_SHELL_OK skipped (rich not installed)")
+        print("RENDER_ONCE_NO_SNAPSHOT_OK skipped (rich not installed)")
         print("KEY_READER_STOP_OK skipped (rich not installed)")
+        print("WINDOWS_KEYS_OK skipped (rich not installed)")
         print("APP_EXTRAS_OK skipped (rich not installed)")
         print("PARSER_RANGES_OK skipped (rich not installed)")
         print("RUNS_REPOLL_OK skipped (rich not installed)")
