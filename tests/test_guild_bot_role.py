@@ -188,6 +188,10 @@ env._apply_event(
     }
 )
 assert env._state["guild_rank"] == "officer", env._state["guild_rank"]
+env._apply_event(
+    {"type": "guild", "name": "Iron Pact", "leader": "GuildBot", "members": 7}
+)
+assert env._state["guild_rank"] == "leader", env._state["guild_rank"]
 print("ROSTER_RANK_OK")
 
 # --- plan order: poor bots earn, rich bots walk to the hall ---

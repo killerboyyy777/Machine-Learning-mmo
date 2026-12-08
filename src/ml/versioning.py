@@ -89,7 +89,7 @@ def version_notes(saved, obs_size, n_actions, root=None):
     unchanged so their older provenance stays comparable. A non-dict
     version (foreign or hand-edited checkpoint) has no comparable
     fields, so it produces no notes instead of crashing."""
-    if not isinstance(saved, dict):
+    if not saved or not isinstance(saved, dict):
         return []
     cur = checkpoint_version(obs_size, n_actions, root=root)
     notes = []

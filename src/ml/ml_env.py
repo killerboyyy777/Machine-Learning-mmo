@@ -1523,10 +1523,13 @@ class TextMMOEnv:
             self._state["guild_name"] = str(
                 payload.get("name") or self._state["guild_name"]
             )
+            members = payload.get("members")
+            if not isinstance(members, list):
+                members = []
             own = next(
                 (
                     row
-                    for row in payload.get("members") or []
+                    for row in members
                     if isinstance(row, dict)
                     and str(row.get("name") or "").lower() == self.name.lower()
                 ),

@@ -160,7 +160,7 @@ def test_linear_agent_passes_root():
 
 def test_non_dict_version_has_no_notes():
     # #1397: a foreign or hand-edited version field must not crash the notes.
-    for saved in ("v1", ["v1"], 7):
+    for saved in ({}, "v1", ["v1"], 7):
         assert versioning.version_notes(saved, 4, 2) == [], saved
     print("NON_DICT_VERSION_OK")
 
