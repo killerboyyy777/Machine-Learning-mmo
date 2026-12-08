@@ -18312,6 +18312,25 @@ async def npc_apply(npc, intent, ctx, now):
         await respawn_player(victim)
 
 
+async def regen_players(now):
+    """Restore HP for logged-in players outside the damage window."""
+    for player in list(players.values()):
+        if player.logged_in and player.hp < player.max_hp:
+            if now - player.last_regen_ts >= HP_REGEN_SECONDS:
+                if now - player.last_damage_ts >= HP_REGEN_DAMAGE_WINDOW:
+                    old_hp = player.hp
+                    player.hp = min(player.max_hp, player.hp + HP_REGEN_AMOUNT)
+                    if player.hp > old_hp:
+                        player.last_regen_ts = now
+                        await send(
+                            player,
+                            {
+                                "type": "message",
+                                "text": f"You feel revitalized and recover {player.hp - old_hp} HP.",
+                            },
+                        )
+
+
 async def npc_ai_loop():
     prev_ai_tick = None
     while True:
@@ -18329,21 +18348,7 @@ async def npc_ai_loop():
         await tick_bank_interest(now)
         await tick_craft_jobs(now)
         await tick_companions(now)
-        for player in list(players.values()):
-            if player.logged_in and player.hp < player.max_hp:
-                if now - player.last_regen_ts >= HP_REGEN_SECONDS:
-                    if now - player.last_damage_ts >= HP_REGEN_DAMAGE_WINDOW:
-                        old_hp = player.hp
-                        player.hp = min(player.max_hp, player.hp + HP_REGEN_AMOUNT)
-                        if player.hp > old_hp:
-                            player.last_regen_ts = now
-                            await send(
-                                player,
-                                {
-                                    "type": "message",
-                                    "text": f"You feel revitalized and recover {player.hp - old_hp} HP.",
-                                },
-                            )
+        await regen_players(now)
         # Mode tick rides the same heartbeat as the world: every logged-in
         # session, every NPC_TICK_SECONDS, whether or not it is in combat.
         for player in list(players.values()):

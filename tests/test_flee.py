@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import sys
 
 sys.path.insert(
@@ -19,119 +20,73 @@ class FixedRng:
         return self.value
 
 
-async def test_flee_trigger_hp():
-    srv.npcs.clear()
-    player = Player(name="TestFleeHP", hp=2, max_hp=20, room="town_square")
-    srv.npcs["test_mob"] = {
-        "id": "test_mob",
-        "name": "Angry Mob",
+def _hostile(npc_id):
+    return {
+        "id": npc_id,
+        "name": npc_id.replace("_", " ").title(),
         "room": "town_square",
         "hostile": True,
         "alive": True,
     }
-    add_member(player)
 
-    # Mock send to avoid websocket errors
-    async def mock_send(p, msg):
-        pass
 
-    srv.send = mock_send
+async def _flee(hostile_count, hp, max_hp=20):
+    """Run cmd_flee in town_square and return (player, sent payloads)."""
+    player = Player(
+        name=f"TestFlee{hostile_count}{hp}", hp=hp, max_hp=max_hp, room="town_square"
+    )
+    sent = []
+    saved_send = srv.send
+    saved_npcs = dict(srv.npcs)
+
+    async def capture(_p, msg):
+        sent.append(msg)
 
     try:
+        srv.npcs.clear()
+        for i in range(hostile_count):
+            srv.npcs[f"mob{i}"] = _hostile(f"mob{i}")
+        add_member(player)
+        srv.send = capture
         await srv.cmd_flee(player, {})
-    except Exception as e:
-        print(f"Flee failed: {e}")
-        return False
+        return player, sent
+    finally:
+        srv.send = saved_send
+        srv.npcs.clear()
+        srv.npcs.update(saved_npcs)
+        srv.remove_member(player)
 
-    if player.room != "town_square":
-        print("Successfully fled due to low HP")
-        return True
-    else:
-        print("Failed to flee due to low HP")
-        return False
+
+def _assert_fled(player, sent):
+    messages = [m for m in sent if m.get("type") == "message"]
+    assert len(messages) == 1, sent
+    match = re.fullmatch(r"You panic and flee (\w+)!", messages[0]["text"])
+    assert match, messages[0]
+    direction = match.group(1)
+    exits = srv.ROOMS["town_square"]["exits"]
+    assert direction in exits, (direction, exits)
+    assert player.room == exits[direction], (player.room, direction)
+
+
+async def test_flee_trigger_hp():
+    player, sent = await _flee(hostile_count=1, hp=2)
+    _assert_fled(player, sent)
+    print("Flee on low HP leaves through the announced exit")
 
 
 async def test_flee_trigger_outnumbered():
-    srv.npcs.clear()
-    player = Player(name="TestFleeOut", hp=20, max_hp=20, room="town_square")
-    srv.npcs["mob1"] = {
-        "id": "mob1",
-        "name": "Mob 1",
-        "room": "town_square",
-        "hostile": True,
-        "alive": True,
-    }
-    srv.npcs["mob2"] = {
-        "id": "mob2",
-        "name": "Mob 2",
-        "room": "town_square",
-        "hostile": True,
-        "alive": True,
-    }
-    srv.npcs["mob3"] = {
-        "id": "mob3",
-        "name": "Mob 3",
-        "room": "town_square",
-        "hostile": True,
-        "alive": True,
-    }
-    add_member(player)
-
-    async def mock_send(p, msg):
-        pass
-
-    srv.send = mock_send
-
-    try:
-        await srv.cmd_flee(player, {})
-    except Exception as e:
-        print(f"Flee failed: {e}")
-        return False
-
-    if player.room != "town_square":
-        print("Successfully fled due to being outnumbered")
-        return True
-    else:
-        print("Failed to flee due to being outnumbered")
-        return False
+    player, sent = await _flee(hostile_count=3, hp=20)
+    _assert_fled(player, sent)
+    print("Flee when outnumbered leaves through the announced exit")
 
 
 async def test_no_flee_healthy():
-    srv.npcs.clear()
-    player = Player(name="TestNoFlee", hp=20, max_hp=20, room="town_square")
-    srv.npcs["mob1"] = {
-        "id": "mob1",
-        "name": "Mob 1",
-        "room": "town_square",
-        "hostile": True,
-        "alive": True,
-    }
-    add_member(player)
-
-    captured_errors = []
-
-    async def mock_send(p, msg):
-        if isinstance(msg, dict) and msg.get("type") == "error":
-            captured_errors.append(msg.get("text"))
-
-    srv.send = mock_send
-
-    try:
-        await srv.cmd_flee(player, {})
-    except Exception as e:
-        print(f"Error: {e}")
-        return False
-
-    if player.room == "town_square" and any(
-        "not in enough danger" in e for e in captured_errors
-    ):
-        print("Correctly did not flee")
-        return True
-    else:
-        print(
-            f"Incorrectly fled or no error: room={player.room}, errors={captured_errors}"
-        )
-        return False
+    player, sent = await _flee(hostile_count=1, hp=20)
+    assert player.room == "town_square", player.room
+    assert sent == [
+        {"type": "error", "text": "You are not in enough danger to flee."}
+    ], sent
+    print("Healthy player in a fair fight is refused with the exact error")
 
 
 async def test_flee_dungeon():
@@ -230,23 +185,14 @@ def test_flee_roll_is_deterministic():
 
 
 async def main():
-    results = []
-    results.append(await test_flee_trigger_hp())
-    results.append(await test_flee_trigger_outnumbered())
-    results.append(await test_no_flee_healthy())
-    results.append(await test_flee_dungeon())
-    results.append(test_flee_odds_monotonic())
-    results.append(test_flee_roll_is_deterministic())
-
-    if all(results):
-        print("All flee tests passed!")
-        sys.exit(0)
-    else:
-        print(f"Some tests failed: {results}")
-        sys.exit(1)
+    await test_flee_trigger_hp()
+    await test_flee_trigger_outnumbered()
+    await test_no_flee_healthy()
+    await test_flee_dungeon()
+    test_flee_odds_monotonic()
+    test_flee_roll_is_deterministic()
+    print("All flee tests passed!")
 
 
 if __name__ == "__main__":
-    import sys
-
     asyncio.run(main())

@@ -138,15 +138,21 @@ def test_bonus_seconds_atomic(tmp):
             },
         )
     )
-    if srv.FREIGHT:
-        rec = next(iter(srv.FREIGHT.values()))
-        assert rec["bonus_until"] <= time.time() + srv.FREIGHT_TTL_SECONDS + 300
-        assert sender.gold == 100 - rec["fee"] - rec["bonus"], sender.gold
-        assert ITEM in rec["items"], rec
-    else:
-        assert any(p.get("type") == "error" for p in SENT), SENT
-        assert sender.gold == 100, sender.gold
-        assert sender.inventory == [ITEM], sender.inventory
+    assert len(srv.FREIGHT) == 1, srv.FREIGHT
+    rec = next(iter(srv.FREIGHT.values()))
+    assert rec["fee"] == 10, rec
+    assert rec["bonus"] == 5, rec
+    # 10**400 is not a usable duration, so the rush window is the default.
+    assert rec["bonus_until"] == rec["posted_at"] + srv.FREIGHT_BONUS_DEFAULT_SECONDS, (
+        rec["bonus_until"],
+        rec["posted_at"],
+        srv.FREIGHT_BONUS_DEFAULT_SECONDS,
+    )
+    assert rec["bonus_until"] <= time.time() + srv.FREIGHT_TTL_SECONDS
+    assert sender.gold == 100 - 10 - 5, sender.gold
+    assert ITEM in rec["items"], rec
+    assert sender.inventory == [], sender.inventory
+    assert not [p for p in SENT if p.get("type") == "error"], SENT
     print("FREIGHT_BONUS_SECONDS_ATOMIC_OK")
 
 

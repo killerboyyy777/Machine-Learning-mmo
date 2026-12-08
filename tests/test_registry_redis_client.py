@@ -5,7 +5,8 @@ Run from the repo root with redis-py installed:
     python tests/test_registry_redis_client.py
 
 A RESP peer runs in this process, so no Redis service is needed. Redis-py stays
-opt-in, and the module skips with REDIS_CLIENT_SKIPPED when it is not installed.
+opt-in: outside CI the module skips with REDIS_CLIENT_SKIPPED when it is not
+installed, while CI fails because the redis-client job installs it.
 """
 
 import hashlib
@@ -21,6 +22,12 @@ sys.path.insert(0, ROOT)
 try:
     import redis
 except ImportError:
+    if os.environ.get("CI"):
+        # The redis-client CI job installs requirements-redis.txt, so a missing
+        # import there is a broken install, not an optional local skip.
+        raise SystemExit(
+            "REDIS_CLIENT_MISSING: requirements-redis.txt is installed in CI"
+        ) from None
     print("REDIS_CLIENT_SKIPPED")
     sys.exit(0)
 

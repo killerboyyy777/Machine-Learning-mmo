@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements.txt
-      - run: pip install build==1.6.1 setuptools==78.1.0
+      - run: pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
       - run: python tests/test_server_unit.py
       - run: python tests/test_craft_economy.py
       - run: python tests/test_tannery_fighter_material.py
@@ -212,6 +212,13 @@ jobs:
       - run: python tests/test_eval_rewards.py
       - run: python tests/test_her_fixes.py
       - run: python tests/test_distributed.py
+      # Torch-capable suites whose torch halves would otherwise never run:
+      # the offline job installs no torch, so they execute here as well.
+      - run: python tests/test_training_health.py
+      - run: python tests/test_ml_cli_guards.py
+      - run: python tests/test_farm_resume.py
+      - run: python tests/test_training_loops.py
+      - run: python tests/test_audit_fixes.py
       # torchrun sets RANK/WORLD_SIZE/LOCAL_RANK; the smoke needs no server.
       - name: Distributed torchrun smoke
         env:
