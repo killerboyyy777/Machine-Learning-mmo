@@ -120,12 +120,38 @@ def test_bad_vault_items(tmp):
     print("GUILD_VAULT_ITEMS_LIST_OK")
 
 
+def test_infinite_audit_seq(tmp):
+    path = os.path.join(tmp, "guilds.json")
+    now = time.time()
+    record = srv.new_guild_record(1, "Good Guild", "Aria", now)
+    record["audit"] = [
+        {"seq": 2, "ts": now, "actor": "Aria", "action": "invite", "target": "Bob"},
+        {
+            "seq": float("inf"),
+            "ts": now,
+            "actor": "Aria",
+            "action": "deposit_gold",
+            "amount": 5,
+        },
+    ]
+    _write(path, _payload({"1": record}))
+    loaded, _ = srv.load_guilds(path)
+    rows = loaded[1]["audit"]
+    assert [row["seq"] for row in rows] == [2], rows
+    srv._guild_audit_line(rows[0])
+    written = srv._guild_audit(loaded[1], "Aria", "invite", "Cara")
+    assert written["seq"] == 3, written
+    assert srv._guild_int(float("inf")) == 0
+    print("GUILD_AUDIT_SEQ_VALIDATED_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             test_infinite_incoming(tmp)
             test_bad_tombstones(tmp)
             test_bad_vault_items(tmp)
+            test_infinite_audit_seq(tmp)
     finally:
         _restore()
     print("ALL_GUILD_LOADER_DEFECTS_OK")

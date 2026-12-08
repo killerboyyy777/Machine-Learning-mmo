@@ -174,6 +174,22 @@ async def main():
             unplayer(alice2)
             unplayer(alice)
 
+        # --- item grants use the same exact-name lookup as gold -----------
+        alice2 = mkplayer("Alice2", 40005)  # connected first
+        alice = mkplayer("Alice", 40006)
+        try:
+            before = srv.tax_treasury
+            alice2_items = list(alice2.inventory)
+            alice_items = list(alice.inventory)
+            await srv.cmd_gm_reward(gm, {"item": "healing_herb", "player": "Alice"})
+            assert alice.inventory == alice_items + ["healing_herb"], alice.inventory
+            assert alice2.inventory == alice2_items, alice2.inventory
+            assert srv.tax_treasury < before, srv.tax_treasury
+            print("GM_ITEM_EXACT_NAME_OK")
+        finally:
+            unplayer(alice2)
+            unplayer(alice)
+
         # --- offline exact target banks despite an online fragment match ----
         alice2 = mkplayer("Alice2", 40005)
         try:

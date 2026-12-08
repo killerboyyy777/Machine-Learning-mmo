@@ -311,6 +311,83 @@ def test_carried_restart_no_double_refund(tmp):
     print("FREIGHT_CARRIED_RESTART_OK")
 
 
+def test_station_reject_returns_ground(tmp):
+    origin = "market"
+    ground = srv.room_items[origin]
+    ground_saved = list(ground)
+    marks = srv.ground_gathered.setdefault(origin, [])
+    marks_saved = list(marks)
+    stamps = srv.ground_added_at.setdefault(origin, {})
+    stamps_saved = {key: list(times) for key, times in stamps.items()}
+    try:
+        path = os.path.join(tmp, "freight.json")
+        _write(
+            path,
+            {
+                "version": srv.FREIGHT_VERSION,
+                "contracts": [
+                    _row(
+                        1,
+                        poster_kind="station",
+                        origin=origin,
+                        expires_at=time.time() + srv.FREIGHT_TTL_SECONDS + 10**6,
+                    )
+                ],
+                "stats": {},
+            },
+        )
+        assert srv.load_freight(path) == {}
+        assert ground.count(ITEM) == ground_saved.count(ITEM) + 1, ground
+    finally:
+        ground[:] = ground_saved
+        marks[:] = marks_saved
+        stamps.clear()
+        stamps.update(stamps_saved)
+    print("FREIGHT_STATION_REJECT_GROUND_OK")
+
+
+def test_station_rows_not_persisted(tmp):
+    path = os.path.join(tmp, "freight.json")
+    station = _row(1, poster_kind="station", poster="Market", origin="market")
+    settled = _row(
+        3,
+        poster_kind="station",
+        poster="Market",
+        origin="market",
+        state="delivered",
+        items=[],
+    )
+    player_row = _row(2)
+    _write(
+        path,
+        {
+            "version": srv.FREIGHT_VERSION,
+            "contracts": [station, player_row, settled],
+            "stats": {},
+        },
+    )
+    # A station row that still holds units is ground stock and is dropped; a
+    # settled one holds none and survives.
+    assert set(srv.load_freight(path)) == {2, 3}
+    saved = dict(srv.FREIGHT)
+    try:
+        srv.FREIGHT.clear()
+        srv.FREIGHT[91] = dict(station, id=91)
+        srv.FREIGHT[92] = dict(player_row, id=92)
+        srv.FREIGHT[93] = dict(settled, id=93)
+        assert srv.save_freight(path)
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        assert [row["id"] for row in payload["contracts"]] == [
+            92,
+            93,
+        ], payload["contracts"]
+    finally:
+        srv.FREIGHT.clear()
+        srv.FREIGHT.update(saved)
+    print("FREIGHT_STATION_NOT_PERSISTED_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -322,6 +399,8 @@ def main():
             test_forged_escrow_rejected(tmp)
             test_carried_future_expiry(tmp)
             test_carried_restart_no_double_refund(tmp)
+            test_station_reject_returns_ground(tmp)
+            test_station_rows_not_persisted(tmp)
     finally:
         _restore()
     print("ALL_FREIGHT_LOADER_DEFECTS_OK")

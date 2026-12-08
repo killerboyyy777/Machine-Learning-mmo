@@ -2327,6 +2327,10 @@ async def main():
     for _ in range(24):
         mule_owner.inventory.append("iron_ore")
     assert not srv._pack_full(mule_owner), "Mule carry bonus should prevent pack full"
+    # The refusal names the real cap, not the base one (#1428).
+    await srv.cmd_drop(mule_owner, {"item": "iron ore"})
+    assert inbox[-1]["type"] == "error", inbox[-1]
+    assert f"/{srv._inventory_cap(mule_owner)} units" in inbox[-1]["text"], inbox[-1]
     # Gather yield bonus: same node and roll, mule owner gets exactly one more.
     plain_gatherer = mkplayer("PlainGatherer", 70005, room="lumber_camp")
     mule_gatherer = mkplayer("MuleGatherer", 70006, room="lumber_camp")
@@ -7696,6 +7700,70 @@ async def _test_commands(srv):
     srv_mod.COMPANION_PLAYERS.pop(comp_owner_key, None)
     srv.COMPANION_SUMMONED.discard(comp_owner_key)
     srv.COMPANION_SUMMONED.discard("cmdowner")
+
+    # --- ru_maxrss is bytes on macOS and kilobytes elsewhere (#1368) ---
+    import types
+
+    platform_saved = sys.platform
+    resource_saved = sys.modules.get("resource")
+    fake_resource = types.ModuleType("resource")
+    fake_resource.RUSAGE_SELF = 0
+    fake_resource.getrusage = lambda who: types.SimpleNamespace(
+        ru_maxrss=200 * 1024 * 1024
+    )
+    sys.modules["resource"] = fake_resource
+    try:
+        sys.platform = "darwin"
+        assert srv._memory_mb() == 200.0, srv._memory_mb()
+        sys.platform = "linux"
+        fake_resource.getrusage = lambda who: types.SimpleNamespace(
+            ru_maxrss=200 * 1024
+        )
+        assert srv._memory_mb() == 200.0, srv._memory_mb()
+    finally:
+        sys.platform = platform_saved
+        if resource_saved is None:
+            sys.modules.pop("resource", None)
+        else:
+            sys.modules["resource"] = resource_saved
+    print("MEMORY_MB_PLATFORM_OK")
+
+    # --- an IPv6 bind address needs brackets in a URL (#1369) ---
+    host_saved, port_saved = srv.HOST, srv.PORT
+    try:
+        srv.PORT = 8765
+        srv.HOST = "::"
+        assert srv._train_ws_url() == "ws://[::]:8765", srv._train_ws_url()
+        srv.HOST = "::1"
+        assert srv._train_ws_url() == "ws://[::1]:8765", srv._train_ws_url()
+        srv.HOST = "0.0.0.0"
+        assert srv._train_ws_url() == "ws://127.0.0.1:8765", srv._train_ws_url()
+    finally:
+        srv.HOST, srv.PORT = host_saved, port_saved
+    print("TRAIN_WS_URL_IPV6_OK")
+
+    # --- a floored death reports the score the engine applied (#1387) ---
+    fallen = srv.Player(ws=None, id=70100, name="DeathFloor", logged_in=True)
+    fallen.room = "town_square"
+    fallen_entry = srv.get_score_entry(fallen.name)
+    fallen_entry["score"] = 1.0
+    death_sent = []
+    saved_send = srv.send
+
+    async def capture_death(player, payload):
+        death_sent.append(payload)
+
+    srv.send = capture_death
+    try:
+        applied = await srv.apply_death_penalty(fallen)
+    finally:
+        srv.send = saved_send
+        srv.SCORES.pop(fallen.name.lower(), None)
+        srv._score_history.pop(fallen.name.lower(), None)
+    assert applied == 1.0, applied
+    assert death_sent[-1]["type"] == "score", death_sent[-1]
+    assert death_sent[-1]["gained"] == -1.0, death_sent[-1]
+    print("DEATH_PENALTY_APPLIED_OK")
 
 
 asyncio.run(main())

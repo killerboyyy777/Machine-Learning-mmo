@@ -560,11 +560,13 @@ def parse_args(argv=None):
     p_serve = sub.add_parser(
         "serve", help="engine + dashboard (default, start.bat parity)"
     )
-    p_serve.add_argument("--port", type=int, default=GAME_PORT)
-    p_serve.add_argument("--http-port", type=int, default=HTTP_PORT)
-    p_serve.add_argument("--gm-port", type=int, default=GM_PORT)
-    p_serve.add_argument("--roles", default=None)
-    p_serve.add_argument("--bots", type=int, default=None)
+    # SUPPRESS: a subparser default would overwrite a flag given before the
+    # subcommand, since `serve` shares these options with the top-level parser.
+    p_serve.add_argument("--port", type=int, default=argparse.SUPPRESS)
+    p_serve.add_argument("--http-port", type=int, default=argparse.SUPPRESS)
+    p_serve.add_argument("--gm-port", type=int, default=argparse.SUPPRESS)
+    p_serve.add_argument("--roles", default=argparse.SUPPRESS)
+    p_serve.add_argument("--bots", type=int, default=argparse.SUPPRESS)
     p_serve.set_defaults(func=cmd_serve)
 
     def add_runner(name, help_text, func, url=True):

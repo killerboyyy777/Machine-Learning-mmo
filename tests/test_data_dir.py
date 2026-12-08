@@ -159,8 +159,25 @@ def test_console_launcher_uses_caller_cwd():
     print("LAUNCHER_CWD_OK")
 
 
+def test_serve_flags_survive_subcommand():
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    args = start.parse_args(["--port", "9000", "serve"])
+    assert args.port == 9000, args.port
+    assert args.func is start.cmd_serve
+    args = start.parse_args(["--roles", "farm", "--bots", "3", "serve"])
+    assert args.roles == "farm" and args.bots == 3, (args.roles, args.bots)
+    args = start.parse_args(["serve", "--port", "9000"])
+    assert args.port == 9000, args.port
+    args = start.parse_args([])
+    assert args.port == start.GAME_PORT and args.roles is None, (args.port, args.roles)
+    print("SERVE_FLAGS_OK")
+
+
 if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
     test_console_launcher_uses_caller_cwd()
+    test_serve_flags_survive_subcommand()
     print("DATA_DIR_OK")

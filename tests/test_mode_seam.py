@@ -152,6 +152,8 @@ async def main():
         dead = mkplayer("SeamDead", 61004, room="graveyard", hp=0)
         dead.gold = 12
         entry = srv.get_score_entry("SeamDead")
+        # Above the death floor, so the seam sees a positive applied penalty.
+        entry["score"] = 10.0
         await srv.respawn_player(dead)
         assert dead.room == "forge", dead.room
         assert ("on_respawn", "SeamDead") in rec.calls

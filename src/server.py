@@ -567,6 +567,9 @@ GUILD_VERSION = 1
 GUILD_MAX_MEMBERS = 20
 GUILD_MAX_GUILDS = 200
 GUILD_AUDIT_CAP = 500
+# Above this a JSON number stops being exact in a browser, so an audit seq
+# beyond it is corrupt data rather than a real counter (#1402).
+GUILD_AUDIT_SEQ_MAX = 2**53 - 1
 GUILD_AUDIT_SHOW_DEFAULT = 10
 GUILD_AUDIT_SHOW_MAX = 50
 GUILD_INVITE_TTL_SECONDS = 300
@@ -2049,7 +2052,7 @@ def _normalize_score_entry(entry):
         norm["history"] = (
             [
                 clean
-                for sig in history[:SCORE_HISTORY_MAX]
+                for sig in history[-SCORE_HISTORY_MAX:]
                 if (clean := _normalize_score_signature(sig)) is not None
             ]
             if isinstance(history, list)
@@ -2133,8 +2136,9 @@ def load_scores():
         if entries is None:
             entries = {k: v for k, v in data.items() if k != "version"}
         if not isinstance(entries, dict):
+            # A torn primary must not hide a good backup (#1385).
             print(f"Warning: {os.path.basename(path)} entries are not an object")
-            return {}
+            continue
         loaded = {}
         for key, entry in entries.items():
             if not isinstance(key, str) or not key or not isinstance(entry, dict):
@@ -2981,10 +2985,19 @@ def new_guild_record(guild_id, name, founder, created_ts=None):
 
 
 def _guild_audit_trim(entries):
-    """Newest GUILD_AUDIT_CAP entries only; anything that is not a row is junk."""
+    """Newest GUILD_AUDIT_CAP rows with a bounded int seq; the rest is junk."""
     if not isinstance(entries, list):
         return []
-    return [e for e in entries if isinstance(e, dict)][-GUILD_AUDIT_CAP:]
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        seq = _finite_int(entry.get("seq", 0), minimum=0, maximum=GUILD_AUDIT_SEQ_MAX)
+        if seq is None:
+            continue
+        entry["seq"] = seq
+        rows.append(entry)
+    return rows[-GUILD_AUDIT_CAP:]
 
 
 def _normalize_guild_record(guild_id, rec):
@@ -3241,10 +3254,7 @@ def _freight_recovery_money(row):
 
 def _recover_freight_row(row):
     """Bank goods and escrow a rejected row still owes, not what it claims."""
-    if not isinstance(row, dict) or row.get("poster_kind") == "station":
-        return
-    poster = _freight_identity(row.get("poster"))
-    if not poster:
+    if not isinstance(row, dict):
         return
     raw_items = row.get("items")
     items = (
@@ -3262,6 +3272,16 @@ def _recover_freight_row(row):
         if isinstance(raw_gathered, list)
         else []
     )
+    if row.get("poster_kind") == "station":
+        # A station took these units off the origin floor, so a rejected row
+        # puts them back there instead of banking goods nobody owns (#1386).
+        origin = row.get("origin")
+        if isinstance(origin, str) and origin in ROOMS:
+            _freight_drop_package(origin, items, gathered)
+        return
+    poster = _freight_identity(row.get("poster"))
+    if not poster:
+        return
     state = row.get("state")
     if state not in ("open", "carried", "delivered", "expired", "lost"):
         state = "open"
@@ -3342,6 +3362,12 @@ def load_freight(path=None):
         if rec is None:
             rejected.append(row)
             continue
+        if rec["poster_kind"] == "station" and rec["items"]:
+            # Station packages are ground stock and the ground is not saved:
+            # a reload re-seeds their origin, so keeping a package that still
+            # holds units would duplicate them (#1400).
+            mark_freight_dirty()
+            continue
         if rec["id"] in loaded:
             # First row wins. The later row is cleaned from disk and its goods
             # and escrow are banked, so neither contract disappears silently.
@@ -3377,7 +3403,14 @@ def save_freight(path=None):
         return False
     payload = {
         "version": FREIGHT_VERSION,
-        "contracts": list(FREIGHT.values())[-FREIGHT_MAX_CONTRACTS:],
+        # A station consignment that still holds units is ground stock, and
+        # the ground is not persisted: saving it would duplicate it on the
+        # next load (#1400). Terminal station rows hold none and stay.
+        "contracts": [
+            rec
+            for rec in FREIGHT.values()
+            if not (rec.get("poster_kind") == "station" and rec.get("items"))
+        ][-FREIGHT_MAX_CONTRACTS:],
         "stats": FREIGHT_STATS,
     }
     tmp = path + ".tmp"
@@ -4351,6 +4384,7 @@ async def apply_death_penalty(player, gold_lost=0):
         entry["civ_deaths"] = entry.get("civ_deaths", 0) + 1
 
     penalty = DEATH_PENALTY + DEATH_SCORE_PER_GOLD_LOST * max(0, gold_lost)
+    applied = min(penalty, max(0.0, entry["score"]))
     entry["score"] = max(0.0, entry["score"] - penalty)
     record_score_point(player.name, entry["score"])
     mark_scores_dirty()
@@ -4358,7 +4392,7 @@ async def apply_death_penalty(player, gold_lost=0):
         player,
         {
             "type": "score",
-            "gained": -round(penalty, 2),
+            "gained": -round(applied, 2),
             "total": round(entry["score"], 2),
             "variety": None,
             "reason": "died",
@@ -4366,7 +4400,7 @@ async def apply_death_penalty(player, gold_lost=0):
     )
     # The mode seam scores the same death on its own ledger, so it needs the
     # number the engine actually applied rather than recomputing it.
-    return penalty
+    return applied
 
 
 # ---------------------------------------------------------------------------
@@ -8082,7 +8116,7 @@ async def cmd_drop(player, msg):
             player,
             {
                 "type": "error",
-                "text": f"Your pack isn't full — drop is only for making room ({_inventory_units(player)}/{INVENTORY_CAP} units).",
+                "text": f"Your pack isn't full — drop is only for making room ({_inventory_units(player)}/{_inventory_cap(player)} units).",
             },
         )
         return
@@ -10560,7 +10594,7 @@ def _guild_utc_day(now=None):
 def _guild_int(value, default=0):
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -12312,9 +12346,15 @@ async def _freight_post(player, msg):
             },
         )
         return
-    gathered_items = [
-        iid for iid in package if int(_gather_credits(player.name).get(iid, 0) or 0) > 0
-    ]
+    # Reserve one credit per marked unit: _spend_gathered can only spend what
+    # exists, so marking every unit of a type would over-credit on return (#1401).
+    credits = dict(_gather_credits(player.name))
+    gathered_items = []
+    for iid in package:
+        left = int(credits.get(iid, 0) or 0)
+        if left > 0:
+            gathered_items.append(iid)
+            credits[iid] = left - 1
     now = time.time()
     bonus_until = now + bonus_seconds if bonus else 0.0
     cid = next(_freight_counter)
@@ -14536,7 +14576,9 @@ async def cmd_gm_reward(player, msg):
         cost = ITEM_DEFS.get(iid, {}).get("value", 1) or 1
         target = msg.get("player", "")
         room = msg.get("room", "")
-        p = find_player_anywhere(target) if target else None
+        # Exact name only, like the gold branch: "Alice" must not grant to
+        # an earlier-connected "Alice2" (#1348).
+        p = find_player_exact(target) if target else None
         if target and not p:
             await send(
                 player, {"type": "error", "text": f"Player '{target}' not found."}
@@ -16729,7 +16771,9 @@ def _memory_mb():
     try:
         import resource
 
-        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+        # ru_maxrss is bytes on macOS and kilobytes elsewhere.
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor, 1)
     except Exception:
         return None
 
@@ -17065,7 +17109,9 @@ def _train_ws_url():
     wildcard bind becomes loopback.
     """
     host = HOST if HOST not in ("0.0.0.0", "") else "127.0.0.1"
-    return f"ws://{host}:{PORT}"
+    # An IPv6 literal is only a valid URL authority when bracketed.
+    literal = f"[{host}]" if ":" in host else host
+    return f"ws://{literal}:{PORT}"
 
 
 def _train_alive(proc):
@@ -18155,12 +18201,18 @@ def _npc_think_state(npc, ctx, now, cfg):
                 "heal": bool(cfg["leash_heal"]),
                 "event": "flee_succeeded" if state == "FLEEING" else "leash_returned",
             }
-        if state == "FLEEING" or cfg["leash_radius"] <= 0:
-            return None
-        path = _room_path(here, goal, _npc_blocked_rooms(npc))
+        path = (
+            _room_path(here, goal, _npc_blocked_rooms(npc))
+            if cfg["leash_radius"] > 0
+            else None
+        )
         if not path:
+            if state == "FLEEING":
+                # End the flee in place: staying FLEEING with no route home
+                # would leave the npc inert forever (#1347).
+                return {"kind": "state", "state": "IDLE", "target": None}
             return None
-        return {"kind": "move", "to": path[0], "state": "LEASHING", "target": None}
+        return {"kind": "move", "to": path[0], "state": state, "target": None}
 
     # Flee fires before the swing (design section 7).
     if (
