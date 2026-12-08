@@ -567,6 +567,37 @@ def test_finite_weights_covers_rnd_and_optimizer_sections():
     print("FINITE_RND_OPT_OK")
 
 
+def test_finite_weights_requires_core_torch_sections():
+    # #1396: a checkpoint that loads but has no q/target weights is not
+    # healthy, and a non-finite RND target must be reported.
+    bare = _measurement()
+    ac.add_policy_health(
+        bare,
+        "champ.pt",
+        checkpoint_loader=lambda path: {"version": {}},
+        version_fn=lambda *a, **k: {},
+    )
+    row = _rows(ac.evaluate(bare))["policy_health.finite_weights"]
+    assert row["status"] == "fail", row
+    assert "q_state_dict" in row["detail"] and "target_state_dict" in row["detail"], row
+
+    rnd_bad = _measurement()
+    ac.add_policy_health(
+        rnd_bad,
+        "champ.pt",
+        checkpoint_loader=lambda path: {
+            "q_state_dict": {"w": [0.1]},
+            "target_state_dict": {"w": [0.1]},
+            "rnd_target_state_dict": {"w": [float("nan")]},
+        },
+        version_fn=lambda *a, **k: {},
+    )
+    row = _rows(ac.evaluate(rnd_bad))["policy_health.finite_weights"]
+    assert row["status"] == "fail", row
+    assert "rnd_target_state_dict.w" in row["detail"], row
+    print("FINITE_CORE_SECTIONS_OK")
+
+
 def test_non_dict_checkpoint_root_fails_closed():
     for root in ([], "not a checkpoint", 7, None):
         measurement = _measurement()
@@ -1323,6 +1354,7 @@ if __name__ == "__main__":
     test_linear_policy_gate_passes_with_ml_client_run_log()
     test_finite_weights()
     test_finite_weights_covers_rnd_and_optimizer_sections()
+    test_finite_weights_requires_core_torch_sections()
     test_non_dict_checkpoint_root_fails_closed()
     test_loss_finite_reads_runlog()
     test_timing_skew_and_cap()

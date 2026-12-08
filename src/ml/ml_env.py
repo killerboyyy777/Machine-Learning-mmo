@@ -1523,7 +1523,21 @@ class TextMMOEnv:
             self._state["guild_name"] = str(
                 payload.get("name") or self._state["guild_name"]
             )
-            if payload.get("leader") == self.name:
+            members = payload.get("members")
+            if not isinstance(members, list):
+                members = []
+            own = next(
+                (
+                    row
+                    for row in members
+                    if isinstance(row, dict)
+                    and str(row.get("name") or "").lower() == self.name.lower()
+                ),
+                None,
+            )
+            if own is not None and own.get("rank"):
+                self._state["guild_rank"] = str(own["rank"])
+            elif str(payload.get("leader") or "").lower() == self.name.lower():
                 self._state["guild_rank"] = "leader"
             self._state["guild_members"] = int(payload.get("member_count", 0) or 0)
             self._state["guild_vault_gold"] = int(payload.get("vault_gold", 0) or 0)
@@ -1606,14 +1620,19 @@ class TextMMOEnv:
                 )
             elif "not in a guild" in text and self._state.get("guild_name"):
                 self._clear_guild()
-            elif "already in " in text and not self._state.get("guild_name"):
+            elif (
+                text.startswith("You are already in ")
+                and text.endswith(". Leave it first.")
+                and not self._state.get("guild_name")
+            ):
                 # A reconnecting bot can be guilded on the server's side while
-                # a fresh env knows nothing; the refusal names the guild, but
-                # the sentence continues (". Leave it first."), so take the
-                # name up to the first full stop.
-                self._state["guild_name"] = (
-                    text[len("You are already in ") :].split(". ")[0].rstrip(".")
-                )
+                # a fresh env knows nothing. Only the guild refusal has this
+                # shape; the arena's "You are already in a match." and an
+                # invite's "<name> is already in <guild>." must not be read
+                # as a guild name.
+                self._state["guild_name"] = text[
+                    len("You are already in ") : -len(". Leave it first.")
+                ]
 
     async def _send(self, cmd, **kwargs):
         if self.ws is None:

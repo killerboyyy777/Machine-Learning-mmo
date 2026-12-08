@@ -519,9 +519,9 @@ def parse_slot(spec):
         if key == "weight":
             try:
                 weight = int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 weight = 0
-            if weight < 1:
+            if weight < 1 or weight != value:
                 raise ValueError(
                     f"bad slot weight {value!r} in {spec!r} (want a positive int)"
                 )
