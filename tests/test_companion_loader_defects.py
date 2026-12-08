@@ -241,6 +241,52 @@ def test_unknown_version_backup_and_failed_write(tmp):
         srv.os.replace = real_replace
 
 
+def test_offline_store_reaped():
+    now = time.time()
+    rec = _rec(hp=10)
+    saved_players = srv.COMPANION_PLAYERS
+    saved_summoned = set(srv.COMPANION_SUMMONED)
+    saved_max = srv.COMPANION_MAX_PLAYERS
+    try:
+        srv.COMPANION_SUMMONED.clear()
+        srv.COMPANION_PLAYERS = {
+            "stale": {
+                "companions": [dict(rec)],
+                "active": 0,
+                "updated_at": now - srv.COMPANION_OFFLINE_REAP_SECONDS - 1,
+            },
+            "fresh": {"companions": [dict(rec)], "active": 0, "updated_at": now - 60},
+            "empty": {"companions": [], "active": 0, "updated_at": now},
+            "legacy": {"companions": [dict(rec)], "active": 0},
+        }
+        asyncio.run(srv.tick_companions(now))
+        assert "stale" not in srv.COMPANION_PLAYERS, srv.COMPANION_PLAYERS
+        assert "empty" not in srv.COMPANION_PLAYERS, srv.COMPANION_PLAYERS
+        assert "fresh" in srv.COMPANION_PLAYERS, srv.COMPANION_PLAYERS
+        # A pre-updated_at store gets a grace period, not instant deletion.
+        assert srv.COMPANION_PLAYERS["legacy"]["updated_at"] == now
+
+        # Reaping frees the bounded table for a new owner.
+        srv.COMPANION_PLAYERS = {
+            f"stale{i}": {
+                "companions": [dict(rec)],
+                "active": 0,
+                "updated_at": now - srv.COMPANION_OFFLINE_REAP_SECONDS - 1,
+            }
+            for i in range(3)
+        }
+        srv.COMPANION_MAX_PLAYERS = 3
+        assert srv._companion_store("newcomer", create=True) is None
+        asyncio.run(srv.tick_companions(now))
+        assert srv._companion_store("newcomer", create=True) is not None
+    finally:
+        srv.COMPANION_PLAYERS = saved_players
+        srv.COMPANION_SUMMONED.clear()
+        srv.COMPANION_SUMMONED.update(saved_summoned)
+        srv.COMPANION_MAX_PLAYERS = saved_max
+    print("COMPANION_OFFLINE_REAP_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,6 +296,7 @@ def main():
             test_backup_rotation_and_recovery(tmp)
             test_backup_survives_save_after_recovery(tmp)
             test_unknown_version_backup_and_failed_write(tmp)
+            test_offline_store_reaped()
     finally:
         _restore()
     print("ALL_COMPANION_LOADER_DEFECTS_OK")

@@ -389,6 +389,49 @@ def test_disconnect_drops_last_hit():
     print("PERSIST_DISCONNECT_LAST_HIT_OK")
 
 
+class _OneLoginWS:
+    remote_address = ("127.0.0.1", 4500)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __aiter__(self):
+        async def frames():
+            yield json.dumps({"cmd": "login", "name": self.name})
+
+        return frames()
+
+    async def send(self, payload):
+        pass
+
+    async def close(self):
+        pass
+
+
+async def _login_once(name):
+    await asyncio.wait_for(srv.handle_connection(_OneLoginWS(name)), timeout=5)
+
+
+def test_login_track_log_bounded():
+    saved = dict(srv.track_log)
+    try:
+        srv.track_log.clear()
+        # Pre-auth login attempts must not mint permanent tracker keys (#1346).
+        for i in range(40):
+            name = f"TrackLeak{i}"
+            srv.log_command(name, "login", {"cmd": "login", "name": name})
+        assert srv.track_log == {}, srv.track_log
+        # An authenticated login still reaches the tracker feed.
+        asyncio.run(_login_once("TrackLoginProbe"))
+        per = srv.track_log.get("TrackLoginProbe", [])
+        assert per and per[-1]["cmd"] == "login", per
+    finally:
+        srv.track_log.clear()
+        srv.track_log.update(saved)
+        srv.SCORES.pop("trackloginprobe", None)
+    print("PERSIST_LOGIN_TRACK_BOUNDED_OK")
+
+
 def test_banked_item_marks_scores_dirty():
     item = sorted(srv.ITEM_DEFS)[0]
     player = srv.Player(
@@ -426,6 +469,7 @@ def main():
     test_empty_session_maps_drop_their_keys()
     test_deleted_dungeon_drops_instance_keys()
     test_disconnect_drops_last_hit()
+    test_login_track_log_bounded()
     test_banked_item_marks_scores_dirty()
     print("ALL_PERSISTENCE_DEFECTS_OK")
 

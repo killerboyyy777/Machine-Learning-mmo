@@ -5098,6 +5098,38 @@ async def main():
     srv.players.pop(51999, None)
     print("LOGIN_CAP_OK")
 
+    # forced relocations obey the room cap too (#1414)
+    reloc_fillers = [
+        mkplayer(f"RelocFill{i}", 51100 + i, room=srv.START_ROOM)
+        for i in range(srv.MAX_PLAYERS_PER_ROOM)
+    ]
+    dier = mkplayer("RelocDier", 51199, room="market")
+    await srv.respawn_player(dier)
+    assert dier.room != srv.START_ROOM, dier.room
+    assert len(srv.players_in_room(srv.START_ROOM)) == srv.MAX_PLAYERS_PER_ROOM
+    for f in reloc_fillers:
+        unplayer(f)
+    unplayer(dier)
+    srv.SCORES.pop("relocdier", None)
+
+    entrance_fillers = [
+        mkplayer(f"EntFill{i}", 51200 + i, room=srv.DUNGEON_ENTRANCE_ROOM)
+        for i in range(srv.MAX_PLAYERS_PER_ROOM)
+    ]
+    reloc_dungeon = srv.Dungeon(party_id=987654)
+    srv.dungeons[reloc_dungeon.id] = reloc_dungeon
+    leaver = mkplayer("RelocLeaver", 51299, room=reloc_dungeon.room_id(1))
+    srv._relocate_from_dungeon(leaver)
+    assert leaver.room != srv.DUNGEON_ENTRANCE_ROOM, leaver.room
+    assert (
+        len(srv.players_in_room(srv.DUNGEON_ENTRANCE_ROOM)) == srv.MAX_PLAYERS_PER_ROOM
+    )
+    for f in entrance_fillers:
+        unplayer(f)
+    unplayer(leaver)
+    srv.dungeons.pop(reloc_dungeon.id, None)
+    print("FORCED_RELOCATE_CAP_OK")
+
     # version mismatch warns, matching versions stay quiet (#243)
     versioned = srv.Player(ws=FakeWS(), id=52000, name="", logged_in=False)
     srv.players[52000] = versioned

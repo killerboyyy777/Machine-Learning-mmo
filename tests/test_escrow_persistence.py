@@ -167,6 +167,138 @@ def market_version_and_backup():
         print("MARKET_VERSION_BACKUP_OK")
 
 
+def market_wrong_shape_primary_recovers_backup():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        row = {
+            "id": 5,
+            "seller": "Rotated",
+            "item": _item(),
+            "price": 3,
+            "ts": 1000.0,
+        }
+        # A bad write left valid JSON of the wrong shape; the rotated copy
+        # still holds the escrow, so it must be the one loaded (#1415).
+        _write(path, [])
+        _write(
+            path + ".1", {"version": srv.MARKET_VERSION, "orders": [row], "bids": []}
+        )
+        orders, bids = srv.load_market(path)
+        assert orders == [row] and bids == [], (orders, bids)
+        print("MARKET_SHAPE_BACKUP_OK")
+
+
+def market_cleanup_failure_blocks_save():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._market_dirty,
+            srv._MARKET_PENDING_CLEANUP,
+            srv._save_market_rows,
+        )
+        saved_scores = dict(srv.SCORES)
+        try:
+            srv.MARKET_FILE = path
+            srv.market_orders = []
+            srv.market_bids = []
+            srv._market_dirty = False
+            srv._MARKET_PENDING_CLEANUP = None
+            srv.SCORES.pop("cleanupseller", None)
+            bad = {
+                "id": 71,
+                "seller": "CleanupSeller",
+                "item": _item(),
+                "price": 4,
+                "ts": "not a timestamp",
+            }
+            _write(path, {"version": srv.MARKET_VERSION, "orders": [bad], "bids": []})
+            srv._save_market_rows = lambda *args, **kwargs: False
+            assert srv.load_market(path) == ([], [])
+            assert srv._MARKET_PENDING_CLEANUP is not None
+            # The next save retries the cleanup and must not overwrite the
+            # rows whose escrow is still unrefunded (#1412).
+            assert srv.save_market(path) is False
+            assert _read(path)["orders"] == [bad], _read(path)
+            assert srv.get_score_entry("CleanupSeller").get("item_bank", []) == []
+            srv._save_market_rows = saved[5]
+            assert srv.save_market(path) is True
+            entry = srv.get_score_entry("CleanupSeller")
+            assert _item() in entry["item_bank"], entry
+            assert srv._MARKET_PENDING_CLEANUP is None
+            assert _read(path)["orders"] == []
+            print("MARKET_CLEANUP_FAILURE_OK")
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._market_dirty,
+                srv._MARKET_PENDING_CLEANUP,
+                srv._save_market_rows,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+
+
+def commission_cleanup_failure_blocks_save():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "commissions.json")
+        saved = (
+            srv.COMMISSIONS_FILE,
+            srv._commissions,
+            srv._commission_counter,
+            srv._commissions_dirty,
+            srv._COMMISSIONS_PENDING_CLEANUP,
+            srv._save_commission_rows,
+        )
+        saved_scores = dict(srv.SCORES)
+        try:
+            srv.COMMISSIONS_FILE = path
+            srv._commissions = {}
+            srv._commissions_dirty = False
+            srv._COMMISSIONS_PENDING_CLEANUP = None
+            srv.SCORES.pop("cleanupposter", None)
+            bad = {
+                "id": 72,
+                "poster": "CleanupPoster",
+                "target": "rat",
+                "required_kills": 1,
+                "reward_gold": 11,
+                "reward_xp": 0,
+                "escrow": 11,
+                "status": "bogus",
+                "created_ts": 1.0,
+            }
+            _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [bad]})
+            srv._save_commission_rows = lambda *args, **kwargs: False
+            assert srv.load_commissions(path) == {}
+            assert srv._COMMISSIONS_PENDING_CLEANUP is not None
+            assert srv.save_commissions(path) is False
+            assert _read(path)["commissions"] == [bad], _read(path)
+            assert srv.get_score_entry("CleanupPoster").get("gold_bank", 0) == 0
+            srv._save_commission_rows = saved[5]
+            assert srv.save_commissions(path) is True
+            entry = srv.get_score_entry("CleanupPoster")
+            assert entry["gold_bank"] >= 11, entry
+            assert srv._COMMISSIONS_PENDING_CLEANUP is None
+            assert _read(path)["commissions"] == []
+            print("COMMISSION_CLEANUP_FAILURE_OK")
+        finally:
+            (
+                srv.COMMISSIONS_FILE,
+                srv._commissions,
+                srv._commission_counter,
+                srv._commissions_dirty,
+                srv._COMMISSIONS_PENDING_CLEANUP,
+                srv._save_commission_rows,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+
+
 def commission_round_trip():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "commissions.json")
@@ -473,8 +605,11 @@ if __name__ == "__main__":
     market_round_trip()
     market_invalid_row_refunds()
     market_version_and_backup()
+    market_wrong_shape_primary_recovers_backup()
+    market_cleanup_failure_blocks_save()
     commission_round_trip()
     commission_invalid_and_version()
+    commission_cleanup_failure_blocks_save()
     guild_transfer_round_trip()
     no_double_refund_after_crash()
     save_loops_flush()
