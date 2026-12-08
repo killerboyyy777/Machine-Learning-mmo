@@ -61,6 +61,10 @@ services:
       - "${BOTFARM_SCRIPTED:-mixed}"
     environment:
       BOTFARM_BOTS: "${BOTFARM_BOTS:-4}"
+    # The image healthcheck probes the dashboard on 8766, which botfarm
+    # never runs; without this the container turns unhealthy (#1391).
+    healthcheck:
+      disable: true
     restart: "no"   # not restarted if it exits; default botfarm (--steps 0) runs until stopped, server keeps serving
 
   soak:
@@ -108,6 +112,10 @@ services:
       - "ws://server:8765"
       - "--agents"
       - "${TORCH_AGENTS:-2}"
+    # Same inherited dashboard probe as botfarm: torch-farm serves no
+    # HTTP port, so it can never pass the image healthcheck (#1391).
+    healthcheck:
+      disable: true
     restart: "no"
     profiles: ["torch"]
 

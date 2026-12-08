@@ -353,6 +353,9 @@ if HAVE_TORCH:
         def save_weights(self, _path):
             pass
 
+        def sync_gradients(self):
+            pass
+
     def _torch_fleet(budget, fleet):
         async def _reset(env, **_kwargs):
             return await env.reset()
@@ -405,6 +408,97 @@ if HAVE_TORCH:
     assert _torch_fleet(0, 4)[:2] == (4, 4)
     print("TORCHFARM_STEP_BUDGET_OK")
 
+    def _torch_reset_stop():
+        """#1416: a reset that gives up during a stop exits cleanly; the
+        same connection error without a stop stays a crash."""
+        calls = {"reset": 0}
+        state = {"stopping": False}
+
+        class _Env:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def reset(self):
+                return {"score_raw": 0.0}
+
+            async def step(self, _action):
+                raise ConnectionRefusedError("socket gone")
+
+            def valid_action_mask(self):
+                return [True]
+
+            async def close(self):
+                pass
+
+        async def _reset(_env, **_kwargs):
+            calls["reset"] += 1
+            if calls["reset"] == 1:
+                return await _env.reset()
+            if state["stopping"]:
+                farm.stop.set()
+            raise ConnectionRefusedError("reset failed")
+
+        async def _checkpoint(_farm, force=False):
+            pass
+
+        def _targets(_runner, _obs, _features, _info):
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(
+                name_prefix="TF",
+                url="ws://x:1",
+                weights=os.path.join(tmp, "w.pt"),
+                best_weights=os.path.join(tmp, "b.pt"),
+                steps=0,
+                save_every=1000,
+                agents=1,
+                rnd_lambda=0.0,
+                rnd_lambda_min=0.0,
+                rnd_decay_steps=1,
+                rnd_lr=1e-3,
+                spawn_spread=False,
+                td_norm=False,
+                td_clip=5.0,
+                reward_formula=None,
+                seed=None,
+                run_record=False,
+                runs_dir=None,
+            )
+            with patch.object(torch_farm, "TorchDQNAgent", _FakeAgent):
+                farm = torch_farm.TorchFarm(args)
+                with (
+                    patch.object(torch_farm, "TextMMOEnv", _Env),
+                    patch.object(
+                        torch_farm, "flatten_obs", lambda _obs: [0.0] * OBS_SIZE
+                    ),
+                    patch.object(torch_farm, "reset_with_retry", _reset),
+                    patch.object(torch_farm.Runner, "transition_targets", _targets),
+                    patch.object(torch_farm.TorchFarm, "checkpoint", _checkpoint),
+                ):
+                    state["stopping"] = True
+                    asyncio.run(
+                        asyncio.wait_for(torch_farm.Runner(0, farm).run(), timeout=5)
+                    )
+                    assert calls["reset"] == 2, calls
+
+                    calls["reset"] = 0
+                    farm.stop = asyncio.Event()
+                    state["stopping"] = False
+                    try:
+                        asyncio.run(
+                            asyncio.wait_for(
+                                torch_farm.Runner(0, farm).run(), timeout=5
+                            )
+                        )
+                    except ConnectionRefusedError:
+                        pass
+                    else:
+                        raise AssertionError("a reset error without a stop must crash")
+
+    _torch_reset_stop()
+    print("TORCHFARM_RESET_STOP_OK")
+
     class _FakeRun:
         run_id = "probe"
         path = "probe"
@@ -454,6 +548,8 @@ if HAVE_TORCH:
             async def run(self):
                 if mode == "crash" and self.index == 0:
                     raise RuntimeError("boom")
+                if mode == "oserror" and self.index == 0:
+                    raise PermissionError(13, "weights file held open")
                 if mode == "clean":
                     return
                 if mode == "steps":
@@ -493,6 +589,17 @@ if HAVE_TORCH:
         assert _record.status == "failed", _record.status
         assert _record.kwargs["crashed"] == 1, _record.kwargs
     print("TORCHFARM_CRASH_EXIT_OK")
+
+    # #1416: an OSError from a runner (a held-open weights file, a full
+    # disk) is a crash, not a clean stop: the run must fail and stop peers.
+    for _steps in (0, 10):
+        _code, _record = asyncio.run(_run_main("oserror", _steps))
+        assert _code == 1, (_steps, _code)
+        assert _record.status == "failed", _record.status
+        assert _record.kwargs["crashed"] == 1, _record.kwargs
+        # The two peers were cancelled by the crash, not left running.
+        assert _record.kwargs["stopped"] == 2, _record.kwargs
+    print("TORCHFARM_OSERROR_EXIT_OK")
 
     for _mode, _steps in (("clean", 0), ("clean", 10), ("steps", 1)):
         _code, _record = asyncio.run(_run_main(_mode, _steps))

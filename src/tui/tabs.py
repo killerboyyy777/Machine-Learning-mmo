@@ -38,8 +38,8 @@ DEFAULT_TAB = "overview"
 
 
 def label_for(tab):
-    """Display label for a tab id."""
-    return TAB_LABELS[tab]
+    """Display label for a tab id; unknown ids fall back to the id."""
+    return TAB_LABELS.get(tab, tab)
 
 
 def index_of(tab):

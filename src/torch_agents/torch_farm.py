@@ -423,9 +423,22 @@ class Runner:
             rnd_bonus,
         )
 
-    async def run(self):
+    async def _reset_or_stop(self):
+        """Reset, or report a stop. reset_with_retry re-raises the error it
+        was retrying only once the farm is stopping; that exit is the stop,
+        not a failure. True when a fresh episode is ready (#1416)."""
         try:
             await self.reset()
+        except CONNECTION_ERRORS:
+            if not self.farm.should_stop():
+                raise
+            return False
+        return True
+
+    async def run(self):
+        try:
+            if not await self._reset_or_stop():
+                return
             while self.farm.reserve_step():
                 epsilon = self.farm.agent._epsilon()
                 if getattr(self.farm.args, "her", False):
@@ -453,7 +466,8 @@ class Runner:
                     # A lost step still owes one collective. Skipping it would
                     # pair this rank's next gradient with a peer's current one.
                     self.farm.agent.sync_gradients()
-                    await self.reset()
+                    if not await self._reset_or_stop():
+                        return
                     continue
                 next_features = flatten_obs(next_obs)
                 next_mask = self.env.valid_action_mask()
@@ -522,7 +536,8 @@ class Runner:
                 await self.farm.checkpoint()
 
                 if done:
-                    await self.reset()
+                    if not await self._reset_or_stop():
+                        return
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -541,12 +556,12 @@ class Runner:
 
 def _is_stop(result):
     """True when a runner ended because the farm was asked to stop, not
-    because it broke. reset_with_retry re-raises the connection error it was
-    retrying when should_stop fires, and task.cancel() raises CancelledError,
-    so both land in the gather results as exceptions (#420)."""
-    return isinstance(result, asyncio.CancelledError) or (
-        isinstance(result, CONNECTION_ERRORS) and result is not None
-    )
+    because it broke. task.cancel() raises CancelledError, which lands in
+    the gather results as an exception (#420). Connection errors are not
+    stops by type: CONNECTION_ERRORS includes OSError, so a failed weight
+    write or run record would be reported as a clean stop (#1416). The
+    reset-with-retry stop exits Runner.run without an exception."""
+    return isinstance(result, asyncio.CancelledError)
 
 
 def _is_crash(result):

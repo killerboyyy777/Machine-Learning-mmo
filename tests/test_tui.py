@@ -1225,6 +1225,58 @@ def _plain(renderable, width=100):
     return console.file.getvalue()
 
 
+def test_unknown_tab_placeholder():
+    """#1329: the documented fallback must not crash on an unknown tab."""
+    text = _plain(render_panel("bogus-tab", snapshot_fixture()))
+    assert "bogus-tab is not ported" in text, text
+    print("UNKNOWN_TAB_PLACEHOLDER_OK")
+
+
+def test_interactive_needs_stdout_tty():
+    """#1328: a redirected stdout must refuse the interactive view."""
+    from tui import app as app_mod
+
+    class _Stream:
+        def __init__(self, tty):
+            self._tty = tty
+
+        def isatty(self):
+            return self._tty
+
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            pass
+
+    class _Entered(Exception):
+        pass
+
+    def _enter(*args, **kwargs):
+        raise _Entered
+
+    saved = (app_mod.TuiApp, sys.stdin, sys.stdout)
+    app_mod.TuiApp = _enter
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            for stdin_tty, stdout_tty, expected in (
+                (True, True, "entered"),
+                (True, False, 2),
+                (False, True, 2),
+                (False, False, 2),
+            ):
+                sys.stdin = _Stream(stdin_tty)
+                sys.stdout = _Stream(stdout_tty)
+                try:
+                    code = app_mod.main([])
+                except _Entered:
+                    code = "entered"
+                assert code == expected, (stdin_tty, stdout_tty, code)
+    finally:
+        app_mod.TuiApp, sys.stdin, sys.stdout = saved
+    print("STDOUT_TTY_GUARD_OK")
+
+
 def test_app_shell():
     server, port, handler = stub_server()
     try:
@@ -1686,7 +1738,9 @@ def main():
         test_panels_plugins()
         test_extras_panels_without_snapshot()
         test_all_tabs_have_panels()
+        test_unknown_tab_placeholder()
         test_app_shell()
+        test_interactive_needs_stdout_tty()
         test_render_once_without_snapshot()
         test_key_reader_stop_restores_termios()
         test_windows_console_keys()
@@ -1711,7 +1765,9 @@ def main():
         print("PLUGINS_OK skipped (rich not installed)")
         print("EXTRAS_WITHOUT_SNAPSHOT_OK skipped (rich not installed)")
         print("TAB_PARITY_OK skipped (rich not installed)")
+        print("UNKNOWN_TAB_PLACEHOLDER_OK skipped (rich not installed)")
         print("APP_SHELL_OK skipped (rich not installed)")
+        print("STDOUT_TTY_GUARD_OK skipped (rich not installed)")
         print("RENDER_ONCE_NO_SNAPSHOT_OK skipped (rich not installed)")
         print("KEY_READER_STOP_OK skipped (rich not installed)")
         print("WINDOWS_KEYS_OK skipped (rich not installed)")

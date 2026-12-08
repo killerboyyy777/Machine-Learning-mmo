@@ -439,9 +439,10 @@ def main(argv=None):
     )
     if args.once:
         return render_once(poller, args.tab, args.width)
-    if not sys.stdin.isatty():
-        # Live paints nothing when stdout is not a terminal, so a piped run
-        # would sit there blank; say what to do instead.
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        # Live paints nothing when stdout is not a terminal, and the key
+        # reader would still take stdin out of cooked mode, so a piped or
+        # redirected run would sit there blank; say what to do instead.
         print(
             "tui: the interactive view needs a terminal; "
             "use --once for a single frame on stdout",
