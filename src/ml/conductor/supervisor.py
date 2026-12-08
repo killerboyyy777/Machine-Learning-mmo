@@ -839,12 +839,16 @@ class Supervisor:
             self._release_policy(at)
             # The agent isn't running anymore (cancelled, crashed, or
             # reaped): drop it from the mixer too, or dead ids pile up in
-            # floor lists and inflate rebalance/snapshot counts.
+            # floor lists and inflate rebalance/snapshot counts. A restart
+            # may already have installed and assigned a replacement, so the
+            # teardown only clears the floor when no other task owns the id.
             if self._mixer is not None:
-                try:
-                    self._mixer.remove_agent(at.agent_id)
-                except Exception:
-                    pass
+                current = self._tasks.get(at.agent_id)
+                if current is None or current is at:
+                    try:
+                        self._mixer.remove_agent(at.agent_id)
+                    except Exception:
+                        pass
 
     async def _shutdown(self, at):
         """Cancel a task and close its env (idempotent, never raises,

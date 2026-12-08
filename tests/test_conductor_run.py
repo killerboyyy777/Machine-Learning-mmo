@@ -185,15 +185,31 @@ async def _replacement_task_survives_teardown(tmpdir):
 
     reg = Registry(os.path.join(tmpdir, "replace"), max_agents=2)
     reg.register("repl", "linear")
-    sup = Supervisor(reg, max_concurrent=2)
+    mx = Mixer(reg, ["town_square"])
+    sup = Supervisor(reg, max_concurrent=2, mixer=mx)
     old = AgentTask("repl", DyingEnv(), lambda o, a: 0)
     replacement = object()
-    # restart_agent already installed the replacement while the old task
-    # was still unwinding its env.
+    # restart_agent already installed the replacement, its spec and its
+    # mixer assignment while the old task was still unwinding its env.
     sup._tasks["repl"] = replacement
+    sup._specs["repl"] = (
+        lambda aid: DyingEnv(),
+        lambda o, a: 0,
+        2000,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    mx.assign_one("repl", "town_square")
     await sup._run_with_recovery(old)
     assert sup._tasks.get("repl") is replacement, "teardown dropped the replacement"
+    assert "repl" in sup._specs, "teardown dropped the replacement's spec"
+    assert "repl" in mx._floor_agents["town_square"], "teardown dropped the mixer slot"
     sup._tasks.clear()
+    sup._specs.clear()
     print("REPLACEMENT_TASK_SURVIVES_OK")
 
 
