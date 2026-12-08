@@ -89,6 +89,32 @@ finally:
 assert _saved_cap > 0
 print("REGISTRY_BOUNDS_OK")
 
+# #1358: dead rows are retired past the cap, live rows and their lineage
+# survive a reload, and the retired ids no longer pin lineage dirs.
+try:
+    _registry.REGISTRY_HISTORY_CAP = 4
+    rr = Registry(os.path.join(tmpdir, "retire"), max_agents=20)
+    for _i in range(12):
+        rr.register(f"r{_i}", "linear")
+        rr.mark_dead(f"r{_i}")
+        rr.save_lineage(f"r{_i}")
+    assert len(rr._agents) == 4, len(rr._agents)
+    live = rr.register("live", "linear")
+    for _i in range(8):
+        rr.register(f"s{_i}", "linear")
+        rr.mark_dead(f"s{_i}")
+    assert rr.get("live") is live
+    assert len(rr._agents) <= 4, len(rr._agents)
+    rr.save()
+    dirs = set(os.listdir(os.path.join(tmpdir, "retire", "lineages")))
+    assert dirs == set(rr._agents), dirs
+    resumed = Registry(os.path.join(tmpdir, "retire"), max_agents=20)
+    resumed.load()
+    assert resumed.get("live") is not None
+finally:
+    _registry.REGISTRY_HISTORY_CAP = _saved_cap
+print("REGISTRY_RETIRE_OK")
+
 import json as _json3  # noqa: E402
 from unittest import mock as _mock  # noqa: E402
 

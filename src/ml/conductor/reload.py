@@ -69,6 +69,16 @@ class CheckpointWatcher:
             return
         self._baseline[path] = (st.st_mtime_ns, st.st_size)
 
+    def requeue(self, path):
+        """Forget a reported change so the next poll reports it again.
+
+        poll() commits the new metadata before the caller knows whether it
+        could apply the change. A failed reload calls this so the file stays
+        visible instead of waiting for another write (#1353).
+        """
+        if self._baseline is not None:
+            self._baseline.pop(path, None)
+
     def poll(self):
         now = time.monotonic()
         if self._baseline is not None and now - self._last_scan < self.interval:

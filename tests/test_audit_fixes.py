@@ -158,6 +158,10 @@ def test_checkpoint_sidecar_step():
 def test_learn_hooks_receive_next_mask():
     six_arg = []
     five_arg = []
+    kwargs_arg = []
+
+    def kwargs_hook(prev, action, reward, nxt, done, **kw):
+        kwargs_arg.append((prev, action, reward, nxt, done, kw))
 
     async def scenario():
         sup = Supervisor(Registry(_tmp("learnhooks"), max_agents=5))
@@ -173,14 +177,28 @@ def test_learn_hooks_receive_next_mask():
             lambda o, a: 0,
             learn_hook=lambda p, a, r, n, d: five_arg.append((p, n)),
         )
+        await sup.start_agent(
+            "kwargs",
+            lambda aid: _StepEnv(),
+            lambda o, a: 0,
+            learn_hook=kwargs_hook,
+        )
         await asyncio.sleep(0.1)
         await sup.stop_all()
 
     asyncio.run(scenario())
     assert six_arg and all(m == [1, 1, 0] for m in six_arg), six_arg
     assert five_arg and all(n == {"obs": 1} for _p, n in five_arg), five_arg
+    # #1356: **kwargs does not accept the mask positionally; the hook must
+    # still run with the five original arguments.
+    assert kwargs_arg, "the **kwargs learn hook never ran"
+    assert all(len(call) == 6 and call[5] == {} for call in kwargs_arg), kwargs_arg
     task = AgentTask("x", _StepEnv(), lambda o, a: 0, learn_hook=lambda *a: None)
     assert task._learn_takes_mask is False
+    kwargs_task = AgentTask(
+        "kw", _StepEnv(), lambda o, a: 0, learn_hook=lambda p, a, r, n, d, **kw: None
+    )
+    assert kwargs_task._learn_takes_mask is False
 
     from ml.plugins import linear as linear_mod
     from ml.plugins import torch_plugin

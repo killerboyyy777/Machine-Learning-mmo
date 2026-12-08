@@ -218,6 +218,24 @@ assert restarts == [("l849", cond.pbt.hparams_for("l849"))], restarts
 assert restarts[0][1], restarts  # enrolled agent never gets empty hparams
 print("PBT_RELOAD_HPARAMS_OK")
 
+# --- #1354: a floor move restarts a PBT member with its mutated genes ---
+moved = []
+
+
+class _PbtMoveSupervisor:
+    async def restart_agent(self, agent_id, hparams=None, env_factory=None):
+        moved.append((agent_id, hparams))
+        return True
+
+
+cond.supervisor = _PbtMoveSupervisor()
+cond._agent_slots["l849"] = lambda aid: object()
+applied = asyncio.run(cond._apply_moves([("l849", "town_square", "graveyard")]))
+assert applied == [("l849", "town_square", "graveyard")], applied
+assert moved == [("l849", cond.pbt.hparams_for("l849"))], moved
+assert moved[0][1], moved  # enrolled member never gets empty hparams
+print("PBT_FLOOR_MOVE_HPARAMS_OK")
+
 # --- goal-weighted fitness: weights influence selection (#288) ---
 from ml.ml_env import GOAL_AXES, reward_vector  # noqa: E402
 

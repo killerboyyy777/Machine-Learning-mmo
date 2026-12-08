@@ -168,6 +168,51 @@ async def _failed_restart_no_ghost(tmpdir):
     print("RESTART_FAILURE_NO_GHOST_OK")
 
 
+async def _replacement_task_survives_teardown(tmpdir):
+    """#1426: the old task's teardown must not pop its replacement."""
+    from ml.conductor.supervisor import AgentTask
+
+    class DyingEnv(FakeEnv):
+        def __init__(self):
+            super().__init__()
+            self.resets = 0
+
+        async def reset(self):
+            self.resets += 1
+            if self.resets > 1:
+                raise RuntimeError("env is gone")
+            return await super().reset()
+
+    reg = Registry(os.path.join(tmpdir, "replace"), max_agents=2)
+    reg.register("repl", "linear")
+    mx = Mixer(reg, ["town_square"])
+    sup = Supervisor(reg, max_concurrent=2, mixer=mx)
+    old = AgentTask("repl", DyingEnv(), lambda o, a: 0)
+    replacement = object()
+    # restart_agent already installed the replacement, its spec and its
+    # mixer assignment while the old task was still unwinding its env.
+    sup._tasks["repl"] = replacement
+    sup._specs["repl"] = (
+        lambda aid: DyingEnv(),
+        lambda o, a: 0,
+        2000,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    mx.assign_one("repl", "town_square")
+    await sup._run_with_recovery(old)
+    assert sup._tasks.get("repl") is replacement, "teardown dropped the replacement"
+    assert "repl" in sup._specs, "teardown dropped the replacement's spec"
+    assert "repl" in mx._floor_agents["town_square"], "teardown dropped the mixer slot"
+    sup._tasks.clear()
+    sup._specs.clear()
+    print("REPLACEMENT_TASK_SURVIVES_OK")
+
+
 async def _conductor_run(tmpdir):
     cond = Conductor(
         os.path.join(tmpdir, "cond"),
@@ -352,6 +397,7 @@ async def main():
     await _supervisor_flow(tmpdir)
     await _churn_expiry_stops_episode_loop(tmpdir)
     await _failed_restart_no_ghost(tmpdir)
+    await _replacement_task_survives_teardown(tmpdir)
     await _conductor_run(tmpdir)
     await _conductor_cancel_saves(tmpdir)
     await _conductor_resume(tmpdir)
