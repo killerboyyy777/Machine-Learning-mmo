@@ -52,6 +52,21 @@ def _validate_url(parser, url, allow_remote):
         )
 
 
+def _report_issued_token(bridge):
+    """Surface a server-issued token even when the login then fails.
+
+    The server stores the hash as soon as it issues the token, so losing it
+    on a failed handshake would lock the name out of its next login (#1337).
+    """
+    if not bridge.issued_token:
+        return
+    print(
+        "harness: server issued a login token; pass it back with "
+        f"--token-env to reuse it: {bridge.issued_token}",
+        file=sys.stderr,
+    )
+
+
 async def _run(args, token):
     bridge = GameBridge(
         args.url,
@@ -62,9 +77,11 @@ async def _run(args, token):
     try:
         await bridge.connect()
     except BridgeError as exc:
+        _report_issued_token(bridge)
         print(f"harness: login failed: {exc}", file=sys.stderr)
         await bridge.close()
         return 2
+    _report_issued_token(bridge)
     try:
         await McpServer(bridge).serve()
     finally:

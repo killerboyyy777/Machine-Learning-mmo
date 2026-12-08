@@ -2,10 +2,13 @@
 
 import asyncio
 import collections
+import contextlib
+import io
 import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import websockets
@@ -14,6 +17,7 @@ REPO = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(REPO))
 
 import harness.bridge as bridge_module  # noqa: E402
+from harness.__main__ import _run  # noqa: E402
 from harness.bridge import (  # noqa: E402
     DRAIN_FRAME_LIMIT,
     RECONNECT_ATTEMPTS,
@@ -22,6 +26,7 @@ from harness.bridge import (  # noqa: E402
     GameBridge,
     LoginError,
 )
+from harness.mcp_stdio import McpServer  # noqa: E402
 
 DEEP_NESTING = 200000
 
@@ -256,12 +261,202 @@ async def test_bridge_reconnect_bounded():
     print("HARNESS_BRIDGE_RECONNECT_BOUNDED_OK")
 
 
+async def test_bridge_keeps_issued_token():
+    """#1337: the token issued on welcome must be reused by the reconnect."""
+    issued = "issued-token-1"
+    logins = []
+
+    async def handler(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            cmd = msg.get("cmd")
+            if cmd == "look":
+                await ws.send(json.dumps(room_view("room_0")))
+                await ws.send(json.dumps(stats_view()))
+                continue
+            if cmd != "login":
+                continue
+            logins.append(dict(msg))
+            if len(logins) > 1 and msg.get("token") != issued:
+                await ws.send(
+                    json.dumps({"type": "error", "text": "protected by a token"})
+                )
+                continue
+            welcome = {"type": "welcome", "protocol_version": 2}
+            if len(logins) == 1:
+                welcome["auth_token"] = issued
+            await ws.send(json.dumps(welcome))
+            await ws.send(json.dumps(room_view("room_0")))
+            await ws.send(json.dumps(stats_view()))
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    bridge = GameBridge(f"ws://127.0.0.1:{port}", "HarnessTest", connect_timeout=1.0)
+    try:
+        await asyncio.wait_for(bridge.connect(), 5)
+        assert bridge._token == issued, bridge._token
+        assert bridge.issued_token == issued, bridge.issued_token
+        await bridge.close()
+        await asyncio.wait_for(bridge.connect(), 5)
+        assert logins[1]["token"] == issued, logins
+        looked = await asyncio.wait_for(bridge.command("look", expect=("room",)), 5)
+        assert looked["ok"] is True, looked
+    finally:
+        await bridge.close()
+        server.close()
+        await server.wait_closed()
+    print("HARNESS_BRIDGE_ISSUED_TOKEN_OK")
+
+
+async def test_run_reports_issued_token_on_failed_login():
+    """#1337: a token issued before a failed handshake must still be shown."""
+
+    async def handler(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("cmd") == "login":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "welcome",
+                            "protocol_version": 2,
+                            "auth_token": "tok-before-failure",
+                        }
+                    )
+                )
+                await ws.close()
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    args = SimpleNamespace(
+        url=f"ws://127.0.0.1:{port}", name="HarnessTest", connect_timeout=1.0
+    )
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            code = await _run(args, None)
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert code == 2, code
+    assert "tok-before-failure" in err.getvalue(), err.getvalue()
+    print("HARNESS_ISSUED_TOKEN_FAILURE_OK")
+
+
+async def test_bridge_reconnect_waits_for_fresh_state():
+    """#1338: a reconnect must not complete on the previous login's cache."""
+    generations = []
+    welcome_sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(ws):
+        generation = len(generations)
+        generations.append(generation)
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("cmd") != "login":
+                continue
+            await ws.send(json.dumps({"type": "welcome", "protocol_version": 2}))
+            if generation:
+                welcome_sent.set()
+                await release.wait()
+            await ws.send(json.dumps(room_view(f"room_{generation}")))
+            await ws.send(json.dumps(stats_view()))
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    bridge = GameBridge(f"ws://127.0.0.1:{port}", "HarnessTest", connect_timeout=2.0)
+    try:
+        await asyncio.wait_for(bridge.connect(), 5)
+        assert bridge.cache["room"]["id"] == "room_0", bridge.cache
+        await bridge.close()
+        reconnect = asyncio.create_task(bridge.connect())
+        await asyncio.wait_for(welcome_sent.wait(), 5)
+        await asyncio.sleep(0.05)
+        assert not reconnect.done(), "reconnect returned on the stale cache"
+        release.set()
+        await asyncio.wait_for(reconnect, 5)
+        assert bridge.cache["room"]["id"] == "room_1", bridge.cache
+    finally:
+        release.set()
+        await bridge.close()
+        server.close()
+        await server.wait_closed()
+    print("HARNESS_BRIDGE_FRESH_CACHE_OK")
+
+
+class _FakeStdin:
+    """Text stdin over a byte stream, like a locale-decoded console."""
+
+    def __init__(self, data, encoding, errors):
+        self.buffer = io.BytesIO(data)
+        self._text = io.TextIOWrapper(
+            io.BytesIO(data), encoding=encoding, errors=errors
+        )
+
+    def readline(self):
+        return self._text.readline()
+
+
+class _RecordingBridge:
+    def __init__(self):
+        self.calls = []
+
+    async def command(self, cmd, params=None, *, expect):
+        self.calls.append((cmd, params))
+        return {
+            "ok": True,
+            "command": cmd,
+            "events": [],
+            "state": {},
+            "error": None,
+            "truncated": False,
+        }
+
+    def summary(self):
+        return {}
+
+
+async def test_mcp_stdio_reads_utf8():
+    """#1339: stdio input is UTF-8 whatever the locale code page is."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "game_take", "arguments": {"item": "Caf\u00e9"}},
+    }
+    payload = (json.dumps(request, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    ) + b"\xff\xfe\n"
+    for encoding, errors in (("cp1252", "surrogateescape"), ("utf-8", "strict")):
+        bridge = _RecordingBridge()
+        saved_in, saved_out = sys.stdin, sys.stdout
+        sys.stdin = _FakeStdin(payload, encoding, errors)
+        sys.stdout = io.StringIO()
+        try:
+            await McpServer(bridge).serve()
+            replies = [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
+        finally:
+            sys.stdin, sys.stdout = saved_in, saved_out
+        assert bridge.calls == [("take", {"item": "Caf\u00e9"})], (
+            encoding,
+            bridge.calls,
+        )
+        assert replies[0]["result"]["isError"] is False, (encoding, replies)
+        assert replies[1]["error"]["code"] == -32700, (encoding, replies)
+    print("HARNESS_STDIO_UTF8_OK")
+
+
 async def main():
     await test_bridge_recursion_frame()
     await test_bridge_backlog()
     await test_bridge_reconnect()
     await test_bridge_login_rejected()
     await test_bridge_reconnect_bounded()
+    await test_bridge_keeps_issued_token()
+    await test_run_reports_issued_token_on_failed_login()
+    await test_bridge_reconnect_waits_for_fresh_state()
+    await test_mcp_stdio_reads_utf8()
     seen = []
     current = {"room": "town_square"}
 
