@@ -26,7 +26,7 @@ from harness.bridge import (  # noqa: E402
     GameBridge,
     LoginError,
 )
-from harness.mcp_stdio import McpServer  # noqa: E402
+from harness.mcp_stdio import McpServer, RpcError  # noqa: E402
 
 DEEP_NESTING = 200000
 
@@ -113,6 +113,9 @@ class FakeQueueWS:
         if msg.get("cmd") == "move":
             self.push({"type": "room", "id": "fresh"})
             self.push(stats_view())
+        elif msg.get("cmd") in ("rest", "heal", "use"):
+            # A successful no-op answers with a message only (#1340).
+            self.push({"type": "message", "text": "no-op"})
 
 
 async def test_bridge_backlog():
@@ -447,6 +450,92 @@ async def test_mcp_stdio_reads_utf8():
     print("HARNESS_STDIO_UTF8_OK")
 
 
+async def test_mcp_noop_message_settles():
+    """#1340: a message-only no-op reply must settle, not time out."""
+    bridge = GameBridge("ws://127.0.0.1:1", "NoOpTest", command_timeout=0.5)
+    bridge._ws = FakeQueueWS()
+    server = McpServer(bridge)
+    for name, arguments in (
+        ("game_rest", {}),
+        ("game_heal", {}),
+        ("game_use", {"item": "potion"}),
+    ):
+        result = await server._tools_call({"name": name, "arguments": arguments})
+        assert result["isError"] is False, (name, result)
+    print("HARNESS_MCP_NOOP_OK")
+
+
+async def test_mcp_stdio_batch_and_resource_errors():
+    """#1342/#1343: batch replies and the missing-resource error code."""
+    server = McpServer(bridge=None)
+    single = await server._handle([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    assert single == [{"jsonrpc": "2.0", "id": 1, "result": {}}], single
+    mixed = await server._handle(
+        [
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ]
+    )
+    assert mixed == [{"jsonrpc": "2.0", "id": 2, "result": {}}], mixed
+    assert await server._handle([{"jsonrpc": "2.0", "method": "noop"}]) is None
+    empty = await server._handle([])
+    assert empty["error"]["code"] == -32600, empty
+
+    for params, code in (({"uri": "game://missing"}, -32002), ({}, -32602)):
+        try:
+            server._resources_read(params)
+        except RpcError as exc:
+            assert exc.code == code, (params, exc.code)
+        else:
+            raise AssertionError(f"expected RpcError for {params}")
+    print("HARNESS_MCP_BATCH_RESOURCE_OK")
+
+
+async def test_mcp_stdio_shutdown_does_not_wait_for_stdin():
+    """#1341: cancelling serve() must not wait for the blocking stdin read."""
+    code = (
+        "import asyncio, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from harness.mcp_stdio import McpServer\n"
+        "async def main():\n"
+        "    task = asyncio.create_task(McpServer(None).serve())\n"
+        "    await asyncio.sleep(0.2)\n"
+        "    task.cancel()\n"
+        "    try:\n"
+        "        await task\n"
+        "    except asyncio.CancelledError:\n"
+        "        pass\n"
+        "asyncio.run(main())\n"
+        "print('EXITED')\n"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        code,
+        str(REPO),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        try:
+            await asyncio.wait_for(proc.wait(), 10)
+        except asyncio.TimeoutError as exc:
+            proc.kill()
+            await proc.wait()
+            raise AssertionError(
+                "harness did not exit after serve() was cancelled"
+            ) from exc
+        out = await proc.stdout.read()
+        err = await proc.stderr.read()
+        assert proc.returncode == 0, (proc.returncode, err)
+        assert b"EXITED" in out, out
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    print("HARNESS_STDIO_SHUTDOWN_OK")
+
+
 async def main():
     await test_bridge_recursion_frame()
     await test_bridge_backlog()
@@ -457,6 +546,9 @@ async def main():
     await test_run_reports_issued_token_on_failed_login()
     await test_bridge_reconnect_waits_for_fresh_state()
     await test_mcp_stdio_reads_utf8()
+    await test_mcp_noop_message_settles()
+    await test_mcp_stdio_batch_and_resource_errors()
+    await test_mcp_stdio_shutdown_does_not_wait_for_stdin()
     seen = []
     current = {"room": "town_square"}
 

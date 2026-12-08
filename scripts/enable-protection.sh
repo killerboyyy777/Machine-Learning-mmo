@@ -44,8 +44,18 @@ cat > "$PAYLOAD" <<'JSON'
   ]
 }
 JSON
-# Update the existing ruleset in place. A POST would create a second one with
-# the same name and leave both active.
-gh api --method PUT repos/killerboyyy777/Machine-Learning-mmo/rulesets/23552101 \
-  --input "$PAYLOAD" --jq '{id, name, enforcement}'
+# The ruleset id is per repository and gone after a transfer or settings
+# reset, so look it up by name. Update it in place when it exists; a POST for
+# an existing name would create a second active ruleset.
+REPO="killerboyyy777/Machine-Learning-mmo"
+RULESET_NAME="Master Branch Protection"
+RULESET_ID="$(gh api "repos/$REPO/rulesets?per_page=100" \
+  --jq "first(.[] | select(.name == \"$RULESET_NAME\") | .id)")"
+if [ -n "$RULESET_ID" ] && [ "$RULESET_ID" != "null" ]; then
+  gh api --method PUT "repos/$REPO/rulesets/$RULESET_ID" \
+    --input "$PAYLOAD" --jq '{id, name, enforcement}'
+else
+  gh api --method POST "repos/$REPO/rulesets" \
+    --input "$PAYLOAD" --jq '{id, name, enforcement}'
+fi
 echo "Branch protection ruleset applied."
