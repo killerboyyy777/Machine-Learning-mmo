@@ -992,9 +992,10 @@ def derive(samples, ledger=None, telemetry=None):
     alive_samples = []
     episode_samples = []
     final_tables = {}
-    craft_seq = []
-    first_craft_seen = None
+    craft_max_seq = None
+    craft_completions = 0
     craft_feed_present = False
+    wash_deals = set()
     quest_totals = []
     solo_clears = []
     group_clears = []
@@ -1077,13 +1078,18 @@ def derive(samples, ledger=None, telemetry=None):
         total_gold = sum(_num(p.get("gold")) or 0 for p in players)
         stability_economy.append((t, total_gold))
 
-        for entry in state.get("craft_history") or []:
-            seq = _num(entry.get("seq"))
-            if seq is not None:
-                craft_seq.append(seq)
-        craft_feed_present = craft_feed_present or "craft_history" in state
-        if first_craft_seen is None:
-            first_craft_seen = bool(state.get("craft_history"))
+        history = state.get("craft_history")
+        if history is not None:
+            craft_feed_present = True
+            seqs = [s for s in (_num(e.get("seq")) for e in history) if s is not None]
+            sample_max = max(seqs) if seqs else 0
+            if craft_max_seq is None:
+                # The feed is process-global, so the first sample is the
+                # baseline, not a run completion.
+                craft_max_seq = sample_max
+            elif sample_max > craft_max_seq:
+                craft_completions += int(sample_max - craft_max_seq)
+                craft_max_seq = sample_max
         quests = state.get("quests") or {}
         completions = quests.get("completions") or {}
         if isinstance(completions, dict):
@@ -1110,14 +1116,22 @@ def derive(samples, ledger=None, telemetry=None):
             mid = (best_ask + best_bid) / 2.0
             if mid > 0:
                 spreads.append((best_ask - best_bid) / mid * 100.0)
-        wash_trades = 0
-        if market.get("history"):
-            self_deals = sum(
-                1
-                for trade in market["history"]
-                if trade.get("buyer") and trade.get("buyer") == trade.get("seller")
+        for trade in market.get("history") or []:
+            buyer = trade.get("buyer")
+            if not buyer or buyer != trade.get("seller"):
+                continue
+            # The history is a rolling window, so identify a trade by its
+            # fields: a deal seen again in a later sample is the same deal.
+            wash_deals.add(
+                (
+                    trade.get("ts"),
+                    buyer,
+                    trade.get("item"),
+                    trade.get("price"),
+                    trade.get("tax"),
+                    trade.get("payout"),
+                )
             )
-            wash_trades = max(wash_trades, self_deals)
 
     def delta(series):
         return round(series[-1] - series[0], 3) if len(series) >= 2 else None
@@ -1145,16 +1159,10 @@ def derive(samples, ledger=None, telemetry=None):
     if kills > 0:
         deaths_per_kill = round(deaths / kills, 3)
 
-    craft_completions = None
-    if craft_seq:
-        craft_completions = int(max(craft_seq) - min(craft_seq))
-        if not first_craft_seen:
-            # The earliest sample rolled in after the first completion, so
-            # the window's first seq is one past the run's starting seq.
-            craft_completions += 1
-    elif craft_feed_present:
-        # The feed exists and stayed empty: measurable zero, not missing.
-        craft_completions = 0
+    if not craft_feed_present:
+        # No feed in any sample: missing data, not a measured zero.
+        craft_completions = None
+    wash_trades = len(wash_deals)
 
     level_counts = {}
     for player in last_players:

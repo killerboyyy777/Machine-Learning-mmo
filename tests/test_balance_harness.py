@@ -42,7 +42,7 @@ def _player(name, deaths, level=1, wild_deaths=None, civ_deaths=None, kills=None
     }
 
 
-def make_samples(alive=8, final_deaths=(2, 2), craft_seq=(3,)):
+def make_samples(alive=8, final_deaths=(2, 2), craft_seq=(1,)):
     """Three samples: spawn, steady state, end. Two tracked players."""
     base = {
         "server": {"players_online": 2},
@@ -406,6 +406,55 @@ def test_wash_trade_detected():
     )
     assert "market.wash_trades" in _failing(report)
     print("WASH_TRADE_OK")
+
+
+def test_wash_trades_accumulate_across_rolling_window():
+    # Market history is a rolling window: a self-deal seen early must not
+    # vanish when a later sample no longer carries it, and the same deal
+    # seen again must not count twice. The two deals never share a sample,
+    # so a per-sample max would report one.
+    early = {
+        "ts": 10.0,
+        "buyer": "alpha",
+        "seller": "alpha",
+        "item": "Wolf Pelt",
+        "price": 5,
+    }
+    late = {
+        "ts": 20.0,
+        "buyer": "beta",
+        "seller": "beta",
+        "item": "Wolf Pelt",
+        "price": 5,
+    }
+    samples = make_samples()
+    samples[0]["state"]["market"]["history"] = [early]
+    samples[1]["state"]["market"]["history"] = [early]
+    samples[2]["state"]["market"]["history"] = [late]
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert derived["market"]["wash_trades"] == 2
+    print("WASH_TRADE_WINDOW_OK")
+
+
+def test_derive_empty_samples_does_not_crash():
+    # A dashboard outage right after preflight leaves no samples; the
+    # report must still be writable instead of raising.
+    derived = bal.derive([])
+    assert derived["market"]["wash_trades"] == 0
+    assert derived["craft"]["completions"] is None
+    print("DERIVE_EMPTY_OK")
+
+
+def test_craft_completions_baseline_existing_feed():
+    # craft_history is the tail of a process-global feed, so entries in
+    # the first sample predate the run and are not run completions.
+    samples = make_samples()
+    samples[0]["state"]["craft_history"] = [{"seq": s} for s in range(1, 21)]
+    samples[1]["state"]["craft_history"] = [{"seq": s} for s in range(21, 41)]
+    samples[2]["state"]["craft_history"] = [{"seq": s} for s in range(41, 61)]
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert derived["craft"]["completions"] == 40
+    print("CRAFT_FEED_BASELINE_OK")
 
 
 # --- evaluation / report schema -------------------------------------------
@@ -1331,6 +1380,9 @@ def main():
     test_missing_zone_counters_skip_not_fail()
     test_derive_without_ledger_skips_not_passes()
     test_wash_trade_detected()
+    test_wash_trades_accumulate_across_rolling_window()
+    test_derive_empty_samples_does_not_crash()
+    test_craft_completions_baseline_existing_feed()
     test_zero_craft_and_unexercised_sink()
     test_evaluate_pass_and_schema()
     test_evaluate_fail_paths()
