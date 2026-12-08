@@ -454,6 +454,8 @@ if HAVE_TORCH:
             async def run(self):
                 if mode == "crash" and self.index == 0:
                     raise RuntimeError("boom")
+                if mode == "oserror" and self.index == 0:
+                    raise PermissionError(13, "weights file held open")
                 if mode == "clean":
                     return
                 if mode == "steps":
@@ -493,6 +495,17 @@ if HAVE_TORCH:
         assert _record.status == "failed", _record.status
         assert _record.kwargs["crashed"] == 1, _record.kwargs
     print("TORCHFARM_CRASH_EXIT_OK")
+
+    # #1416: an OSError from a runner (a held-open weights file, a full
+    # disk) is a crash, not a clean stop: the run must fail and stop peers.
+    for _steps in (0, 10):
+        _code, _record = asyncio.run(_run_main("oserror", _steps))
+        assert _code == 1, (_steps, _code)
+        assert _record.status == "failed", _record.status
+        assert _record.kwargs["crashed"] == 1, _record.kwargs
+        # The two peers were cancelled by the crash, not left running.
+        assert _record.kwargs["stopped"] == 2, _record.kwargs
+    print("TORCHFARM_OSERROR_EXIT_OK")
 
     for _mode, _steps in (("clean", 0), ("clean", 10), ("steps", 1)):
         _code, _record = asyncio.run(_run_main(_mode, _steps))

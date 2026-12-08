@@ -17,6 +17,12 @@ guilds.json*
 intel.json*
 arena.json*
 freight.json*
+market.json*
+commissions.json*
+claims.json*
+trust.json*
+breeding_journal.json*
+arena_tournaments.json*
 
 # ML / Torch training checkpoints (local training progress, never commit)
 src/ml/ml_weights.json

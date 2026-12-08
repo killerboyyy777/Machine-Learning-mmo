@@ -697,6 +697,16 @@ def test_protection_script_resolves_ruleset():
     print("PROTECTION_SCRIPT_OK")
 
 
+def test_soak_gate_follows_agents():
+    """#1427: a dispatch with fewer agents keeps a reachable gate."""
+    text = _workflow("soak.yml")
+    assert re.search(r"^      min_agents:$", text, re.MULTILINE), "input missing"
+    assert "--min-agents 40" not in text, "gate still hardcoded"
+    assert 'min="${{ inputs.min_agents }}"' in text, "input not read"
+    assert "agents * 4 / 5" in text, "proportional default missing"
+    print("SOAK_GATE_OK")
+
+
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
@@ -707,6 +717,7 @@ if __name__ == "__main__":
     test_offline_covers_policy_budget_and_wheel()
     test_persistence_runs_torch_halves()
     test_every_test_script_is_wired()
+    test_soak_gate_follows_agents()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
     test_docs_normalization_matches_yaml()

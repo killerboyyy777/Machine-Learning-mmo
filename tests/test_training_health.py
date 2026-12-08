@@ -455,14 +455,17 @@ else:
     assert Runner(0, farm_off).spawn_room is None
     assert Runner(0, farm).spawn_room in farm.spawn_rooms
 
-    # A clean stop is not a crash. Ctrl-C during a retry, or the
-    # task.cancel() in the finally block, both reach the gather as
-    # exceptions; counting them deflated runners_alive on every tidy exit.
+    # A clean stop is not a crash. task.cancel() in the finally block
+    # reaches the gather as CancelledError; counting it deflated
+    # runners_alive on every tidy exit. A connection error is no longer a
+    # stop by type: CONNECTION_ERRORS includes OSError, so a failed weight
+    # write or run record used to read as a clean stop (#1416).
     assert _is_stop(asyncio.CancelledError()) is True
     assert _is_crash(asyncio.CancelledError()) is False
-    assert _is_stop(ConnectionError("stopped")) is True
-    assert _is_crash(ConnectionError("stopped")) is False
-    assert _is_stop(ConnectionResetError("reset")) is True
+    assert _is_stop(ConnectionError("stopped")) is False
+    assert _is_crash(ConnectionError("stopped")) is True
+    assert _is_stop(PermissionError(13, "weights file held open")) is False
+    assert _is_crash(PermissionError(13, "weights file held open")) is True
     assert _is_stop(RuntimeError("bad state")) is False
     assert _is_crash(RuntimeError("bad state")) is True
     assert _is_crash(ValueError("bad obs")) is True

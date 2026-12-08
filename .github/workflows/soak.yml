@@ -8,6 +8,9 @@ on:
       agents:
         description: "Concurrent agents"
         default: "50"
+      min_agents:
+        description: "Minimum alive agents for the gate (default: 80% of agents)"
+        default: ""
       duration:
         description: "Soak duration in seconds"
         default: "3600"
@@ -41,7 +44,14 @@ jobs:
           echo "Server did not answer /health within 60s"
           cat server.soak.log
           exit 1
-      - run: python src/ml/conductor/soak.py --agents ${{ inputs.agents || 50 }} --duration ${{ inputs.duration || 3600 }} --min-agents 40 --server-log server.soak.log --slot linear --slot linear --slot gather --slot dungeon --slot market --slot commissioner
+      - run: |
+          agents="${{ inputs.agents || 50 }}"
+          min="${{ inputs.min_agents }}"
+          if [ -z "$min" ]; then
+            min=$(( agents * 4 / 5 ))
+            if [ "$min" -lt 1 ]; then min=1; fi
+          fi
+          python src/ml/conductor/soak.py --agents "$agents" --duration ${{ inputs.duration || 3600 }} --min-agents "$min" --server-log server.soak.log --slot linear --slot linear --slot gather --slot dungeon --slot market --slot commissioner
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

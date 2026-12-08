@@ -425,7 +425,15 @@ class Runner:
 
     async def run(self):
         try:
-            await self.reset()
+            try:
+                await self.reset()
+            except CONNECTION_ERRORS:
+                # reset_with_retry re-raises the error it was retrying only
+                # once the farm is stopping; that exit is the stop, not a
+                # failure. Anything else keeps propagating (#1416).
+                if not self.farm.should_stop():
+                    raise
+                return
             while self.farm.reserve_step():
                 epsilon = self.farm.agent._epsilon()
                 if getattr(self.farm.args, "her", False):
@@ -541,12 +549,12 @@ class Runner:
 
 def _is_stop(result):
     """True when a runner ended because the farm was asked to stop, not
-    because it broke. reset_with_retry re-raises the connection error it was
-    retrying when should_stop fires, and task.cancel() raises CancelledError,
-    so both land in the gather results as exceptions (#420)."""
-    return isinstance(result, asyncio.CancelledError) or (
-        isinstance(result, CONNECTION_ERRORS) and result is not None
-    )
+    because it broke. task.cancel() raises CancelledError, which lands in
+    the gather results as an exception (#420). Connection errors are not
+    stops by type: CONNECTION_ERRORS includes OSError, so a failed weight
+    write or run record would be reported as a clean stop (#1416). The
+    reset-with-retry stop exits Runner.run without an exception."""
+    return isinstance(result, asyncio.CancelledError)
 
 
 def _is_crash(result):

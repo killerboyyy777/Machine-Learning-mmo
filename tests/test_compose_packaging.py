@@ -112,6 +112,21 @@ for name in ("server", "botfarm", "soak", "torch-farm"):
     assert float(limits["cpus"]) > 0, (name, limits)
 print("COMPOSE_LIMITS_OK")
 
+# #1391: only server runs the dashboard on 8766. The image HEALTHCHECK is
+# inherited by every service, so the workers that never listen there must
+# disable it or they report unhealthy while training.
+for name in ("botfarm", "torch-farm"):
+    active = _active("\n".join(_service(name)))
+    assert "    healthcheck:" in active, name
+    assert "      disable: true" in active, name
+assert any(
+    line == "    healthcheck:" for line in server_active
+), "server lost its probe"
+assert not any(
+    line == "      disable: true" for line in server_active
+), "server probe disabled"
+print("WORKER_HEALTHCHECK_OK")
+
 # The documented compose command still resolves to the soak service.
 command = "docker compose --profile soak up soak"
 assert command in README, "README dropped the soak command"
