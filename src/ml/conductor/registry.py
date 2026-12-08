@@ -26,8 +26,9 @@ from .registry_backend import RegistryBackend
 # Metrics live outside the registry tree; the caller clears them on all.
 RESET_MODES = ("none", "lineage", "cell", "all")
 
-# Disk persistence keeps every row; the run's in-memory history and lineage
-# views are rings so a long soak cannot pin every id it has ever seen (#759).
+# The run's in-memory history and lineage views are rings and its dead rows
+# are retired past the same cap, so a long soak cannot pin every id it has
+# ever seen (#759, #1358).
 REGISTRY_HISTORY_CAP = 512
 
 
@@ -209,6 +210,24 @@ class Registry(RegistryBackend):
         self._lock = threading.RLock()
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
+    def _retire_history(self):
+        """Drop the oldest dead rows once the table outgrows the history cap.
+
+        Churn spawns forever, so without this every corpse stays in memory
+        and in the shutdown lineage copy. Live entries are never dropped:
+        the cap bounds history, not the population. Caller holds the lock.
+        """
+        overflow = len(self._agents) - REGISTRY_HISTORY_CAP
+        if overflow <= 0:
+            return
+        for agent_id in list(self._agents):
+            if overflow <= 0:
+                break
+            if self._agents[agent_id].alive:
+                continue
+            del self._agents[agent_id]
+            overflow -= 1
+
     def register(
         self,
         agent_id,
@@ -245,6 +264,7 @@ class Registry(RegistryBackend):
             )
             self._agents[agent_id] = entry
             self._history.append(agent_id)
+            self._retire_history()
             return entry
 
     def alloc_character(self):
@@ -318,6 +338,7 @@ class Registry(RegistryBackend):
             entry = self._agents.get(agent_id)
             if entry:
                 entry.alive = False
+                self._retire_history()
             return entry
 
     def snapshot(self):
@@ -503,3 +524,4 @@ class Registry(RegistryBackend):
                     )
                     continue
                 self._agents[entry.agent_id] = entry
+            self._retire_history()

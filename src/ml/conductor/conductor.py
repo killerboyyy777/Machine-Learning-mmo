@@ -373,7 +373,19 @@ class Conductor:
             if base is None:
                 continue
             factory = self._floor_env_factory(base, new)
-            if not await self.supervisor.restart_agent(aid, env_factory=factory):
+            # A floor move is a restart like any other: the rebuilt policy
+            # must carry the member's mutated genes, not the slot defaults
+            # (#1354).
+            hparams = self.pbt.hparams_for(aid) if self.pbt is not None else None
+            if hparams is not None:
+                restarted = await self.supervisor.restart_agent(
+                    aid, hparams=hparams, env_factory=factory
+                )
+            else:
+                restarted = await self.supervisor.restart_agent(
+                    aid, env_factory=factory
+                )
+            if not restarted:
                 self._agent_slots.pop(aid, None)
                 self.mixer.remove_agent(aid)
                 self.mixer.assign_one(aid, floor=old)
@@ -429,6 +441,7 @@ class Conductor:
             self.metrics.log("checkpoint_reload_error", error=str(e)[-300:])
             return
         for path, digest in changed:
+            applied = True
             for entry in self.registry.alive_agents():
                 if entry.checkpoint_path != path:
                     continue
@@ -441,31 +454,40 @@ class Conductor:
                 )
                 try:
                     if hparams is not None:
-                        await self.supervisor.restart_agent(
+                        restarted = await self.supervisor.restart_agent(
                             entry.agent_id, hparams=hparams
                         )
                     else:
-                        await self.supervisor.restart_agent(entry.agent_id)
-                    self.metrics.log(
-                        "checkpoint_reload",
-                        agent_id=entry.agent_id,
-                        path=path,
-                        sha256=digest,
-                    )
-                    if self.structured_log is not None:
-                        self.structured_log.log(
-                            "checkpoint_reload",
-                            ids=[entry.agent_id],
-                            path=path,
-                            sha256=digest,
-                        )
+                        restarted = await self.supervisor.restart_agent(entry.agent_id)
                 except Exception as e:
+                    applied = False
                     self.metrics.log(
                         "checkpoint_reload_error",
                         agent_id=entry.agent_id,
                         path=path,
                         error=str(e)[-300:],
                     )
+                    continue
+                if not restarted:
+                    applied = False
+                self.metrics.log(
+                    "checkpoint_reload",
+                    agent_id=entry.agent_id,
+                    path=path,
+                    sha256=digest,
+                    restarted=restarted,
+                )
+                if restarted and self.structured_log is not None:
+                    self.structured_log.log(
+                        "checkpoint_reload",
+                        ids=[entry.agent_id],
+                        path=path,
+                        sha256=digest,
+                    )
+            if not applied:
+                # The watcher already committed this file as seen; put it
+                # back so the next poll retries the refused restart (#1353).
+                self._watcher.requeue(path)
 
     async def run(self, duration_seconds=3600, wave_size=10, wave_delay=5.0):
         """Run the conductor for a fixed duration.

@@ -167,8 +167,16 @@ class AgentTask:
         if learn_hook is not None:
             try:
                 params = inspect.signature(learn_hook).parameters.values()
-                self._learn_takes_mask = len(params) >= 6 or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+                # Only parameters that can take the mask positionally count:
+                # **kwargs would swallow it into a dict, so a hook written as
+                # (..., **kw) keeps the five-argument call (#1356).
+                positional = (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                self._learn_takes_mask = (
+                    sum(1 for p in params if p.kind in positional) >= 6
                 )
             except (TypeError, ValueError):
                 pass
@@ -825,8 +833,8 @@ class Supervisor:
                 # A restart installs a fresh task and spec while this one is
                 # shutting down; its teardown must not drop the replacement.
                 owns_spec = self._tasks.get(at.agent_id) is at
-                self._tasks.pop(at.agent_id, None)
                 if owns_spec:
+                    self._tasks.pop(at.agent_id, None)
                     self._drop_specs((at.agent_id,))
             self._release_policy(at)
             # The agent isn't running anymore (cancelled, crashed, or
