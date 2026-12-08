@@ -202,7 +202,7 @@ class TorchPlugin(AgentPlugin):
         return policy
 
     def act(self, obs, agent_id, mask=None):
-        with self._held("act"):
+        with self._held("act", bounded=False):
             return self._agent.act(flatten_obs(obs), self.epsilon, mask)
 
     def learn(self, prev_obs, action, reward, next_obs, done, next_mask=None):

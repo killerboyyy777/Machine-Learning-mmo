@@ -286,6 +286,47 @@ def test_wedged_worker_does_not_block_event_loop():
     print("TORCH_PLUGIN_WEDGED_WORKER_BOUNDED_OK")
 
 
+def test_act_waits_for_the_policy_lock():
+    # act runs on the slot's policy worker, so it keeps the unbounded wait
+    # while learn() on the event loop holds the lock (#1394).
+    held = threading.Event()
+    release = threading.Event()
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin()
+
+            def holder():
+                with plugin._lock:
+                    held.set()
+                    release.wait(5.0)
+
+            thread = threading.Thread(target=holder)
+            thread.start()
+            assert held.wait(2.0), "holder never took the lock"
+            outcome = {}
+
+            def call():
+                try:
+                    outcome["action"] = plugin.act({}, "a")
+                except BaseException as exc:  # noqa: BLE001 - reported below
+                    outcome["error"] = exc
+
+            caller = threading.Thread(target=call)
+            caller.start()
+            # Bounded callers give up after 50 ms; act must still be waiting.
+            caller.join(0.2)
+            still_waiting = caller.is_alive()
+            release.set()
+            caller.join(2.0)
+            thread.join(2.0)
+
+    assert still_waiting, "act gave up on the lock instead of waiting"
+    assert "error" not in outcome, outcome
+    assert outcome["action"] == 0
+    print("TORCH_PLUGIN_ACT_WAITS_OK")
+
+
 def test_social_goal_opt_in():
     with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
         default = torch_plugin.TorchPlugin(her=True)
@@ -310,6 +351,7 @@ def main():
     test_closing_envs_releases_per_env_state()
     test_inference_and_learning_never_overlap()
     test_wedged_worker_does_not_block_event_loop()
+    test_act_waits_for_the_policy_lock()
     test_social_goal_opt_in()
 
 

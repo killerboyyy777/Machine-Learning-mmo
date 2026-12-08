@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import io
 import os
+import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ sys.path.insert(0, ROOT)
 
 import ml_botfarm  # noqa: E402
 import ml_client  # noqa: E402
+import runlog  # noqa: E402
 from ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv  # noqa: E402
 
 # --- #1001: linear client CLI rejects settings that divide by zero or no-op ---
@@ -85,6 +87,55 @@ _accepted = _linear_accepted(
 )
 assert _accepted[2:] == (0, 1, 0, 1, 1), _accepted
 print("LINEAR_CLI_BOUNDARIES_OK")
+
+
+# --- #1395: a crashed ml_client run is closed as failed and the env closes ---
+
+
+def _linear_crash():
+    root = tempfile.mkdtemp(prefix="ml-client-crash-")
+    closed = []
+
+    class _CrashingEnv:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def reset(self):
+            return TextMMOEnv("stub")._build_obs()
+
+        def valid_action_mask(self):
+            return [1] * N_ACTIONS
+
+        async def step(self, action):
+            raise RuntimeError("server disconnected")
+
+        async def close(self):
+            closed.append(True)
+
+    with (
+        patch.object(sys, "argv", ["ml_client.py", "--steps", "1"]),
+        patch.object(ml_client, "TextMMOEnv", _CrashingEnv),
+        patch.object(
+            ml_client,
+            "start_run",
+            lambda *a, **k: runlog.start_run("ml_client", root=root),
+        ),
+    ):
+        try:
+            ml_client.main()
+        except RuntimeError:
+            pass
+        else:
+            raise SystemExit("FAIL: ml_client crash was swallowed")
+    runs = runlog.list_runs(root)
+    assert len(runs) == 1 and runs[0]["status"] == "failed", runs
+    assert "server disconnected" in runs[0]["error"], runs
+    assert closed == [True], closed
+    shutil.rmtree(root, ignore_errors=True)
+
+
+_linear_crash()
+print("LINEAR_CRASH_STATUS_OK")
 
 
 # --- #1001: bot farm CLI guards ---

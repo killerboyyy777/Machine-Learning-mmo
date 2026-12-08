@@ -31,8 +31,11 @@ class LinearPlugin(AgentPlugin):
     def __init__(self, **config):
         super().__init__(**config)
         self._agent = LinearQAgent(OBS_SIZE, N_ACTIONS)
-        if self.checkpoint:
-            self._agent.load(self.checkpoint)
+        if self.checkpoint and not self._agent.load(self.checkpoint):
+            raise ValueError(
+                f"refused checkpoint {self.checkpoint}; "
+                "starting with zeroed weights is not allowed"
+            )
 
     def act(self, obs, agent_id, mask=None):
         return self._agent.act(flatten_obs(obs), self.epsilon, mask)
@@ -53,5 +56,4 @@ class LinearPlugin(AgentPlugin):
         return True
 
     def load(self, path):
-        self._agent.load(path)
-        return True
+        return self._agent.load(path)

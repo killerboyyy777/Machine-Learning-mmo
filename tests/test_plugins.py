@@ -51,6 +51,25 @@ except KeyError:
     pass
 print("CONFIG_OK")
 
+# --- a configured linear checkpoint that does not load is refused (#1393) ---
+with tempfile.TemporaryDirectory() as _tmp:
+    _missing = os.path.join(_tmp, "missing.json")
+    try:
+        instantiate("linear", checkpoint=_missing)
+        raise SystemExit("FAIL: linear plugin accepted a missing checkpoint")
+    except ValueError as _exc:
+        assert "missing.json" in str(_exc), _exc
+    _corrupt = os.path.join(_tmp, "corrupt.json")
+    with open(_corrupt, "w", encoding="utf-8") as _fh:
+        _fh.write("not a checkpoint")
+    try:
+        instantiate("linear", checkpoint=_corrupt)
+        raise SystemExit("FAIL: linear plugin accepted a corrupt checkpoint")
+    except ValueError:
+        pass
+    assert lin.load(_missing) is False
+print("LINEAR_CHECKPOINT_OK")
+
 # --- policy arity: learned 3-arg, scripted 4-arg ---
 assert len(inspect.signature(lin.make_policy()).parameters) == 3
 gather = instantiate("gather")
