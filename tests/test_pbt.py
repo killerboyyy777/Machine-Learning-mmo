@@ -96,6 +96,79 @@ c.report_fitness("c1", -1.0, episodes=11, vector={"gold": 4.0})
 assert c.status()["pbt"]["c1"]["fitness"] == 4.0
 print("PBT_CONDUCTOR_OK")
 
+# --- #1352: a null-checkpoint loser is skipped, not a TypeError ---
+reg_null = Registry(os.path.join(tmpdir, "reg-null"), max_agents=4)
+wn = reg_null.register("wn", "torch")
+ln = reg_null.register("ln", "torch")
+os.makedirs(os.path.dirname(wn.checkpoint_path) or ".", exist_ok=True)
+with open(wn.checkpoint_path, "w") as f:
+    f.write("winner-weights")
+ln.checkpoint_path = None  # resumed row: "checkpoint": null
+pbt_null = PBTManager(reg_null, None, min_episodes=1, min_delta=0.01)
+pbt_null.register("wn", {"lr": 0.01})
+pbt_null.register("ln", {"lr": 0.01})
+pbt_null.report("wn", 10.0)
+pbt_null.report("ln", 1.0)
+null_ops = pbt_null.step()
+assert len(null_ops) == 1 and null_ops[0]["loser"] == "ln", null_ops
+assert null_ops[0]["weights_copied"] is False, null_ops
+assert pbt_null._members["ln"]["hparams"]["lr"] != 0.01
+print("PBT_NULL_CHECKPOINT_OK")
+
+
+# --- #1355: faults of a PBT-rebuilt policy retire the slot ---
+def _slot_retirement_regression():
+    class _SlotEnv:
+        async def reset(self):
+            await asyncio.sleep(0)
+            return {}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return {}, 1.0, True, {}
+
+        async def close(self):
+            pass
+
+    def factory(path, hparams):
+        def broken(obs, agent_id):
+            raise ValueError("broken rebuilt plugin")
+
+        return broken, None, None
+
+    cond = Conductor(
+        os.path.join(tmpdir, "pbt-slot-retire"),
+        max_agents=2,
+        arrivals_per_minute=0,
+        resume=False,
+        pbt={},
+        runners=[
+            {
+                "env_factory": lambda aid: _SlotEnv(),
+                "policy_fn": lambda obs, aid: 0,
+                "policy_factory": factory,
+            }
+        ],
+    )
+
+    async def go():
+        for i in range(3):
+            aid = f"sr{i}"
+            cond.registry.register(aid, "custom")
+            await cond._maybe_start(aid)
+            for _ in range(200):
+                if aid not in cond.supervisor._tasks:
+                    break
+                await asyncio.sleep(0.01)
+            await cond.supervisor.reap()
+
+    asyncio.run(go())
+    assert cond._next_slot() is None, "a broken rebuilt policy must retire the slot"
+
+
+_slot_retirement_regression()
+print("PBT_SLOT_RETIREMENT_OK")
+
 # --- #849: watcher-triggered reload keeps PBT's mutated hparams ---
 watch_dir = os.path.join(tmpdir, "watch849")
 os.makedirs(watch_dir)

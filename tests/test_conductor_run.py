@@ -198,6 +198,27 @@ async def _conductor_run(tmpdir):
     print("CONDUCTOR_RUN_OK")
 
 
+async def _conductor_cancel_saves(tmpdir):
+    """Ctrl-C (task cancellation under asyncio.run) still writes the run's
+    registry row and flushes buffered metrics (#1351)."""
+    base = os.path.join(tmpdir, "cancel")
+    cond = Conductor(base, max_agents=1, arrivals_per_minute=0, resume=False)
+    task = asyncio.ensure_future(
+        cond.run(duration_seconds=30, wave_size=1, wave_delay=0)
+    )
+    await asyncio.sleep(0.3)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert cond._running is False
+    assert os.path.isfile(os.path.join(base, "registry", "registry.json"))
+    with open(os.path.join(base, "metrics.jsonl")) as f:
+        assert "wave" in f.read(), "buffered metrics were lost"
+    print("CONDUCTOR_CANCEL_OK")
+
+
 async def _conductor_resume(tmpdir):
     d = os.path.join(tmpdir, "resume")
     c1 = Conductor(d, max_agents=3)
@@ -332,6 +353,7 @@ async def main():
     await _churn_expiry_stops_episode_loop(tmpdir)
     await _failed_restart_no_ghost(tmpdir)
     await _conductor_run(tmpdir)
+    await _conductor_cancel_saves(tmpdir)
     await _conductor_resume(tmpdir)
     # A geometric draw can be tiny even with a huge mean; pin it so the
     # population in this regression cannot expire mid-run on CI.

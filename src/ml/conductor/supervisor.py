@@ -147,10 +147,16 @@ class AgentTask:
         transcript_writer=None,
         episode_offset=0,
         telemetry=None,
+        fault_policy_fn=None,
     ):
         self.agent_id = agent_id
         self.env = env
         self.policy_fn = policy_fn
+        # Identity a plugin fault is charged to. A PBT rebuild hands the agent
+        # its own policy closure, but the slot's shared closure is the identity
+        # that outlives it, so retirement still reaches _next_slot (#1355).
+        # None means charge the policy closure itself.
+        self.fault_policy_fn = fault_policy_fn
         self.max_steps = max_steps
         # Per-step learning hook (#292, slice 5/6): called as
         # hook(prev_obs, action, reward, next_obs, done, next_mask) for
@@ -667,6 +673,7 @@ class Supervisor:
         transcript_incarnation=0,
         transcript_started=None,
         telemetry=None,
+        fault_policy_fn=None,
     ):
         """Start an isolated task for one agent.
 
@@ -744,6 +751,7 @@ class Supervisor:
                 transcript_writer=writer,
                 episode_offset=episode_offset,
                 telemetry=telemetry,
+                fault_policy_fn=fault_policy_fn,
             )
             self._tasks[agent_id] = at
             self._specs[agent_id] = (
@@ -763,12 +771,13 @@ class Supervisor:
     async def _run_with_recovery(self, at):
         """Run an agent task, handling crashes gracefully."""
         expired = False
+        fault_policy = at.fault_policy_fn or at.policy_fn
         try:
             async for event in at.run():
                 # An episode finished under this policy, so whatever it did
                 # wrong before was survivable: the fault budget counts
                 # consecutive failures, not a lifetime total (#176).
-                self._clear_policy_faults(at.policy_fn)
+                self._clear_policy_faults(fault_policy)
                 self.registry.record_episode(at.agent_id, event["reward"])
                 self._log_episode(at.agent_id, event)
                 retired = False
@@ -803,7 +812,7 @@ class Supervisor:
             if entry:
                 entry.alive = False
             self._log_death(at.agent_id, at.episodes, at.total_reward, error=str(exc))
-            self._record_policy_fault(at.policy_fn, str(exc))
+            self._record_policy_fault(fault_policy, str(exc))
         except Exception:
             entry = self.registry.get(at.agent_id)
             if entry:
@@ -889,6 +898,7 @@ class Supervisor:
             return False
         async with self._lock:
             at = self._tasks.pop(agent_id, None)
+        fault_policy_fn = at.fault_policy_fn if at is not None else None
         # A PBT restart reuses the agent's transcript file. Carry its episode
         # count, incarnation and start clock so the next generation extends
         # one timeline instead of overwriting the key space (#703 review).
@@ -942,6 +952,7 @@ class Supervisor:
             transcript_incarnation=incarnation,
             transcript_started=transcript_started,
             telemetry=telemetry,
+            fault_policy_fn=fault_policy_fn,
         )
         if started and self._mixer is not None:
             try:

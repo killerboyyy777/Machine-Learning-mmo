@@ -40,6 +40,30 @@ REPO_ROOT = repo_root()
 PLUGIN_DIR = os.path.join(REPO_ROOT, "plugins")
 
 
+class _Tee:
+    """Write to the console stream and the soak log at once.
+
+    Replacing sys.stdout/sys.stderr outright sent every print, including the
+    PASS/FAIL verdict, only to soak.log; the console kept nothing (#1357).
+    """
+
+    def __init__(self, primary, logf):
+        self._primary = primary
+        self._logf = logf
+
+    def write(self, data):
+        self._primary.write(data)
+        return self._logf.write(data)
+
+    def flush(self):
+        self._primary.flush()
+        self._logf.flush()
+
+    def __getattr__(self, name):
+        # isatty, encoding, fileno, ... stay the console stream's answers.
+        return getattr(self._primary, name)
+
+
 def setup_file_logging(base_dir):
     """Mirror all output into <base-dir>/soak.log and arm crash diagnostics.
 
@@ -59,8 +83,8 @@ def setup_file_logging(base_dir):
         logf.flush()
 
     sys.excepthook = _excepthook
-    sys.stdout = logf
-    sys.stderr = logf
+    sys.stdout = _Tee(sys.stdout, logf)
+    sys.stderr = _Tee(sys.stderr, logf)
     return logf
 
 
@@ -521,10 +545,12 @@ async def main():
             tasks.append(status_logger(cond, status_file, args.status_every, run=run))
         try:
             await asyncio.gather(*tasks)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # Under asyncio.run, a Ctrl-C cancels the main task instead of
+            # raising KeyboardInterrupt inside the coroutine; run()'s finally
+            # has already stopped the agents and saved the registry.
             print("[soak] Interrupted, shutting down...")
             cond.stop()
-            await asyncio.sleep(1)
         st = cond.status()
         alive = st["registry"]["alive"]
         running = st["supervisor"]["running"]
