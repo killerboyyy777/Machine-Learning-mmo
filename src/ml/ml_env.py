@@ -473,15 +473,19 @@ def market_net(price):
     return price - market_tax(price)
 
 
-def attribute_market_pnl(prev_orders, cur_orders, gold_delta, pending_gold=0.0):
+def attribute_market_pnl(
+    prev_orders, cur_orders, gold_delta, pending_gold=0.0, inv_names=()
+):
     """Attribute vanished own listings to sales the purse actually paid for.
 
     `own_orders` is a market snapshot, refreshed only by market_list, so an
     order that disappears from it may have filled, been cancelled, or
     expired. Only a fill pays: pool positive gold received since the last
     snapshot and credit a vanished order only while that pool covers its
-    after-tax net. The unclaimed pool carries forward because the fill and
-    the snapshot that reveals it land on different steps.
+    after-tax net. A vanished order whose item is back in the inventory was
+    returned, so it is never credited as a sale. The unclaimed pool carries
+    forward because the fill and the snapshot that reveals it land on
+    different steps.
 
     Returns (market_pnl, pending_gold).
     """
@@ -495,9 +499,15 @@ def attribute_market_pnl(prev_orders, cur_orders, gold_delta, pending_gold=0.0):
         max(0.0, float(pending_gold)) + max(0.0, float(gold_delta)),
         sum(nets.values()),
     )
+    returned = list(inv_names or ())
     credited = 0.0
     for oid, net in sorted(nets.items(), key=lambda kv: kv[1], reverse=True):
         if oid in cur or net > pool:
+            continue
+        name = srv.ITEM_DEFS.get(prev[oid].get("item"), {}).get("name")
+        if name and name in returned:
+            # The item came back: a cancel or an expiry, not a sale.
+            returned.remove(name)
             continue
         pool -= net
         credited += net
@@ -2230,14 +2240,20 @@ class TextMMOEnv:
 
     def _own_orders(self):
         """Our standing sell orders with exact after-tax net, from the latest
-        `market` snapshot."""
+        `market` snapshot. The item id lets trainers tell a fill (item gone)
+        from a cancel or expiry (item back in the inventory)."""
         ms = self._state.get("market_state") or {}
         out = []
         for o in ms.get("orders") or []:
             if o.get("seller") == self.name:
                 price = o.get("price", 0)
                 out.append(
-                    {"id": o.get("id"), "price": price, "net": market_net(price)}
+                    {
+                        "id": o.get("id"),
+                        "item": o.get("item"),
+                        "price": price,
+                        "net": market_net(price),
+                    }
                 )
         return out
 

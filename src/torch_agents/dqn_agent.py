@@ -833,13 +833,17 @@ class TorchDQNAgent:
             # only mean anything against the frozen target they were fit to.
             # Load the target first, and when it is absent or mismatched keep
             # the whole RND state fresh instead of pairing an old predictor
-            # with a new target (#1420).
+            # with a new target (#1420). A failed load_state_dict has already
+            # copied the matching tensors, so each attempt restores its
+            # snapshot before giving up.
             rnd_target_ok = False
+            target_before = copy.deepcopy(self.rnd_target.state_dict())
             if "rnd_target_state_dict" in ckpt:
                 try:
                     self.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
                     rnd_target_ok = True
                 except RuntimeError as e:
+                    self.rnd_target.load_state_dict(target_before)
                     print(f"RND target shape changed, starting fresh: {e}")
             else:
                 print(
@@ -847,11 +851,13 @@ class TorchDQNAgent:
                     f"target defines a new novelty feature space."
                 )
             rnd_pred_ok = False
+            pred_before = copy.deepcopy(self.rnd_pred.state_dict())
             if rnd_target_ok and "rnd_pred_state_dict" in ckpt:
                 try:
                     self.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
                     rnd_pred_ok = True
                 except RuntimeError as e:
+                    self.rnd_pred.load_state_dict(pred_before)
                     print(f"RND predictor shape changed, starting fresh: {e}")
             if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
                 try:
@@ -1054,6 +1060,7 @@ class TorchDQNAgent:
                 # the purse rose: a sale can land on the same step as a buy.
                 gold_delta + buy_cost,
                 self._market_pending_gold,
+                next_obs.get("inv_names"),
             )
             market_pnl = sale_pnl - buy_cost
             self._prev_own_orders = info.get("own_orders") or []

@@ -20,8 +20,11 @@ step with no learn, such as a lost connection, contributes a zero gradient
 instead of skipping its collective.
 
 A rank or runner failure invalidates the run. Restart the full torchrun group
-rather than resuming from a checkpoint. A local alignment check raises before
-another collective so a misaligned rank fails instead of hanging on a peer.
+rather than resuming from a checkpoint. A local alignment check spots a
+reserved step whose collective never ran; on shutdown the farm then skips the
+final best/RND collectives and writes the checkpoint first (see torch_farm).
+A rank that is aligned while a peer is not can still block in a final
+collective, which is why the checkpoint is written before them.
 """
 
 import os

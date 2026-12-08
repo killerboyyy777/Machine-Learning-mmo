@@ -37,7 +37,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
 
 from dqn_agent import TorchDQNAgent
 from ml_env import (
-    ACTIONS,
     CONNECTION_ERRORS,
     N_ACTIONS,
     QUEST_DELVER_REWARD_POINTS,
@@ -127,8 +126,10 @@ class TorchFarm:
             self.sync = StepSync(self.dist)
             self.agent.gradient_sync = self._distributed_sync
         loaded = self.agent.load_weights(args.weights)
+        loaded_best = False
         if not loaded and args.best_weights and os.path.exists(args.best_weights):
             loaded = self.agent.load_weights(args.best_weights)
+            loaded_best = loaded
         if loaded:
             # Seed from the restored peak: score > -inf is always true on
             # the first step, which used to clobber the best file with an
@@ -138,27 +139,27 @@ class TorchFarm:
         if self.dist.config.is_distributed:
             self.last_best_score = self.agent.best_score
         self._farm_state_path = args.weights + ".farm.json"
-        if loaded:
+        self.steps = int(self.agent.t_step) if loaded else 0
+        if loaded and not loaded_best:
             try:
                 with open(self._farm_state_path) as f:
                     _st = json.load(f)
                 if not isinstance(_st, dict):
                     raise TypeError("sidecar root must be an object")
+                saved = int(_st.get("steps", 0))
                 # Persisted counters survive restarts: --steps is a lifetime
-                # total, so resume continues the count instead of restarting it.
-                self.steps = int(_st.get("steps", 0))
-                self.last_save_step = int(_st.get("last_save_step", -1))
-                # A sidecar can outlive the weights it described (a replaced
-                # checkpoint at the same path). The model carries its own
-                # lifetime, so a sidecar behind it is stale and its save mark
-                # would suppress the next checkpoint.
-                if self.steps < int(self.agent.t_step):
-                    self.steps = int(self.agent.t_step)
-                    self.last_save_step = -1
+                # total, so resume continues the count instead of restarting
+                # it. The sidecar can outlive the weights it described, and a
+                # few reserved steps in flight at save time are normal.
+                # Beyond that window the model's own lifetime is the only
+                # honest count, and the stale save mark would suppress the
+                # next checkpoint.
+                window = max(1, int(getattr(args, "agents", 0)))
+                if 0 <= saved - int(self.agent.t_step) <= window:
+                    self.steps = saved
+                    self.last_save_step = int(_st.get("last_save_step", -1))
             except (OSError, ValueError, TypeError, AttributeError):
-                # Without a usable sidecar the model's lifetime is the only
-                # counter left.
-                self.steps = int(self.agent.t_step)
+                pass
         # Spawn spread (#417): round-robin over the safe room pool so the
         # farm does not train 16 identical first observations. Computed once
         # (world.json is static for a process) and reported in the banner.
@@ -226,7 +227,7 @@ class TorchFarm:
             self.stop.set()
         return True
 
-    async def checkpoint(self, force=False):
+    async def checkpoint(self, force=False, collective=True):
         if not force and self.steps < self.args.save_every:
             return
         if not force and self.steps - self.last_save_step < self.args.save_every:
@@ -237,9 +238,9 @@ class TorchFarm:
         # still written; only rank 0 writes the shared files.
         if force:
             step_sync = getattr(self, "sync", None)
-            if step_sync is None or step_sync.aligned():
+            if collective and (step_sync is None or step_sync.aligned()):
                 _dist(self).reconcile_rnd(self.agent)
-            else:
+            elif step_sync is not None:
                 print(
                     "[torch-farm] saving without collectives: "
                     f"{step_sync.collectives} synced for {step_sync.steps} "
@@ -353,7 +354,7 @@ class Runner:
             self.env.goal = self.goal
         self.achieved = [0.0] * GOAL_DIM
 
-    def transition_targets(self, next_obs, next_features, info, action_name):
+    def transition_targets(self, next_obs, next_features, info):
         """Auxiliary targets mirroring single-agent train() (#234): the
         farm used to store count-loot, buy-only P&L, zero intrinsic and no
         curiosity, silently training a dumber objective."""
@@ -383,6 +384,7 @@ class Runner:
             # Undo the known buy outflow: a sale can fill on the same step.
             gold_delta + buy_cost,
             self.market_pending_gold,
+            next_obs.get("inv_names"),
         )
         market_pnl = sale_pnl - buy_cost
         self.prev_orders = info.get("own_orders") or []
@@ -431,7 +433,6 @@ class Runner:
                 action_index = self.farm.agent.act(
                     self.features, epsilon, self.env.valid_action_mask()
                 )
-                action_name = ACTIONS[action_index]
                 try:
                     next_obs, reward, done, info = await self.env.step(action_index)
                 except CONNECTION_ERRORS as e:
@@ -463,7 +464,7 @@ class Runner:
                     quest_reward,
                     quest_intrinsic,
                     rnd_bonus,
-                ) = self.transition_targets(next_obs, next_features, info, action_name)
+                ) = self.transition_targets(next_obs, next_features, info)
 
                 next_achieved = self.achieved
                 train_reward = reward
@@ -621,13 +622,21 @@ async def main_async(args):
         results = await asyncio.gather(*tasks, return_exceptions=True)
         try:
             # A cancelled runner can leave a reserved step without its
-            # collective. The final best reduce would then pair with a peer's
-            # different collective, so flush only an aligned sync; the
-            # checkpoint itself still saves the weights (#1419).
+            # collective, and ranks can disagree on their in-flight count.
+            # Write the local checkpoint before any final collective: if a
+            # peer already left the group the flush can block, but the
+            # weights are on disk (#1419). The best/RND reduces run only
+            # after a clean, aligned exit.
             step_sync = getattr(farm, "sync", None)
-            if step_sync is None or step_sync.aligned():
+            if step_sync is None:
                 farm.flush_pending_best()
-            await farm.checkpoint(force=True)
+                await farm.checkpoint(force=True)
+            else:
+                await farm.checkpoint(force=True, collective=False)
+                clean = not any(isinstance(result, BaseException) for result in results)
+                if clean and step_sync.aligned():
+                    farm.flush_pending_best()
+                    await farm.checkpoint(force=True)
         except Exception as e:
             checkpoint_error = e
         finally:

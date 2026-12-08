@@ -175,9 +175,13 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     mismatch = TorchDQNAgent(rnd_lambda=0.1)
     kept_pred = {k: v.clone() for k, v in mismatch.rnd_pred.state_dict().items()}
+    kept_target = {k: v.clone() for k, v in mismatch.rnd_target.state_dict().items()}
     assert mismatch.load_weights(path)
     for k, v in kept_pred.items():
         assert torch.equal(mismatch.rnd_pred.state_dict()[k], v), k
+    # A rejected load must not leave the target half copied from the file.
+    for k, v in kept_target.items():
+        assert torch.equal(mismatch.rnd_target.state_dict()[k], v), k
     assert (mismatch._rnd_mean, mismatch._rnd_var) == (0.0, 1.0)
 print("RND_TARGET_MISMATCH_OK")
 

@@ -89,6 +89,7 @@ if HAVE_TORCH:
             best_weights=best,
             steps=0,
             save_every=10,
+            agents=2,
             rnd_lambda=1.0,
             rnd_lambda_min=0.1,
             rnd_decay_steps=100000,
@@ -103,18 +104,19 @@ if HAVE_TORCH:
             w = os.path.join(tmp, "farm.pt")
             b = os.path.join(tmp, "farm_best.pt")
             farm = TorchFarm(_torch_args(w, b))
-            farm.steps = 2500
+            # A couple of reserved steps in flight at save time is normal.
+            farm.steps = 2501
             farm.agent.t_step = 2500
             farm.agent.best_score = 12.5
             farm.last_best_score = 12.5
             asyncio.run(farm.checkpoint(force=True))
             resumed = TorchFarm(_torch_args(w, b))
-            assert resumed.steps == 2500, resumed.steps
-            assert resumed.last_save_step == 2500, resumed.last_save_step
+            assert resumed.steps == 2501, resumed.steps
+            assert resumed.last_save_step == 2501, resumed.last_save_step
             assert resumed.agent.t_step == 2500, resumed.agent.t_step
             assert resumed.agent.best_score == 12.5, resumed.agent.best_score
             assert resumed.last_best_score == 12.5, resumed.last_best_score
-            print("TORCHFARM_RESUME_OK (steps=2500 t_step=2500 best=12.5)")
+            print("TORCHFARM_RESUME_OK (steps=2501 t_step=2500 best=12.5)")
 
     def test_torchfarm_ignores_sidecar_without_weights():
         # A sidecar that outlived its weights used to stop the farm on the

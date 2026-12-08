@@ -120,7 +120,7 @@ _tr = TorchRunner(0, _farm)
 # the flag-off behavior instead of raising AttributeError (#39).
 assert getattr(_farm.args, "her", False) is False
 assert _tr.achieved == [0.0] * len(GOAL_AXES)
-assert _tr.transition_targets({"gold_raw": 0}, [], {}, "attack")[3] == 0.0
+assert _tr.transition_targets({"gold_raw": 0}, [], {})[3] == 0.0
 _info_all = {
     "quest": {
         "by_quest": {
@@ -132,7 +132,7 @@ _info_all = {
     }
 }
 _gold, _loot, _pnl, _qr, _qi, _rnd = _tr.transition_targets(
-    {"gold_raw": 0}, [], _info_all, "quest_turn_in"
+    {"gold_raw": 0}, [], _info_all
 )
 assert _qr == float(
     QUESTS["guard_charm"]["reward_points"]
@@ -141,54 +141,54 @@ assert _qr == float(
     + QUESTS["tonic"]["reward_points"]
 ), _qr
 assert _qi == 0.0 and _rnd == 0.0
-_gold, _loot, _pnl, _qr0, _qi0, _rnd0 = _tr.transition_targets(
-    {"gold_raw": 0}, [], {}, "attack"
-)
+_gold, _loot, _pnl, _qr0, _qi0, _rnd0 = _tr.transition_targets({"gold_raw": 0}, [], {})
 assert _qr0 == 0.0
 print("TORCH_QUEST_TARGETS_OK")
 
 # --- #1421: market aux P&L credits a vanished order only when gold paid ---
-from ml_env import market_net  # noqa: E402
+from ml_env import market_net, srv  # noqa: E402
 
 _net = market_net(10)
+_iid = next(iter(srv.ITEM_DEFS))
+_iname = srv.ITEM_DEFS[_iid]["name"]
 
 
 def _market_runner():
     runner = TorchRunner(0, _farm)
     runner.prev_gold = 100.0
-    runner.prev_orders = [{"id": 7, "price": 10, "net": _net}]
+    runner.prev_orders = [{"id": 7, "item": _iid, "price": 10, "net": _net}]
     runner.market_pending_gold = 0.0
     return runner
 
 
-def _market_pnl(runner, gold_raw, info, action):
+def _market_pnl(runner, gold_raw, info, inv=()):
     _, _, pnl, _, _, _ = runner.transition_targets(
-        {"gold_raw": gold_raw, "inv_names": ["Sword"]}, [], info, action
+        {"gold_raw": gold_raw, "inv_names": list(inv)}, [], info
     )
     return pnl
 
 
-# A cancel (or expiry) returns the item, not gold: it must book nothing.
-assert _market_pnl(_market_runner(), 100.0, {"own_orders": []}, "market_cancel") == 0.0
-# A fill pays the after-tax net into the purse.
-assert _market_pnl(_market_runner(), 100.0 + _net, {"own_orders": []}, "attack") == _net
+# A cancel (or expiry) returns the item, not gold: it must book nothing even
+# after unrelated gold arrived while the order was listed.
+_cancel = _market_runner()
+_listed = {"own_orders": [{"id": 7, "item": _iid, "price": 10}]}
+assert _market_pnl(_cancel, 150.0, _listed) == 0.0
+assert _market_pnl(_cancel, 200.0, _listed) == 0.0
+assert _cancel.market_pending_gold == _net, _cancel.market_pending_gold
+assert _market_pnl(_cancel, 200.0, {"own_orders": []}, inv=[_iname]) == 0.0
+# A fill pays the after-tax net into the purse (the item does not return).
+assert _market_pnl(_market_runner(), 100.0 + _net, {"own_orders": []}) == _net
 # The fill and the snapshot that reveals it land on different steps, so the
 # gold carries forward instead of being dropped.
 _early = _market_runner()
-assert (
-    _market_pnl(
-        _early, 100.0 + _net, {"own_orders": [{"id": 7, "price": 10}]}, "attack"
-    )
-    == 0.0
-)
-assert _market_pnl(_early, 100.0 + _net, {"own_orders": []}, "market_list") == _net
-# A buy through a standing bid is a real cost, not a silent step.
+assert _market_pnl(_early, 100.0 + _net, _listed) == 0.0
+assert _market_pnl(_early, 100.0 + _net, {"own_orders": []}) == _net
+# A buy fill the env reports is a real cost, not a silent step.
 assert (
     _market_pnl(
         _market_runner(),
         88.0,
         {"market_fill": {"side": "buy", "cost": 12.0}, "own_orders": []},
-        "market_buy_order",
     )
     == -12.0
 )
@@ -198,10 +198,20 @@ assert (
         _market_runner(),
         100.0 + _net - 12.0,
         {"market_fill": {"side": "buy", "cost": 12.0}, "own_orders": []},
-        "market_buy",
     )
     == _net - 12.0
 )
+# The env reports a market_buy_order fill when the bid is created and filled
+# in one step: gold drops and the item arrives. A resting bid's later fill
+# moves no gold at fill time and stays unreported.
+_fenv = TextMMOEnv("stub")
+_fenv._state["gold"] = 88.0
+_fenv._state["inv_names"] = ["Sword"]
+assert _fenv._detect_fill("market_buy_order", 100.0, []) == {
+    "side": "buy",
+    "cost": 12.0,
+}
+assert _fenv._detect_fill("attack", 100.0, []) is None
 print("TORCH_MARKET_TARGETS_OK")
 
 # --- torch plugin learn stores the done key (ported from #382): without

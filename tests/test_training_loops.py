@@ -161,11 +161,12 @@ if HAVE_TORCH:
         _a.td_clip = 5.0
         return _a
 
-    # sidecar round-trip + corrupt cases (null/list/string) fall back
-    # to defaults instead of crashing startup
+    # sidecar round-trip + corrupt cases (null/list/string) fall back to
+    # the model's own lifetime instead of crashing startup
     _fw = os.path.join(tmpdir, "sidecar_w.json")
     _f1 = TorchFarm(_farm_args(_fw))
     _f1.steps = 42
+    _f1.agent.t_step = 42
     _asyncio.run(_f1.checkpoint(force=True))
     _f2 = TorchFarm(_farm_args(_fw))
     assert (_f2.steps, _f2.last_save_step) == (42, 42), (_f2.steps, _f2.last_save_step)
@@ -173,7 +174,7 @@ if HAVE_TORCH:
         with open(_fw + ".farm.json", "w") as _bf:
             _bf.write(_bad)
         _fb = TorchFarm(_farm_args(_fw))
-        assert (_fb.steps, _fb.last_save_step) == (0, -1), _bad
+        assert (_fb.steps, _fb.last_save_step) == (42, -1), _bad
     print("SIDECAR_OK")
     tagent = TorchDQNAgent(replay_size=64, batch_size=8)
     assert 0 <= tagent.act([0.0] * OBS_SIZE, 0.0, None) < N_ACTIONS
