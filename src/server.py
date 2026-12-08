@@ -2448,13 +2448,25 @@ async def companions_save_loop():
             _companions_dirty = False
 
 
+BREED_JOURNAL_FILE_BLOCKED = False
+
+
 def _load_breeding_journal_payload():
+    global BREED_JOURNAL_FILE_BLOCKED
     try:
         with open(BREED_JOURNAL_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict) or data.get("version") != BREED_JOURNAL_VERSION:
+        # Leave a foreign version on disk untouched: a rollback must still be
+        # able to read its pending breeds.
+        if not BREED_JOURNAL_FILE_BLOCKED:
+            print(
+                f"Warning: {os.path.basename(BREED_JOURNAL_FILE)} version is not "
+                f"{BREED_JOURNAL_VERSION}; not loaded"
+            )
+        BREED_JOURNAL_FILE_BLOCKED = True
         return None
     return data
 
@@ -2605,18 +2617,18 @@ def _lineage_copy(summary):
 
 def _lineage_state(payload):
     entries = payload.get("entries", []) if payload is not None else []
-    if payload is None or "lineage_rows" in payload:
-        facts = (
-            _normalize_lineage_facts(payload.get("lineage_rows"))
-            if payload is not None
-            else []
-        )
+    if payload is None:
+        return _new_lineage_summary(), [], []
+    if "lineage_base" in payload:
+        base = _normalize_lineage_summary(payload.get("lineage_base"))
+        facts = _normalize_lineage_facts(payload.get("lineage_rows"))
+        return (base if base is not None else _new_lineage_summary()), facts, entries
+    if "lineage_rows" in payload:
+        # Journals written before rows were folded stored the whole history in
+        # both fields, so the summary cannot be replayed on top of the rows.
+        facts = _normalize_lineage_facts(payload.get("lineage_rows"))
         return _new_lineage_summary(), facts, entries
-    base = (
-        _normalize_lineage_summary(payload.get("lineage"))
-        if payload is not None
-        else None
-    )
+    base = _normalize_lineage_summary(payload.get("lineage"))
     if base is None:
         base = _new_lineage_summary()
     return base, None, entries
@@ -2683,6 +2695,8 @@ def _write_breeding_journal(entries):
     pruned_done = done[:-room] if room > 0 else done
     kept = pending + kept_done
     payload = _load_breeding_journal_payload()
+    if BREED_JOURNAL_FILE_BLOCKED:
+        return False
     base, facts, _ = _lineage_state(payload)
     result = {
         "version": BREED_JOURNAL_VERSION,
@@ -2696,7 +2710,22 @@ def _write_breeding_journal(entries):
         result["lineage"] = base
     else:
         facts.extend(_lineage_fact(entry) for entry in pruned_done)
+        facts.sort(key=_lineage_sort_key)
+        # Rows older than the oldest retained entry can never be replayed
+        # before a kept entry, so fold them into the summary once and drop
+        # them. Without this the row log grows forever and the whole file is
+        # rewritten twice per breed.
+        window = sorted(kept, key=_lineage_sort_key)
+        cutoff = _lineage_sort_key(window[0]) if window else None
+        if cutoff is None:
+            fold, facts = facts, []
+        else:
+            fold = [row for row in facts if _lineage_sort_key(row) < cutoff]
+            facts = [row for row in facts if _lineage_sort_key(row) >= cutoff]
+        for row in fold:
+            _lineage_apply(base, row["sender"], row["target"])
         result["lineage"] = _lineage_with_window(base, [], facts)
+        result["lineage_base"] = base
         result["lineage_rows"] = facts
     return _atomic_json_write(BREED_JOURNAL_FILE, result, generations=0)
 
@@ -3028,11 +3057,13 @@ def _rebuild_guild_index():
 
 
 GUILDS_FILE_BLOCKED = False
+_GUILDS_RECOVERED_FROM_BACKUP = False
 GUILD_ID_COLLISIONS = 0
 _GUILDS_PENDING_CLEANUP = None
 
 
 FREIGHT_FILE_BLOCKED = False
+_FREIGHT_RECOVERED_FROM_BACKUP = False
 FREIGHT = {}
 FREIGHT_STAT_KEYS = (
     "posted",
@@ -3264,7 +3295,8 @@ def _recover_freight_row(row):
 
 
 def load_freight(path=None):
-    global FREIGHT_FILE_BLOCKED, _freight_counter, FREIGHT_DUPLICATE_IDS
+    global FREIGHT_FILE_BLOCKED, _FREIGHT_RECOVERED_FROM_BACKUP
+    global _freight_counter, FREIGHT_DUPLICATE_IDS
     path = path or FREIGHT_FILE
     data = None
     loaded_from = None
@@ -3291,6 +3323,8 @@ def load_freight(path=None):
             f"{FREIGHT_VERSION}; not loaded"
         )
         return {}
+    if loaded_from != path:
+        _FREIGHT_RECOVERED_FROM_BACKUP = True
     stats = data.get("stats")
     if isinstance(stats, dict):
         for key in FREIGHT_STAT_KEYS:
@@ -3333,7 +3367,7 @@ def load_freight(path=None):
 
 
 def save_freight(path=None):
-    global _freight_dirty
+    global _freight_dirty, _FREIGHT_RECOVERED_FROM_BACKUP
     path = path or FREIGHT_FILE
     if _FREIGHT_PENDING_CLEANUP is not None:
         pending = _FREIGHT_PENDING_CLEANUP
@@ -3350,7 +3384,10 @@ def save_freight(path=None):
     try:
         with open(tmp, "w") as f:
             json.dump(payload, f, separators=(",", ":"))
-        if os.path.exists(path):
+        # The primary is still corrupt after a backup recovery. Rotating it
+        # into .1 would destroy the only readable copy before the new primary
+        # lands.
+        if not _FREIGHT_RECOVERED_FROM_BACKUP and os.path.exists(path):
             os.replace(path, path + ".1")
         os.replace(tmp, path)
     except (OSError, TypeError, ValueError) as e:
@@ -3361,6 +3398,7 @@ def save_freight(path=None):
             pass
         return False
     _freight_dirty = False
+    _FREIGHT_RECOVERED_FROM_BACKUP = False
     return True
 
 
@@ -3458,6 +3496,7 @@ def _finish_guild_cleanup(path, clean, recovery):
 
 def load_guilds(path=None):
     global GUILDS_FILE_BLOCKED, GUILD_ID_COLLISIONS
+    global _GUILDS_RECOVERED_FROM_BACKUP
     global GUILD_TRANSFERS, GUILD_TRANSFER_INCOMING, _guild_transfer_ids
     global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
     GUILD_TRANSFERS = {}
@@ -3489,6 +3528,7 @@ def load_guilds(path=None):
                 f"Warning: {os.path.basename(path)} missing/corrupt, "
                 f"recovered from {os.path.basename(candidate)}"
             )
+            _GUILDS_RECOVERED_FROM_BACKUP = True
         guilds = {}
         duplicates = []
         raw_guilds = data.get("guilds")
@@ -3600,6 +3640,7 @@ def load_guilds(path=None):
 
 
 def save_guilds(path=None):
+    global _GUILDS_RECOVERED_FROM_BACKUP
     path = path or GUILDS_FILE
     if _GUILDS_PENDING_CLEANUP is not None:
         pending = _GUILDS_PENDING_CLEANUP
@@ -3625,7 +3666,7 @@ def save_guilds(path=None):
                 },
                 f,
             )
-        if os.path.exists(path):
+        if not _GUILDS_RECOVERED_FROM_BACKUP and os.path.exists(path):
             os.replace(path, path + ".1")
         os.replace(tmp, path)
     except (OSError, TypeError, ValueError):
@@ -3634,6 +3675,7 @@ def save_guilds(path=None):
         except OSError:
             pass
         return False
+    _GUILDS_RECOVERED_FROM_BACKUP = False
     return True
 
 
@@ -3958,6 +4000,7 @@ def _intel_snapshot():
 
 
 INTEL_FILE_BLOCKED = False
+_INTEL_RECOVERED_FROM_BACKUP = False
 
 
 def load_intel(path=None):
@@ -3966,7 +4009,7 @@ def load_intel(path=None):
     A file whose version is not INTEL_VERSION is left untouched and blocks
     saving, so a rollback can still read what a newer build wrote.
     """
-    global INTEL_FILE_BLOCKED
+    global INTEL_FILE_BLOCKED, _INTEL_RECOVERED_FROM_BACKUP
     path = path or INTEL_FILE
     for candidate in (path, path + ".1"):
         try:
@@ -3990,6 +4033,7 @@ def load_intel(path=None):
                 f"Warning: {os.path.basename(path)} missing/corrupt, "
                 f"recovered from {os.path.basename(candidate)}"
             )
+            _INTEL_RECOVERED_FROM_BACKUP = True
         rows = []
         seen = set()
         raw_rows = data.get("observations")
@@ -4013,6 +4057,7 @@ def load_intel(path=None):
 
 
 def save_intel(path=None):
+    global _INTEL_RECOVERED_FROM_BACKUP
     if path is None and INTEL_FILE_BLOCKED:
         return False
     path = path or INTEL_FILE
@@ -4027,7 +4072,7 @@ def save_intel(path=None):
                 },
                 f,
             )
-        if os.path.exists(path):
+        if not _INTEL_RECOVERED_FROM_BACKUP and os.path.exists(path):
             os.replace(path, path + ".1")
         os.replace(tmp, path)
     except (OSError, TypeError, ValueError):
@@ -4036,6 +4081,7 @@ def save_intel(path=None):
         except OSError:
             pass
         return False
+    _INTEL_RECOVERED_FROM_BACKUP = False
     return True
 
 
@@ -4552,6 +4598,7 @@ def _deliver_item_or_bank(player, iid):
         player.inventory.append(iid)
         return True
     get_score_entry(player.name).setdefault("item_bank", []).append(iid)
+    mark_scores_dirty()
     return False
 
 
@@ -4688,10 +4735,15 @@ def add_member(player):
 def remove_member(player):
     if player.room in room_members:
         room_members[player.room].discard(player.id)
+        if not room_members[player.room]:
+            del room_members[player.room]
     if player.name:
-        lst = players_by_name.get(player.name.lower(), [])
+        key = player.name.lower()
+        lst = players_by_name.get(key, [])
         if player in lst:
             lst.remove(player)
+        if not lst:
+            players_by_name.pop(key, None)
 
 
 # --- Game modes (#474, #66) ------------------------------------------------
@@ -7189,6 +7241,10 @@ def _delete_party(party):
         prefix = f"d_{party.dungeon_id}_f"
         for rid in [rid for rid in room_gold if rid.startswith(prefix)]:
             del room_gold[rid]
+        for rid in [rid for rid in ground_gathered if rid.startswith(prefix)]:
+            del ground_gathered[rid]
+        for rid in [rid for rid in room_members if rid.startswith(prefix)]:
+            del room_members[rid]
     for mid in list(party.member_ids):
         p = players.get(mid)
         if p and p.party_id == party.id:
@@ -18510,6 +18566,7 @@ async def handle_connection(ws):
             else:
                 vlog(f"connection {pid} closed before login")
         finally:
+            LAST_HIT.pop(pid, None)
             players.pop(pid, None)
 
 
