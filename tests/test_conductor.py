@@ -325,6 +325,9 @@ assert cm_full.tick(1.0) == []
 assert len(r_full.alive_agents()) == 1
 # corpses don't wedge long runs: a dead slot is reusable for arrivals
 dead_id = r_full.alive_agents()[0].agent_id
+# The geometric draw (mean 10000) is 1 with p~2e-4; pin a multi-episode
+# lifetime so one report cannot expire the agent and flake this assertion.
+cm_full._lifetimes[dead_id] = 100
 assert cm_full.report_episode(dead_id) is False
 r_full.get(dead_id).alive = False
 cm_full._next_arrival = 0
