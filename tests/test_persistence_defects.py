@@ -1,0 +1,434 @@
+"""Persistence defects in the #1381-#1399 cluster.
+
+Run from the repo root:  python tests/test_persistence_defects.py
+"""
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+sys.path.insert(0, ROOT)
+import server as srv  # noqa: E402
+
+
+def _write(path, payload):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _corrupt(path):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("{corrupt primary")
+
+
+def test_freight_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "freight.json")
+        backup = {"version": srv.FREIGHT_VERSION, "contracts": [], "stats": {}}
+        _write(path, backup)
+        saved = (
+            srv.FREIGHT_FILE,
+            srv.FREIGHT_FILE_BLOCKED,
+            srv._FREIGHT_RECOVERED_FROM_BACKUP,
+            dict(srv.FREIGHT),
+            dict(srv.FREIGHT_STATS),
+            srv._freight_counter,
+            srv._freight_dirty,
+        )
+        try:
+            srv.FREIGHT_FILE = path
+            srv.FREIGHT_FILE_BLOCKED = False
+            srv._FREIGHT_RECOVERED_FROM_BACKUP = False
+            assert srv.load_freight(path) == {}
+            assert srv._FREIGHT_RECOVERED_FROM_BACKUP is False, "healthy primary"
+            _write(path + ".1", backup)
+            _corrupt(path)
+            assert srv.load_freight(path) == {}
+            assert srv._FREIGHT_RECOVERED_FROM_BACKUP is True
+            srv.FREIGHT.clear()
+            real_replace = srv.os.replace
+
+            def fail_replace(src, dst):
+                raise OSError("simulated replace failure")
+
+            srv.os.replace = fail_replace
+            try:
+                assert srv.save_freight(path) is False
+            finally:
+                srv.os.replace = real_replace
+            assert _read(path + ".1") == backup, "backup lost on a failed save"
+            assert srv._FREIGHT_RECOVERED_FROM_BACKUP is True
+            assert srv.save_freight(path) is True
+            assert _read(path + ".1") == backup, "good backup rotated over"
+            assert srv._FREIGHT_RECOVERED_FROM_BACKUP is False
+            assert srv.save_freight(path) is True
+            assert _read(path + ".1")["version"] == srv.FREIGHT_VERSION
+        finally:
+            (
+                srv.FREIGHT_FILE,
+                srv.FREIGHT_FILE_BLOCKED,
+                srv._FREIGHT_RECOVERED_FROM_BACKUP,
+                freight,
+                stats,
+                srv._freight_counter,
+                srv._freight_dirty,
+            ) = saved
+            srv.FREIGHT.clear()
+            srv.FREIGHT.update(freight)
+            srv.FREIGHT_STATS.clear()
+            srv.FREIGHT_STATS.update(stats)
+        print("PERSIST_FREIGHT_BACKUP_OK")
+
+
+def test_guild_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "guilds.json")
+        backup = {"version": srv.GUILD_VERSION, "guilds": {}, "tombstones": []}
+        _write(path + ".1", backup)
+        _corrupt(path)
+        saved = (
+            srv.GUILDS_FILE,
+            srv.GUILDS,
+            srv.GUILD_TOMBSTONES,
+            srv.GUILDS_FILE_BLOCKED,
+            srv._GUILDS_RECOVERED_FROM_BACKUP,
+            srv.GUILD_TRANSFERS,
+            srv.GUILD_TRANSFER_INCOMING,
+            srv.GUILD_TRANSFERS_COMPLETED,
+            srv.GUILD_TRANSFERS_EXPIRED,
+            srv.GUILD_GOLD_TRANSFERRED,
+            srv._guild_transfer_ids,
+            srv.GUILD_ID_COLLISIONS,
+        )
+        try:
+            srv.GUILDS_FILE = path
+            srv.GUILDS_FILE_BLOCKED = False
+            srv._GUILDS_RECOVERED_FROM_BACKUP = False
+            guilds, tombstones = srv.load_guilds(path)
+            assert guilds == {} and tombstones == []
+            assert srv._GUILDS_RECOVERED_FROM_BACKUP is True
+            srv.GUILDS = {}
+            srv.GUILD_TOMBSTONES = []
+            assert srv.save_guilds(path) is True
+            assert _read(path + ".1") == backup, "good backup rotated over"
+            assert srv._GUILDS_RECOVERED_FROM_BACKUP is False
+            assert srv.save_guilds(path) is True
+            assert _read(path + ".1")["version"] == srv.GUILD_VERSION
+        finally:
+            (
+                srv.GUILDS_FILE,
+                srv.GUILDS,
+                srv.GUILD_TOMBSTONES,
+                srv.GUILDS_FILE_BLOCKED,
+                srv._GUILDS_RECOVERED_FROM_BACKUP,
+                srv.GUILD_TRANSFERS,
+                srv.GUILD_TRANSFER_INCOMING,
+                srv.GUILD_TRANSFERS_COMPLETED,
+                srv.GUILD_TRANSFERS_EXPIRED,
+                srv.GUILD_GOLD_TRANSFERRED,
+                srv._guild_transfer_ids,
+                srv.GUILD_ID_COLLISIONS,
+            ) = saved
+        print("PERSIST_GUILD_BACKUP_OK")
+
+
+def test_intel_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "intel.json")
+        backup = {"version": srv.INTEL_VERSION, "seq": 0, "observations": []}
+        _write(path + ".1", backup)
+        _corrupt(path)
+        saved = (
+            srv.INTEL_FILE,
+            srv.INTEL_FILE_BLOCKED,
+            srv._INTEL_RECOVERED_FROM_BACKUP,
+            srv.INTEL_ROWS,
+            srv.INTEL_SEQ,
+        )
+        try:
+            srv.INTEL_FILE = path
+            srv.INTEL_FILE_BLOCKED = False
+            srv._INTEL_RECOVERED_FROM_BACKUP = False
+            rows, seq = srv.load_intel(path)
+            assert rows == [] and seq == 0
+            assert srv._INTEL_RECOVERED_FROM_BACKUP is True
+            srv.INTEL_ROWS = rows
+            srv.INTEL_SEQ = seq
+            assert srv.save_intel(path) is True
+            assert _read(path + ".1") == backup, "good backup rotated over"
+            assert srv._INTEL_RECOVERED_FROM_BACKUP is False
+            assert srv.save_intel(path) is True
+            assert _read(path + ".1")["version"] == srv.INTEL_VERSION
+        finally:
+            (
+                srv.INTEL_FILE,
+                srv.INTEL_FILE_BLOCKED,
+                srv._INTEL_RECOVERED_FROM_BACKUP,
+                srv.INTEL_ROWS,
+                srv.INTEL_SEQ,
+            ) = saved
+        print("PERSIST_INTEL_BACKUP_OK")
+
+
+def test_lineage_rows_stay_bounded():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved_file = srv.BREED_JOURNAL_FILE
+        srv.BREED_JOURNAL_FILE = os.path.join(tmp, "breeding_journal.json")
+        try:
+            counts = []
+            for i in range(40):
+                entries = srv._load_breeding_journal()
+                entries.append(
+                    {
+                        "id": f"tx{i:02d}",
+                        "state": "done",
+                        "created_at": float(i),
+                        "sender": f"p{i}",
+                        "target": f"p{i - 1}",
+                        "child": {"breed_tx": f"tx{i:02d}"},
+                    }
+                )
+                assert srv._write_breeding_journal(entries)
+                payload = srv._load_breeding_journal_payload()
+                counts.append(len(payload.get("lineage_rows") or []))
+            assert max(counts) <= 2, counts
+            payload = srv._load_breeding_journal_payload()
+            assert payload["lineage"]["breeds"] == 40 - srv.BREED_JOURNAL_MAX_ENTRIES
+            shot = srv._companion_lineage_snapshot()
+            assert shot["breeds"] == 40, shot
+            assert shot["max_depth"] == 40, shot
+        finally:
+            srv.BREED_JOURNAL_FILE = saved_file
+        print("PERSIST_LINEAGE_BOUNDED_OK")
+
+
+def test_legacy_full_rows_do_not_double_count():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "breeding_journal.json")
+        saved_file = srv.BREED_JOURNAL_FILE
+        srv.BREED_JOURNAL_FILE = path
+        try:
+            facts = [
+                {"id": "a", "created_at": 1.0, "sender": "one", "target": "two"},
+                {"id": "b", "created_at": 2.0, "sender": "two", "target": "three"},
+            ]
+            summary = srv._new_lineage_summary()
+            for fact in facts:
+                srv._lineage_apply(summary, fact["sender"], fact["target"])
+            _write(
+                path,
+                {
+                    "version": srv.BREED_JOURNAL_VERSION,
+                    "entries": [],
+                    "lineage": summary,
+                    "lineage_rows": facts,
+                },
+            )
+            assert srv._companion_lineage_snapshot()["breeds"] == 2
+            assert srv._write_breeding_journal([])
+            payload = srv._load_breeding_journal_payload()
+            assert payload["lineage"]["breeds"] == 2, payload
+            assert payload["lineage_rows"] == [], payload
+            assert srv._companion_lineage_snapshot()["breeds"] == 2
+        finally:
+            srv.BREED_JOURNAL_FILE = saved_file
+        print("PERSIST_LEGACY_LINEAGE_OK")
+
+
+def test_foreign_journal_is_kept_and_blocks_writes():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "breeding_journal.json")
+        foreign = {
+            "version": srv.BREED_JOURNAL_VERSION + 1,
+            "entries": [{"id": "future", "state": "pending"}],
+        }
+        _write(path, foreign)
+        with open(path, "rb") as f:
+            raw = f.read()
+        saved_file = srv.BREED_JOURNAL_FILE
+        saved_blocked = srv.BREED_JOURNAL_FILE_BLOCKED
+        srv.BREED_JOURNAL_FILE = path
+        srv.BREED_JOURNAL_FILE_BLOCKED = False
+        try:
+            assert srv._write_breeding_journal([]) is False
+            assert srv.BREED_JOURNAL_FILE_BLOCKED is True
+            with open(path, "rb") as f:
+                assert f.read() == raw
+            child = srv._normalize_companion_record(
+                {
+                    "species": "wolf",
+                    "name": "Wolf",
+                    "level": 1,
+                    "hp": 26,
+                    "breed_tx": "foreign_tx",
+                }
+            )
+            assert (
+                srv.begin_breeding_journal(
+                    "foreign_tx",
+                    "alice",
+                    "bob",
+                    1,
+                    1,
+                    (0.0, 0.0, 0.0),
+                    child,
+                    "scores_first",
+                )
+                is None
+            )
+            with open(path, "rb") as f:
+                assert f.read() == raw
+        finally:
+            srv.BREED_JOURNAL_FILE = saved_file
+            srv.BREED_JOURNAL_FILE_BLOCKED = saved_blocked
+        print("PERSIST_FOREIGN_JOURNAL_OK")
+
+
+class _MapProbe:
+    def __init__(self, pid, name, room):
+        self.id = pid
+        self.name = name
+        self.room = room
+
+
+def test_empty_session_maps_drop_their_keys():
+    room = "issue_1383_room"
+    probe = _MapProbe(987654, "MapLeakProbe", room)
+    srv.add_member(probe)
+    assert room in srv.room_members
+    assert "mapleakprobe" in srv.players_by_name
+    srv.remove_member(probe)
+    assert room not in srv.room_members, srv.room_members.get(room)
+    assert "mapleakprobe" not in srv.players_by_name
+    print("PERSIST_SESSION_MAPS_OK")
+
+
+def test_deleted_dungeon_drops_instance_keys():
+    party = srv.Party(id=987654, leader_id=1, dungeon_id=987654)
+    prefix = f"d_{party.dungeon_id}_f"
+    srv.dungeons[party.dungeon_id] = object()
+    srv.parties[party.id] = party
+    srv.ground_gathered[prefix + "1"] = [True]
+    srv.room_members[prefix + "1"] = set()
+    try:
+        srv._delete_party(party)
+        assert not [k for k in srv.ground_gathered if k.startswith(prefix)]
+        assert not [k for k in srv.room_members if k.startswith(prefix)]
+    finally:
+        srv.dungeons.pop(party.dungeon_id, None)
+        srv.parties.pop(party.id, None)
+        srv.ground_gathered.pop(prefix + "1", None)
+        srv.room_members.pop(prefix + "1", None)
+    print("PERSIST_DUNGEON_KEYS_OK")
+
+
+class _QuietWS:
+    remote_address = ("127.0.0.1", 4499)
+
+    def __init__(self):
+        self.closed = asyncio.Event()
+        self.probe_pid = None
+
+    def __aiter__(self):
+        async def frames():
+            yield json.dumps({"cmd": "login", "name": "MapLeakProbe"})
+            await asyncio.sleep(0.05)
+            self.probe_pid = srv.name_owners.get("mapleakprobe")
+            assert self.probe_pid is not None
+            srv.LAST_HIT[self.probe_pid] = ("npc", srv.START_ROOM, 1, 10)
+
+        return frames()
+
+    async def send(self, payload):
+        pass
+
+    async def close(self):
+        self.closed.set()
+
+
+async def _disconnect_cleanup():
+    ws = _QuietWS()
+    await asyncio.wait_for(srv.handle_connection(ws), timeout=5)
+    assert ws.probe_pid is not None
+    assert ws.probe_pid not in srv.LAST_HIT, "LAST_HIT leaked past disconnect"
+    assert "mapleakprobe" not in srv.players_by_name
+    assert srv.START_ROOM not in srv.room_members
+    assert "mapleakprobe" not in srv.name_owners
+
+
+def test_disconnect_drops_last_hit():
+    saved = (
+        srv._scores_dirty,
+        srv.activity_seq,
+        list(srv.command_log),
+        srv.track_log.pop("MapLeakProbe", None),
+    )
+    try:
+        asyncio.run(_disconnect_cleanup())
+    finally:
+        (
+            srv._scores_dirty,
+            srv.activity_seq,
+            command_log,
+            track,
+        ) = saved
+        srv.command_log[:] = command_log
+        if track is None:
+            srv.track_log.pop("MapLeakProbe", None)
+        else:
+            srv.track_log["MapLeakProbe"] = track
+        srv.SCORES.pop("mapleakprobe", None)
+    print("PERSIST_DISCONNECT_LAST_HIT_OK")
+
+
+def test_banked_item_marks_scores_dirty():
+    item = sorted(srv.ITEM_DEFS)[0]
+    player = srv.Player(
+        ws=None,
+        id=987655,
+        name="BankDirtyProbe",
+        logged_in=True,
+        hp=20,
+        max_hp=20,
+        room="town_square",
+        inventory=[item] * srv.INVENTORY_CAP,
+    )
+    saved_dirty = srv._scores_dirty
+    saved_entry = srv.SCORES.pop("bankdirtyprobe", None)
+    try:
+        srv._scores_dirty = False
+        assert srv._deliver_item_or_bank(player, item) is False
+        assert srv._scores_dirty is True, "banked item never queued the scores save"
+        assert item in srv.get_score_entry("BankDirtyProbe").get("item_bank", [])
+    finally:
+        srv._scores_dirty = saved_dirty
+        srv.SCORES.pop("bankdirtyprobe", None)
+        if saved_entry is not None:
+            srv.SCORES["bankdirtyprobe"] = saved_entry
+    print("PERSIST_BANK_DIRTY_OK")
+
+
+def main():
+    test_freight_backup_survives_save_after_recovery()
+    test_guild_backup_survives_save_after_recovery()
+    test_intel_backup_survives_save_after_recovery()
+    test_lineage_rows_stay_bounded()
+    test_legacy_full_rows_do_not_double_count()
+    test_foreign_journal_is_kept_and_blocks_writes()
+    test_empty_session_maps_drop_their_keys()
+    test_deleted_dungeon_drops_instance_keys()
+    test_disconnect_drops_last_hit()
+    test_banked_item_marks_scores_dirty()
+    print("ALL_PERSISTENCE_DEFECTS_OK")
+
+
+if __name__ == "__main__":
+    main()

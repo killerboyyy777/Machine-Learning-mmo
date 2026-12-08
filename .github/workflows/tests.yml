@@ -93,6 +93,7 @@ jobs:
       - run: python tests/test_companion_loader_defects.py
       - run: python tests/test_trait_caps.py
       - run: python tests/test_pet_breeding.py
+      - run: python tests/test_persistence_defects.py
       - run: python tests/test_dungeon_descent.py
       - run: python tests/test_env_attack_mask.py
       - run: python tests/test_freight.py
