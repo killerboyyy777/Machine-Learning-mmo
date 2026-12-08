@@ -24,6 +24,7 @@ every run) rather than resetting each "episode" -- see README.md's
 
 import argparse
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -199,77 +200,81 @@ async def train(
     base_steps = agent.training_steps
 
     env = TextMMOEnv(name, url=url)
-    obs = await env.reset()
-    features = flatten_obs(obs)
+    try:
+        obs = await env.reset()
+        features = flatten_obs(obs)
 
-    total_reward = 0.0
-    recent_rewards = []
-    action_counts = [0] * N_ACTIONS
+        total_reward = 0.0
+        recent_rewards = []
+        action_counts = [0] * N_ACTIONS
 
-    for _ in range(total_steps):
-        agent.training_steps += 1
-        progress = min(1.0, agent.training_steps / epsilon_decay_steps)
-        epsilon = epsilon_start + (epsilon_end - epsilon_start) * progress
+        for _ in range(total_steps):
+            agent.training_steps += 1
+            progress = min(1.0, agent.training_steps / epsilon_decay_steps)
+            epsilon = epsilon_start + (epsilon_end - epsilon_start) * progress
 
-        action = agent.act(features, epsilon, env.valid_action_mask())
-        action_counts[action] += 1
-        next_obs, reward, done, info = await env.step(action)
-        next_features = flatten_obs(next_obs)
+            action = agent.act(features, epsilon, env.valid_action_mask())
+            action_counts[action] += 1
+            next_obs, reward, done, info = await env.step(action)
+            next_features = flatten_obs(next_obs)
 
-        agent.update(
-            features, action, reward, next_features, done, env.valid_action_mask()
-        )
-
-        total_reward += reward
-        recent_rewards.append(reward)
-        if len(recent_rewards) > 200:
-            recent_rewards.pop(0)
-
-        features, obs = next_features, next_obs
-
-        if agent.training_steps % 50 == 0:
-            avg_recent = sum(recent_rewards) / len(recent_rewards)
-            print(
-                f"step {agent.training_steps:>6}  eps={epsilon:.3f}  score={obs['score_raw']:.2f}  "
-                f"avg_reward(last {len(recent_rewards)})={avg_recent:+.4f}  "
-                f"room={obs['room_id']}"
+            agent.update(
+                features, action, reward, next_features, done, env.valid_action_mask()
             )
-            if run is not None:
-                # Same cadence as the print above, so the run log and stdout
-                # never disagree about how far the run got (#65).  steps is
-                # this run's work; total_steps matches the printed counter.
-                run.record(
-                    steps=agent.training_steps - base_steps,
-                    total_steps=agent.training_steps,
-                    score=obs["score_raw"],
-                    avg_reward=avg_recent,
-                    epsilon=epsilon,
+
+            total_reward += reward
+            recent_rewards.append(reward)
+            if len(recent_rewards) > 200:
+                recent_rewards.pop(0)
+
+            features, obs = next_features, next_obs
+
+            if agent.training_steps % 50 == 0:
+                avg_recent = sum(recent_rewards) / len(recent_rewards)
+                print(
+                    f"step {agent.training_steps:>6}  eps={epsilon:.3f}  score={obs['score_raw']:.2f}  "
+                    f"avg_reward(last {len(recent_rewards)})={avg_recent:+.4f}  "
+                    f"room={obs['room_id']}"
                 )
+                if run is not None:
+                    # Same cadence as the print above, so the run log and stdout
+                    # never disagree about how far the run got (#65).  steps is
+                    # this run's work; total_steps matches the printed counter.
+                    run.record(
+                        steps=agent.training_steps - base_steps,
+                        total_steps=agent.training_steps,
+                        score=obs["score_raw"],
+                        avg_reward=avg_recent,
+                        epsilon=epsilon,
+                    )
 
-        if agent.training_steps % save_every == 0:
-            agent.save(WEIGHTS_FILE)
+            if agent.training_steps % save_every == 0:
+                agent.save(WEIGHTS_FILE)
 
-        if done:
-            obs = await env.reset()
-            features = flatten_obs(obs)
+            if done:
+                obs = await env.reset()
+                features = flatten_obs(obs)
 
-    agent.save(WEIGHTS_FILE)
-    print(f"\nTraining finished after {total_steps} steps.")
-    print(
-        f"Final score: {obs['score_raw']:.2f}   Total reward accumulated: {total_reward:.2f}"
-    )
-    print("Action usage:", {ACTIONS[i]: c for i, c in enumerate(action_counts) if c})
-    print(
-        f"Weights saved to {WEIGHTS_FILE} -- rerun with the same --name to keep training this character."
-    )
-    if run is not None:
-        run.finish(
-            steps=agent.training_steps - base_steps,
-            total_steps=agent.training_steps,
-            score=obs["score_raw"],
-            total_reward=total_reward,
+        agent.save(WEIGHTS_FILE)
+        print(f"\nTraining finished after {total_steps} steps.")
+        print(
+            f"Final score: {obs['score_raw']:.2f}   Total reward accumulated: {total_reward:.2f}"
         )
-    await env.close()
+        print(
+            "Action usage:", {ACTIONS[i]: c for i, c in enumerate(action_counts) if c}
+        )
+        print(
+            f"Weights saved to {WEIGHTS_FILE} -- rerun with the same --name to keep training this character."
+        )
+        if run is not None:
+            run.finish(
+                steps=agent.training_steps - base_steps,
+                total_steps=agent.training_steps,
+                score=obs["score_raw"],
+                total_reward=total_reward,
+            )
+    finally:
+        await env.close()
 
 
 def main():
@@ -344,18 +349,21 @@ def main():
         )
         print(f"[ml-client] run record: {run.run_id}")
 
-    asyncio.run(
-        train(
-            args.name,
-            args.url,
-            args.steps,
-            args.save_every,
-            args.epsilon_start,
-            args.epsilon_end,
-            args.epsilon_decay_steps,
-            run=run,
+    # A crash must close the run record as failed, not leave it "running".
+    run_scope = run if run is not None else contextlib.nullcontext()
+    with run_scope:
+        asyncio.run(
+            train(
+                args.name,
+                args.url,
+                args.steps,
+                args.save_every,
+                args.epsilon_start,
+                args.epsilon_end,
+                args.epsilon_decay_steps,
+                run=run,
+            )
         )
-    )
 
 
 if __name__ == "__main__":
