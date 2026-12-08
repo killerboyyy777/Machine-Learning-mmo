@@ -737,6 +737,21 @@ def _market(sample):
     return _state(sample).get("market") or {}
 
 
+def _total_score(state):
+    """World score: the explicit total when present, else the score board sum.
+
+    /api/state publishes per-player leaderboard rows, not a total, so summing
+    the already-trimmed ``scores`` list is the only measurable source.
+    """
+    total = _num(state.get("total_score"))
+    if total is not None:
+        return total
+    scores = state.get("scores")
+    if not isinstance(scores, list) or not scores:
+        return None
+    return sum(_num(row.get("score")) or 0.0 for row in scores if isinstance(row, dict))
+
+
 def _first_number(values):
     for value in values:
         number = _num(value)
@@ -1071,7 +1086,7 @@ def derive(samples, ledger=None, telemetry=None):
             )
             stability_avg_levels.append((t, avg_level))
 
-        total_score = _num(state.get("total_score"))
+        total_score = _total_score(state)
         if total_score is not None:
             stability_total_scores.append((t, total_score))
 
@@ -1403,9 +1418,9 @@ def _elapsed_seconds(meta):
 
 def _scale_score(measurements):
     for sample in reversed(measurements.get("samples") or []):
-        value = (sample.get("state") or {}).get("total_score")
+        value = _total_score(sample.get("state") or {})
         if value is not None:
-            return _num(value)
+            return value
     return None
 
 
@@ -2108,29 +2123,42 @@ def _determinism_checks(measurements_by_run, runs):
         )
     checks = []
     for seed, fingerprints in by_seed.items():
-        unique = {fp.get("fingerprint") for fp in fingerprints}
+        real = [fp.get("fingerprint") for fp in fingerprints if fp.get("fingerprint")]
+        unique = set(real)
+        missing = len(fingerprints) - len(real)
+        if len(fingerprints) < 2:
+            status = "skip"
+            detail = (
+                "single run for this seed; rerun with --repeats 2 to "
+                "compare fingerprints"
+            )
+        elif not unique:
+            status = "fail"
+            detail = f"no fingerprint recorded across {len(fingerprints)} runs"
+        elif missing:
+            status = "fail"
+            detail = (
+                f"{missing} of {len(fingerprints)} runs recorded no "
+                f"fingerprint ({len(unique)} distinct)"
+            )
+        else:
+            status = "pass" if len(unique) == 1 else "fail"
+            detail = (
+                f"{len(unique)} distinct fingerprint(s) across "
+                f"{len(fingerprints)} runs"
+            )
         checks.append(
             {
                 "id": f"determinism.same_seed.{seed}",
                 "scenario": "determinism",
                 "metric": "determinism.same_seed_match",
                 "op": "is",
-                "value": len(fingerprints) > 1 and len(unique) == 1,
+                "value": status == "pass",
                 "limit": True,
                 "blocking": True,
                 "provisional": True,
-                "status": (
-                    "skip"
-                    if len(fingerprints) < 2
-                    else ("pass" if len(unique) == 1 else "fail")
-                ),
-                "detail": (
-                    "single run for this seed; rerun with --repeats 2 to "
-                    "compare fingerprints"
-                    if len(fingerprints) < 2
-                    else f"{len(unique)} distinct fingerprint(s) across "
-                    f"{len(fingerprints)} runs"
-                ),
+                "status": status,
+                "detail": detail,
             }
         )
     return checks
@@ -2228,6 +2256,14 @@ BASELINE_METRICS = (
 )
 
 
+def _metric_value(derived, path):
+    """Headline metric at path; the treasury series resolves to its last point."""
+    if path == ("treasury", "series"):
+        points = _get_path(derived, path) or []
+        return points[-1]["value"] if points else None
+    return _get_path(derived, path)
+
+
 def compare_baseline(measurement_entry, baseline):
     """Delta of the headline metrics against a stored baseline file.
 
@@ -2240,12 +2276,12 @@ def compare_baseline(measurement_entry, baseline):
     base_derived = baseline.get("derived") or {}
     rows = []
     for label, current_path, baseline_path in BASELINE_METRICS:
-        if current_path == ("treasury", "series"):
-            points = _get_path(derived, current_path) or []
-            current = points[-1]["value"] if points else None
-        else:
-            current = _get_path(derived, current_path)
-        base = _get_path(base_derived, baseline_path)
+        current = _metric_value(derived, current_path)
+        # A native baseline stores this build's derived block, so the
+        # distilled path is absent and the current path is the one it has.
+        base = _metric_value(base_derived, baseline_path)
+        if base is None:
+            base = _metric_value(base_derived, current_path)
         delta_pct = None
         if (
             isinstance(current, (int, float))
@@ -2412,6 +2448,40 @@ async def _sample(cond, http_url, gm_url, started, state=None, seen_death_ids=No
     }
 
 
+def _minimal_sample(cond, state, started, seen_death_ids):
+    """Last-resort sample: conductor counters plus the state already in hand.
+
+    Used when both the probe snapshot and the GM stream are down, so a
+    multi-hour run keeps its gathered samples instead of raising them away.
+    """
+    status = cond.status()
+    by_type = status.get("by_type") or {}
+    return {
+        "t": round(time.time() - started, 1),
+        "alive": int(status["registry"]["alive"]),
+        "episodes": sum(int(cell.get("episodes", 0)) for cell in by_type.values()),
+        "state": _trim_state(state, seen_death_ids),
+        "tables": {},
+    }
+
+
+async def _sample_with_recovery(
+    cond, http_url, gm_url, started, state, seen_death_ids=None
+):
+    """Retry a sample without the probe snapshot, then degrade to minimal.
+
+    The retry can hit the same failing GM stream; losing it must not lose
+    the whole measurement.
+    """
+    try:
+        return await _sample(
+            cond, http_url, gm_url, started, seen_death_ids=seen_death_ids
+        )
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"[balance] fallback sample failed: {exc}", flush=True)
+        return _minimal_sample(cond, state, started, seen_death_ids)
+
+
 async def _sample_loop(
     cond, http_url, gm_url, interval, stop, started, seen_death_ids=None
 ):
@@ -2470,8 +2540,8 @@ async def _guild_sample(args, cond, seed, started, seen_death_ids=None):
         )
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"[balance] guild sample failed: {exc}", flush=True)
-        return await _sample(
-            cond, args.http_url, args.gm_url, started, seen_death_ids=seen_death_ids
+        return await _sample_with_recovery(
+            cond, args.http_url, args.gm_url, started, snapshot, seen_death_ids
         )
 
 
@@ -2516,8 +2586,8 @@ async def _arena_sample(args, cond, seed, started, seen_death_ids=None):
         )
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"[balance] arena sample failed: {exc}", flush=True)
-        return await _sample(
-            cond, args.http_url, args.gm_url, started, seen_death_ids=seen_death_ids
+        return await _sample_with_recovery(
+            cond, args.http_url, args.gm_url, started, snapshot, seen_death_ids
         )
 
 
