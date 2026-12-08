@@ -550,6 +550,43 @@ print("PROBE " + json.dumps({
 """
 
 
+SEED_PROBE = r"""
+import json
+import server as srv
+
+print("PROBE " + json.dumps({
+    "world_seed": srv.WORLD_SEED,
+    "claim_rng": srv.CLAIM_RNG.random() >= 0.0,
+}))
+"""
+
+
+def test_gm_seed_env_guard():
+    """A bad TEXTMMO_GM_SEED falls back to 0 instead of ending the import (#1413)."""
+    for raw, expected in (("abc", 0.0), ("1e9999", 0.0), ("700", 700.0)):
+        with tempfile.TemporaryDirectory() as data:
+            env = dict(os.environ)
+            env["TEXTMMO_DATA_DIR"] = data
+            env["TEXTMMO_GM_SEED"] = raw
+            env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+            proc = subprocess.run(
+                [sys.executable, "-c", SEED_PROBE],
+                cwd=data,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, (raw, proc.stdout + proc.stderr)
+            lines = [
+                line for line in proc.stdout.splitlines() if line.startswith("PROBE ")
+            ]
+            assert len(lines) == 1, (raw, proc.stdout)
+            info = json.loads(lines[0][len("PROBE ") :])
+            assert info["world_seed"] == expected, (raw, info)
+            assert info["claim_rng"] is True, (raw, info)
+    print("GM_SEED_ENV_GUARD_OK")
+
+
 def test_market_startup_recovery_order():
     """A rejected gathered order banks its harvest credit during import (#1432)."""
     with tempfile.TemporaryDirectory() as data:
@@ -597,6 +634,7 @@ def main():
             test_score_rows_survive_login(tmp)
             test_startup_recovery_order()
             test_market_startup_recovery_order()
+            test_gm_seed_env_guard()
     finally:
         _restore()
     print("ALL_LOADER_ROBUSTNESS_OK")

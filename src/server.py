@@ -72,6 +72,9 @@ NPC_TICK_SECONDS = 3
 MOB_EXTRA_SPAWNS = 1
 COMPANION_SAVE_SECONDS = 5.0
 COMPANION_MAX_PLAYERS = 5000
+# Offline stores older than this are reaped, so the bounded table cannot stay
+# full forever and starve adoption, breeding and GM grants (#1411).
+COMPANION_OFFLINE_REAP_SECONDS = 30 * 86400
 # The pet only rides the owner's swing, so its contribution is uptime: five
 # minutes out per downing left it riding ~20% of swings and the gate measured
 # 8.2% companion damage share against a 20% floor (#590).
@@ -5121,7 +5124,15 @@ def _load_versioned_state(path, version):
         except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
             continue
-        if not isinstance(data, dict) or data.get("version") != version:
+        if not isinstance(data, dict):
+            # Valid JSON of the wrong shape is a bad write, not a foreign
+            # version: the rotated copy may still hold the good state (#1415).
+            print(
+                f"Warning: {os.path.basename(candidate)} is not a versioned "
+                "state object; trying backup"
+            )
+            continue
+        if data.get("version") != version:
             print(
                 f"Warning: {os.path.basename(candidate)} version is not "
                 f"{version}; not loaded"
@@ -5351,6 +5362,22 @@ def _save_market_rows(path, orders, bids):
     )
 
 
+def _finish_market_cleanup(path, orders, bids, recovery):
+    """Clean the file before refunding, or hold the rows and block saves (#1412)."""
+    global _MARKET_PENDING_CLEANUP
+    if not _save_market_rows(path, orders, bids):
+        if _MARKET_PENDING_CLEANUP is None:
+            print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
+        _MARKET_PENDING_CLEANUP = (path, orders, bids, recovery)
+        return False
+    for row, owner_key in recovery:
+        _refund_market_row(row, owner_key)
+    mark_market_dirty()
+    if _MARKET_PENDING_CLEANUP is not None and _MARKET_PENDING_CLEANUP[0] == path:
+        _MARKET_PENDING_CLEANUP = None
+    return True
+
+
 def load_market(path=None):
     global _id_counter
     path = path or MARKET_FILE
@@ -5375,16 +5402,9 @@ def load_market(path=None):
             target.append(row)
     if invalid:
         # Drop the bad rows on disk before banking their escrow: a crash
-        # after a score flush must not pay the same refund twice.
-        if _save_market_rows(path, orders, bids):
-            for row, owner_key in invalid:
-                _refund_market_row(row, owner_key)
-            mark_market_dirty()
-        else:
-            print(
-                f"Warning: could not clean {os.path.basename(path)}; "
-                "escrow left in place, not refunded"
-            )
+        # after a score flush must not pay the same refund twice. A failed
+        # write holds the rows and blocks market saves until it lands.
+        _finish_market_cleanup(path, orders, bids, invalid)
     if seen:
         current = next(_id_counter)
         _id_counter = itertools.count(max(current, max(seen)) + 1)
@@ -5393,6 +5413,10 @@ def load_market(path=None):
 
 def save_market(path=None):
     path = path or MARKET_FILE
+    if _MARKET_PENDING_CLEANUP is not None:
+        pending = _MARKET_PENDING_CLEANUP
+        if not _finish_market_cleanup(*pending):
+            return False
     return _save_market_rows(path, market_orders, market_bids)
 
 
@@ -5447,6 +5471,25 @@ def _save_commission_rows(path, rows):
     )
 
 
+def _finish_commission_cleanup(path, rows, recovery):
+    """Clean the file before refunding, or hold the rows and block saves (#1412)."""
+    global _COMMISSIONS_PENDING_CLEANUP
+    if not _save_commission_rows(path, rows):
+        if _COMMISSIONS_PENDING_CLEANUP is None:
+            print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
+        _COMMISSIONS_PENDING_CLEANUP = (path, rows, recovery)
+        return False
+    for row in recovery:
+        _refund_commission_row(row)
+    mark_commissions_dirty()
+    if (
+        _COMMISSIONS_PENDING_CLEANUP is not None
+        and _COMMISSIONS_PENDING_CLEANUP[0] == path
+    ):
+        _COMMISSIONS_PENDING_CLEANUP = None
+    return True
+
+
 def load_commissions(path=None):
     global _commission_counter
     path = path or COMMISSIONS_FILE
@@ -5472,24 +5515,22 @@ def load_commissions(path=None):
         loaded[cid] = row
     if invalid:
         clean = list(loaded.values())
-        if _save_commission_rows(path, clean):
-            for row in invalid:
-                _refund_commission_row(row)
-            mark_commissions_dirty()
-        else:
-            print(
-                f"Warning: could not clean {os.path.basename(path)}; "
-                "escrow left in place, not refunded"
-            )
+        _finish_commission_cleanup(path, clean, invalid)
     _commission_counter = itertools.count(max(loaded, default=0) + 1)
     return loaded
 
 
 def save_commissions(path=None):
     path = path or COMMISSIONS_FILE
+    if _COMMISSIONS_PENDING_CLEANUP is not None:
+        pending = _COMMISSIONS_PENDING_CLEANUP
+        if not _finish_commission_cleanup(*pending):
+            return False
     return _save_commission_rows(path, list(_commissions.values()))
 
 
+_MARKET_PENDING_CLEANUP = None
+_COMMISSIONS_PENDING_CLEANUP = None
 _market_dirty = False
 _commissions_dirty = False
 
@@ -5521,7 +5562,12 @@ async def commissions_save_loop():
 
 
 _commissions = load_commissions()
-WORLD_SEED = os.environ.get("TEXTMMO_GM_SEED", 0) or 0
+# A bad seed used to raise at import and take the whole server down, so it
+# falls back to 0 like every other numeric env var (#1413).
+WORLD_SEED = _finite_number(os.environ.get("TEXTMMO_GM_SEED", 0) or 0)
+if WORLD_SEED is None:
+    print("Warning: TEXTMMO_GM_SEED is not a finite number; using 0", flush=True)
+    WORLD_SEED = 0.0
 tax_treasury = float(WORLD_SEED)
 tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
@@ -6470,6 +6516,28 @@ async def tick_companions(now=None):
     DRONELANG_TICK += 1
     now = now if now is not None else time.time()
     for key in list(COMPANION_PLAYERS):
+        store = COMPANION_PLAYERS.get(key)
+        if store is None:
+            continue
+        if not store.get("companions"):
+            del COMPANION_PLAYERS[key]
+            mark_companions_dirty()
+            continue
+        owner = _online_player(key)
+        updated_at = _finite_number(store.get("updated_at", 0))
+        if updated_at is None or updated_at <= 0:
+            # A store saved before updated_at existed gets a full grace
+            # period instead of being reaped on the first tick after upgrade.
+            store["updated_at"] = updated_at = now
+            mark_companions_dirty()
+        elif owner is not None and now - updated_at > 86400:
+            # Active owners stay young, so only real absence reaches the cap.
+            store["updated_at"] = updated_at = now
+            mark_companions_dirty()
+        if owner is None and now - updated_at > COMPANION_OFFLINE_REAP_SECONDS:
+            del COMPANION_PLAYERS[key]
+            mark_companions_dirty()
+            continue
         rec = _companion_active(key)
         if rec is None:
             continue
@@ -6477,7 +6545,6 @@ async def tick_companions(now=None):
             downed_until = float(rec.get("downed_until", 0) or 0)
             if downed_until and now >= downed_until:
                 _companion_heal(rec, COMPANION_RETURN_HEAL_FRAC)
-                owner = _online_player(key)
                 if owner and key in COMPANION_SUMMONED:
                     await send(
                         owner,
@@ -6486,11 +6553,10 @@ async def tick_companions(now=None):
                             "text": f"{rec['name']} returns to your side.",
                         },
                     )
-            elif not _online_player(key) and (now - downed_until) > 86400:
+            elif not owner and (now - downed_until) > 86400:
                 del COMPANION_PLAYERS[key]
                 mark_companions_dirty()
             continue
-        owner = _online_player(key)
         if not owner or key not in COMPANION_SUMMONED:
             continue
         action_taken, error = await dronelang_tick(owner, rec, now)
@@ -6612,6 +6678,27 @@ def players_in_room(room_id):
         if p and p.logged_in:
             out.append(p)
     return out
+
+
+def _room_with_space(preferred):
+    """First room with a free slot for a forced relocation.
+
+    Respawn and dungeon-leave moves cannot be refused, so a full target
+    spills into the town's public rooms instead of overfilling it (#1414).
+    Instanced rooms (dungeon floors, arena matches) keep the mode's room.
+    """
+    if preferred not in ROOMS:
+        return preferred
+    if len(players_in_room(preferred)) < MAX_PLAYERS_PER_ROOM:
+        return preferred
+    candidates = [START_ROOM, DUNGEON_ENTRANCE_ROOM]
+    candidates.extend(
+        sorted(rid for rid, room in ROOMS.items() if room.get("region") == "town")
+    )
+    for rid in candidates:
+        if len(players_in_room(rid)) < MAX_PLAYERS_PER_ROOM:
+            return rid
+    return preferred
 
 
 def find_npc_in_room(room_id, name_fragment):
@@ -7046,10 +7133,15 @@ async def respawn_player(player):
     sync_player_level(player)
     spawn = mode_on_respawn(player)
     remove_member(player)
-    player.room = spawn if mode_room_ok(spawn) else START_ROOM
+    player.room = _room_with_space(spawn if mode_room_ok(spawn) else START_ROOM)
     add_member(player)
     await _return_companion_with_owner(player)
-    text = "You died and wake up back in Town Square."
+    if player.room == START_ROOM:
+        text = "You died and wake up back in Town Square."
+    else:
+        # The room cap can spill a respawn out of Town Square (#1414).
+        where = ROOMS.get(player.room, {}).get("name", player.room)
+        text = f"You died and wake up in {where}."
     if dropped > 0 or lost > 0:
         text += (
             f" You dropped {dropped} gold where you fell and lost {lost} gold outright."
@@ -7290,7 +7382,7 @@ def _delete_party(party):
 def _relocate_from_dungeon(player):
     if dungeon_for_room(player.room):
         remove_member(player)
-        player.room = DUNGEON_ENTRANCE_ROOM
+        player.room = _room_with_space(DUNGEON_ENTRANCE_ROOM)
         add_member(player)
 
 
@@ -7678,6 +7770,19 @@ async def cmd_login(player, msg):
     name_owners[name.lower()] = player.id
     add_member(player)
     lvl = entry["level"]
+    # Only an authenticated name reaches this point, so the tracker keeps a
+    # login entry for a real session and never for a rejected attempt (#1346).
+    _track_action(
+        name,
+        {
+            "seq": activity_seq,
+            "time": time.strftime("%H:%M:%S"),
+            "name": name,
+            "cmd": "login",
+            "detail": name,
+            "level": lvl,
+        },
+    )
     client_version = msg.get("protocol_version")
     welcome = {
         "type": "welcome",
@@ -16275,6 +16380,13 @@ _HISTORY_SAMPLE_INTERVAL = 30
 _HISTORY_MAX_SAMPLES = 120  # ~1 hour of samples at 30s intervals
 
 
+def _track_action(name, entry_log):
+    per = track_log.setdefault(name, [])
+    per.append(entry_log)
+    while len(per) > TRACK_LOG_SIZE:
+        del per[0]
+
+
 def log_command(name, cmd, msg):
     """Record one client command with a short human-readable detail."""
     if cmd == "login":
@@ -16337,11 +16449,10 @@ def log_command(name, cmd, msg):
             pass
     if len(command_log) > ACTIVITY_LOG_SIZE:
         del command_log[0]
-    if name and name != "<new>":
-        per = track_log.setdefault(name, [])
-        per.append(entry_log)
-        while len(per) > TRACK_LOG_SIZE:
-            del per[0]
+    if name and name != "<new>" and cmd != "login":
+        # A rejected login never authenticates, so tracking it here would mint
+        # a permanent key for every attempted name (#1346).
+        _track_action(name, entry_log)
 
 
 def record_score_point(name, score):
