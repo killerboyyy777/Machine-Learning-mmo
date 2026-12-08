@@ -128,16 +128,16 @@ SERVER_SCHEMA = {
         "DISCOVERY_POINTS": _i(0, 1000, "Score points for finding a new area."),
         "DISCOVERY_XP": _i(0, 1000, "XP for finding a new area."),
         "DEATH_PENALTY": _f(0.0, 1000.0, "Flat score penalty floor on death."),
-        "DEATH_GOLD_DROP_PCT": _pct(
-            "Share of carried gold dropped as a floor pile on death."
+        "DEATH_GOLD_DROP_PCT": _i(
+            0, 100, "Share of carried gold dropped as a floor pile on death."
         ),
-        "DEATH_GOLD_LOST_PCT": _pct(
-            "Share of carried gold destroyed permanently on death."
+        "DEATH_GOLD_LOST_PCT": _i(
+            0, 100, "Share of carried gold destroyed permanently on death."
         ),
         "DEATH_SCORE_PER_GOLD_LOST": _f(
             0.0, 100.0, "Extra score penalty per gold permanently lost."
         ),
-        "DEATH_ITEM_DROP_PCT": _pct("Share of carried items dropped on death."),
+        "DEATH_ITEM_DROP_PCT": _i(0, 100, "Share of carried items dropped on death."),
         "SCORE_ENTRY_MAX": _i(1, 1000000, "Leaderboard entries retained."),
         "SCORE_ENTRY_TTL_SECONDS": _i(
             60, 31536000, "Seconds before a leaderboard entry expires."

@@ -185,6 +185,28 @@ finally:
     server._agent_proc, server._agent_meta = saved_proc, saved_meta
 print("AGENT_STOP_OK")
 
+# --- a stop racing a new start must not stamp the old exit code -----------
+saved_proc, saved_meta = server._agent_proc, server._agent_meta
+try:
+    old = FakeProc()
+
+    def wait_then_replace(timeout=None):
+        replacement = FakeProc()
+        server._agent_proc = replacement
+        server._agent_meta = {"started_at": time.time(), "returncode": None}
+        old.returncode = -15
+        return -15
+
+    old.wait = wait_then_replace
+    server._agent_proc = old
+    server._agent_meta = {"started_at": time.time(), "returncode": None}
+    status, payload = server._agents_stop()
+    assert status == 200 and payload["ok"] is True, payload
+    assert server._agent_meta["returncode"] is None, server._agent_meta
+finally:
+    server._agent_proc, server._agent_meta = saved_proc, saved_meta
+print("AGENT_STOP_RACE_OK")
+
 # --- read route: LAN-visible, with a per-peer edit verdict ----------------
 local = server._plugins_payload("127.0.0.1")
 remote = server._plugins_payload("10.0.0.5")

@@ -54,7 +54,7 @@ const BUGGY_GM = GM_SOURCE.replace(
     "for (const m of gmBuf.splice(0)) sock.send(JSON.stringify(m));",
     "for (const m of gmBuf.splice(0)) gmws.send(JSON.stringify(m));"
   )
-  .replace("      if (!ev || ev.target === gmws) gmws = null;", "      gmws = null;")
+  .replace("      if (ev && ev.target !== gmws) return;\n", "")
   .replace(
     "      const sock = (ev && ev.target) || gmws;\n" +
       "      if (sock && sock === gmws) sock.close();",
@@ -62,8 +62,7 @@ const BUGGY_GM = GM_SOURCE.replace(
   );
 if (
   BUGGY_GM === GM_SOURCE ||
-  BUGGY_GM.includes("sock !== gmws") ||
-  BUGGY_GM.includes("ev.target === gmws")
+  BUGGY_GM.includes("sock !== gmws")
 ) {
   throw new Error("GM negative control was not reverted");
 }
@@ -122,12 +121,12 @@ function makeGMContext(source) {
   };
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox, { filename: "gm-block.js" });
-  return { sandbox, sockets, sent, thrown, FakeSocket };
+  return { sandbox, sockets, sent, thrown, FakeSocket, els };
 }
 
 function gmScenario(source) {
   const ctx = makeGMContext(source);
-  const { sandbox, sockets, sent, thrown, FakeSocket } = ctx;
+  const { sandbox, sockets, sent, thrown, FakeSocket, els } = ctx;
   const fail = [];
   const attempt = fn => {
     try {
@@ -172,8 +171,12 @@ function gmScenario(source) {
   const second = sockets[1];
 
   // A late close/error from the old socket must not touch the live one.
+  els["g-status"].textContent = "ws: connected";
   attempt(() => sockets[0].onclose({ target: sockets[0] }));
   if (active() !== second) fail.push("stale close cleared the active socket");
+  if (els["g-status"].textContent !== "ws: connected") {
+    fail.push("stale close overwrote the status line");
+  }
   attempt(() => sockets[0].onerror({ target: sockets[0] }));
   if (second.readyState !== FakeSocket.CONNECTING) {
     fail.push("stale error closed the active socket");
