@@ -68,6 +68,13 @@ def test_knob_coerce_keeps_type():
     value, error = pct.validate("25")
     assert error is None, error
     assert pct.coerce(value, 100) == 25 and isinstance(pct.coerce(value, 100), int)
+    # The global is an int and the loader truncates, so a fraction must be
+    # refused here instead of being written and silently read back as 25 (#1389).
+    for name in ("DEATH_GOLD_DROP_PCT", "DEATH_GOLD_LOST_PCT", "DEATH_ITEM_DROP_PCT"):
+        entry = config_schema.knob("server", "scoring", name)
+        assert entry.spec["type"] == "int", name
+        value, error = entry.validate("25.5")
+        assert value is None and "whole number" in error, (name, value, error)
     thresholds = config_schema.knob("ml", "curriculum", "CURRICULUM_THRESHOLDS")
     value, error = thresholds.validate("[0, 5, 15, 30]")
     assert error is None, error

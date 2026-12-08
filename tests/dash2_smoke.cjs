@@ -361,6 +361,104 @@ vm.runInContext('lastMapKey = ""', sandbox);
 vm.runInContext("renderWorldMap", sandbox)(roomsOnce);
 if (PERF.mapRepaints !== mm0 + 1) { failed++; console.error("FAIL theme invalidate repaint"); }
 
+// ---- Dashboard defect cluster (#1359-#1367) --------------------------
+// #1359: the ladder and order table follow the selected item even when it
+// has no fills in the window; the chart early-return used to skip them and
+// leave the previous item's book on screen.
+vm.runInContext('steamItemKey = ""; steamItem = null', sandbox);
+const twoItemMarket = {
+  orders: [{ id: 1, item: "Alpha", price: 5, seller: "s1", ts: 1 },
+           { id: 2, item: "Beta", price: 7, seller: "s2", ts: 2 }],
+  history: [{ item: "Alpha", price: 5, time: "t" }],
+  bids: [],
+};
+vm.runInContext("renderSteam", sandbox)(twoItemMarket);
+vm.runInContext('steamItem = "Beta"', sandbox);
+vm.runInContext("renderSteam", sandbox)(twoItemMarket);
+if (!els["st-ladder"]._html.includes("7g") || els["st-ladder"]._html.includes("5g")) {
+  failed++; console.error("FAIL steam ladder stayed on the previous item: " + els["st-ladder"]._html);
+}
+if (!els["steamOrders"]._html.includes("s2") || els["steamOrders"]._html.includes("s1")) {
+  failed++; console.error("FAIL steam orders stayed on the previous item");
+}
+
+// #1360: the agents table has eleven headers; its sort keys must line up.
+const agentsTable = (html.match(/<table data-sort="agents">[\s\S]*?<\/table>/) || [""])[0];
+const agentsHeaders = [...agentsTable.matchAll(/<th>/g)].length;
+if (vm.runInContext("AGENT_COLS.length", sandbox) !== agentsHeaders) {
+  failed++; console.error("FAIL agents sort keys=" +
+    vm.runInContext("AGENT_COLS.length", sandbox) + " headers=" + agentsHeaders);
+}
+vm.runInContext('sortState["agents"] = {col: 9, dir: 1}', sandbox);
+vm.runInContext("renderAgents", sandbox)([
+  { name: "A", last_action: "gather", kills: 0, deaths: 0, gold: 0, hp: 1, max_hp: 1, room: "r" },
+  { name: "B", last_action: "buy", kills: 0, deaths: 0, gold: 0, hp: 1, max_hp: 1, room: "r" },
+]);
+const agentRows = [...els["agents"]._html.matchAll(/<td>([AB])<\/td>/g)].map(m => m[1]);
+if (agentRows.join("") !== "BA") {
+  failed++; console.error("FAIL agents last-action sort: " + agentRows.join(""));
+}
+vm.runInContext('delete sortState["agents"]', sandbox);
+
+// #1362: plugin strings from the server are data, never markup.
+const pluginFixture = {
+  editable: true,
+  plugin_dir: "C:\\R&D <x>",
+  plugin_dir_present: true,
+  error: "bad <img> & name",
+  plugins: [{ name: "p<1>", source: "s&1", agent_type: "a<b", config_schema: {} }],
+  rejected: [],
+};
+vm.runInContext("pluginData = " + JSON.stringify(pluginFixture) +
+  "; pluginSelected = 'p<1>'", sandbox);
+vm.runInContext("renderPluginForm()", sandbox);
+for (const [id, want] of [
+  ["pluginDir", "R&amp;D &lt;x&gt;"],
+  ["pluginAbout", "bad &lt;img&gt; &amp; name"],
+  ["pluginHelp", "p&lt;1&gt;: a&lt;b agent from s&amp;1."],
+]) {
+  const got = els[id]._html;
+  if (!got.includes(want) || got.includes("<img>") || got.includes("<x>")) {
+    failed++; console.error(`FAIL plugin ${id} not escaped: ` + got);
+  }
+}
+
+// #1363: the Start button ships disabled until the trainers form loads.
+if (!/<button id="trainStart"[^>]*\bdisabled\b/.test(html)) {
+  failed++; console.error("FAIL trainStart is enabled before the trainers form");
+}
+
+// #1365: hit-testing compares screen pixels, so the radius must grow with
+// the drawn tile instead of shrinking by dividing by zoom.
+const clickRooms = [
+  { id: "town_square", exits: { east: "market" } },
+  { id: "market", exits: { west: "town_square" } },
+];
+vm.runInContext("lastState = {rooms: " + JSON.stringify(clickRooms) + "}" +
+  "; mapView = {x: 0, y: 0, k: 4}; openRoomId = null", sandbox);
+vm.runInContext("renderWorldMap", sandbox)(clickRooms);
+const mapCanvas = els["worldMapCanvas"];
+mapCanvas.clientWidth = 1200;
+mapCanvas.clientHeight = 480;
+const mapPos = vm.runInContext("mapLayout", sandbox)(clickRooms, 1200).positions;
+const clickX = mapPos["town_square"].x * 4 - 100;
+const clickY = mapPos["town_square"].y * 4;
+mapCanvas.fire("mouseup", { clientX: clickX, clientY: clickY });
+if (vm.runInContext("openRoomId", sandbox) !== "town_square") {
+  failed++; console.error("FAIL map click missed at 4x: openRoomId=" +
+    vm.runInContext("openRoomId", sandbox));
+}
+vm.runInContext("mapView = {x: 0, y: 0, k: 1}; openRoomId = null", sandbox);
+
+// #1366: hover timestamps are sample metadata, not chart geometry; a
+// repeated value must not pin the old times.
+vm.runInContext('trendChart("ovPlayers", [0, 0, 0], "blue", ["t1", "t2", "t3"])', sandbox);
+vm.runInContext('trendChart("ovPlayers", [0, 0, 0], "blue", ["t4", "t5", "t6"])', sandbox);
+const trendTimes = vm.runInContext("charts['ovPlayers']._times.join(',')", sandbox);
+if (trendTimes !== "t4,t5,t6") {
+  failed++; console.error("FAIL trend hover times stayed stale: " + trendTimes);
+}
+
 // ---- Runs tab (#65) --------------------------------------------------
 const runRowsHtml = els["runsBody"]._html;
 if (runRowsHtml.indexOf("20260101-120000") < runRowsHtml.indexOf("20260101-130000")) {
@@ -570,6 +668,16 @@ async function configCase() {
   if (els["cfgSave"].disabled !== false) {
     failed++; console.error("FAIL save disabled on a loopback editable payload");
   }
+  // #1361: a draft reset has to repaint the inputs even when the generated
+  // HTML is unchanged; typing changes the DOM, not the change-guard cache.
+  const cachedForm = vm.runInContext("lastHTML.cfgForm", sandbox);
+  els["cfgForm"]._html = cachedForm.replace('value="0.1"', 'value="0.25"');
+  vm.runInContext('cfgDraft["server|economy.TAX_RATE"] = "0.25"', sandbox);
+  await vm.runInContext("loadConfig()", sandbox);
+  if (els["cfgForm"]._html.includes('value="0.25"') ||
+      vm.runInContext("Object.keys(cfgDraft).length", sandbox) !== 0) {
+    failed++; console.error("FAIL config reset left the typed input on screen");
+  }
   // The other file renders its own shape: a list field, not a scalar.
   vm.runInContext('cfgFile = "ml"; renderConfigEditor()', sandbox);
   if (!els["cfgForm"]._html.includes('value="[0, 10, 30, 60]"')) {
@@ -641,6 +749,21 @@ async function configCase() {
     cfgFetches.push({ url, opts });
     return { ok: true, status: 200, json: async () => CFG_FIXTURE };
   };
+}
+
+async function dashboardDefectCase() {
+  // #1363: Start is inert until /api/trainers has filled the form; a click
+  // before that posted {} and launched the launcher defaults.
+  const calls = [];
+  sandbox.fetch = async (url, opts) => {
+    calls.push({url, opts});
+    return {ok: true, status: 200, json: async () => ({running: false})};
+  };
+  vm.runInContext("trainData = null; trainBusy = false; trainRunning = false", sandbox);
+  await vm.runInContext("startTraining()", sandbox);
+  if (calls.some(c => c.url === "/api/train/start")) {
+    failed++; console.error("FAIL training started before its form loaded");
+  }
 }
 
 async function geoCase() {
@@ -845,7 +968,7 @@ function activityStreamRestartCase() {
   console.log("ACTIVITY_SSE_RESTART_OK");
 }
 
-configCase().then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(tabCase).then(activityStreamRestartCase).then(() => {
+configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(tabCase).then(activityStreamRestartCase).then(() => {
   if (failed) {
     console.error("PROVE_FAIL (" + failed + ")");
     process.exitCode = 1;

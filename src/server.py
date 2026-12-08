@@ -17207,8 +17207,9 @@ def _train_stop():
         except subprocess.TimeoutExpired:
             return 500, {"ok": False, "error": "trainer would not stop"}
     with _train_lock:
-        _train_meta["running"] = False
-        _train_meta["returncode"] = proc.returncode
+        if _train_proc is proc:
+            _train_meta["running"] = False
+            _train_meta["returncode"] = proc.returncode
     return 200, {"ok": True, "message": "training stopped", "status": _train_payload()}
 
 
@@ -17400,7 +17401,8 @@ def _agents_stop():
         except subprocess.TimeoutExpired:
             return 500, {"ok": False, "error": "conductor would not stop"}
     with _agent_lock:
-        _agent_meta["returncode"] = proc.returncode
+        if _agent_proc is proc:
+            _agent_meta["returncode"] = proc.returncode
     return 200, {"ok": True, "message": "agents stopped", "status": _agent_payload()}
 
 

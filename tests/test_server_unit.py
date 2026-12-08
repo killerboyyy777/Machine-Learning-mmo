@@ -328,6 +328,38 @@ def config_editor_check(folder):
     # comma; dropping the first one must not.
     assert "DEATH_ITEM_DROP_PCT" not in json.loads(read_text(path))["scoring"]
 
+    # A section the operator trimmed out of the file is recreated instead of
+    # turning every save into an HTTP 500 (#1390).
+    path = os.path.join(folder, "trimmed.json")
+    with open(path, "w") as fh:
+        fh.write("{}")
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
+    )
+    assert ok and changed == ["limits.MAX_PLAYERS_PER_ROOM"], (ok, note, changed)
+    assert json.loads(read_text(path))["limits"]["MAX_PLAYERS_PER_ROOM"] == 5
+    # Reset-only edits on the absent section stay a no-op, not a new empty one.
+    digest = read_bytes(path)
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"economy": {"TAX_RATE": None}}
+    )
+    assert ok and note == "no changes" and changed == [], (ok, note, changed)
+    assert read_bytes(path) == digest
+
+    # A multi-line root keeps its shape: the new section goes in before the
+    # closing brace, and the entry above it gains the separating comma.
+    path = os.path.join(folder, "trimmed-pretty.json")
+    with open(path, "w", newline="") as fh:
+        fh.write('{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n')
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
+    )
+    assert ok and changed == ["limits.MAX_PLAYERS_PER_ROOM"], (ok, note, changed)
+    assert read_text(path) == (
+        '{\n  "economy": {\n    "TAX_RATE": 0.1\n  },\n'
+        '  "limits": {\n    "MAX_PLAYERS_PER_ROOM": 5\n  }\n}\n'
+    ), read_text(path)
+
     for edits, fragment in (({"scoring": {"NOPE": 1}}, "unknown key"),):
         path = sandbox("server_config.json", "server_config.json")
         digest = read_bytes(path)
@@ -809,6 +841,28 @@ def training_launch_check(folder):
         )
         code, body = srv._train_stop()
         assert code == 409 and not body["ok"], (code, body)
+        # A stop still waiting when another client starts a run must not
+        # stamp its exit onto the new run's metadata (#1364).
+        old = FakeProc()
+
+        def wait_then_replace(timeout=None):
+            replacement = FakeProc()
+            replacement.pid = 4343
+            srv._train_proc = replacement
+            srv._train_meta = {"pid": 4343, "running": True, "returncode": None}
+            old.returncode = -15
+            return -15
+
+        old.wait = wait_then_replace
+        srv._train_proc = old
+        srv._train_meta = {"pid": 4242, "running": True, "returncode": None}
+        code, body = srv._train_stop()
+        assert code == 200 and body["ok"], (code, body)
+        assert srv._train_meta == {
+            "pid": 4343,
+            "running": True,
+            "returncode": None,
+        }, srv._train_meta
         # A crashed run surfaces its exit code instead of looking "running".
         proc = FakeProc()
         proc.returncode = 3

@@ -509,7 +509,7 @@
     <datalist id="trainCheckpoints"></datalist>
     <p id="trainMsg" class="cfgmsg"></p>
     <div class="cfgrow-actions">
-      <button id="trainStart" type="button">Start training</button>
+      <button id="trainStart" type="button" disabled>Start training</button>
       <button id="trainStop" type="button">Stop training</button>
       <span id="trainStatus" class="dim"></span>
     </div>
@@ -1218,7 +1218,7 @@ function renderWorldMap(rooms) {
       const my = (e.clientY - r.top) * (canvas.clientHeight / r.height);
       const {positions, tileW} = mapLayout(lastState.rooms || [],
         (canvas.parentElement && canvas.parentElement.clientWidth) || MAP_W);
-      let best = null, bestD = (tileW / 2 + 10) / mapView.k;
+      let best = null, bestD = (tileW * mapView.k) / 2 + 10;
       for (const [id, p] of Object.entries(positions)) {
         const d = Math.hypot((p.x + mapView.x) * mapView.k - mx,
                              (p.y + mapView.y) * mapView.k - my);
@@ -1346,7 +1346,13 @@ function trendChart(id, values, colorKey, times) {
   const dataKey = values.join(",");
   const w = el.clientWidth || 0;
   let u = charts[id];
-  if (u && u._empty === !live && u._dataKey === dataKey && u._w === w) return;
+  if (u && u._empty === !live && u._dataKey === dataKey && u._w === w) {
+    // The geometry is unchanged, but the hover readout pairs each point
+    // with its sample time: a repeated value is still a new sample.
+    u._times = times || [];
+    u._current = live ? values[values.length - 1] : null;
+    return;
+  }
   if (!u || u._empty === live) {
     if (u) { try { u.destroy(); } catch (e) {} }
     const grid = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8b98a5");
@@ -1720,63 +1726,64 @@ function renderSteam(market) {
   const el = $("st-chart");
   const H = 110;
   const old = charts["st-chart"];
-  if (!el || typeof uPlot === "undefined") return;
   if (!window.length) {
+    // No samples to chart, but the ladders and order table below still
+    // describe the selected item.
     if (old) { try { old.destroy(); } catch (e) {} delete charts["st-chart"]; }
-    el.innerHTML = "";
+    if (el) el.innerHTML = "";
     $("st-nochart").style.display = "";
-    return;
-  }
-  $("st-nochart").style.display = "none";
-  const B = Math.min(6, window.length);
-  const per = Math.ceil(window.length / B);
-  const meds = [], vols = [];
-  for (let i = 0; i < window.length; i += per) {
-    const grp = wprices.slice(i, i + per);
-    meds.push(median(grp));
-    vols.push(grp.length);
-  }
-  const xs = meds.map((_, i) => i);
-  const dataKey = meds.join(",") + "|" + vols.join(",") + "|" + range;
-  const w = el.clientWidth || 0;
-  const pal = themePalette();
-  let u = old;
-  if (!u || u._dataKey !== dataKey) {
-    if (u) { try { u.destroy(); } catch (e) {} }
-    const grid = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8b98a5");
-    u = charts["st-chart"] = new uPlot({
-      width: el.clientWidth || 260,
-      height: H,
-      scales: {x: {time: false}, v: {}},
-      series: [{},
-        {stroke: pal.amber, width: 1.5, fill: pal.amber + "26"},
-        {scale: "v", paths: uPlot.paths.bars({size: [0.6, 100]}),
-         stroke: pal.blue, fill: pal.blue + "55"}],
-      axes: [
-        {stroke: font, grid: {stroke: grid}, font: "10px monospace"},
-        {scale: "v", side: 1, stroke: font, grid: {show: false}, font: "10px monospace"},
-      ],
-      legend: {show: false},
-      // Hover readout like the trend charts: bucket median + fills in
-      // the tip caption below (no timestamps exist at bucket granularity).
-      cursor: {show: true, x: true, y: false, drag: {x: false, y: false}},
-      hooks: {setCursor: [uu => {
-        const tip = $("st-tip");
-        if (!tip) return;
-        const idx = uu.cursor.idx;
-        tip.textContent = idx == null
-          ? "hover a bucket for its median + fills"
-          : ((uu._labels || [])[idx] || "");
-      }]},
-    }, [xs, meds, vols], el);
-    u._dataKey = dataKey;
-    u._h = H;
-    u._sizedW = 0;
-  }
-  u._labels = meds.map((m, i) => `${m}g median · ${vols[i]} fill${vols[i] === 1 ? "" : "s"}`);
-  if (w && w !== u._sizedW) {
-    try { u.setSize({width: w, height: u._h || H}); u._sizedW = w; }
-    catch (e) {}
+  } else if (el && typeof uPlot !== "undefined") {
+    $("st-nochart").style.display = "none";
+    const B = Math.min(6, window.length);
+    const per = Math.ceil(window.length / B);
+    const meds = [], vols = [];
+    for (let i = 0; i < window.length; i += per) {
+      const grp = wprices.slice(i, i + per);
+      meds.push(median(grp));
+      vols.push(grp.length);
+    }
+    const xs = meds.map((_, i) => i);
+    const dataKey = meds.join(",") + "|" + vols.join(",") + "|" + range;
+    const w = el.clientWidth || 0;
+    const pal = themePalette();
+    let u = old;
+    if (!u || u._dataKey !== dataKey) {
+      if (u) { try { u.destroy(); } catch (e) {} }
+      const grid = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8b98a5");
+      u = charts["st-chart"] = new uPlot({
+        width: el.clientWidth || 260,
+        height: H,
+        scales: {x: {time: false}, v: {}},
+        series: [{},
+          {stroke: pal.amber, width: 1.5, fill: pal.amber + "26"},
+          {scale: "v", paths: uPlot.paths.bars({size: [0.6, 100]}),
+           stroke: pal.blue, fill: pal.blue + "55"}],
+        axes: [
+          {stroke: font, grid: {stroke: grid}, font: "10px monospace"},
+          {scale: "v", side: 1, stroke: font, grid: {show: false}, font: "10px monospace"},
+        ],
+        legend: {show: false},
+        // Hover readout like the trend charts: bucket median + fills in
+        // the tip caption below (no timestamps exist at bucket granularity).
+        cursor: {show: true, x: true, y: false, drag: {x: false, y: false}},
+        hooks: {setCursor: [uu => {
+          const tip = $("st-tip");
+          if (!tip) return;
+          const idx = uu.cursor.idx;
+          tip.textContent = idx == null
+            ? "hover a bucket for its median + fills"
+            : ((uu._labels || [])[idx] || "");
+        }]},
+      }, [xs, meds, vols], el);
+      u._dataKey = dataKey;
+      u._h = H;
+      u._sizedW = 0;
+    }
+    u._labels = meds.map((m, i) => `${m}g median · ${vols[i]} fill${vols[i] === 1 ? "" : "s"}`);
+    if (w && w !== u._sizedW) {
+      try { u.setSize({width: w, height: u._h || H}); u._sizedW = w; }
+      catch (e) {}
+    }
   }
   // Readout for this chart is the stats row above (lowest ask / median),
   // satisfying the always-visible-value rule without a seventh caption.
@@ -1884,8 +1891,19 @@ function renderDungeonClears(c) {
   set("dc-group-max", d.group_max_floor);
 }
 
-const AGENT_COLS = [...PLAYER_COLS, p => p.last_action || "",
-  p => (p.companion ? p.companion.name || "" : "")];
+const AGENT_COLS = [
+  null,
+  p => p.name || "",
+  p => p.level ?? 1,
+  p => p.score ?? 0,
+  p => p.kills ?? 0,
+  p => p.deaths ?? 0,
+  p => p.gold ?? 0,
+  p => p.max_hp ? p.hp / p.max_hp : 0,
+  p => p.room || "",
+  p => p.last_action || "",
+  p => (p.companion ? p.companion.name || "" : ""),
+];
 
 // Read-only companion sheet (#535): no controls, no new actions.
 function companionCell(c) {
@@ -2184,6 +2202,13 @@ let cfgDraft = {};
 let cfgSaving = false;
 let cfgGen = 0;
 
+function cfgDropDraft() {
+  cfgDraft = {};
+  // Typing changes the DOM without changing the change-guard cache, so a
+  // reset has to force the next render to write the fields back.
+  delete lastHTML.cfgForm;
+}
+
 function cfgFileMeta() {
   return (cfgData && (cfgData.files || []).find(f => f.id === cfgFile)) || null;
 }
@@ -2267,7 +2292,7 @@ async function loadConfig() {
     if (gen !== cfgGen) return;
     cfgData = data;
     // Never keep a draft whose file is no longer on screen.
-    cfgDraft = {};
+    cfgDropDraft();
     renderConfigEditor();
     if (data.error) cfgSetMsg(data.error, "bad");
   } catch (e) {
@@ -2313,7 +2338,7 @@ async function saveConfig() {
     });
     const body = await res.json();
     if (!res.ok || !body.ok) throw new Error(body.error || res.status);
-    cfgDraft = {};
+    cfgDropDraft();
     const n = (body.changed || []).length;
     cfgSetMsg(n ? `wrote ${n} value${n === 1 ? "" : "s"}` : "no changes",
       n ? "good" : "dim");
@@ -3131,7 +3156,7 @@ async function pollTrainOnce() {
 }
 
 async function startTraining() {
-  if (trainBusy || trainRunning) return;
+  if (!trainData || trainBusy || trainRunning) return;
   trainBusy = true;
   renderTrainStatus();
   trainMsg("starting...");
@@ -3264,11 +3289,11 @@ function renderAgentStatus() {
 function renderPluginForm() {
   if (!pluginData) return;
   const editable = !!pluginData.editable;
-  setHTML("pluginDir", pluginData.plugin_dir || "");
-  setHTML("pluginAbout", pluginData.error ? pluginData.error
+  setHTML("pluginDir", esc(pluginData.plugin_dir || ""));
+  setHTML("pluginAbout", esc(pluginData.error ? pluginData.error
     : pluginData.plugin_dir_present
       ? `Scanning ${pluginData.plugin_dir}. Only admitted files can be selected.`
-      : `No plugins folder at ${pluginData.plugin_dir} - built-ins only.`);
+      : `No plugins folder at ${pluginData.plugin_dir} - built-ins only.`));
   setHTML("pluginList", (pluginData.plugins || []).map(p => {
     const count = Object.keys(pluginSchema(p)).length;
     return `<tr><td>${esc(p.name)}</td><td>${esc(p.source)}</td>` +
@@ -3282,7 +3307,7 @@ function renderPluginForm() {
     `<p class="empty">None.</p>`);
   const chosen = (pluginData.plugins || []).find(p => p.name === pluginSelected);
   setHTML("pluginHelp", chosen
-    ? `${chosen.name}: ${chosen.agent_type} agent from ${chosen.source}.`
+    ? `${esc(chosen.name)}: ${esc(chosen.agent_type)} agent from ${esc(chosen.source)}.`
     : `Select a plugin to configure a run.`);
   setHTML("pluginForm",
     pluginRunRow("agents", 5, "concurrent agents", editable) +
@@ -3502,9 +3527,12 @@ function gmOpen() {
       if (typeof tick === "function") tick();
     };
     ws.onclose = ev => {
+      // A CLOSING socket can be replaced while it drains; its late close
+      // must not relabel the replacement's connection.
+      if (ev && ev.target !== gmws) return;
       $("g-status").textContent = "ws: disconnected — click a button to reconnect";
       $("g-status").style.color = "var(--bad)";
-      if (!ev || ev.target === gmws) gmws = null;
+      gmws = null;
     };
     ws.onerror = ev => {
       const sock = (ev && ev.target) || gmws;
@@ -3667,7 +3695,7 @@ document.addEventListener("click", e => {
 });
 $("cfgFile")?.addEventListener("change", () => {
   cfgFile = $("cfgFile").value;
-  cfgDraft = {};
+  cfgDropDraft();
   cfgSetMsg("");
   renderConfigEditor();
 });

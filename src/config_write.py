@@ -85,6 +85,80 @@ def _rendered(key, spec, value, comma):
     return f'"{key}": {format_value(spec, value)}{"," if comma else ""}'
 
 
+def _root_close(lines):
+    """(line index, column) of the root object's closing brace, or None."""
+    for index in range(len(lines) - 1, -1, -1):
+        if not lines[index].strip():
+            continue
+        col = lines[index].rfind("}")
+        return (index, col) if col >= 0 else None
+    return None
+
+
+def _root_indent(lines):
+    for line in lines:
+        match = _SECTION_RE.match(line) or _ENTRY_RE.match(line)
+        if match:
+            return _indent_of(line)
+    return "  "
+
+
+def _create_section(lines, file_id, section, edits):
+    """Append a root section the file does not have. Returns (ok, note)."""
+    entries = [(key, value) for key, value in edits.items() if value is not None]
+    if not entries:
+        # Resets only: an absent section already holds every default.
+        return True, ""
+    found = _root_close(lines)
+    if found is None:
+        return False, f"section {section} not found in file"
+    index, col = found
+    prefix, suffix = lines[index][:col], lines[index][col:]
+
+    def names_section(line):
+        match = _SECTION_RE.match(line)
+        if match and match.group(1) == section:
+            return True
+        match = _ENTRY_RE.match(line)
+        return bool(match and match.group(2) == section)
+
+    if re.search(r'"%s"\s*:' % re.escape(section), prefix) or any(
+        names_section(line) for line in lines
+    ):
+        return False, f"section {section} is not an editable object in file"
+
+    def rendered(key, value, comma):
+        return _rendered(key, knob(file_id, section, key).spec, value, comma)
+
+    if not prefix.strip() and index > 0:
+        # The closing brace sits on its own line: write a normal indented
+        # section and keep the entry before it comma-separated.
+        indent = _root_indent(lines)
+        prev = index - 1
+        while prev >= 0 and not lines[prev].strip():
+            prev -= 1
+        if prev >= 0:
+            text = lines[prev].rstrip()
+            if text and not text.endswith(("{", "[", ",")):
+                lines[prev] = text + ","
+        block = [f'{indent}"{section}": {{']
+        for offset, (key, value) in enumerate(entries):
+            block.append(
+                indent + "  " + rendered(key, value, offset < len(entries) - 1)
+            )
+        block.append(indent + "}")
+        lines[index:index] = block
+        return True, ""
+
+    # Compact root (for example "{}"): splice the section into that line so
+    # every other byte of the file survives.
+    head = prefix.rstrip()
+    sep = "" if head.endswith("{") else ", "
+    body = ", ".join(rendered(key, value, False) for key, value in entries)
+    lines[index] = head + sep + f'"{section}": {{{body}}}' + suffix
+    return True, ""
+
+
 def _apply_section(lines, file_id, section, edits):
     """Apply {key: value_or_None} inside one section. Returns (ok, note).
 
@@ -93,7 +167,7 @@ def _apply_section(lines, file_id, section, edits):
     """
     bounds = _section_bounds(lines, section)
     if bounds is None:
-        return False, f"section {section} not found in file"
+        return _create_section(lines, file_id, section, edits)
     header, body_start, close = bounds
     indent = _indent_of(lines[header]) + "  "
 
