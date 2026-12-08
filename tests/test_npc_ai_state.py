@@ -346,6 +346,47 @@ finally:
 print("FLEE_CAP_AND_COMPLETION_OK")
 
 
+# --- a flee away from home walks home instead of going inert (#1347) ---
+saved = _save()
+try:
+    npc = _npc(
+        flee_below_pct=25,
+        leash_radius=6,
+        state="FLEEING",
+        hp=5,
+        max_hp=100,
+        room="frozen_pass",
+        spawn_room="forest_edge",
+    )
+    intent = srv.npc_think(npc, _ctx(), 1.0)
+    assert intent and intent["kind"] == "move", intent
+    assert intent["state"] == "FLEEING", intent
+    steps = 0
+    while npc["room"] != npc["spawn_room"]:
+        steps += 1
+        assert steps < 20, npc["room"]
+        asyncio.run(srv.npc_apply(npc, intent, _ctx(), float(steps)))
+        intent = srv.npc_think(npc, _ctx(), float(steps + 1))
+    assert intent["state"] == "IDLE", intent
+    assert intent["event"] == "flee_succeeded", intent
+
+    # Nowhere to path: end the flee in place rather than staying FLEEING.
+    stranded = _npc(
+        flee_below_pct=25,
+        leash_radius=6,
+        state="FLEEING",
+        hp=5,
+        max_hp=100,
+        room="not_a_room",
+        spawn_room="forest_edge",
+    )
+    intent = srv.npc_think(stranded, _ctx(), 1.0)
+    assert intent and intent["state"] == "IDLE", intent
+    print("FLEEING_AWAY_FROM_HOME_OK")
+finally:
+    _restore(saved)
+
+
 # --- leash is measured in room hops from spawn_room and heals on return ---
 saved = _save()
 try:

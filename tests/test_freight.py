@@ -700,4 +700,33 @@ _station_freight_mark("delivery", True)
 _station_freight_mark("expiry", False)
 _terminal_rows_are_pruned()
 
+# --- #1401: gathered markers reserve credits instead of marking every unit ---
+
+
+def _gathered_marker_reserved():
+    _reset()
+    poster = _player("MarkPoster", ORIGIN, 100, [ITEM, ITEM, ITEM], pid=925)
+    srv.players[poster.id] = poster
+    srv.add_member(poster)
+    entry = srv.get_score_entry(poster.name)
+    credits_saved = dict(entry.get("gathered_units") or {})
+    try:
+        entry["gathered_units"] = {ITEM: 1}
+        _run(poster, action="post", destination=DEST, fee=10, items=[ITEM, ITEM, ITEM])
+        rec = _only_contract()
+        assert rec["gathered_items"] == [ITEM], rec["gathered_items"]
+        _run(poster, action="cancel", id=rec["id"])
+        assert entry["gathered_units"].get(ITEM, 0) == 1, entry["gathered_units"]
+        print("FREIGHT_GATHERED_MARK_RESERVED_OK")
+    finally:
+        entry["gathered_units"] = credits_saved
+        srv.remove_member(poster)
+        srv.players.pop(poster.id, None)
+        srv.SCORES.pop(poster.name.lower(), None)
+        srv.name_owners.pop(poster.name.lower(), None)
+        _reset()
+
+
+_gathered_marker_reserved()
+
 print("FREIGHT_CONSERVATION_OK")

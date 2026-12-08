@@ -287,6 +287,32 @@ def test_invalid_job_view(tmp):
     print("SCORE_INVALID_JOB_VIEW_OK")
 
 
+def test_non_object_primary_falls_back(tmp):
+    path = os.path.join(tmp, "scores.json")
+    srv.SCORES_FILE = path
+    _write(path, ["not", "an", "object"])
+    with open(path + ".1", "w", encoding="utf-8") as f:
+        json.dump(
+            {"version": srv.SCORES_VERSION, "scores": {"alice": {"score": 7.0}}}, f
+        )
+    try:
+        srv.SCORES = srv.load_scores()
+        assert srv.get_score_entry("Alice")["score"] == 7.0
+    finally:
+        os.remove(path + ".1")
+    print("SCORE_NON_OBJECT_PRIMARY_FALLBACK_OK")
+
+
+def test_history_keeps_newest(tmp):
+    total = srv.SCORE_HISTORY_MAX + 50
+    _load(tmp, {"alice": {"history": [["move", str(i)] for i in range(total)]}})
+    history = srv.get_score_entry("Alice")["history"]
+    assert len(history) == srv.SCORE_HISTORY_MAX, len(history)
+    assert history[0] == ["move", "50"], history[0]
+    assert history[-1] == ["move", str(total - 1)], history[-1]
+    print("SCORE_HISTORY_NEWEST_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -299,6 +325,8 @@ def main():
             test_history_scalar_preserved(tmp)
             test_pending_recipe_cap(tmp)
             test_invalid_job_view(tmp)
+            test_non_object_primary_falls_back(tmp)
+            test_history_keeps_newest(tmp)
     finally:
         _restore()
     print("ALL_SCORE_LOADER_DEFECTS_OK")
