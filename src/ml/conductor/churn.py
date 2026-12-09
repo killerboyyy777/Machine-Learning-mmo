@@ -137,7 +137,7 @@ class ChurnManager:
         self._lifetimes.pop(agent_id, None)
         entry = self.registry.get(agent_id)
         if entry:
-            entry.alive = False
+            self.registry.mark_dead(agent_id)
         return True
 
     def seed_lifetime(self, agent_id):

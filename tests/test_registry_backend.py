@@ -251,8 +251,7 @@ def test_redis_backend_with_fake(tmp):
     assert backend.get("a2").branch == "stable"
     assert backend.demote("a2") is True
     assert backend.get("a2").branch == "experimental"
-    entry = backend.get("a2")
-    entry.alive = False
+    backend.mark_dead("a2")
     assert backend.get("a2").alive is False
 
     snap = backend.snapshot()
@@ -290,6 +289,81 @@ def test_redis_backend_with_fake(tmp):
     assert backend.get("a3") is None
     assert "redis" not in sys.modules
     print("REDIS_FAKE_OK")
+
+
+def _both_backends(tmp):
+    """One file backend and one Redis backend over a fake client."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    return (
+        Registry(os.path.join(tmp, "file"), max_agents=2),
+        RedisRegistry(os.path.join(tmp, "redis"), max_agents=2, client=FakeRedis()),
+    )
+
+
+def test_entries_are_read_only(tmp):
+    """Callers cannot write entry fields; transitions are backend methods."""
+    for backend in _both_backends(tmp):
+        backend.register("a", "linear")
+        entry = backend.get("a")
+        for name, value in (("alive", False), ("branch", "stable"), ("episodes", 3)):
+            try:
+                setattr(entry, name, value)
+            except AttributeError:
+                continue
+            raise AssertionError(f"{type(backend).__name__}: {name} was writable")
+        current = backend.get("a")
+        assert current.alive is True
+        assert current.branch == "experimental"
+        assert current.episodes == 0
+    print("ENTRY_READ_ONLY_OK")
+
+
+def test_set_agent_type_is_a_transition(tmp):
+    """The slot retag lands in each backend's own storage."""
+    for backend in _both_backends(tmp):
+        entry = backend.register("a", "linear")
+        assert entry.agent_type == "linear"
+        updated = backend.set_agent_type("a", "torch")
+        assert updated.agent_type == "torch"
+        assert backend.get("a").agent_type == "torch"
+        assert [e.agent_id for e in backend.alive_agents(agent_type="torch")] == ["a"]
+        assert backend.alive_agents(agent_type="linear") == []
+        assert backend.set_agent_type("missing", "torch") is None
+    print("SET_AGENT_TYPE_OK")
+
+
+def test_backends_share_persistence_policy(tmp):
+    """Both backends write the same snapshot, lineage and checkpoint copy."""
+    ckpt = os.path.join(tmp, "shared.pt")
+    with open(ckpt, "w") as f:
+        f.write("weights")
+    snapshots, goals, parents, copies = [], [], [], []
+    for backend in _both_backends(tmp):
+        backend.register(
+            "a",
+            "linear",
+            goal={"w_score": 1.0},
+            character="role_0",
+            checkpoint=ckpt,
+            parent_id="root",
+        )
+        backend.record_episode("a", 2.5)
+        backend.save()
+        with open(os.path.join(backend.base_dir, "registry.json")) as f:
+            snapshots.append(json.load(f))
+        lineage = os.path.join(backend.base_dir, "lineages", "a")
+        with open(os.path.join(lineage, "goal.json")) as f:
+            goals.append(json.load(f))
+        with open(os.path.join(lineage, "parent_id")) as f:
+            parents.append(f.read())
+        with open(os.path.join(lineage, "ckpt")) as f:
+            copies.append(f.read())
+    assert snapshots[0] == snapshots[1], snapshots
+    assert goals == [{"w_score": 1.0}, {"w_score": 1.0}], goals
+    assert parents == ["root", "root"], parents
+    assert copies == ["weights", "weights"], copies
+    print("SHARED_PERSISTENCE_OK")
 
 
 def test_redis_load_validates_rows(tmp):
@@ -918,6 +992,9 @@ if __name__ == "__main__":
     test_injected_backend(tempfile.mkdtemp())
     test_env_selection(tempfile.mkdtemp())
     test_redis_backend_with_fake(tempfile.mkdtemp())
+    test_entries_are_read_only(tempfile.mkdtemp())
+    test_set_agent_type_is_a_transition(tempfile.mkdtemp())
+    test_backends_share_persistence_policy(tempfile.mkdtemp())
     test_redis_load_validates_rows(tempfile.mkdtemp())
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())

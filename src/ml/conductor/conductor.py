@@ -276,9 +276,7 @@ class Conductor:
             if slot is None:
                 self.registry.mark_dead(agent_id)
                 return False
-            entry = self.registry.get(agent_id)
-            if entry is not None:
-                entry.agent_type = slot["agent_type"]
+            entry = self.registry.set_agent_type(agent_id, slot["agent_type"])
             # Log in as the stable character name (#291, slice 2/6), not
             # the incarnation id, so server-side scores/XP survive deaths.
             # The wrapped factory is what the supervisor stores in specs,

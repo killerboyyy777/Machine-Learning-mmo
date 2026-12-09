@@ -15,44 +15,12 @@ from pathlib import Path
 from . import registry as _registry
 from .registry import RESET_MODES, AgentEntry
 from .registry_backend import REDIS_URL_ENV, RegistryBackend
+from .registry_store import RegistryStore, is_safe_agent_id
 
 
 def _text(value):
     """Decode redis-py byte replies; test doubles already return strings."""
     return value.decode("utf-8") if isinstance(value, bytes) else value
-
-
-class _SharedEntry(AgentEntry):
-    """Entry that mirrors in-place field writes back to Redis.
-
-    The conductor stack sets `alive` and `agent_type` on entries it gets from
-    the registry. Without this hook those writes would stay in one process
-    and a shared registry would drift apart.
-    """
-
-    __slots__ = ("_backend",)
-    _MIRRORED = frozenset(
-        (
-            "agent_type",
-            "branch",
-            "checkpoint_path",
-            "goal",
-            "character",
-            "parent_id",
-            "episodes",
-            "total_reward",
-            "last_active",
-            "alive",
-        )
-    )
-
-    def __setattr__(self, name, value):
-        object.__setattr__(self, name, value)
-        if name == "_backend":
-            return
-        backend = getattr(self, "_backend", None)
-        if backend is not None and name in self._MIRRORED:
-            backend._write_field(self.agent_id, name, value)
 
 
 def _row(entry):
@@ -62,20 +30,20 @@ def _row(entry):
     return data
 
 
-def _entry(row, backend=None):
+def _entry(row):
     """Rebuild an entry from one stored row, skipping torn fields."""
-    entry = _registry._entry_from_row(row, _SharedEntry)
-    entry.created_at = row.get("created_at", entry.created_at)
-    entry.last_active = row.get("last_active", entry.last_active)
-    if backend is not None:
-        entry._backend = backend
+    entry = _registry._entry_from_row(row)
+    entry._apply(
+        created_at=row.get("created_at", entry.created_at),
+        last_active=row.get("last_active", entry.last_active),
+    )
     return entry
 
 
-def _safe_entry(row, backend=None):
+def _safe_entry(row):
     """Decode a row, or return None when an external writer tore its fields."""
     try:
-        return _entry(row, backend)
+        return _entry(row)
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
@@ -111,6 +79,7 @@ class RedisRegistry(RegistryBackend):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.max_agents = max_agents
+        self._store = RegistryStore(self.base_dir)
         if client is None:
             import redis
 
@@ -149,15 +118,6 @@ class RedisRegistry(RegistryBackend):
     def _put(self, agent_id, row):
         self._client.hset(self._agents_key, agent_id, json.dumps(row))
 
-    def _write_field(self, agent_id, name, value):
-        with self._lock():
-            row = self._row_or_none(agent_id)
-            if row is None:
-                return
-            key = "checkpoint" if name == "checkpoint_path" else name
-            row[key] = value
-            self._put(agent_id, row)
-
     def register(
         self,
         agent_id,
@@ -168,12 +128,12 @@ class RedisRegistry(RegistryBackend):
         character=None,
         parent_id=None,
     ):
-        if not _registry._is_safe_agent_id(agent_id):
+        if not is_safe_agent_id(agent_id):
             raise ValueError(f"agent_id {agent_id!r} is not a safe path component")
         with self._lock():
             rows = self._rows()
             if agent_id in rows:
-                return _safe_entry(rows[agent_id], self)
+                return _safe_entry(rows[agent_id])
             live = _alive_rows(rows)
             if len(live) >= self.max_agents:
                 raise RuntimeError(f"Registry full ({self.max_agents} agents)")
@@ -203,7 +163,7 @@ class RedisRegistry(RegistryBackend):
             data = _row(entry)
             self._put(agent_id, data)
             self._client.rpush(self._order_key, agent_id)
-            return _entry(data, self)
+            return _entry(data)
 
     def alloc_character(self):
         with self._lock():
@@ -216,12 +176,12 @@ class RedisRegistry(RegistryBackend):
             return None
 
     def get(self, agent_id):
-        return _safe_entry(self._row_or_none(agent_id), self)
+        return _safe_entry(self._row_or_none(agent_id))
 
     def alive_agents(self, agent_type=None, branch=None):
         agents = []
         for row in self._rows().values():
-            entry = _safe_entry(row, self)
+            entry = _safe_entry(row)
             if entry is None or not entry.alive:
                 continue
             if agent_type and entry.agent_type != agent_type:
@@ -259,6 +219,15 @@ class RedisRegistry(RegistryBackend):
             self._put(agent_id, row)
             return True
 
+    def set_agent_type(self, agent_id, agent_type):
+        with self._lock():
+            row = self._row_or_none(agent_id)
+            if row is None:
+                return None
+            row["agent_type"] = agent_type
+            self._put(agent_id, row)
+            return _safe_entry(row)
+
     def remove(self, agent_id):
         with self._lock():
             row = self._row_or_none(agent_id)
@@ -266,10 +235,8 @@ class RedisRegistry(RegistryBackend):
                 return None
             self._client.hdel(self._agents_key, agent_id)
             self._client.lrem(self._order_key, 1, agent_id)
-            entry = _safe_entry(row)
-            if entry is not None:
-                entry.alive = False
-            return entry
+            row["alive"] = False
+            return _safe_entry(row)
 
     def mark_dead(self, agent_id):
         with self._lock():
@@ -278,7 +245,7 @@ class RedisRegistry(RegistryBackend):
                 return None
             row["alive"] = False
             self._put(agent_id, row)
-            return _safe_entry(row, self)
+            return _safe_entry(row)
 
     def snapshot(self):
         rows = self._rows()
@@ -298,12 +265,9 @@ class RedisRegistry(RegistryBackend):
 
     def save(self, path=None):
         with self._lock():
-            path = path or str(self.base_dir / "registry.json")
+            path = self._store.registry_path(path)
             data = self.snapshot()
-            tmp = f"{path}.tmp"
-            with open(tmp, "w") as f:
-                json.dump(data, f, indent=2)
-            os.replace(tmp, path)
+            self._store.write_snapshot(data, path)
             for row in self._rows().values():
                 entry = _safe_entry(row)
                 if entry is not None:
@@ -311,24 +275,9 @@ class RedisRegistry(RegistryBackend):
             self.prune_lineages()
 
     def load(self, path=None):
-        path = path or str(self.base_dir / "registry.json")
-        if not os.path.exists(path):
-            return
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            print(
-                f"Warning: {os.path.basename(path)} is unreadable ({e}); "
-                "starting with an empty registry"
-            )
-            return
-        agents = data.get("agents", []) if isinstance(data, dict) else None
-        if not isinstance(agents, list):
-            print(
-                f"Warning: {os.path.basename(path)} has an unexpected shape; "
-                "starting with an empty registry"
-            )
+        path = self._store.registry_path(path)
+        agents = self._store.read_snapshot(path)
+        if agents is None:
             return
         with self._lock():
             rows = self._rows()
@@ -348,55 +297,22 @@ class RedisRegistry(RegistryBackend):
                 self._client.rpush(self._order_key, agent_id)
 
     def lineage_dir(self, agent_id):
-        return _registry._lineage_dir(self.base_dir, agent_id)
+        return self._store.lineage_dir(agent_id)
 
     def save_lineage(self, agent_id):
         entry = _safe_entry(self._row_or_none(agent_id))
         if entry is None:
             return False
-        d = self.lineage_dir(agent_id)
-        d.mkdir(parents=True, exist_ok=True)
-        with open(d / "goal.json", "w") as f:
-            json.dump(entry.goal or {}, f, indent=2)
-        with open(d / "parent_id", "w") as f:
-            f.write(entry.parent_id or "")
-        checkpoint = entry.checkpoint_path
-        if checkpoint and os.path.isfile(checkpoint):
-            shutil.copyfile(checkpoint, d / "ckpt")
+        self._store.save_lineage(
+            entry.agent_id, entry.goal, entry.parent_id, entry.checkpoint_path
+        )
         return True
 
     def load_lineage(self, agent_id):
-        d = self.lineage_dir(agent_id)
-        if not d.is_dir():
-            return None
-        try:
-            with open(d / "goal.json", encoding="utf-8") as f:
-                goal = json.load(f)
-        except (OSError, ValueError):
-            goal = {}
-        try:
-            with open(d / "parent_id") as f:
-                parent_id = f.read().strip() or None
-        except OSError:
-            parent_id = None
-        ckpt = d / "ckpt"
-        return {
-            "goal": goal,
-            "parent_id": parent_id,
-            "ckpt": str(ckpt) if ckpt.is_file() else None,
-        }
+        return self._store.load_lineage(agent_id)
 
     def prune_lineages(self):
-        base = self.base_dir / "lineages"
-        if not base.is_dir():
-            return 0
-        known = set(self._rows())
-        pruned = 0
-        for child in base.iterdir():
-            if child.name not in known:
-                shutil.rmtree(child, ignore_errors=True)
-                pruned += 1
-        return pruned
+        return self._store.prune_lineages(set(self._rows()))
 
     def reset_state(self, mode="none"):
         if mode not in RESET_MODES:
@@ -411,10 +327,9 @@ class RedisRegistry(RegistryBackend):
                 shutil.rmtree(self.base_dir, ignore_errors=True)
                 removed.append(str(self.base_dir))
                 return removed
-            lin = self.base_dir / "lineages"
-            if lin.is_dir():
-                shutil.rmtree(lin, ignore_errors=True)
-                removed.append(str(lin))
+            lin = self._store.remove_lineages()
+            if lin:
+                removed.append(lin)
             rows = self._rows()
             for agent_id, row in rows.items():
                 entry = _safe_entry(row)
@@ -422,44 +337,13 @@ class RedisRegistry(RegistryBackend):
                     continue
                 row["parent_id"] = None
                 self._put(agent_id, row)
-            reg_path = self.base_dir / "registry.json"
-            if reg_path.is_file():
-                try:
-                    with open(reg_path, encoding="utf-8") as f:
-                        data = json.load(f)
-                    agents = data.get("agents", []) if isinstance(data, dict) else None
-                    if not isinstance(agents, list):
-                        print(
-                            f"Warning: {reg_path.name} has an unexpected shape; "
-                            "parent links not cleared"
-                        )
-                    else:
-                        for row in agents:
-                            if not isinstance(row, dict):
-                                print(
-                                    f"Warning: {reg_path.name}: skipping malformed "
-                                    "agent entry during reset"
-                                )
-                                continue
-                            row["parent_id"] = None
-                        tmp = f"{reg_path}.tmp"
-                        with open(tmp, "w") as f:
-                            json.dump(data, f, indent=2)
-                        os.replace(tmp, reg_path)
-                except (OSError, ValueError, TypeError):
-                    pass
+            self._store.clear_snapshot_parent_links()
             if mode == "cell":
                 for row in rows.values():
                     entry = _safe_entry(row)
                     if entry is None:
                         continue
-                    checkpoint = entry.checkpoint_path
-                    if not checkpoint or not os.path.isfile(checkpoint):
-                        continue
-                    try:
-                        Path(checkpoint).relative_to(self.base_dir)
-                    except ValueError:
-                        continue
-                    os.remove(checkpoint)
-                    removed.append(checkpoint)
+                    checkpoint = self._store.remove_checkpoint(entry.checkpoint_path)
+                    if checkpoint:
+                        removed.append(checkpoint)
         return removed

@@ -801,7 +801,7 @@ class Supervisor:
                     # Keep the idle task registered so reap() still closes
                     # its env and accounts the churn death.
                     if entry is not None:
-                        entry.alive = False
+                        self.registry.mark_dead(at.agent_id)
                     expired = True
                     at.done.set()
                 if self._mixer is not None:
@@ -818,13 +818,13 @@ class Supervisor:
             # is attributed to the plugin so a repeat retires it (#176).
             entry = self.registry.get(at.agent_id)
             if entry:
-                entry.alive = False
+                self.registry.mark_dead(at.agent_id)
             self._log_death(at.agent_id, at.episodes, at.total_reward, error=str(exc))
             self._record_policy_fault(fault_policy, str(exc))
         except Exception:
             entry = self.registry.get(at.agent_id)
             if entry:
-                entry.alive = False
+                self.registry.mark_dead(at.agent_id)
             self._log_death(
                 at.agent_id, at.episodes, at.total_reward, error=traceback.format_exc()
             )
@@ -980,7 +980,7 @@ class Supervisor:
             # cap. Retire it so the next churn tick can replace it.
             entry = self.registry.get(agent_id)
             if entry is not None and entry.alive:
-                entry.alive = False
+                self.registry.mark_dead(agent_id)
             self._drop_specs((agent_id,))
         return started
 

@@ -99,11 +99,22 @@ print("PBT_CONDUCTOR_OK")
 # --- #1352: a null-checkpoint loser is skipped, not a TypeError ---
 reg_null = Registry(os.path.join(tmpdir, "reg-null"), max_agents=4)
 wn = reg_null.register("wn", "torch")
-ln = reg_null.register("ln", "torch")
+reg_null.register("ln", "torch")
 os.makedirs(os.path.dirname(wn.checkpoint_path) or ".", exist_ok=True)
 with open(wn.checkpoint_path, "w") as f:
     f.write("winner-weights")
-ln.checkpoint_path = None  # resumed row: "checkpoint": null
+reg_null.save()
+# A resumed row carries "checkpoint": null from disk, not from a caller write.
+null_path = os.path.join(tmpdir, "reg-null", "registry.json")
+with open(null_path) as f:
+    null_rows = json.load(f)
+for row in null_rows["agents"]:
+    if row["agent_id"] == "ln":
+        row["checkpoint"] = None
+with open(null_path, "w") as f:
+    json.dump(null_rows, f)
+reg_null = Registry(os.path.join(tmpdir, "reg-null"), max_agents=4)
+reg_null.load()
 pbt_null = PBTManager(reg_null, None, min_episodes=1, min_delta=0.01)
 pbt_null.register("wn", {"lr": 0.01})
 pbt_null.register("ln", {"lr": 0.01})
