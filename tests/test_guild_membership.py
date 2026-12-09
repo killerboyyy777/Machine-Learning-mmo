@@ -65,7 +65,7 @@ async def main():
         players = []
         try:
             # --- command surface is wired like every other sub-action ------
-            assert srv.HANDLERS["guild"] is srv.cmd_guild
+            assert srv.COMMANDS["guild"].game is srv.cmd_guild
             assert srv._command_ticks_buffs("guild", {}) is False
             assert srv._command_ticks_buffs("guild", {"action": "info"}) is False
             assert srv._command_ticks_buffs("guild", {"action": "leave"}) is True

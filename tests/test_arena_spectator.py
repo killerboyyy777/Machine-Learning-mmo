@@ -107,7 +107,7 @@ async def main():
         assert not srv.arena_watch_blocks(eye, "arena")
         assert not srv.arena_watch_blocks(duel_a, "move")
         assert "arena_watch_blocks(player, cmd)" in inspect.getsource(
-            srv.handle_connection
+            srv.GamePort.dispatch
         ), "dispatch dropped the spectator guard"
         # The dispatch guard lets the whole arena command through, so the
         # sub-action gate is what keeps a watcher out of the queue.

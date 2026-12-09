@@ -84,7 +84,7 @@ async def main():
         players = []
         try:
             # --- command surface and help list the new verbs --------------
-            assert srv.HANDLERS["guild"] is srv.cmd_guild
+            assert srv.COMMANDS["guild"].game is srv.cmd_guild
             aria = mkplayer("Aria", 70201)
             players.append(aria)
             inbox.clear()

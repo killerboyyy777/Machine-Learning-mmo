@@ -98,7 +98,7 @@ async def main():
         players = []
         try:
             # --- command surface, help, buff gate, and permission matrix ---
-            assert srv.HANDLERS["guild"] is srv.cmd_guild
+            assert srv.COMMANDS["guild"].game is srv.cmd_guild
             assert srv._command_ticks_buffs("guild", {"action": "vault"}) is False
             assert (
                 srv._command_ticks_buffs("guild", {"action": "vault", "op": ""})

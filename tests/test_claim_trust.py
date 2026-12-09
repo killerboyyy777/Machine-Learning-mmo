@@ -108,8 +108,8 @@ async def main():
 
             # The verb is wired like every other top-level command, and it
             # adds no action or observation dimension to the agent stack.
-            assert srv.HANDLERS["claim"] is srv.cmd_claim
-            assert "claim" not in srv.SCORE_ARG_EXTRACTORS
+            assert srv.COMMANDS["claim"].game is srv.cmd_claim
+            assert srv.COMMANDS["claim"].score_arg is None
             assert srv._command_ticks_buffs("claim", {}) is False
             assert N_ACTIONS == 69 and OBS_SIZE == 228
             await srv.cmd_help(aria, {})

@@ -10,6 +10,7 @@ regression in dispatch or in the room view shows up here.
 
 import asyncio
 import copy
+import dataclasses
 import json
 import os
 import sys
@@ -112,10 +113,10 @@ async def main():
         assert match.team_of(one.id) == 1 and match.team_of(three.id) == 2
         # Exercise the real WebSocket dispatcher: companion adoption and
         # equipment changes submitted during a match must be rejected.
-        assert "companion" in srv.ARENA_BLOCKED_COMMANDS
-        assert "equip" in srv.ARENA_BLOCKED_COMMANDS
+        assert srv.COMMANDS["companion"].arena_blocked
+        assert srv.COMMANDS["equip"].arena_blocked
         handler_calls = []
-        saved_companion_handler = srv.HANDLERS["companion"]
+        saved_companion_spec = srv.COMMANDS["companion"]
         saved_arena_disconnect = srv.arena_on_disconnect
         companion_key = "arenadispatchguard"
         companion_store_before = copy.deepcopy(srv.COMPANION_PLAYERS.get(companion_key))
@@ -179,7 +180,9 @@ async def main():
 
                 return messages()
 
-        srv.HANDLERS["companion"] = companion_spy
+        srv.COMMANDS["companion"] = dataclasses.replace(
+            saved_companion_spec, game=companion_spy
+        )
 
         async def no_arena_cleanup(player):
             return None
@@ -189,7 +192,7 @@ async def main():
             await srv.handle_connection(ArenaCommandWS())
             assert not handler_calls
         finally:
-            srv.HANDLERS["companion"] = saved_companion_handler
+            srv.COMMANDS["companion"] = saved_companion_spec
             srv.arena_on_disconnect = saved_arena_disconnect
             if companion_store_before is None:
                 srv.COMPANION_PLAYERS.pop(companion_key, None)
@@ -279,10 +282,10 @@ async def main():
         await srv.cmd_attack(three, {"target": "ArenaFour"})
         assert four.hp == 20
         assert "No 'ArenaFour' here to attack." in text_of("ArenaThree")[-1]
-        assert "gather" in srv.ARENA_BLOCKED_COMMANDS
-        assert "companion" in srv.ARENA_BLOCKED_COMMANDS
-        assert "equip" in srv.ARENA_BLOCKED_COMMANDS
-        assert "attack" not in srv.ARENA_BLOCKED_COMMANDS
+        assert srv.COMMANDS["gather"].arena_blocked
+        assert srv.COMMANDS["companion"].arena_blocked
+        assert srv.COMMANDS["equip"].arena_blocked
+        assert not srv.COMMANDS["attack"].arena_blocked
         print("NO_WORLD_PVP_OK")
 
         # --- The one command index actually names the arena --------------
