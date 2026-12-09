@@ -4,10 +4,10 @@ Run from the repo root:  python tests/test_arena_tournament.py
 
 A tournament is a seeded bracket over a fixed population; a season closes
 after a set number of matches and the next one carries ratings forward. The
-state is its own versioned file, so it never rewrites the arena ladder or a
-checkpoint. Ratings are rated with the same Elo expectation the ladder uses,
-and a fixed population under a fixed result function converges across
-seasons.
+state is its own versioned file, nesting one league record, so it never
+rewrites the arena ladder or a checkpoint. Ratings use the same Elo
+expectation the ladder uses, and a fixed population under a fixed result
+function converges across seasons.
 """
 
 import json
@@ -20,6 +20,7 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
+from ml.league import DEFAULT_RATING, LeagueBook
 from ml.modes import BaseMode, isolate, select
 from ml.modes import tournament as t
 
@@ -52,8 +53,8 @@ assert bracket["seed"] == 7 and len(bracket["entrants"]) == 8
 assert bracket["champion"] == "P7", bracket["champion"]
 assert [len(r["matches"]) for r in bracket["rounds"]] == [4, 2, 1]
 assert closed is None, "one bracket must not close a 21-match season"
-assert state["season"] == 1 and state["season_matches"] == 7
-assert sum(row["rating"] for row in state["ratings"].values()) == 8000.0
+assert state["league"]["season"] == 1 and state["league"]["season_matches"] == 7
+assert sum(row["rating"] for row in state["league"]["ratings"].values()) == 8000.0
 print("BRACKET_PRIVATE_RNG_OK")
 
 same = t.new_state()
@@ -61,7 +62,9 @@ same_bracket, _ = t.run_tournament(
     same, POPULATION, seed=7, outcome=fixed_result, matches_per_season=21
 )
 assert same_bracket == bracket, "same seed gave a different bracket"
-assert same["ratings"] == state["ratings"], "same seed gave different ratings"
+assert (
+    same["league"]["ratings"] == state["league"]["ratings"]
+), "same seed gave different ratings"
 other = t.new_state()
 other_bracket, _ = t.run_tournament(
     other, POPULATION, seed=8, outcome=fixed_result, matches_per_season=21
@@ -71,8 +74,10 @@ print("BRACKET_DETERMINISM_OK")
 
 # --- State does not leak between runs or mode switches ---------------------
 fresh = t.new_state()
-assert fresh["ratings"] == {} and fresh["history"] == []
-assert fresh is not state and fresh["ratings"] is not state["ratings"]
+assert fresh["league"]["ratings"] == {} and fresh["history"] == []
+assert (
+    fresh is not state and fresh["league"]["ratings"] is not state["league"]["ratings"]
+)
 arena_mode = select("arena")
 base_mode = select("base")
 assert isinstance(base_mode, BaseMode)
@@ -105,7 +110,10 @@ for index in range(3):
         summaries.append(closed)
 assert len(summaries) == 1 and summaries[0]["season"] == 1
 assert summaries[0]["matches"] == 21
-assert season_state["season"] == 2 and season_state["season_matches"] == 0
+assert (
+    season_state["league"]["season"] == 2
+    and season_state["league"]["season_matches"] == 0
+)
 assert [row["name"] for row in summaries[0]["standings"]] == ordered_names(
     season_state
 ), "rotation changed ratings"
@@ -127,7 +135,7 @@ for season in range(1, 7):
             outcome=fixed_result,
             matches_per_season=21,
         )
-    assert converged["season"] == season + 1, converged["season"]
+    assert converged["league"]["season"] == season + 1, converged["league"]["season"]
     table = t.standings(converged)
     season_order.append([row["name"] for row in table])
     season_spread.append(spread(converged))
@@ -143,11 +151,14 @@ for season in range(1, 7):
 expected = list(reversed(POPULATION))
 assert season_order[-1] == expected, season_order[-1]
 assert season_order[-2] == season_order[-1], "ordering must settle across seasons"
-assert converged["clamps"] == 0, converged["clamps"]
-assert sum(row["rating"] for row in converged["ratings"].values()) == 8000.0
+assert converged["league"]["clamps"] == 0, converged["league"]["clamps"]
+assert sum(row["rating"] for row in converged["league"]["ratings"].values()) == 8000.0
 assert season_spread[0] < season_spread[-1], season_spread
 assert season_changes[-1] < season_changes[0], season_changes
-assert len(converged["past_seasons"]) == 6 and len(converged["tournaments"]) == 18
+assert (
+    len(converged["league"]["past_seasons"]) == 6
+    and len(converged["tournaments"]) == 18
+)
 print("RATING_CONVERGENCE_OK")
 print(f"SEASON_SPREADS={season_spread}")
 print(f"SEASON_CHANGES={season_changes}")
@@ -174,8 +185,14 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
         json.dump(legacy, handle)
     migrated = t.load_state(path)
     assert migrated["version"] == t.STATE_VERSION, migrated
-    assert migrated["season"] == 4 and migrated["ratings"]["p1"]["rating"] == 1234.5
-    assert migrated["history"] == [] and migrated["ratings"]["p1"]["matches"] == 9
+    assert (
+        migrated["league"]["season"] == 4
+        and migrated["league"]["ratings"]["p1"]["rating"] == 1234.5
+    )
+    assert (
+        migrated["history"] == []
+        and migrated["league"]["ratings"]["p1"]["matches"] == 9
+    )
 
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(
@@ -198,6 +215,50 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     assert t.load_state(os.path.join(tmp, "absent.json")) == t.new_state()
 print("STATE_FILE_VERSION_OK")
 
+# --- A version 1 file migrates into the nested league record ---------------
+with tempfile.TemporaryDirectory(prefix="arena-v1-") as tmp:
+    path = os.path.join(tmp, "arena_tournaments.json")
+    v1 = {
+        "version": 1,
+        "season": 5,
+        "season_matches": 7,
+        "ratings": {
+            " a ": {
+                "name": "A",
+                "rating": 1111.0,
+                "peak": 1200.0,
+                "wins": 3,
+                "losses": 1,
+                "draws": 0,
+                "matches": 4,
+            },
+        },
+        "history": [{"tournament": 2, "a": "A", "b": "B"}],
+        "tournaments": [{"id": 2, "season": 4, "entrants": ["A", "B"]}],
+        "past_seasons": [
+            {"season": 4, "matches": 24, "standings": [{"name": "A", "rating": 1090.0}]}
+        ],
+        "clamps": 3,
+        "next_tournament": 3,
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(v1, handle)
+    migrated = t.load_state(path)
+    assert migrated["version"] == t.STATE_VERSION
+    assert migrated["league"]["season"] == 5
+    assert migrated["league"]["season_matches"] == 7
+    assert migrated["league"]["clamps"] == 3
+    assert migrated["league"]["ratings"]["a"]["rating"] == 1111.0
+    assert migrated["league"]["ratings"]["a"]["peak"] == 1200.0
+    assert migrated["league"]["past_seasons"][0]["standings"][0]["rating"] == 1090.0
+    assert migrated["tournaments"][0]["id"] == 2
+    assert migrated["history"][0]["tournament"] == 2
+    assert migrated["next_tournament"] == 3
+    assert t.save_state(migrated, path)
+    assert json.load(open(path, encoding="utf-8"))["version"] == t.STATE_VERSION
+    assert t.load_state(path) == migrated
+print("VERSION_ONE_MIGRATION_OK")
+
 # --- Migrated keys are canonical and unknown markers are refused (#1319/#1321) ---
 with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
     path = os.path.join(tmp, "arena_tournaments.json")
@@ -213,10 +274,10 @@ with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
         }
     )
     padded = t.load_state(path)
-    assert list(padded["ratings"]) == ["a"], padded["ratings"]
+    assert list(padded["league"]["ratings"]) == ["a"], padded["league"]["ratings"]
     assert t.rating(padded, "A") == 1234.5
-    t._row(padded, "A")
-    assert list(padded["ratings"]) == ["a"], padded["ratings"]
+    t.record_match(padded, "A", "B", 1.0)
+    assert list(padded["league"]["ratings"]) == ["a", "b"], padded["league"]["ratings"]
 
     write_state(
         {
@@ -228,9 +289,9 @@ with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
         }
     )
     collided = t.load_state(path)
-    assert list(collided["ratings"]) == ["a"], collided["ratings"]
+    assert list(collided["league"]["ratings"]) == ["a"], collided["league"]["ratings"]
     assert t.rating(collided, "A") == 1234.5
-    assert collided["ratings"]["a"]["matches"] == 12
+    assert collided["league"]["ratings"]["a"]["matches"] == 12
 
     write_state(
         {
@@ -246,12 +307,19 @@ with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
         assert json.load(handle)["version"] == t.STATE_VERSION
 print("LOADER_CANONICAL_KEYS_OK")
 
+
 # --- Floor bouts conserve rating total and report applied changes (#1313) ---
-floored = t.new_state()
-floored["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 100})
-floored["ratings"]["b"] = t._rating_row("b", {"name": "B", "rating": 100})
+def seeded(rows):
+    state = t.new_state()
+    state["league"] = LeagueBook({"ratings": rows}).snapshot()
+    return state
+
+
+floored = seeded({"a": {"name": "A", "rating": 100}, "b": {"name": "B", "rating": 100}})
 for seed in range(4):
-    before = {row["name"]: row["rating"] for row in floored["ratings"].values()}
+    before = {
+        row["name"]: row["rating"] for row in floored["league"]["ratings"].values()
+    }
     bracket, _ = t.run_tournament(
         floored,
         ["A", "B"],
@@ -266,44 +334,40 @@ for seed in range(4):
     )
     assert match["deltas"] == list(applied), match["deltas"]
     assert sum(applied) == 0.0, applied
-    assert sum(row["rating"] for row in floored["ratings"].values()) == 200.0
-assert floored["clamps"] == 4, floored["clamps"]
+    assert sum(row["rating"] for row in floored["league"]["ratings"].values()) == 200.0
+assert floored["league"]["clamps"] == 4, floored["league"]["clamps"]
 assert floored["history"][-1]["deltas"] == match["deltas"]
 
-draw = t.new_state()
-draw["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 100})
-draw["ratings"]["b"] = t._rating_row("b", {"name": "B", "rating": 100})
+draw = seeded({"a": {"name": "A", "rating": 100}, "b": {"name": "B", "rating": 100}})
 assert t.record_match(draw, "A", "B", 0.5) == (0.0, 0.0)
-assert draw["clamps"] == 0 and draw["season_matches"] == 1
+assert draw["league"]["clamps"] == 0 and draw["league"]["season_matches"] == 1
 
-partial = t.new_state()
-partial["ratings"]["a"] = t._rating_row("a", {"name": "A", "rating": 110})
-partial["ratings"]["b"] = t._rating_row("b", {"name": "B", "rating": 100})
+partial = seeded({"a": {"name": "A", "rating": 110}, "b": {"name": "B", "rating": 100}})
 assert t.record_match(partial, "A", "B", 0.0) == (-10.0, 10.0)
-assert partial["ratings"]["a"]["rating"] == 100.0
-assert partial["ratings"]["b"]["rating"] == 110.0
-assert partial["clamps"] == 1
+assert partial["league"]["ratings"]["a"]["rating"] == 100.0
+assert partial["league"]["ratings"]["b"]["rating"] == 110.0
+assert partial["league"]["clamps"] == 1
 print("FLOOR_CLAMP_CONSERVATION_OK")
 
 # --- A closed season keeps the standings it had at close (#1314) ---
 history_state = t.new_state()
 t.record_match(history_state, "A", "B", 1.0)
 t.record_match(history_state, "A", "B", 1.0)
-history_state["season_matches"] = 24
+history_state["league"]["season_matches"] = 24
 closed = t.rotate_season(history_state)
 assert closed is not None
-live_ids = {id(row) for row in history_state["ratings"].values()}
+live_ids = {id(row) for row in history_state["league"]["ratings"].values()}
 assert all(id(row) not in live_ids for row in closed["standings"])
 closed_at_close = json.loads(json.dumps(closed["standings"], sort_keys=True))
 t.record_match(history_state, "A", "B", 0.0)
 t.record_match(history_state, "A", "B", 0.0)
 assert closed["standings"] == closed_at_close, closed["standings"]
-assert history_state["past_seasons"][0] == closed
+assert history_state["league"]["past_seasons"][0] == closed
 with tempfile.TemporaryDirectory(prefix="arena-history-") as tmp:
     path = os.path.join(tmp, "arena_tournaments.json")
     assert t.save_state(history_state, path)
     saved = json.load(open(path, encoding="utf-8"))
-    assert saved["past_seasons"][0]["standings"] == closed_at_close
+    assert saved["league"]["past_seasons"][0]["standings"] == closed_at_close
 
 legacy_rows = [{"name": "A", "rating": 1030.53}]
 migrated = t._migrate(
@@ -313,9 +377,9 @@ migrated = t._migrate(
         "past_seasons": [{"season": 1, "matches": 24, "standings": legacy_rows}],
     }
 )
-assert migrated["past_seasons"][0]["standings"] == legacy_rows
-assert migrated["past_seasons"][0]["standings"] is not legacy_rows
-assert migrated["past_seasons"][0]["standings"][0] is not legacy_rows[0]
+assert migrated["league"]["past_seasons"][0]["standings"] == legacy_rows
+assert migrated["league"]["past_seasons"][0]["standings"] is not legacy_rows
+assert migrated["league"]["past_seasons"][0]["standings"][0] is not legacy_rows[0]
 print("CLOSED_SEASON_IMMUTABILITY_OK")
 
 # --- A bout rejects names that resolve to one row (#1315) ---
@@ -338,12 +402,12 @@ assert collision == t.new_state(), collision
 
 clean = t.new_state()
 deltas = t.record_match(clean, "Alpha", "Beta", 1.0)
-assert clean["ratings"]["alpha"]["rating"] == 1016.0
-assert clean["ratings"]["beta"]["rating"] == 984.0
+assert clean["league"]["ratings"]["alpha"]["rating"] == 1016.0
+assert clean["league"]["ratings"]["beta"]["rating"] == 984.0
 assert deltas == (16.0, -16.0), deltas
 assert deltas == (
-    round(clean["ratings"]["alpha"]["rating"] - t.DEFAULT_RATING, 2),
-    round(clean["ratings"]["beta"]["rating"] - t.DEFAULT_RATING, 2),
+    round(clean["league"]["ratings"]["alpha"]["rating"] - DEFAULT_RATING, 2),
+    round(clean["league"]["ratings"]["beta"]["rating"] - DEFAULT_RATING, 2),
 )
 print("DISTINCT_COMPETITORS_OK")
 
