@@ -10,7 +10,11 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGETS = ("src/server.py", "src/ml/conductor/registry.py")
+TARGETS = (
+    "src/server.py",
+    "src/ml/conductor/registry.py",
+    "src/ml/conductor/registry_store.py",
+)
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 
 
