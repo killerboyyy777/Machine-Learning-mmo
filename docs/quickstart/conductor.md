@@ -4,8 +4,7 @@ End result: a 20-second soak with 4 agents that writes `soak_run/soak_report.jso
 
 ## What it assumes
 
-- A server running on `ws://localhost:8765`. See [Run the game server](server.md).
-- The server dependencies installed.
+- A checkout with the server dependencies installed. Step 1 starts the server.
 
 ## Steps
 

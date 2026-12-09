@@ -19,7 +19,7 @@ A server running on port 8765 with its dashboard on port 8766. See [Run the game
    curl http://localhost:8766/health
    ```
 
-4. Turn on metrics when you need them, then scrape them:
+4. Stop the running server, restart it with metrics on, then scrape them:
 
    ```bash
    TEXTMMO_METRICS=1 python src/server.py
@@ -29,17 +29,17 @@ A server running on port 8765 with its dashboard on port 8766. See [Run the game
 5. Render the terminal UI, which mirrors the same tabs:
 
    ```bash
-   python -m tui --once
+   PYTHONPATH=src python -m tui --once
    ```
 
-   Drop `--once` for the interactive view.
+   On PowerShell, set `$env:PYTHONPATH = 'src'` first. Drop `--once` for the interactive view.
 
 ## The complete result
 
 ```bash
 python src/server.py
 curl http://localhost:8766/api/state
-python -m tui --once
+PYTHONPATH=src python -m tui --once
 ```
 
 ## What next

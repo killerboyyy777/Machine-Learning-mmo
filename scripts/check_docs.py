@@ -439,7 +439,7 @@ def check_signatures(declared, api):
 
 def check_examples():
     for path in (
-        [LEARN]
+        [LEARN, ROOT / "GLOSSARY.md"]
         + sorted(DOCS.rglob("*.md"))
         + [
             ROOT / "CONTRIBUTING.md",
@@ -545,7 +545,7 @@ def check_cross_links(declared):
 
 def check_links():
     for path in (
-        [LEARN]
+        [LEARN, ROOT / "GLOSSARY.md"]
         + sorted(DOCS.rglob("*.md"))
         + [
             ROOT / "CONTRIBUTING.md",
@@ -617,7 +617,7 @@ def check_urls(write=False):
     committed = [line for line in read(URLS_FILE).splitlines() if line.strip()]
     aliases = {}
     if ALIASES_FILE.exists():
-        aliases = json.loads(read(ALIASES_FILE))
+        aliases = json.loads(read(ALIASES_FILE)).get("aliases", {})
     mapped = [aliases.get(entry, entry) for entry in committed]
     missing = sorted(set(mapped) - set(current))
     added = sorted(set(current) - set(mapped))

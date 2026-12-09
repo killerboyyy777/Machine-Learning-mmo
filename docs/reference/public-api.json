@@ -101,6 +101,6 @@
     {"name": "harness", "page": "programs.md", "source": "src/harness/__main__.py"}
   ],
   "excluded_alls": {
-    "ml.ml_botfarm": "A trainer module, not a library entry point. Its __all__ re-exports names that are documented from their own modules (TextMMOEnv, LinearQAgent, flatten_obs, ScriptedPolicy) plus trainer internals."
+    "ml.ml_botfarm": "A trainer module, not a library entry point. Its __all__ re-exports names that are documented from their own modules (TextMMOEnv, LinearQAgent, flatten_obs) plus trainer internals, including ScriptedPolicy, which is not a supported library export."
   }
 }

@@ -4,8 +4,7 @@ End result: a linear agent trained against a local server, and a four-bot farm r
 
 ## What it assumes
 
-- A server running on `ws://localhost:8765`. See [Run the game server](server.md).
-- The server dependencies installed (`pip install -r requirements.txt`).
+- A checkout with the server dependencies installed (`pip install -r requirements.txt`). Step 1 starts the server.
 
 ## Steps
 
@@ -23,7 +22,7 @@ End result: a linear agent trained against a local server, and a four-bot farm r
 
    The agent connects as `MLAgent`, explores with epsilon-greedy, and saves its weights every 100 steps by default.
 
-3. Or run a farm of four scripted bots:
+3. Or run a farm of four training bots:
 
    ```bash
    python src/ml/ml_botfarm.py --bots 4

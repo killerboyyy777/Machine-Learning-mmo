@@ -45,6 +45,7 @@ End result: a custom agent plugin registered and running inside a soak.
 ## The complete result
 
 ```bash
+# after step 1 creates plugins/hello.py
 python src/ml/conductor/soak.py --agents 4 --duration 20 --min-agents 1 --slot hello:speed=5
 ```
 

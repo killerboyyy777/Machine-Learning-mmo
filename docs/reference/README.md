@@ -29,6 +29,6 @@ Each entry gives the signature, what the export does, and a link to the Learn se
 
 ## Conventions
 
-- An anchor is the export name, lowercased, such as `#TextMMOEnv` becoming `#textmmoenv`.
+- An anchor is the export name, lowercased, so `TextMMOEnv` becomes `#textmmoenv`.
 - A name that exists in two modules gets one entry per page, and the link names the page.
 - A signature is the first code block under an entry. The check compares it with the source, so a rename in the code fails the build until the entry is updated.

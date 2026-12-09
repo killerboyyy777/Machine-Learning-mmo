@@ -12,14 +12,18 @@ Task: change rooms, NPCs, items, or recipes, and see the change in a running ser
 1. Edit `src/world.json`. A room is a record under `rooms`:
 
    ```json
-   "town_square": {
-     "name": "Town Square",
-     "region": "town",
-     "density": 11,
-     "description": "A worn stone square at the heart of town.",
-     "shelter": false,
-     "exits": {"north": "forest_edge", "east": "old_shop", "south": "graveyard", "west": "market"},
-     "rest_area": true
+   {
+     "rooms": {
+       "town_square": {
+         "name": "Town Square",
+         "region": "town",
+         "density": 11,
+         "description": "A worn stone square at the heart of town.",
+         "shelter": false,
+         "exits": {"north": "forest_edge", "east": "old_shop", "south": "graveyard", "west": "market"},
+         "rest_area": true
+       }
+     }
    }
    ```
 

@@ -23,21 +23,19 @@ Pick the mode you came for. Each quick start ends with working code.
 | Watch or drive the dashboard | [Use the dashboard](docs/quickstart/dashboard.md) |
 | Write or run plugins | [Use plugins](docs/quickstart/plugins.md) |
 
-The rest of this page is Learn: each section teaches one concept, in the order they build on each other. The [docs index](docs/README.md) maps the task recipes in [docs/guides](docs/guides/) and the Reference in [docs/reference](docs/reference/), which has one entry per public export.
+The concept sections below are Learn: each teaches one concept, in the order they build on each other. The operational sections near the end cover configuration, packaging, and project history. The [docs index](docs/README.md) maps the task recipes in [docs/guides](docs/guides/) and the Reference in [docs/reference](docs/reference/), which has one entry per public export. [GLOSSARY.md](GLOSSARY.md) fixes the terms.
 
 ## Rooms
 
-The world is a graph of rooms, defined in `src/world.json`. Each room has an id, a name, exits, and flags such as `wild` or `shelter`. The world in this repository holds 43 rooms. NPCs, ground items, gather nodes, merchants, and players all live in a room, and most commands act only on what shares the room: `take`, `attack`, `buy`, `gather`, `heal`.
+The world is a graph of rooms, defined in `src/world.json`. Each room has an id, a name, exits, and flags such as `wild` or `shelter`. The world in this repository holds 43 rooms in the map. NPCs, ground items, gather nodes, merchants, and players all live in a room, and most commands act only on what shares the room: `take`, `attack`, `buy`, `gather`, `heal`.
 
 `world.json` also defines NPCs, items, recipes, companions, gather nodes, regions, and the start room. Edit it and restart the server to load changes. Validation at load (`validate_world`) rejects inconsistent content, such as a gather node that yields a fighter-only material.
-
-Some rooms exist only at runtime, such as a dungeon floor or an arena match. [Arena](#arena) covers match rooms.
 
 ## The tick
 
 The server is one asyncio process, and the world advances in ticks. The NPC loop runs every 3 seconds (`NPC_TICK_SECONDS`): it moves NPCs, respawns them and their gather nodes, applies burn and buff ticks, and drives the other timed world rules. Craft jobs count ticks. Bank interest pays on a world tick. A fire arrow burns for two world ticks.
 
-The simulation advances in steps, not wall-clock time, so a fingerprint of simulation state is comparable across runs. [Balance measurement](#balance-measurement) relies on that: its fingerprint hashes simulation state and keeps wall-clock fields out.
+The simulation advances in steps, not wall-clock time, so a fingerprint of simulation state is comparable across runs.
 
 ## The protocol
 
@@ -136,7 +134,7 @@ Market and commission rows that fail validation are dropped with a warning, and 
 
 A checkpoint is a saved policy, not world state. Every save embeds provenance through [`checkpoint_version()`](docs/reference/ml.md#checkpoint_version): the git SHA, a config hash over `server_config.json` and `ml_config.json`, the canonical `world.json` hash, the observation and action dimensions, and a timestamp. The world hash is a separate field, so checkpoints saved before it existed keep their old config hash and are treated as world-compatible. Changing rooms, NPCs, items, or recipes changes the world hash and marks older checkpoints as world drift.
 
-Loaders enforce the dimensions structurally. A checkpoint trained with 225 inputs cannot load into the 228-input environment, so agents retrain after an observation change. Goal-conditioned training with HER widens the policy input, so a checkpoint saved without it is refused on load.
+Loaders enforce the dimensions structurally, so a checkpoint trained against a different observation or action size is refused, and an agent retrains after an observation change. Goal-conditioned training with HER widens the policy input, so a checkpoint saved without it is refused on load.
 
 ## The registry
 
@@ -164,19 +162,13 @@ The defaults are 50 agents, a one-hour duration, and `--min-agents 40`. The run 
 
 The `--min-agents` gate is honest: fewer agents alive at the end is a failure, not a warning. Soak runs are also where churn parameters matter: `--arrivals` and `--lifetime` shape how many agents arrive and how long they last, and the defaults hold the cap with headroom for churn dips.
 
-The Docker compose stack can run a soak for you. The `soak` profile starts a one-shot conductor:
-
-```bash
-docker compose --profile soak up soak
-```
-
-That service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 is not published to the host, and GM has no authentication, so leave it that way; publishing it does not bypass the gate (see [SECURITY.md](SECURITY.md)).
+The Docker compose stack can run a soak for you: the `soak` profile starts a one-shot conductor, and [Docker](#docker) has the command. That service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 is not published to the host, and GM has no authentication, so leave it that way; publishing it does not bypass the gate (see [SECURITY.md](SECURITY.md)).
 
 ## PBT
 
 Population-based training treats the agent pool as a population under selection. Each agent's episode reports one fitness number. After a round, the exploit step copies the best weights over the worst agents, and the explore step perturbs their hyperparameters. Selection therefore improves both the policy and its settings.
 
-PBT is opt-in. `python3 src/ml/conductor/soak.py --pbt` enrolls agents, reports one fitness per episode, and emits exploit and reload events in the metrics and structured logs. The default soak does not enroll or report fitness, so liveness and replay stay comparable across runs. The [PBT manager entry](docs/reference/conductor.md#pbtmanager) covers the class.
+`python3 src/ml/conductor/soak.py --pbt` enrolls agents, reports one fitness per episode, and emits exploit and reload events in the metrics and structured logs. The [PBT manager entry](docs/reference/conductor.md#pbtmanager) covers the class.
 
 ## Crafting economy
 
@@ -212,7 +204,7 @@ The effect flags add three dimensions, from 225 to 228. A checkpoint trained wit
 
 ## Companions
 
-Adopt a wolf, mule, or sheep companion, then summon it. Companions earn a share of your XP and level up to 10; the wiki has the details. The `stats` command returns a read-only companion sheet with `name, species, level, hp, max_hp, attack, defense, passive, script_state`. The dashboard Agents tab and the TUI Agents panel show the same fields. DroneLang scripts drive companion actions through `companion script set|show|clear`.
+Adopt a wolf, mule, or sheep companion, then summon it. Companions earn a share of your XP and level up to 10; the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) has the details. The `stats` command returns a read-only companion sheet with `name, species, level, hp, max_hp, attack, defense, passive, script_state`. The dashboard Agents tab and the TUI Agents panel show the same fields. DroneLang scripts drive companion actions through `companion script set|show|clear`.
 
 `companion breed <player>` sends an offer. It charges nobody and creates no offspring until the target opts in. The target accepts with `companion breed_accept <offer id>` and declines with `companion breed_decline <offer id>`. The sender withdraws with `companion breed_cancel <offer id>`. Offers expire after 60 seconds, the queue holds 32, and a target can hold four. Acceptance rechecks both players online in the same room, both pets awake above 60% health, passive traits within 0.25 of each other, both balances, and both pet caps. Only acceptance debits both owners, credits the treasury, and adds the offspring to the sender's stable. The weaker pet costs more. The offspring blends passive traits with a bounded mutation and inherits drifted caps.
 
@@ -222,7 +214,7 @@ A versioned journal in `breeding_journal.json` records the debit, treasury credi
 
 Found and run a guild at the Adventurers Guild hall. A guild has a shared vault, three ranks (member, officer, leader), a configurable permission table, and a 500-entry audit log. `guild transfer` proposes gold to another guild and `guild accept` completes it. Nothing is escrowed, and the server re-checks the sending vault when the offer is accepted. Either side can close a proposal early. The receiver runs `guild decline` (leader or officer) and the sender runs `guild cancel`. Both write terminal audit rows on each side and notify the other guild.
 
-An offer costs the target an audit row whether or not anyone accepts it. Both the queue and the day are bounded: three offers waiting with one guild, twenty in total, an hour to answer, and per target ten received from any one sender and twenty from everyone combined in a rolling day. Declining frees the queue, not the day. Pending offers and the rolling caps are stored in `guilds.json` and survive a restart. The wiki covers the vault, rank, and withdrawal rules.
+An offer costs the target an audit row whether or not anyone accepts it. Both the queue and the day are bounded: three offers waiting with one guild, twenty in total, an hour to answer, and per target ten received from any one sender and twenty from everyone combined in a rolling day. Declining frees the queue, not the day. Pending offers and the rolling caps are stored in `guilds.json` and survive a restart. The [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) covers the vault, rank, and withdrawal rules.
 
 ## Arena
 

@@ -10,7 +10,7 @@ Task: replace the score reward with an expression over the per-step signal vecto
 
 ## Steps
 
-1. Pick the signals you want. `python -c "from ml.reward_dsl import reference; print(reference())"` prints the vocabulary. It includes `score_delta`, `xp_delta`, `gold_delta`, `inv_delta`, `profit`, `deaths`, `hp_frac`, `social`, `steps`, and `steps_since_death`, plus `abs`, `ceil`, `clamp`, `floor`, `max`, `min`, and `sign`.
+1. Pick the signals you want. `python -c "from ml.reward_dsl import reference; print(reference())"` prints the vocabulary. It includes `score_delta`, `xp_delta`, `level_delta`, `gold_delta`, `inv_delta`, `profit`, `deaths`, `hp_frac`, `social`, `steps`, and `steps_since_death`, plus `abs`, `ceil`, `clamp`, `floor`, `max`, `min`, and `sign`.
 
 2. Check that the formula compiles:
 

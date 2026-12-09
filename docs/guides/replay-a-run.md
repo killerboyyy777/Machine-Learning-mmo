@@ -46,3 +46,5 @@ Task: record per-agent transcripts during a soak, then replay one offline and ke
 ```bash
 PYTHONPATH=src python -m ml.replay transcripts/<agent_id>.jsonl --fast --out replay-artifact.json
 ```
+
+On PowerShell, run `$env:PYTHONPATH = 'src'` first and drop the `PYTHONPATH=src` prefix.

@@ -1,13 +1,13 @@
 # Documentation
 
-The in-repo documentation has three sections, and each owns one kind of fact.
+The in-repo documentation has four parts, and each owns one kind of fact.
 
-- **Learn** is [the README](../README.md). It names the problems the engine solves, then teaches each concept once in the order they build on each other. It is the home of every explanation.
+- **Learn** is [the README](../README.md). It names the problems the engine solves, then teaches each concept once in the order they build on each other. Within the repository, it is the home of every explanation.
 - **Quick starts** are here in `docs/quickstart/`. Each one is the shortest path from install to working code for one mode of use.
 - **Guides** are in `docs/guides/`. Each one covers a single task.
 - **Reference** is in `docs/reference/`. It has one entry per public export, written by hand from the source.
 
-A fact lives in exactly one place. Learn owns the explanation, Reference owns the interface, and a Guide links to both instead of restating them.
+[GLOSSARY.md](../GLOSSARY.md) fixes the sense of each term. A fact lives in exactly one place: Learn owns the explanation, Reference owns the interface, and a Guide links to both instead of restating them.
 
 ## Quick starts
 
