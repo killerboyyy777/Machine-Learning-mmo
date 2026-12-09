@@ -70,6 +70,13 @@ for wid in (
     "cfgPath",
     "cfgRestart",
     "themeToggle",
+    "arenaSeason",
+    "arenaBrackets",
+    "arenaNoBrackets",
+    "arenaTournamentLegend",
+    "arenaTournamentStandings",
+    "arenaNoTournamentStandings",
+    "arenaPastSeasons",
 ):
     assert f'id="{wid}"' in html, f"missing widget {wid}"
 # Players tab split out of World (more tabs, less content each).

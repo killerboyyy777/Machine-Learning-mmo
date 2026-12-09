@@ -675,7 +675,7 @@ def render_dungeon(snapshot, rows=ACTIVITY_ROWS):
 
 
 def render_arena(snapshot, rows=ACTIVITY_ROWS):
-    """Arena tab: live matches, the ladder and recent results (#654)."""
+    """Arena tab: live matches, the ladder, tournaments and recent results."""
     arena = snapshot.get("arena") or {}
     return Group(
         Text("Live matches", style="bold"),
@@ -683,6 +683,15 @@ def render_arena(snapshot, rows=ACTIVITY_ROWS):
         Text(""),
         Text("Ladder", style="bold"),
         _arena_ladder(arena),
+        Text(""),
+        Text("Tournament standings", style="bold"),
+        _arena_tournament_standings(arena),
+        Text(""),
+        Text("Brackets", style="bold"),
+        _arena_brackets(arena),
+        Text(""),
+        Text("Closed seasons", style="bold"),
+        _arena_closed_seasons(arena),
         Text(""),
         Text("Recent results", style="bold"),
         _arena_results(arena),
@@ -743,6 +752,107 @@ def _arena_ladder(arena):
             f"{wins}/{losses}/{draws}",
         )
     return table
+
+
+def _arena_tournament_standings(arena):
+    tournaments = arena.get("tournaments") or {}
+    rows_ = [r for r in (tournaments.get("standings") or []) if isinstance(r, dict)]
+    header = Text(
+        f"season {int(_as_float(tournaments.get('season'), 1))}: "
+        f"{int(_as_float(tournaments.get('season_matches')))}"
+        f"/{int(_as_float(tournaments.get('season_limit')))} matches, "
+        f"{int(_as_float(tournaments.get('standings_size')))} rated, "
+        f"{int(_as_float(tournaments.get('bracket_count')))} tournaments",
+        style="dim",
+    )
+    if not rows_:
+        return Group(header, Text("no tournament standings yet", style="dim italic"))
+    table = _table(
+        [
+            ("#", {"justify": "right", "no_wrap": True}),
+            ("competitor", {"overflow": "ellipsis"}),
+            ("rating", {"justify": "right", "no_wrap": True}),
+            ("peak", {"justify": "right", "no_wrap": True}),
+            ("w/l/d", {"justify": "right", "no_wrap": True}),
+        ]
+    )
+    for place, row in enumerate(rows_, start=1):
+        table.add_row(
+            str(place),
+            str(row.get("name") or "?"),
+            f"{_as_float(row.get('rating')):.0f}",
+            f"{_as_float(row.get('peak')):.0f}",
+            f"{int(_as_float(row.get('wins')))}/"
+            f"{int(_as_float(row.get('losses')))}/"
+            f"{int(_as_float(row.get('draws')))}",
+        )
+    return Group(header, table)
+
+
+def _arena_brackets(arena):
+    tournaments = arena.get("tournaments") or {}
+    brackets = [b for b in (tournaments.get("brackets") or []) if isinstance(b, dict)]
+    if not brackets:
+        return Text("no tournaments recorded", style="dim italic")
+    table = _table(
+        [
+            ("tournament", {"no_wrap": True}),
+            ("round", {"justify": "right", "no_wrap": True}),
+            ("matches", {"overflow": "ellipsis"}),
+        ]
+    )
+    for bracket in reversed(brackets):
+        label = (
+            f"#{int(_as_float(bracket.get('id')))} "
+            f"champion {bracket.get('champion') or '?'}"
+        )
+        for rnd in bracket.get("rounds") or []:
+            if not isinstance(rnd, dict):
+                continue
+            pairs = []
+            for match in rnd.get("matches") or []:
+                if not isinstance(match, dict):
+                    continue
+                pairs.append(
+                    f"{match.get('a') or '?'} "
+                    f"{_as_float(match.get('score_a')):.1f} "
+                    f"{match.get('b') or '?'}"
+                )
+            table.add_row(
+                label,
+                str(int(_as_float(rnd.get("round")))),
+                " | ".join(pairs) or "-",
+            )
+    return table
+
+
+def _arena_closed_seasons(arena):
+    tournaments = arena.get("tournaments") or {}
+    seasons = [
+        s for s in (tournaments.get("past_seasons") or []) if isinstance(s, dict)
+    ]
+    if not seasons:
+        return Text("no closed seasons yet", style="dim italic")
+    lines = []
+    for season in reversed(seasons):
+        rows_ = [r for r in (season.get("standings") or []) if isinstance(r, dict)]
+        top = ", ".join(
+            f"{index}. {row.get('name') or '?'} {_as_float(row.get('rating')):.0f}"
+            for index, row in enumerate(rows_[:3], start=1)
+        )
+        hidden = max(
+            0,
+            int(_as_float(season.get("standings_size"))) - min(3, len(rows_)),
+        )
+        lines.append(
+            Text(
+                f"season {int(_as_float(season.get('season')))} "
+                f"({int(_as_float(season.get('matches')))} matches): {top}"
+                + (f" and {hidden} more" if hidden else ""),
+                style="dim",
+            )
+        )
+    return Group(*lines)
 
 
 def _arena_results(arena):

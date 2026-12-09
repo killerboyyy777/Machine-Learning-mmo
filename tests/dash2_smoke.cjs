@@ -148,6 +148,20 @@ const live = {
     { id: 1, poster: "A", target: "rat", required_kills: 2, reward_gold: 5,
       reward_xp: 3, status: "open", filled_by: null, created_ts: 1700000000 },
   ],
+  arena: {
+    live: [], ladder: [], recent: [],
+    tournaments: {
+      version: 2, season: 3, season_matches: 5, season_limit: 24, clamps: 1,
+      standings: [{ name: "A", rating: 1016, peak: 1020, wins: 1, losses: 0,
+        draws: 0, matches: 1 }],
+      standings_size: 1,
+      past_seasons: [{ season: 2, matches: 24, standings: [{ name: "B", rating: 990 }],
+        standings_size: 9 }],
+      brackets: [{ id: 4, season: 3, seed: 2, champion: "A",
+        rounds: [{ round: 1, matches: [{ a: "A", b: "B", score_a: 1 }] }] }],
+      bracket_count: 4, match_count: 28, past_season_count: 1,
+    },
+  },
 };
 
 // Runs catalog (#65). /api/runs cannot resolve in the vm -- fetch throws by
@@ -234,6 +248,22 @@ vm.runInContext("renderMarket", sandbox)(live.market);
 const oDesc = els["orders"]._html;
 if (!oDesc.includes(">9<") || !oDesc.includes(">12<") ||
     oDesc.indexOf(">9<") < oDesc.indexOf(">12<")) { failed++; console.error("FAIL orders flip not price-desc"); }
+// Tournament view (#1322): bracket, standings and closed seasons render from
+// the arena snapshot, and the legend names the season.
+const bracketHtml = els["arenaBrackets"]._html;
+if (!bracketHtml.includes("champion") || !bracketHtml.includes("A 1 B")) {
+  failed++; console.error("FAIL tournament bracket render: " + bracketHtml);
+}
+const tourStandings = els["arenaTournamentStandings"]._html;
+if (!tourStandings.includes("A") || !tourStandings.includes("1016")) {
+  failed++; console.error("FAIL tournament standings render: " + tourStandings);
+}
+if (!els["arenaPastSeasons"]._html.includes("closed after 24 matches")) {
+  failed++; console.error("FAIL closed season render: " + els["arenaPastSeasons"]._html);
+}
+if (!els["arenaTournamentLegend"]._text.includes("season 3")) {
+  failed++; console.error("FAIL tournament legend: " + els["arenaTournamentLegend"]._text);
+}
 // Breeding widgets (#317): depth rows ascend, prolific rows rank by
 // count, a parent name cannot inject markup, and missing data is safe.
 const LINEAGE_FIXTURE = {

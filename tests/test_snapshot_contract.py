@@ -229,6 +229,44 @@ for key, value in s["intel"]["counters"].items():
     assert isinstance(value, int), f"intel.counters.{key} is not an int"
     assert value >= 0, f"intel.counters.{key} is negative"
 
+# --- arena block (#654) and its read-only tournament view (#1322) ---
+need(
+    s["arena"],
+    {
+        "queues",
+        "live",
+        "ladder",
+        "ladder_size",
+        "ranked_size",
+        "provisional_size",
+        "min_matches",
+        "recent",
+        "rating_clamps",
+        "tournaments",
+    },
+    "arena",
+)
+need(
+    s["arena"]["tournaments"],
+    {
+        "version",
+        "season",
+        "season_matches",
+        "season_limit",
+        "clamps",
+        "standings",
+        "standings_size",
+        "past_seasons",
+        "past_season_count",
+        "brackets",
+        "bracket_count",
+        "match_count",
+    },
+    "arena.tournaments",
+)
+assert isinstance(s["arena"]["tournaments"]["standings"], list)
+assert isinstance(s["arena"]["tournaments"]["brackets"], list)
+
 # --- history samples (may be empty on fresh boot) ---
 for h in s["history"]:
     need(h, {"ts", "players_online", "top_scores", "market_orders"}, "history sample")

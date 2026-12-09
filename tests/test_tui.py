@@ -1256,7 +1256,7 @@ PANEL_DIGESTS = {
     "players": "344236ec208ee59617a61b4d1e3786ab79030c4cbb0943ab27adbbbe8d71e955",
     "market": "f3c5d59d876bd9218deae9bfa7027e2442c62b247ac0f7e3830c7dee4eeb2f6e",
     "dungeon": "10edec30633dba989c5b35c62a3d63a679ef1e22d9d2d33cce2ee4d7230a4cb1",
-    "arena": "b68ffd1acc1c3bd11aeba4704a32556ad8e4d53c265bd0d8eaf88f7994c8950f",
+    "arena": "61150b249ecaad41559baf2880782301e10c245fa64f62b9361e965d4b9f686d",
     "agents": "dae110ebdfcf91919e5254aa4972c87494bde1e3a56d35558f437aa1fbc177a0",
     "plugins": "3f1daf772fa29accd35e6e9e756ca76602fa25e4c47bc17ad75f19e7c65b3418",
     "quests": "4642e8efbd178f9902e72eda0a36bae2fbb86c9c4cc4eaecaf929ab160249abd",

@@ -411,4 +411,103 @@ assert deltas == (
 )
 print("DISTINCT_COMPETITORS_OK")
 
+# --- The published view is read-only, bounded and shows stored records ----
+with tempfile.TemporaryDirectory(prefix="arena-view-") as tmp:
+    path = os.path.join(tmp, "arena_tournaments.json")
+    viewer = t.new_state()
+    for index in range(6):
+        t.run_tournament(
+            viewer,
+            POPULATION,
+            seed=200 + index,
+            outcome=fixed_result,
+            matches_per_season=14,
+        )
+    assert len(viewer["tournaments"]) == 6
+    assert viewer["league"]["past_seasons"], "six brackets must close seasons"
+    before = json.dumps(viewer, sort_keys=True)
+    assert t.save_state(viewer, path)
+    file_before = open(path, "rb").read()
+
+    shown = t.view(viewer)
+    assert json.dumps(viewer, sort_keys=True) == before, "view mutated the state"
+    assert open(path, "rb").read() == file_before, "view wrote the state file"
+    assert shown["version"] == t.STATE_VERSION
+    assert shown["season"] == viewer["league"]["season"]
+    assert shown["season_matches"] == viewer["league"]["season_matches"]
+    assert shown["season_limit"] == 24
+    assert shown["standings_size"] == len(t.standings(viewer))
+    assert shown["standings"] == t.standings(viewer)[: t.VIEW_STANDINGS]
+    assert round(sum(row["rating"] for row in shown["standings"]), 2) == round(
+        sum(row["rating"] for row in viewer["league"]["ratings"].values()), 2
+    ), "the view changed a rating total"
+    assert shown["bracket_count"] == 6
+    assert len(shown["brackets"]) == t.VIEW_BRACKETS
+    assert shown["brackets"][-1]["id"] == viewer["tournaments"][-1]["id"]
+    assert shown["past_season_count"] == len(viewer["league"]["past_seasons"])
+    assert len(shown["past_seasons"]) == min(
+        t.VIEW_SEASONS, len(viewer["league"]["past_seasons"])
+    )
+    closed = viewer["league"]["past_seasons"][-1]
+    closed_view = shown["past_seasons"][-1]
+    assert closed_view["season"] == closed["season"]
+    assert closed_view["standings_size"] == len(closed["standings"])
+    assert closed_view["standings"][0]["name"] == closed["standings"][0]["name"]
+    assert closed_view["standings"][0]["rating"] == closed["standings"][0]["rating"]
+    assert t.view(viewer) == shown, "the view is not deterministic"
+
+    wide = t.new_state()
+    wide["league"] = LeagueBook(
+        {
+            "ratings": {
+                f"wide{index}": {"name": f"Wide{index}", "rating": 1000 + index}
+                for index in range(30)
+            }
+        }
+    ).snapshot()
+    wide_view = t.view(wide)
+    assert wide_view["standings_size"] == 30
+    assert len(wide_view["standings"]) == t.VIEW_STANDINGS
+    assert wide_view["brackets"] == [] and wide_view["bracket_count"] == 0
+
+    junk = t.view(
+        {
+            "league": {
+                "past_seasons": [
+                    {
+                        "season": 1,
+                        "matches": 3,
+                        "standings": [None, {"name": "A", "rating": "inf"}],
+                    }
+                ]
+            },
+            "tournaments": [
+                None,
+                {
+                    "id": 2,
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "matches": [
+                                {
+                                    "a": "A",
+                                    "b": "B",
+                                    "score_a": 9,
+                                    "deltas": ["nan", 1],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+            "history": "not a list",
+        }
+    )
+    assert junk["brackets"][0]["rounds"][0]["matches"][0]["score_a"] == 1.0
+    assert junk["brackets"][0]["rounds"][0]["matches"][0]["deltas"] == [0.0, 1.0]
+    assert junk["past_seasons"][0]["standings_size"] == 1
+    assert junk["past_seasons"][0]["standings"][0]["rating"] == 100.0
+    assert junk["match_count"] == 0
+print("VIEW_READ_ONLY_OK")
+
 print("ALL_ARENA_TOURNAMENT_OK")

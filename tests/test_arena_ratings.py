@@ -282,9 +282,14 @@ async def main():
         ratings = [row["rating"] for row in ladder]
         assert ratings == sorted(ratings, reverse=True), ratings
         snap = srv.world_snapshot()["arena"]
-        assert {"queues", "live", "ladder", "recent", "rating_clamps"} <= set(
-            snap
-        ), sorted(snap)
+        assert {
+            "queues",
+            "live",
+            "ladder",
+            "recent",
+            "rating_clamps",
+            "tournaments",
+        } <= set(snap), sorted(snap)
         assert snap["live"] == [] and snap["ladder"], snap
         assert snap["ladder_size"] == len(ladder), snap
         looker = mkplayer("RateLooker", 63199)
@@ -321,6 +326,63 @@ async def main():
         status = [f for f in inbox["RateLooker"] if f.get("type") == "arena"][-1]
         assert status["rating"] == srv.ARENA_RATING_FLOOR, status
         print("LADDER_OK")
+
+        # --- The tournament view reads the file and never writes it ------
+        from ml.modes import tournament as tour
+
+        with tempfile.TemporaryDirectory(prefix="arena-view-") as tmp:
+            tour_path = os.path.join(tmp, "arena_tournaments.json")
+            tour_state = tour.new_state()
+            tour.run_tournament(
+                tour_state,
+                ["ViewA", "ViewB", "ViewC", "ViewD"],
+                seed=3,
+                matches_per_season=100,
+            )
+            assert tour.save_state(tour_state, tour_path)
+            tour_before = open(tour_path, "rb").read()
+            shown = srv.tournament_snapshot(tour_path)
+            assert (
+                open(tour_path, "rb").read() == tour_before
+            ), "the server view wrote the tournament file"
+            assert shown["bracket_count"] == 1, shown
+            assert shown["brackets"][0]["champion"], shown["brackets"][0]
+            assert shown["standings_size"] == len(tour.standings(tour_state))
+            assert (
+                shown["standings"][0]["name"] == tour.standings(tour_state)[0]["name"]
+            )
+            tour.run_tournament(
+                tour_state,
+                ["ViewA", "ViewB", "ViewC", "ViewD"],
+                seed=4,
+                matches_per_season=100,
+            )
+            assert tour.save_state(tour_state, tour_path)
+            fresh = srv.tournament_snapshot(tour_path)
+            assert fresh["bracket_count"] == 2, fresh["bracket_count"]
+            legacy = {
+                "version": 1,
+                "season": 2,
+                "ratings": {"legacya": {"name": "LegacyA", "rating": 1234.5}},
+            }
+            with open(tour_path, "w", encoding="utf-8") as handle:
+                json.dump(legacy, handle)
+            legacy_before = open(tour_path, "rb").read()
+            legacy_view = srv.tournament_snapshot(tour_path)
+            assert (
+                open(tour_path, "rb").read() == legacy_before
+            ), "the server view rewrote a version 1 file"
+            assert legacy_view["season"] == 2, legacy_view
+            assert legacy_view["standings"][0]["name"] == "LegacyA", legacy_view
+            assert (
+                srv.tournament_snapshot(os.path.join(tmp, "absent.json"))[
+                    "bracket_count"
+                ]
+                == 0
+            )
+        arena_snap = srv.world_snapshot()["arena"]
+        assert "tournaments" in arena_snap, sorted(arena_snap)
+        print("TOURNAMENT_VIEW_OK")
 
         # --- A forfeit keeps its roster slot and still cancels out --------
         srv.ARENA_RATINGS.pop("ratelooker", None)
