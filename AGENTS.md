@@ -26,9 +26,11 @@ This file is for humans and agents working in this repo.
 
 ## Wiki
 
-The GitHub wiki is a separate repository and is pushed directly, without a PR. Keep it in sync with every release and update. Clone `https://github.com/killerboyyy777/Machine-Learning-mmo.wiki.git` to a local directory, commit there, and push. Keep environment-, machine-, and harness-specific details out of this public repository; put them in private agent config or memory instead.
+The GitHub wiki is the documentation home and a separate repository, pushed directly without a PR. The quick starts, guides, reference pages, glossary, deep dives and release plans live there. Keep it in sync with every release and update. Clone `https://github.com/killerboyyy777/Machine-Learning-mmo.wiki.git` to a local directory, commit there, and push.
 
-Keep only the newest release plan page, such as `v0.19-plan.md`. Older plans bloat the wiki but stay recoverable from the wiki repository's git history. When you publish a new plan, delete the previous one in the same push.
+The README stays in this repository as a short landing page, because PyPI renders it and it is the package's front door. Keep the facts that tests read from it, and link to the wiki for everything deeper. Keep environment-, machine-, and harness-specific details out of this public repository; put them in private agent config or memory instead.
+
+Keep only the newest release plan page in the wiki, such as `v0.49.1-plan.md`. Older plans bloat the wiki but stay recoverable from the wiki repository's git history. When you publish a new plan, delete the previous one in the same push.
 
 ## Comments
 
