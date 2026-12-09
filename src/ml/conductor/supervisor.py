@@ -8,17 +8,16 @@ without affecting other agents.
 import asyncio
 import inspect
 import os
-import queue
 import sys
-import threading
 import time
 import traceback
 import zlib
-from concurrent.futures import Future
 
 import websockets
 
 from ml.transcript import TranscriptWriter
+
+from .lifecycle import AgentLifecycle, LaunchSpec, _PolicyExecutor
 
 # Reconnect backoff for dropped server connections (#290, slice 6/6):
 # exponential per consecutive failure, capped, plus a deterministic
@@ -78,56 +77,6 @@ class PolicyFailure(RuntimeError):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
-
-
-class _PolicyExecutor:
-    """One daemon worker for a plugin's synchronous policy calls (#992).
-
-    ThreadPoolExecutor registers its workers for an atexit join, so a
-    policy that never returns holds the interpreter open at shutdown even
-    after its timeout ended the episode. A daemon worker is never joined:
-    the abandoned call still occupies the thread until the process exits,
-    but it can no longer put a bound on process exit. The queue keeps one
-    call in flight per closure, as the single-worker pool did.
-    """
-
-    def __init__(self, thread_name_prefix="policy"):
-        self._queue = queue.Queue()
-        self._closed = False
-        self._thread = threading.Thread(
-            target=self._work,
-            name=f"{thread_name_prefix}_0",
-            daemon=True,
-        )
-        self._thread.start()
-
-    def _work(self):
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            future, fn, args, kwargs = item
-            if not future.set_running_or_notify_cancel():
-                continue
-            try:
-                future.set_result(fn(*args, **kwargs))
-            except BaseException as exc:
-                future.set_exception(exc)
-
-    def submit(self, fn, *args, **kwargs):
-        if self._closed:
-            raise RuntimeError("cannot schedule new futures after shutdown")
-        future = Future()
-        self._queue.put((future, fn, args, kwargs))
-        return future
-
-    def shutdown(self, wait=False):
-        if self._closed:
-            return
-        self._closed = True
-        self._queue.put(None)
-        if wait:
-            self._thread.join()
 
 
 class AgentTask:
@@ -485,6 +434,7 @@ class Supervisor:
         episode_hook=None,
         transcript_dir=None,
         structured_log=None,
+        lifecycle=None,
     ):
         self.registry = registry
         self.max_concurrent = max_concurrent
@@ -505,34 +455,35 @@ class Supervisor:
         # file of per-step observations/actions/rewards. None writes nothing.
         self._transcript_dir = transcript_dir
         self._structured_log = structured_log
-        self._tasks = {}  # agent_id -> AgentTask
-        # Policy closures are shared by every agent in a slot (one plugin
-        # instance per slot), so the worker that serialises calls belongs to
-        # the closure, not the agent; a rebuilt policy gets a fresh worker
-        # (#176 review).
-        self._policy_executors = {}  # policy closure -> single-worker executor
-        self._policy_users = {}  # policy closure -> live/tearing-down task count
+        # One lifecycle per run owns run state, the task table, the launch
+        # specs and the policy workers. A conductor passes its instance in
+        # so pause/resume and task ownership speak about the same run.
+        self._lifecycle = lifecycle if lifecycle is not None else AgentLifecycle()
         # #176: faults and retirements per policy closure. Keyed the same
         # way as the executors, so one broken plugin instance is retired
         # rather than every agent that happened to be handed it.
         self._policy_faults = {}  # policy closure -> consecutive faults
         self._policy_failed = {}  # policy closure -> reason it was retired
-        # Launch specs per agent so PBT exploit can restart losers with
-        # fresh envs/policies that reload the copied weights (#228).
-        # policy_factory(checkpoint_path, hparams) rebuilds (policy, learn,
-        # reward) from the loser's checkpoint file; None keeps the stored
-        # closure and hooks.
-        self._specs = (
-            {}
-        )  # agent_id -> (env_factory, policy_fn, max_steps, step_timeout, policy_factory, learn_hook, reward_hook, policy_timeout, telemetry)
         self._lock = asyncio.Lock()
 
+    @property
+    def _tasks(self):
+        return self._lifecycle.tasks
+
+    @property
+    def _specs(self):
+        return self._lifecycle.specs
+
+    @property
+    def _policy_executors(self):
+        return self._lifecycle.policy_executors
+
+    @property
+    def _policy_users(self):
+        return self._lifecycle.policy_users
+
     def _drop_specs(self, agent_ids):
-        for aid in agent_ids:
-            try:
-                self._specs.pop(aid, None)
-            except Exception:
-                pass
+        self._lifecycle.drop_specs(agent_ids)
 
     def _log_death(self, agent_id, episodes, total_reward, error=None):
         if self._metrics is None:
@@ -564,52 +515,12 @@ class Supervisor:
             pass
 
     def _executor_for(self, policy_fn):
-        """The single-worker executor a policy closure runs on (#176 review).
-
-        Agents in one slot share one plugin instance through one closure, so
-        they share this worker and ``act`` is never entered twice at once. A
-        wedged call therefore blocks only the plugin that wedged, never the
-        loop's default pool that healthy agents behind other plugins use.
-        Keyed by the closure itself; an unhashable callable returns None and
-        the task falls back to its own worker.
-        """
-        try:
-            executor = self._policy_executors.get(policy_fn)
-            if executor is None:
-                executor = _PolicyExecutor()
-                self._policy_executors[policy_fn] = executor
-            self._policy_users[policy_fn] = self._policy_users.get(policy_fn, 0) + 1
-            return executor
-        except TypeError:
-            return None
+        """The single-worker executor a policy closure runs on (#176 review)."""
+        return self._lifecycle.executor_for(policy_fn)
 
     def _release_policy(self, at):
-        """Drop a task's hold on its worker; retire it at zero users (#845).
-
-        A restart tears the old task down while the replacement launches, so
-        the count includes tearing-down tasks: a shared closure keeps its
-        worker until the last task using it has finished teardown. A task
-        cancelled before its first step never runs its own teardown, hence
-        the idempotent flag: shutdown releases it instead.
-        """
-        if at._policy_released:
-            return
-        at._policy_released = True
-        try:
-            policy_fn = at.policy_fn
-            users = self._policy_users.get(policy_fn, 0) - 1
-            if users > 0:
-                self._policy_users[policy_fn] = users
-                return
-            self._policy_users.pop(policy_fn, None)
-            executor = self._policy_executors.pop(policy_fn, None)
-            if executor is not None:
-                executor.shutdown(wait=False)
-        except TypeError:
-            # An unhashable policy has no shared-worker entry, but its task
-            # still owns a lazy executor that must die with the task.
-            if at._own_executor is not None:
-                at._own_executor.shutdown(wait=False)
+        """Drop a task's hold on its worker; retire it at zero users (#845)."""
+        return self._lifecycle.release_policy(at)
 
     def _record_policy_fault(self, policy_fn, reason):
         """Count a plugin-side failure; retire the policy at the limit (#176).
@@ -761,17 +672,20 @@ class Supervisor:
                 telemetry=telemetry,
                 fault_policy_fn=fault_policy_fn,
             )
-            self._tasks[agent_id] = at
-            self._specs[agent_id] = (
-                env_factory,
-                policy_fn,
-                max_steps,
-                step_timeout,
-                policy_factory,
-                learn_hook,
-                reward_hook,
-                policy_timeout,
-                telemetry,
+            self._lifecycle.install(
+                agent_id,
+                LaunchSpec(
+                    env_factory=env_factory,
+                    policy_fn=policy_fn,
+                    max_steps=max_steps,
+                    step_timeout=step_timeout,
+                    policy_factory=policy_factory,
+                    learn_hook=learn_hook,
+                    reward_hook=reward_hook,
+                    policy_timeout=policy_timeout,
+                    telemetry=telemetry,
+                ),
+                at,
             )
             at.task = asyncio.ensure_future(self._run_with_recovery(at))
             return True
@@ -832,10 +746,9 @@ class Supervisor:
             if not expired:
                 # A restart installs a fresh task and spec while this one is
                 # shutting down; its teardown must not drop the replacement.
-                owns_spec = self._tasks.get(at.agent_id) is at
-                if owns_spec:
-                    self._tasks.pop(at.agent_id, None)
-                    self._drop_specs((at.agent_id,))
+                if self._lifecycle.owns(at.agent_id, at):
+                    self._lifecycle.pop_task(at.agent_id)
+                    self._lifecycle.drop_specs((at.agent_id,))
             self._release_policy(at)
             # The agent isn't running anymore (cancelled, crashed, or
             # reaped): drop it from the mixer too, or dead ids pile up in
@@ -843,7 +756,7 @@ class Supervisor:
             # may already have installed and assigned a replacement, so the
             # teardown only clears the floor when no other task owns the id.
             if self._mixer is not None:
-                current = self._tasks.get(at.agent_id)
+                current = self._lifecycle.task(at.agent_id)
                 if current is None or current is at:
                     try:
                         self._mixer.remove_agent(at.agent_id)
@@ -851,30 +764,13 @@ class Supervisor:
                         pass
 
     async def _shutdown(self, at):
-        """Cancel a task and close its env (idempotent, never raises,
-        never blocks longer than a bounded close)."""
-        if at is None:
-            return
-        try:
-            await asyncio.wait_for(at.aclose(), 15.0)
-        except Exception:
-            pass
-        task = at.task
-        if task is not None and not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), 5.0)
-            except (asyncio.CancelledError, Exception):
-                pass
-        # Only retire the worker once the old task has finished teardown:
-        # restart overlaps that teardown with the relaunch, and a task killed
-        # before its first step never runs its own release (#845).
-        if task is None or task.done():
-            self._release_policy(at)
+        """Cancel a task and close its env (bounded, idempotent, no raise)."""
+        await self._lifecycle.shutdown(at)
 
     async def stop_agent(self, agent_id):
         async with self._lock:
-            at = self._tasks.pop(agent_id, None)
-            self._drop_specs((agent_id,))
+            at = self._lifecycle.pop_task(agent_id)
+            self._lifecycle.drop_specs((agent_id,))
         await self._shutdown(at)
 
     async def restart_agent(self, agent_id, hparams=None, env_factory=None):
@@ -897,19 +793,20 @@ class Supervisor:
         any running task untouched.
         """
         async with self._lock:
-            spec = self._specs.get(agent_id)
+            spec = self._lifecycle.spec(agent_id)
         if spec is None:
             return False
+        spec = LaunchSpec(*spec)
         entry = self.registry.get(agent_id)
         if entry is None or not entry.alive:
-            self._drop_specs((agent_id,))
+            self._lifecycle.drop_specs((agent_id,))
             return False
         if self.policy_disabled(spec[1]):
             # PBT must not hand a retired plugin another agent (#176): the
             # restart would fault again and trip the same limit.
             return False
         async with self._lock:
-            at = self._tasks.pop(agent_id, None)
+            at = self._lifecycle.pop_task(agent_id)
         fault_policy_fn = at.fault_policy_fn if at is not None else None
         # A PBT restart reuses the agent's transcript file. Carry its episode
         # count, incarnation and start clock so the next generation extends
@@ -991,7 +888,7 @@ class Supervisor:
         owner of the task's learn hook is that agent's policy, not the
         slot-wide instance that only exists before the first rebuild.
         """
-        at = self._tasks.get(agent_id)
+        at = self._lifecycle.task(agent_id)
         if at is None:
             return False
         owner = getattr(at.learn_hook, "__self__", None)
@@ -1013,7 +910,7 @@ class Supervisor:
                 entry = self.registry.get(aid)
                 if entry is None or not entry.alive:
                     dead.append(aid)
-            tasks = [self._tasks.pop(aid, None) for aid in dead]
+            tasks = [self._lifecycle.pop_task(aid) for aid in dead]
             self._drop_specs(dead)
         for at in tasks:
             if at is not None:
@@ -1023,9 +920,7 @@ class Supervisor:
 
     async def stop_all(self):
         async with self._lock:
-            tasks = list(self._tasks.values())
-            self._tasks.clear()
-            self._drop_specs([at.agent_id for at in tasks])
+            tasks = self._lifecycle.take_all()
         for at in tasks:
             await self._shutdown(at)
 
