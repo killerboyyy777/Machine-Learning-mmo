@@ -16,10 +16,13 @@ MINIMAL = {"type": "object", "properties": {}, "additionalProperties": False}
 # A successful no-op (rest, heal or use at full HP) answers with only a
 # message frame, so these commands must also settle on one (#1340).
 STATE_OR_MESSAGE = ("room", "stats", "death", "message")
+ACTION_FRAMES = ("room", "stats", "death")
+_DISPATCH = "dispatch"
 
 TOOLS = [
     {
         "name": "game_look",
+        "dispatch": {"command": "look", "expect": ("room",)},
         "title": "Look at the current room",
         "description": (
             "Read the character's current room: description, exits, NPCs, "
@@ -31,6 +34,11 @@ TOOLS = [
     },
     {
         "name": "game_move",
+        "dispatch": {
+            "command": "move",
+            "args": ("dir",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Move through an exit",
         "description": (
             "Move the character through one exit of the current room. Use the "
@@ -56,6 +64,11 @@ TOOLS = [
     },
     {
         "name": "game_attack",
+        "dispatch": {
+            "command": "attack",
+            "args": ("target",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Attack a target",
         "description": "Attack a target NPC in the current room.",
         "inputSchema": {
@@ -72,6 +85,11 @@ TOOLS = [
     },
     {
         "name": "game_take",
+        "dispatch": {
+            "command": "take",
+            "args": ("item",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Take an item",
         "description": "Take an item from the ground.",
         "inputSchema": {
@@ -88,12 +106,18 @@ TOOLS = [
     },
     {
         "name": "game_rest",
+        "dispatch": {"command": "rest", "expect": STATE_OR_MESSAGE},
         "title": "Rest",
         "description": "Rest to recover HP (costs gold).",
         "inputSchema": MINIMAL,
     },
     {
         "name": "game_buy",
+        "dispatch": {
+            "command": "buy",
+            "args": ("item",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Buy an item",
         "description": "Buy an item from a merchant.",
         "inputSchema": {
@@ -110,6 +134,11 @@ TOOLS = [
     },
     {
         "name": "game_sell",
+        "dispatch": {
+            "command": "sell",
+            "args": ("item",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Sell an item",
         "description": "Sell an item to a merchant.",
         "inputSchema": {
@@ -126,6 +155,11 @@ TOOLS = [
     },
     {
         "name": "game_equip",
+        "dispatch": {
+            "command": "equip",
+            "args": ("item",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Equip an item",
         "description": "Equip an item from inventory.",
         "inputSchema": {
@@ -142,6 +176,11 @@ TOOLS = [
     },
     {
         "name": "game_use",
+        "dispatch": {
+            "command": "use",
+            "args": ("item",),
+            "expect": STATE_OR_MESSAGE,
+        },
         "title": "Use an item",
         "description": "Use an item from inventory.",
         "inputSchema": {
@@ -158,6 +197,11 @@ TOOLS = [
     },
     {
         "name": "game_craft",
+        "dispatch": {
+            "command": "craft",
+            "args": ("recipe",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Craft an item",
         "description": "Craft an item using a recipe.",
         "inputSchema": {
@@ -174,18 +218,25 @@ TOOLS = [
     },
     {
         "name": "game_gather",
+        "dispatch": {"command": "gather", "expect": ACTION_FRAMES},
         "title": "Gather",
         "description": "Gather resources from the room.",
         "inputSchema": MINIMAL,
     },
     {
         "name": "game_heal",
+        "dispatch": {"command": "heal", "expect": STATE_OR_MESSAGE},
         "title": "Heal",
         "description": "Full heal at Sister Maren's tile (costs gold).",
         "inputSchema": MINIMAL,
     },
     {
         "name": "game_drop",
+        "dispatch": {
+            "command": "drop",
+            "args": ("item",),
+            "expect": ACTION_FRAMES,
+        },
         "title": "Drop an item",
         "description": "Drop an item from inventory.",
         "inputSchema": {
@@ -202,6 +253,12 @@ TOOLS = [
     },
     {
         "name": "companion_script_set",
+        "dispatch": {
+            "command": "companion",
+            "args": ("script",),
+            "fixed": {"action": "script", "sub": "set"},
+            "expect": ("message",),
+        },
         "title": "Set companion script",
         "description": "Set the companion's DroneLang script.",
         "inputSchema": {
@@ -218,18 +275,33 @@ TOOLS = [
     },
     {
         "name": "companion_script_show",
+        "dispatch": {
+            "command": "companion",
+            "fixed": {"action": "script", "sub": "show"},
+            "expect": ("message",),
+        },
         "title": "Show companion script",
         "description": "Show the companion's current script.",
         "inputSchema": MINIMAL,
     },
     {
         "name": "companion_script_clear",
+        "dispatch": {
+            "command": "companion",
+            "fixed": {"action": "script", "sub": "clear"},
+            "expect": ("message",),
+        },
         "title": "Clear companion script",
         "description": "Clear the companion's script.",
         "inputSchema": MINIMAL,
     },
     {
         "name": "companion_status",
+        "dispatch": {
+            "command": "companion",
+            "fixed": {"action": "status"},
+            "expect": ("companion",),
+        },
         "title": "Companion status",
         "description": "Get the companion's status.",
         "inputSchema": MINIMAL,
@@ -237,6 +309,9 @@ TOOLS = [
 ]
 
 TOOL_BY_NAME = {tool["name"]: tool for tool in TOOLS}
+TOOL_SCHEMAS = [
+    {key: value for key, value in tool.items() if key != _DISPATCH} for tool in TOOLS
+]
 
 
 RESOURCES = [
@@ -254,6 +329,35 @@ class RpcError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _arguments(tool, params):
+    if "arguments" in params:
+        arguments = params["arguments"]
+        if not isinstance(arguments, dict):
+            raise RpcError(-32602, "arguments must be an object")
+    else:
+        arguments = {}
+    schema = tool["inputSchema"]
+    allowed = set(schema.get("properties", {}))
+    extra = set(arguments) - allowed
+    if extra:
+        raise RpcError(
+            -32602,
+            f"{tool['name']} has unknown arguments: {', '.join(sorted(extra))}",
+        )
+    for key in schema.get("required", ()):
+        value = arguments.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise RpcError(-32602, f"{tool['name']} takes a non-empty {key!r}")
+    return arguments
+
+
+def _command_params(dispatch, arguments):
+    params = dict(dispatch.get("fixed", {}))
+    for key in dispatch.get("args", ()):
+        params[key] = arguments[key]
+    return params or None
 
 
 class McpServer:
@@ -332,7 +436,7 @@ class McpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": TOOL_SCHEMAS}
             elif method == "tools/call":
                 result = await self._tools_call(params)
             elif method == "resources/list":
@@ -376,112 +480,13 @@ class McpServer:
         tool = TOOL_BY_NAME.get(name) if isinstance(name, str) else None
         if tool is None:
             raise RpcError(-32602, f"unknown tool: {name}")
-        if "arguments" in params:
-            arguments = params["arguments"]
-            if not isinstance(arguments, dict):
-                raise RpcError(-32602, "arguments must be an object")
-        else:
-            arguments = {}
-        allowed = set(tool["inputSchema"].get("properties", {}))
-        extra = set(arguments) - allowed
-        if extra:
-            raise RpcError(
-                -32602, f"{name} has unknown arguments: {', '.join(sorted(extra))}"
-            )
-        if name == "game_look":
-            envelope = await self._call("look", expect=("room",))
-        elif name == "game_move":
-            direction = arguments.get("dir")
-            if not isinstance(direction, str) or not direction.strip():
-                raise RpcError(-32602, "game_move takes one non-empty 'dir'")
-            envelope = await self._call(
-                "move", {"dir": direction}, expect=("room", "stats", "death")
-            )
-        elif name == "game_attack":
-            target = arguments.get("target")
-            if not isinstance(target, str) or not target.strip():
-                raise RpcError(-32602, "game_attack takes a non-empty 'target'")
-            envelope = await self._call(
-                "attack", {"target": target}, expect=("room", "stats", "death")
-            )
-        elif name == "game_take":
-            item = arguments.get("item")
-            if not isinstance(item, str) or not item.strip():
-                raise RpcError(-32602, "game_take takes a non-empty 'item'")
-            envelope = await self._call(
-                "take", {"item": item}, expect=("room", "stats", "death")
-            )
-        elif name == "game_rest":
-            envelope = await self._call("rest", expect=STATE_OR_MESSAGE)
-        elif name == "game_buy":
-            item = arguments.get("item")
-            if not isinstance(item, str) or not item.strip():
-                raise RpcError(-32602, "game_buy takes a non-empty 'item'")
-            envelope = await self._call(
-                "buy", {"item": item}, expect=("room", "stats", "death")
-            )
-        elif name == "game_sell":
-            item = arguments.get("item")
-            if not isinstance(item, str) or not item.strip():
-                raise RpcError(-32602, "game_sell takes a non-empty 'item'")
-            envelope = await self._call(
-                "sell", {"item": item}, expect=("room", "stats", "death")
-            )
-        elif name == "game_equip":
-            item = arguments.get("item")
-            if not isinstance(item, str) or not item.strip():
-                raise RpcError(-32602, "game_equip takes a non-empty 'item'")
-            envelope = await self._call(
-                "equip", {"item": item}, expect=("room", "stats", "death")
-            )
-        elif name == "game_use":
-            item = arguments.get("item")
-            if not isinstance(item, str) or not item.strip():
-                raise RpcError(-32602, "game_use takes a non-empty 'item'")
-            envelope = await self._call("use", {"item": item}, expect=STATE_OR_MESSAGE)
-        elif name == "game_craft":
-            recipe = arguments.get("recipe")
-            if not isinstance(recipe, str) or not recipe.strip():
-                raise RpcError(-32602, "game_craft takes a non-empty 'recipe'")
-            envelope = await self._call(
-                "craft", {"recipe": recipe}, expect=("room", "stats", "death")
-            )
-        elif name == "game_gather":
-            envelope = await self._call("gather", expect=("room", "stats", "death"))
-        elif name == "game_heal":
-            envelope = await self._call("heal", expect=STATE_OR_MESSAGE)
-        elif name == "game_drop":
-            item = arguments.get("item")
-            if not isinstance(item, str) or not item.strip():
-                raise RpcError(-32602, "game_drop takes a non-empty 'item'")
-            envelope = await self._call(
-                "drop", {"item": item}, expect=("room", "stats", "death")
-            )
-        elif name == "companion_script_set":
-            script = arguments.get("script")
-            if not isinstance(script, str) or not script.strip():
-                raise RpcError(
-                    -32602, "companion_script_set takes a non-empty 'script'"
-                )
-            envelope = await self._call(
-                "companion",
-                {"action": "script", "sub": "set", "script": script},
-                expect=("message",),
-            )
-        elif name == "companion_script_show":
-            envelope = await self._call(
-                "companion", {"action": "script", "sub": "show"}, expect=("message",)
-            )
-        elif name == "companion_script_clear":
-            envelope = await self._call(
-                "companion", {"action": "script", "sub": "clear"}, expect=("message",)
-            )
-        elif name == "companion_status":
-            envelope = await self._call(
-                "companion", {"action": "status"}, expect=("companion",)
-            )
-        else:
-            raise RpcError(-32602, f"unknown tool: {name}")
+        arguments = _arguments(tool, params)
+        dispatch = tool[_DISPATCH]
+        envelope = await self._call(
+            dispatch["command"],
+            _command_params(dispatch, arguments),
+            expect=dispatch["expect"],
+        )
         return {
             "content": [
                 {

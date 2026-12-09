@@ -1,0 +1,262 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read the character's current room: description, exits, NPCs, ground items, loose gold, players and gatherables. Also refreshes the game://room resource. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "game_look",
+      "title": "Look at the current room"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Move the character through one exit of the current room. Use the exit names from game://room (for example west, up, down, enter). Returns the new room and fresh state.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dir": {
+            "description": "Exit name from game://room.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dir"
+        ],
+        "type": "object"
+      },
+      "name": "game_move",
+      "title": "Move through an exit"
+    },
+    {
+      "description": "Attack a target NPC in the current room.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "description": "Name of the NPC to attack.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "name": "game_attack",
+      "title": "Attack a target"
+    },
+    {
+      "description": "Take an item from the ground.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "description": "Name of the item to take.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "game_take",
+      "title": "Take an item"
+    },
+    {
+      "description": "Rest to recover HP (costs gold).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "game_rest",
+      "title": "Rest"
+    },
+    {
+      "description": "Buy an item from a merchant.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "description": "Name of the item to buy.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "game_buy",
+      "title": "Buy an item"
+    },
+    {
+      "description": "Sell an item to a merchant.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "description": "Name of the item to sell.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "game_sell",
+      "title": "Sell an item"
+    },
+    {
+      "description": "Equip an item from inventory.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "description": "Name of the item to equip.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "game_equip",
+      "title": "Equip an item"
+    },
+    {
+      "description": "Use an item from inventory.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "description": "Name of the item to use.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "game_use",
+      "title": "Use an item"
+    },
+    {
+      "description": "Craft an item using a recipe.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "recipe": {
+            "description": "Name of the recipe.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipe"
+        ],
+        "type": "object"
+      },
+      "name": "game_craft",
+      "title": "Craft an item"
+    },
+    {
+      "description": "Gather resources from the room.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "game_gather",
+      "title": "Gather"
+    },
+    {
+      "description": "Full heal at Sister Maren's tile (costs gold).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "game_heal",
+      "title": "Heal"
+    },
+    {
+      "description": "Drop an item from inventory.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "description": "Name of the item to drop.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "name": "game_drop",
+      "title": "Drop an item"
+    },
+    {
+      "description": "Set the companion's DroneLang script.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "script": {
+            "description": "DroneLang script to set.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "script"
+        ],
+        "type": "object"
+      },
+      "name": "companion_script_set",
+      "title": "Set companion script"
+    },
+    {
+      "description": "Show the companion's current script.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "companion_script_show",
+      "title": "Show companion script"
+    },
+    {
+      "description": "Clear the companion's script.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "companion_script_clear",
+      "title": "Clear companion script"
+    },
+    {
+      "description": "Get the companion's status.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "companion_status",
+      "title": "Companion status"
+    }
+  ]
+}
