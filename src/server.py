@@ -14069,10 +14069,12 @@ def _realized_tax_pct():
     The nominal TAX_RATE is unreachable at a 4g median price (see the
     TAX_MINIMUM comment), so the honest number is the measured one.
     """
-    gross = sum(float(h.get("price", 0) or 0) for h in market_history)
+    gross = sum(
+        float(h.get(economy_rules.HISTORY_PRICE, 0) or 0) for h in market_history
+    )
     if gross <= 0:
         return 0.0
-    paid = sum(float(h.get("tax", 0) or 0) for h in market_history)
+    paid = sum(float(h.get(economy_rules.HISTORY_TAX, 0) or 0) for h in market_history)
     return round(100.0 * paid / gross, 2)
 
 

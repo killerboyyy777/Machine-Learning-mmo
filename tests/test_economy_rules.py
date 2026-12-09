@@ -152,6 +152,7 @@ def test_gm_costs_match_old_expressions():
     assert rules.gm_boss_cost(2, 7) == 14
     assert rules.gm_heal_cost(2, 7) == 14
     assert rules.gm_slay_cost(12, 2, 30) == 30
+    assert rules.gm_slay_cost(12, 2, 10) == 24
     print("GM_OK")
 
 
