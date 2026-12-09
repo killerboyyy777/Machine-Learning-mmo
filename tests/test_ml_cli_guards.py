@@ -322,6 +322,7 @@ try:
     sys.path.insert(0, os.path.join(ROOT, "torch_agents"))
     import dqn_agent  # noqa: F401
     import torch_farm
+    from shaping import TransitionTargets
 
     HAVE_TORCH = True
 except ImportError as exc:
@@ -363,8 +364,8 @@ if HAVE_TORCH:
         async def _checkpoint(_farm, force=False):
             pass
 
-        def _targets(_runner, _obs, _features, _info):
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        def _targets(_shaper, _agent, _obs, _features, _info):
+            return TransitionTargets(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             args = argparse.Namespace(
@@ -396,7 +397,7 @@ if HAVE_TORCH:
                         torch_farm, "flatten_obs", lambda _obs: [0.0] * OBS_SIZE
                     ),
                     patch.object(torch_farm, "reset_with_retry", _reset),
-                    patch.object(torch_farm.Runner, "transition_targets", _targets),
+                    patch.object(torch_farm.TransitionShaper, "shape", _targets),
                     patch.object(torch_farm.TorchFarm, "checkpoint", _checkpoint),
                 ):
                     runners = [torch_farm.Runner(i, farm) for i in range(fleet)]
@@ -441,8 +442,8 @@ if HAVE_TORCH:
         async def _checkpoint(_farm, force=False):
             pass
 
-        def _targets(_runner, _obs, _features, _info):
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        def _targets(_shaper, _agent, _obs, _features, _info):
+            return TransitionTargets(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             args = argparse.Namespace(
@@ -473,7 +474,7 @@ if HAVE_TORCH:
                         torch_farm, "flatten_obs", lambda _obs: [0.0] * OBS_SIZE
                     ),
                     patch.object(torch_farm, "reset_with_retry", _reset),
-                    patch.object(torch_farm.Runner, "transition_targets", _targets),
+                    patch.object(torch_farm.TransitionShaper, "shape", _targets),
                     patch.object(torch_farm.TorchFarm, "checkpoint", _checkpoint),
                 ):
                     state["stopping"] = True

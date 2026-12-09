@@ -60,6 +60,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
 import checkpoint  # noqa: E402
+from shaping import TransitionShaper  # noqa: E402
 
 import torch
 from ml_env import (
@@ -67,14 +68,9 @@ from ml_env import (
     CONNECTION_ERRORS,
     N_ACTIONS,
     OBS_SIZE,
-    QUEST_DELVER_REWARD_POINTS,
-    QUEST_REWARD_POINTS,
-    QUESTS,
     TextMMOEnv,
-    attribute_market_pnl,
     flatten_obs,
     quest_charm_cost,
-    quest_charm_net,
     reset_with_retry,
 )
 from gcrl import (
@@ -358,17 +354,8 @@ class TorchDQNAgent:
         self.spawn_room = spawn_room
         self.last_reset_error = None  # names the failure when a reset wedges
 
-        # Tracking per-episode for auxiliary supervision
-        self._prev_gold: float = 0.0
-        self._prev_inventory_ids: set[str] | None = None
-
-        # Market tracking state
-        self._bought_items: int = 0
-        # Own standing sell orders from the last step (env info) plus gold
-        # received since the last snapshot: a vanished order is a sale only
-        # when that gold covers its after-tax net (#1421).
-        self._prev_own_orders: list = []
-        self._market_pending_gold: float = 0.0
+        # Auxiliary targets and their per-episode context, shared with the farm.
+        self.shaper = TransitionShaper()
 
     def _epsilon(self) -> float:
         progress = min(1.0, self.t_step / max(1, self.epsilon_decay_steps))
@@ -745,11 +732,7 @@ class TorchDQNAgent:
             goal = sample_goal(axes=self.her_axes)
             env.goal = goal
             self.set_goal(goal)
-        self._prev_gold = float(obs.get("gold_raw", 0.0))
-        self._prev_inventory_ids = set(obs.get("inv_names", []) or [])
-        self._bought_items = 0
-        self._prev_own_orders = []
-        self._market_pending_gold = 0.0
+        self.shaper.reset(obs)
         return obs
 
     async def train(self, total_steps: int, save_every: int = 500):
@@ -811,109 +794,16 @@ class TorchDQNAgent:
                     )
                     train_reward = sparse_reward(next_achieved, self.goal)
 
-                cur_gold = float(next_obs.get("gold_raw", self._prev_gold))
-                gold_delta = cur_gold - self._prev_gold
-                self._prev_gold = cur_gold
-
-                # loot: inventory value change, but quest-aware (step 2) --
-                # when this step crafted the Ancient Guardian Charm, regress
-                # toward the charm's gold-terms net (turn-in gold minus the
-                # merchant value of the consumed mats) instead of the naive
-                # proxy. The mats would sell for quest_charm_cost() gold while
-                # the turn-in pays QUEST_REWARD_GOLD, so the target is negative
-                # whenever the quest is gold-costly: the head learns the
-                # sell-mats-vs-quest profitability tradeoff, while the XP/score
-                # upside flows through the quest head and the real reward.
-                cur_inv = set(next_obs.get("inv_names", []) or [])
-                prev_inv = self._prev_inventory_ids or set()
-                new_items = cur_inv - prev_inv
-                qinfo_early = (info or {}).get("quest") or {}
-                if qinfo_early.get("crafted_charm"):
-                    loot_delta = float(quest_charm_net())
-                else:
-                    loot_delta = 0.0
-                    if new_items:
-                        loot_delta = min(1.0, cur_gold) / max(1.0, len(new_items))
-                self._prev_inventory_ids = cur_inv
-
-                # market P&L, tax-aware (server takes TAX_RATE with TAX_MINIMUM
-                # floor, mirrored exactly by ml_env.market_net):
-                # - buying: we pay full price -> negative P&L of the fill cost;
-                # - our listing filled by someone else: exact after-tax net,
-                #   credited only out of gold the purse actually received, so a
-                #   cancel or expiry is not booked as a sale (#1421).
-                fill = (info or {}).get("market_fill") or {}
-                buy_cost = 0.0
-                if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
-                    buy_cost = float(fill["cost"])
-                    self._bought_items += 1
-                sale_pnl, self._market_pending_gold = attribute_market_pnl(
-                    self._prev_own_orders,
-                    info.get("own_orders"),
-                    # The buy outflow is known, so undo it before asking whether
-                    # the purse rose: a sale can land on the same step as a buy.
-                    gold_delta + buy_cost,
-                    self._market_pending_gold,
-                    next_obs.get("inv_names"),
-                )
-                market_pnl = sale_pnl - buy_cost
-                self._prev_own_orders = info.get("own_orders") or []
-
-                # quest reward target: each turn-in pays its fixed score points
-                # via the server (already inside `reward` above); the quest head
-                # regresses toward the summed fixed value on turn-in steps so the
-                # trunk learns both quests' stage encoding.
-                qinfo = (info or {}).get("quest") or {}
-                byq = qinfo.get("by_quest") or {}
-                guard_turned = bool((byq.get("guard_charm") or {}).get("turned_in"))
-                delver_turned = bool((byq.get("delver") or {}).get("turned_in"))
-                guard_accepted = bool((byq.get("guard_charm") or {}).get("accepted"))
-                delver_accepted = bool((byq.get("delver") or {}).get("accepted"))
-                remedy_turned = bool((byq.get("remedy") or {}).get("turned_in"))
-                tonic_turned = bool((byq.get("tonic") or {}).get("turned_in"))
-                remedy_accepted = bool((byq.get("remedy") or {}).get("accepted"))
-                tonic_accepted = bool((byq.get("tonic") or {}).get("accepted"))
-                quest_reward = (
-                    (float(QUEST_REWARD_POINTS) if guard_turned else 0.0)
-                    + (float(QUEST_DELVER_REWARD_POINTS) if delver_turned else 0.0)
-                    + (
-                        float(QUESTS["remedy"]["reward_points"])
-                        if remedy_turned
-                        else 0.0
-                    )
-                    + (float(QUESTS["tonic"]["reward_points"]) if tonic_turned else 0.0)
-                )
-                if guard_turned:
+                targets = self.shaper.shape(self, next_obs, next_features, info)
+                if targets.guard_turned:
                     quest_turnins += 1
-                if delver_turned:
+                if targets.delver_turned:
                     quest2_turnins += 1
-                if guard_accepted:
+                if targets.guard_accepted:
                     quest_accepts += 1
-                if delver_accepted:
+                if targets.delver_accepted:
                     quest2_accepts += 1
-
-                # quest-gated exploration bonus (step 1): accept and progress
-                # transitions only -- turn-ins already pay real score. The state
-                # machine enforces order (can't re-accept while active, can't
-                # re-craft while flagged), so the bonus bootstraps chains
-                # without becoming a farmable substitute for turn-ins.
-                quest_intrinsic = 0.0
-                if (
-                    guard_accepted
-                    or delver_accepted
-                    or remedy_accepted
-                    or tonic_accepted
-                ):
-                    quest_intrinsic += self.intrinsic_accept
-                if qinfo.get("crafted_charm") or qinfo.get("delver_became_ready"):
-                    quest_intrinsic += self.intrinsic_progress
-                intrinsic_total += quest_intrinsic
-
-                # RND curiosity on the post-step observation (novel states pay
-                # more; the predictor fit in learn() makes them familiar).
-                rnd_bonus = (
-                    self.rnd_bonus(next_features) if self._rnd_weight() > 0 else 0.0
-                )
+                intrinsic_total += targets.quest_intrinsic
 
                 transition = {
                     "state": features,
@@ -922,12 +812,12 @@ class TorchDQNAgent:
                     "next_state": next_features,
                     "next_mask": env.valid_action_mask(),
                     "done": done,
-                    "gold_delta": gold_delta,
-                    "loot_delta": loot_delta,
-                    "market_pnl": market_pnl,
-                    "quest_reward": quest_reward,
-                    "quest_intrinsic": quest_intrinsic,
-                    "rnd_bonus": rnd_bonus,
+                    "gold_delta": targets.gold_delta,
+                    "loot_delta": targets.loot_delta,
+                    "market_pnl": targets.market_pnl,
+                    "quest_reward": targets.quest_reward,
+                    "quest_intrinsic": targets.quest_intrinsic,
+                    "rnd_bonus": targets.rnd_bonus,
                 }
                 if self.her:
                     transition.update(

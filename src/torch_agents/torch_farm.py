@@ -38,13 +38,8 @@ from dqn_agent import TorchDQNAgent
 from ml_env import (
     CONNECTION_ERRORS,
     N_ACTIONS,
-    QUEST_DELVER_REWARD_POINTS,
-    QUEST_REWARD_POINTS,
-    QUESTS,
     TextMMOEnv,
-    attribute_market_pnl,
     flatten_obs,
-    quest_charm_net,
     reset_with_retry,
     safe_spread_rooms,
 )
@@ -60,6 +55,7 @@ from gcrl import (
 from distributed import StepSync, build_context, config_from_env
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
+from shaping import TransitionShaper
 
 import checkpoint
 
@@ -285,12 +281,9 @@ class Runner:
         self.step_in_episode = 0
         self.features = None
         self.obs = None
-        self.prev_gold = 0.0
-        self.prev_inventory = set()
-        self.prev_orders = []
-        # Gold received since the last market snapshot, matched to vanished
-        # orders when the next snapshot arrives (#1421).
-        self.market_pending_gold = 0.0
+        # Auxiliary targets and their per-episode context, shared with the
+        # single-agent loop.
+        self.shaper = TransitionShaper()
         self.score = 0.0
         self.steps = 0
         # Training health (#418): a runner that wedges must say so. The
@@ -320,10 +313,7 @@ class Runner:
             should_stop=self.farm.stop.is_set,
         )
         self.features = flatten_obs(self.obs)
-        self.prev_gold = float(self.obs.get("gold_raw", 0.0))
-        self.prev_inventory = set(self.obs.get("inv_names", []) or [])
-        self.prev_orders = []
-        self.market_pending_gold = 0.0
+        self.shaper.reset(self.obs)
         self.episode_count += 1
         self.episode = _dist(self.farm).episode_id(self.index, self.episode_count)
         self.step_in_episode = 0
@@ -333,75 +323,6 @@ class Runner:
             self.goal_vec = goal_vector(self.goal)
             self.env.goal = self.goal
         self.achieved = [0.0] * GOAL_DIM
-
-    def transition_targets(self, next_obs, next_features, info):
-        """Auxiliary targets mirroring single-agent train() (#234): the
-        farm used to store count-loot, buy-only P&L, zero intrinsic and no
-        curiosity, silently training a dumber objective."""
-        agent = self.farm.agent
-        gold = float(next_obs.get("gold_raw", self.prev_gold))
-        gold_delta = gold - self.prev_gold
-        self.prev_gold = gold
-
-        cur_inv = set(next_obs.get("inv_names", []) or [])
-        new_items = cur_inv - self.prev_inventory
-        qinfo = (info or {}).get("quest") or {}
-        if qinfo.get("crafted_charm"):
-            loot_delta = float(quest_charm_net())
-        else:
-            loot_delta = 0.0
-            if new_items:
-                loot_delta = min(1.0, gold) / max(1.0, len(new_items))
-        self.prev_inventory = cur_inv
-
-        fill = (info or {}).get("market_fill") or {}
-        buy_cost = 0.0
-        if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
-            buy_cost = float(fill["cost"])
-        sale_pnl, self.market_pending_gold = attribute_market_pnl(
-            self.prev_orders,
-            info.get("own_orders"),
-            # Undo the known buy outflow: a sale can fill on the same step.
-            gold_delta + buy_cost,
-            self.market_pending_gold,
-            next_obs.get("inv_names"),
-        )
-        market_pnl = sale_pnl - buy_cost
-        self.prev_orders = info.get("own_orders") or []
-
-        by_quest = qinfo.get("by_quest") or {}
-        quest_reward = 0.0
-        if (by_quest.get("guard_charm") or {}).get("turned_in"):
-            quest_reward += float(QUEST_REWARD_POINTS)
-        if (by_quest.get("delver") or {}).get("turned_in"):
-            quest_reward += float(QUEST_DELVER_REWARD_POINTS)
-        if (by_quest.get("remedy") or {}).get("turned_in"):
-            quest_reward += float(QUESTS["remedy"]["reward_points"])
-        if (by_quest.get("tonic") or {}).get("turned_in"):
-            quest_reward += float(QUESTS["tonic"]["reward_points"])
-        quest_intrinsic = 0.0
-        if any(
-            (by_quest.get(q) or {}).get("accepted")
-            for q in ("guard_charm", "delver", "remedy", "tonic")
-        ):
-            quest_intrinsic += agent.intrinsic_accept
-        if qinfo.get("crafted_charm") or qinfo.get("delver_became_ready"):
-            quest_intrinsic += agent.intrinsic_progress
-        # No per-material loop (unlike an earlier farm revision): the
-        # single-agent bonus is deliberately NOT farmable per pickup
-        # (dqn_agent train(): accept + progress transitions only), and the
-        # farm docstring promises that same objective (#378).
-
-        rnd_bonus = agent.rnd_bonus(next_features) if agent._rnd_weight() > 0 else 0.0
-
-        return (
-            gold_delta,
-            loot_delta,
-            market_pnl,
-            quest_reward,
-            quest_intrinsic,
-            rnd_bonus,
-        )
 
     async def _reset_or_stop(self):
         """Reset, or report a stop. reset_with_retry re-raises the error it
@@ -451,14 +372,9 @@ class Runner:
                     continue
                 next_features = flatten_obs(next_obs)
                 next_mask = self.env.valid_action_mask()
-                (
-                    gold_delta,
-                    loot_delta,
-                    market_pnl,
-                    quest_reward,
-                    quest_intrinsic,
-                    rnd_bonus,
-                ) = self.transition_targets(next_obs, next_features, info)
+                targets = self.shaper.shape(
+                    self.farm.agent, next_obs, next_features, info
+                )
 
                 next_achieved = self.achieved
                 train_reward = reward
@@ -474,12 +390,12 @@ class Runner:
                     "next_state": next_features,
                     "next_mask": next_mask,
                     "done": done,
-                    "gold_delta": gold_delta,
-                    "loot_delta": loot_delta,
-                    "market_pnl": market_pnl,
-                    "quest_reward": quest_reward,
-                    "quest_intrinsic": quest_intrinsic,
-                    "rnd_bonus": rnd_bonus,
+                    "gold_delta": targets.gold_delta,
+                    "loot_delta": targets.loot_delta,
+                    "market_pnl": targets.market_pnl,
+                    "quest_reward": targets.quest_reward,
+                    "quest_intrinsic": targets.quest_intrinsic,
+                    "rnd_bonus": targets.rnd_bonus,
                 }
                 if getattr(self.farm.args, "her", False):
                     transition.update(
