@@ -12,7 +12,7 @@ import ml.conductor
 class AgentEntry:
 ```
 
-One agent in the registry. It holds the agent id, type, branch, character name, checkpoint path, lineage and parent, created and last-active times, episode count, total reward, goal, and alive flag. The registry keeps these slots compact.
+One agent in the registry, as a read-only value. It holds the agent id, type, branch, character name, checkpoint path, lineage and parent, created and last-active times, episode count, total reward, goal, and alive flag. Callers change an entry only through `RegistryBackend` transitions such as `mark_dead` and `set_agent_type`, never by writing its fields. The registry keeps these slots compact.
 
 [The registry](../../README.md#the-registry)
 

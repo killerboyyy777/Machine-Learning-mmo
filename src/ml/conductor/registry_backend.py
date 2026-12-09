@@ -79,7 +79,7 @@ class RegistryBackend(ABC):
 
     @abstractmethod
     def mark_dead(self, agent_id):
-        """Mark an entry dead without dropping its history row."""
+        """Mark an entry dead; past the history cap its row may be retired."""
 
     @abstractmethod
     def snapshot(self):

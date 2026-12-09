@@ -138,7 +138,7 @@ Loaders enforce the dimensions structurally, so a checkpoint trained against a d
 
 ## The registry
 
-The registry is the conductor's pool of agents, implemented by [`Registry`](docs/reference/conductor.md#registry) and [`AgentEntry`](docs/reference/conductor.md#agententry) in `src/ml/conductor/registry.py`. Each entry tracks an agent id, its type, its branch (`stable` or `experimental`), its character name, its checkpoint path, its lineage and parent, its episode count, its total reward, its goal, and whether it is alive.
+The registry is the conductor's pool of agents, implemented by [`Registry`](docs/reference/conductor.md#registry) and [`AgentEntry`](docs/reference/conductor.md#agententry) in `src/ml/conductor/registry.py`. Each entry tracks an agent id, its type, its branch (`stable` or `experimental`), its character name, its checkpoint path, its lineage and parent, its episode count, its total reward, its goal, and whether it is alive. Entries are read-only values: callers change them through `RegistryBackend` transitions such as `mark_dead` and `set_agent_type`, never by writing fields.
 
 The two branches per agent type let a run keep a known-good policy and a training policy at once. Holdout episodes alternate between them, and the experimental branch is promoted when it outperforms stable over a window.
 

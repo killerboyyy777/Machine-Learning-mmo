@@ -235,8 +235,10 @@ class RedisRegistry(RegistryBackend):
                 return None
             self._client.hdel(self._agents_key, agent_id)
             self._client.lrem(self._order_key, 1, agent_id)
-            row["alive"] = False
-            return _safe_entry(row)
+            entry = _safe_entry(row)
+            if entry is not None:
+                entry._apply(alive=False)
+            return entry
 
     def mark_dead(self, agent_id):
         with self._lock():
