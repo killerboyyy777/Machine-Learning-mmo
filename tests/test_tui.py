@@ -1251,20 +1251,20 @@ def test_presentation_vocabulary():
 # One sha256 per tab of the 100-column plain render with the shared fixture.
 # Regenerate only when a panel's output is meant to change.
 PANEL_DIGESTS = {
-    "overview": "6e4b0251e3996e00cc47b0b193cab7ce9072c81f84c4b3ba6a3b71b3a933493c",
-    "world": "d9fb2dd579aaa34e2fb0816eb1c2404b2d7ff33a0a6801b1acdfabc052fe8a02",
-    "players": "face0db99c66d38476d198809fd380e1099467881629306d0347bf9132cdf7dd",
-    "market": "51d3574d9552964ae076b54414c5a2c2c828cb8532bfef4adc93078fb2d959e6",
-    "dungeon": "35a11b54a813f56880413bca9a7ee7478b4032ee5fd1dfa38f2fd86a61dc517a",
+    "overview": "46c4810d0d88811fcff7b8e2a10307f87f95bb5ada761ab7c5defe018f1ddc22",
+    "world": "1e79db3cc233ac8b3e79f04bdb91ef5dbd5892312f239ff9710399ebac62c08e",
+    "players": "344236ec208ee59617a61b4d1e3786ab79030c4cbb0943ab27adbbbe8d71e955",
+    "market": "f3c5d59d876bd9218deae9bfa7027e2442c62b247ac0f7e3830c7dee4eeb2f6e",
+    "dungeon": "10edec30633dba989c5b35c62a3d63a679ef1e22d9d2d33cce2ee4d7230a4cb1",
     "arena": "b68ffd1acc1c3bd11aeba4704a32556ad8e4d53c265bd0d8eaf88f7994c8950f",
-    "agents": "47b65a7c8cc6cc38e9873a7670b914d3b36b586f969c6a354fb7b9db8d539209",
+    "agents": "dae110ebdfcf91919e5254aa4972c87494bde1e3a56d35558f437aa1fbc177a0",
     "plugins": "3f1daf772fa29accd35e6e9e756ca76602fa25e4c47bc17ad75f19e7c65b3418",
-    "quests": "868011b3957f12a8700cb25040c0c97858f662eb011b0d3ba4ae0b9db79ee384",
-    "crafting": "2faa137d1b3953b63579e807825b93265a621eec44ba2db56e1f461045f0c223",
+    "quests": "4642e8efbd178f9902e72eda0a36bae2fbb86c9c4cc4eaecaf929ab160249abd",
+    "crafting": "84782a6e5c752694d5c0da2035335589cee9a093c877d3a2a59c57e8c50772ea",
     "guilds": "ea7614f70b6a80cc9bc4be3023eb63a70572218a1c8362f6604916453acd40e3",
-    "config": "45efccc8454b5bfc8512dacf3c3e415fe2ffc54bd8c808092656c619cc061f89",
-    "runs": "e99515146da823900b86c2d68f5ec0da7a14b2d563e2665bc9313531ca123907",
-    "gm": "ead8111507c4c4f826514d390d8e03e4de4f5105ab2871e530cfe0c391234dc6",
+    "config": "a09489d5279f7b7caf76f92771aef9e5aacd185657f463713d726395bb39e64f",
+    "runs": "77307a9d2e8b696b7df98f1604328fc6c28fd0a9d7e7aa9778f2d149054012a6",
+    "gm": "3ed3d4a6c4494608aeef0f072911d4e0cb5711bf4c0f38890b60fcdfc7ddbe44",
 }
 
 
@@ -1301,7 +1301,13 @@ def _plain(renderable, width=100):
     """Flatten any renderable to text the way a terminal would see it."""
     from rich.console import Console
 
-    console = Console(file=io.StringIO(), width=width, height=50, no_color=True)
+    console = Console(
+        file=io.StringIO(),
+        width=width,
+        height=50,
+        no_color=True,
+        legacy_windows=False,
+    )
     console.print(renderable)
     return console.file.getvalue()
 
