@@ -207,7 +207,7 @@ assert len(cmt.tick(1.0)) == 3
 assert len(cmt.tick(1.0)) == 2
 assert cmt.tick(1.0) == []
 assert len(regt.alive_agents()) == 5 and regt.snapshot()["total"] == 5
-regt.get(regt.alive_agents()[0].agent_id).alive = False
+regt.mark_dead(regt.alive_agents()[0].agent_id)
 assert len(cmt.tick(1.0)) == 1
 assert len(regt.alive_agents()) == 5
 print("CHURN_TOP_UP_OK")
@@ -355,7 +355,7 @@ dead_id = r_full.alive_agents()[0].agent_id
 # lifetime so one report cannot expire the agent and flake this assertion.
 cm_full._lifetimes[dead_id] = 100
 assert cm_full.report_episode(dead_id) is False
-r_full.get(dead_id).alive = False
+r_full.mark_dead(dead_id)
 cm_full._next_arrival = 0
 assert len(cm_full.tick(1.0)) == 1
 assert len(r_full.alive_agents()) == 1 and r_full.snapshot()["total"] == 2
@@ -415,7 +415,7 @@ async def _stop_check():
     r.register("c2", "linear")
     await sup.start_agent("c2", lambda aid: env2, lambda obs, aid: 0)
     await asyncio.sleep(0.1)
-    r.get("c2").alive = False
+    r.mark_dead("c2")
     assert await sup.reap() == 1
     assert env2.closed
 
@@ -467,7 +467,7 @@ async def _reap_death_check():
     env._state = {"room_id": "town_square", "is_dungeon": False, "dungeon_floor": 0}
     await sup.start_agent("old", lambda aid: env, lambda obs, aid: 0)
     await asyncio.sleep(0.2)
-    r.get("old").alive = False
+    r.mark_dead("old")
     assert await sup.reap() == 1
     mlog.flush()
     with open(os.path.join(tmpdir, "reapdeath.jsonl")) as f:
@@ -982,7 +982,7 @@ cmr._next_arrival = float("inf")
 cids = [cmr._spawn_one() for _ in range(3)]
 assert [rr.get(a).character for a in cids] == ["role_0", "role_1", "role_2"]
 assert rr.alloc_character() is None
-rr.get(cids[0]).alive = False
+rr.mark_dead(cids[0])
 assert rr.alloc_character() == "role_0"
 c4 = cmr._spawn_one()
 assert rr.get(c4).character == "role_0" and c4 != cids[0]

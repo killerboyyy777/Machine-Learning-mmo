@@ -32,10 +32,10 @@ def _write(base, text):
 def test_valid_registry_restores_entries_exactly():
     with tempfile.TemporaryDirectory() as tmp:
         reg = Registry(os.path.join(tmp, "reg"), max_agents=5)
-        parent = reg.register("a1", "linear", goal={"w_score": 1.0}, character="role_0")
-        parent.episodes = 4
-        parent.total_reward = 12.5
-        parent.alive = False
+        reg.register("a1", "linear", goal={"w_score": 1.0}, character="role_0")
+        for _ in range(4):
+            reg.record_episode("a1", 3.125)
+        reg.mark_dead("a1")
         reg.register("a2", "torch", parent_id="a1")
         reg.save()
 

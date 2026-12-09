@@ -8,7 +8,6 @@ Holdout episodes alternate between branches to score which is better.
 When experimental outperforms stable over a window, it gets promoted.
 """
 
-import json
 import math
 import os
 import shutil
@@ -18,6 +17,7 @@ from collections import deque
 from pathlib import Path
 
 from .registry_backend import RegistryBackend
+from .registry_store import RegistryStore, is_safe_agent_id
 
 # Reset ladder for the resume CLI (#290, slice 6/6): increasing wipe
 # scope over the registry tree, applied before load. Modes after `none`
@@ -41,29 +41,13 @@ def _is_number(value):
         return False
 
 
-def _is_safe_agent_id(agent_id):
-    """True when an id is one path component that cannot escape a directory."""
-    return (
-        isinstance(agent_id, str)
-        and bool(agent_id)
-        and agent_id not in (".", "..")
-        and not any(char in agent_id for char in ("/", "\\", ":", "\0"))
-    )
-
-
-def _lineage_dir(base_dir, agent_id):
-    """Resolve a lineage dir under base_dir, refusing ids that escape it."""
-    if not _is_safe_agent_id(agent_id):
-        raise ValueError(f"agent_id {agent_id!r} is not a safe path component")
-    root = Path(base_dir).resolve() / "lineages"
-    target = (root / agent_id).resolve()
-    if target == root or root not in target.parents:
-        raise ValueError(f"agent_id {agent_id!r} escapes the lineage directory")
-    return target
-
-
 class AgentEntry:
-    """One agent in the registry."""
+    """One agent in the registry, as a read-only value.
+
+    Backends change rows through their RegistryBackend transitions; a caller
+    that holds an entry never writes it. ``_apply`` is the backends' internal
+    hook for that, not part of the interface.
+    """
 
     __slots__ = (
         "agent_id",
@@ -90,26 +74,44 @@ class AgentEntry:
         character=None,
         parent_id=None,
     ):
-        self.agent_id = agent_id
-        self.agent_type = agent_type  # "linear" or "torch"
-        self.branch = branch  # "stable" or "experimental"
-        self.checkpoint_path = checkpoint_path
+        object.__setattr__(self, "agent_id", agent_id)
+        object.__setattr__(self, "agent_type", agent_type)  # "linear" or "torch"
+        object.__setattr__(self, "branch", branch)  # "stable" or "experimental"
+        object.__setattr__(self, "checkpoint_path", checkpoint_path)
         # Inheritable goal weights (#162 Phase 1): {w_axis: float} simplex,
         # sampled/mutated at spawn, persisted below, logged per episode.
-        self.goal = dict(goal) if goal else None
+        object.__setattr__(self, "goal", dict(goal) if goal else None)
         # Stable role name (#291, slice 2/6): the server-side character
         # this incarnation plays as. Incarnation ids stay unique per
         # spawn (collision-proof since #277); the character name is what
         # persists across deaths so server scores/XP keep continuity.
-        self.character = character
+        object.__setattr__(self, "character", character)
         # Lineage parent (#293, slice 4/6): agent_id this entry mutated from,
         # None for fresh Dirichlet samples. Persisted per lineage on disk.
-        self.parent_id = parent_id
-        self.created_at = time.time()
-        self.episodes = 0
-        self.total_reward = 0.0
-        self.last_active = time.time()
-        self.alive = True
+        object.__setattr__(self, "parent_id", parent_id)
+        object.__setattr__(self, "created_at", time.time())
+        object.__setattr__(self, "episodes", 0)
+        object.__setattr__(self, "total_reward", 0.0)
+        object.__setattr__(self, "last_active", time.time())
+        object.__setattr__(self, "alive", True)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(
+            f"AgentEntry is read-only; {name!r} changes through a "
+            "RegistryBackend transition"
+        )
+
+    def __delattr__(self, name):
+        raise AttributeError(
+            f"AgentEntry is read-only; {name!r} changes through a "
+            "RegistryBackend transition"
+        )
+
+    def _apply(self, **changes):
+        """Backend-internal transition; callers use RegistryBackend methods."""
+        for name, value in changes.items():
+            object.__setattr__(self, name, value)
+        return self
 
     @property
     def mean_reward(self):
@@ -148,7 +150,7 @@ def _entry_from_row(row, entry_cls=AgentEntry):
     character = row.get("character")
     parent_id = row.get("parent_id")
     goal = row.get("goal")
-    if not _is_safe_agent_id(agent_id):
+    if not is_safe_agent_id(agent_id):
         raise TypeError("agent_id must be a single safe path component")
     if not isinstance(agent_type, str):
         raise TypeError("agent_type must be a string")
@@ -188,9 +190,7 @@ def _entry_from_row(row, entry_cls=AgentEntry):
         character=character,
         parent_id=parent_id,
     )
-    entry.episodes = episodes
-    entry.total_reward = total_reward
-    entry.alive = alive
+    entry._apply(episodes=episodes, total_reward=total_reward, alive=alive)
     return entry
 
 
@@ -204,6 +204,7 @@ class Registry(RegistryBackend):
     def __init__(self, base_dir, max_agents=50):
         self.base_dir = Path(base_dir)
         self.max_agents = max_agents
+        self._store = RegistryStore(self.base_dir)
         self._agents = {}  # agent_id -> AgentEntry
         self._history = deque(maxlen=REGISTRY_HISTORY_CAP)
         self._lineages = deque(maxlen=REGISTRY_HISTORY_CAP)
@@ -239,7 +240,7 @@ class Registry(RegistryBackend):
         parent_id=None,
     ):
         """Register a new agent. Returns the AgentEntry."""
-        if not _is_safe_agent_id(agent_id):
+        if not is_safe_agent_id(agent_id):
             raise ValueError(f"agent_id {agent_id!r} is not a safe path component")
         with self._lock:
             if agent_id in self._agents:
@@ -302,16 +303,18 @@ class Registry(RegistryBackend):
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry:
-                entry.episodes += 1
-                entry.total_reward += reward
-                entry.last_active = time.time()
+                entry._apply(
+                    episodes=entry.episodes + 1,
+                    total_reward=entry.total_reward + reward,
+                    last_active=time.time(),
+                )
 
     def promote(self, agent_id):
         """Promote experimental -> stable."""
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry and entry.branch == "experimental":
-                entry.branch = "stable"
+                entry._apply(branch="stable")
                 return True
             return False
 
@@ -320,15 +323,23 @@ class Registry(RegistryBackend):
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry and entry.branch == "stable":
-                entry.branch = "experimental"
+                entry._apply(branch="experimental")
                 return True
             return False
+
+    def set_agent_type(self, agent_id, agent_type):
+        """Record the type of the slot an entry actually runs under."""
+        with self._lock:
+            entry = self._agents.get(agent_id)
+            if entry is None:
+                return None
+            return entry._apply(agent_type=agent_type)
 
     def remove(self, agent_id):
         with self._lock:
             entry = self._agents.pop(agent_id, None)
             if entry:
-                entry.alive = False
+                entry._apply(alive=False)
                 return entry
             return None
 
@@ -337,7 +348,7 @@ class Registry(RegistryBackend):
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry:
-                entry.alive = False
+                entry._apply(alive=False)
                 self._retire_history()
             return entry
 
@@ -351,15 +362,10 @@ class Registry(RegistryBackend):
             }
 
     def save(self, path=None):
-        path = path or str(self.base_dir / "registry.json")
+        path = self._store.registry_path(path)
         with self._lock:
             data = self.snapshot()
-        # Atomic tmp+replace (#293): a crash mid-write must never leave a
-        # truncated registry behind. Same pattern as the agent checkpoints.
-        tmp = f"{path}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, path)
+        self._store.write_snapshot(data, path)
         with self._lock:
             for aid in self._agents:
                 self.save_lineage(aid)
@@ -367,7 +373,7 @@ class Registry(RegistryBackend):
 
     def lineage_dir(self, agent_id):
         """On-disk lineage record for one agent."""
-        return _lineage_dir(self.base_dir, agent_id)
+        return self._store.lineage_dir(agent_id)
 
     def save_lineage(self, agent_id):
         """Persist one agent's lineage: goal weights, parent link, and a
@@ -384,53 +390,20 @@ class Registry(RegistryBackend):
             goal = dict(entry.goal) if entry.goal else {}
             parent_id = entry.parent_id
             checkpoint_path = entry.checkpoint_path
-        d = self.lineage_dir(agent_id)
-        d.mkdir(parents=True, exist_ok=True)
-        with open(d / "goal.json", "w") as f:
-            json.dump(goal, f, indent=2)
-        with open(d / "parent_id", "w") as f:
-            f.write(parent_id or "")
-        if checkpoint_path and os.path.isfile(checkpoint_path):
-            shutil.copyfile(checkpoint_path, d / "ckpt")
+        self._store.save_lineage(agent_id, goal, parent_id, checkpoint_path)
         self._lineages.append(agent_id)
         return True
 
     def load_lineage(self, agent_id):
         """Read back a lineage record. Returns None for unknown ids."""
-        d = self.lineage_dir(agent_id)
-        if not d.is_dir():
-            return None
-        try:
-            with open(d / "goal.json", encoding="utf-8") as f:
-                goal = json.load(f)
-        except (OSError, ValueError):
-            goal = {}
-        try:
-            with open(d / "parent_id") as f:
-                parent_id = f.read().strip() or None
-        except OSError:
-            parent_id = None
-        ckpt = d / "ckpt"
-        return {
-            "goal": goal,
-            "parent_id": parent_id,
-            "ckpt": str(ckpt) if ckpt.is_file() else None,
-        }
+        return self._store.load_lineage(agent_id)
 
     def prune_lineages(self):
         """Drop lineage dirs for ids no longer in the registry (removed
         entries must not pin disk forever). Returns the pruned count."""
-        base = self.base_dir / "lineages"
-        if not base.is_dir():
-            return 0
-        pruned = 0
         with self._lock:
             known = set(self._agents)
-        for child in base.iterdir():
-            if child.name not in known:
-                shutil.rmtree(child, ignore_errors=True)
-                pruned += 1
-        return pruned
+        return self._store.prune_lineages(known)
 
     def reset_state(self, mode="none"):
         """Wipe persisted state per the reset ladder. Returns the list of
@@ -446,70 +419,23 @@ class Registry(RegistryBackend):
                 removed.append(str(self.base_dir))
                 self._agents.clear()
                 return removed
-            lin = self.base_dir / "lineages"
-            if lin.is_dir():
-                shutil.rmtree(lin, ignore_errors=True)
-                removed.append(str(lin))
+            lin = self._store.remove_lineages()
+            if lin:
+                removed.append(lin)
             for entry in self._agents.values():
-                entry.parent_id = None
-            reg_path = self.base_dir / "registry.json"
-            if reg_path.is_file():
-                try:
-                    with open(reg_path, encoding="utf-8") as f:
-                        data = json.load(f)
-                    agents = data.get("agents", []) if isinstance(data, dict) else None
-                    if not isinstance(agents, list):
-                        print(
-                            f"Warning: {reg_path.name} has an unexpected shape; "
-                            "parent links not cleared"
-                        )
-                    else:
-                        for row in agents:
-                            if not isinstance(row, dict):
-                                print(
-                                    f"Warning: {reg_path.name}: skipping malformed "
-                                    "agent entry during reset"
-                                )
-                                continue
-                            row["parent_id"] = None
-                        tmp = f"{reg_path}.tmp"
-                        with open(tmp, "w") as f:
-                            json.dump(data, f, indent=2)
-                        os.replace(tmp, reg_path)
-                except (OSError, ValueError, TypeError):
-                    pass
+                entry._apply(parent_id=None)
+            self._store.clear_snapshot_parent_links()
             if mode == "cell":
                 for entry in self._agents.values():
-                    cp = entry.checkpoint_path
-                    if not cp or not os.path.isfile(cp):
-                        continue
-                    try:
-                        Path(cp).relative_to(self.base_dir)
-                    except ValueError:
-                        continue  # foreign path: not ours to wipe
-                    os.remove(cp)
-                    removed.append(cp)
+                    cp = self._store.remove_checkpoint(entry.checkpoint_path)
+                    if cp:
+                        removed.append(cp)
         return removed
 
     def load(self, path=None):
-        path = path or str(self.base_dir / "registry.json")
-        if not os.path.exists(path):
-            return
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            print(
-                f"Warning: {os.path.basename(path)} is unreadable ({e}); "
-                "starting with an empty registry"
-            )
-            return
-        agents = data.get("agents", []) if isinstance(data, dict) else None
-        if not isinstance(agents, list):
-            print(
-                f"Warning: {os.path.basename(path)} has an unexpected shape; "
-                "starting with an empty registry"
-            )
+        path = self._store.registry_path(path)
+        agents = self._store.read_snapshot(path)
+        if agents is None:
             return
         with self._lock:
             for a in agents:

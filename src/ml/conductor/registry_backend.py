@@ -19,6 +19,9 @@ MEMORY_BACKENDS = ("", "memory", "inprocess", "in-process")
 class RegistryBackend(ABC):
     """Surface the conductor stack needs from an agent registry.
 
+    Entries returned by :meth:`get` and :meth:`alive_agents` are read-only
+    values. Every state change goes through a method here, so each backend
+    owns where and how the change lands instead of callers writing fields.
     Implementations own the agent rows, the cap and role allocation, and the
     persistence hooks used at startup and shutdown. `max_agents` is an
     integer attribute; the concrete backends set it in their constructors.
@@ -64,12 +67,19 @@ class RegistryBackend(ABC):
         """Move a stable entry to experimental."""
 
     @abstractmethod
+    def set_agent_type(self, agent_id, agent_type):
+        """Record the type of the slot an entry runs under.
+
+        Returns the updated entry, or None for an unknown id.
+        """
+
+    @abstractmethod
     def remove(self, agent_id):
         """Drop an entry and return it, or None."""
 
     @abstractmethod
     def mark_dead(self, agent_id):
-        """Mark an entry dead without dropping its history row."""
+        """Mark an entry dead; past the history cap its row may be retired."""
 
     @abstractmethod
     def snapshot(self):
