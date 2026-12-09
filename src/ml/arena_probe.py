@@ -7,7 +7,7 @@ snapshot for the ledger. Two matches run back to back with fresh
 fighters -- the second has to agree with the first, which is what makes
 ``arena.determinism`` a measurement instead of an assumption.
 
-A match moves no value (server.py ARENA_BLOCKED_COMMANDS), so the probe
+A match moves no value (the arena_blocked command policy in server.py), so the probe
 promises gold and items are where they started and no death counter
 moved. That promise is the point: a build that pays a winner or scores a
 PvP kill as a civ death fails the gate here, not in a soak.

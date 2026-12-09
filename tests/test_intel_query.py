@@ -141,8 +141,8 @@ async def main():
             gid = 1
 
             # --- the verb is wired, and bare intel is a query ------------
-            assert srv.HANDLERS["intel"] is srv.cmd_intel
-            assert "intel" not in srv.SCORE_ARG_EXTRACTORS
+            assert srv.COMMANDS["intel"].game is srv.cmd_intel
+            assert srv.COMMANDS["intel"].score_arg is None
             inbox.clear()
             await srv.cmd_help(aria, {})
             assert "intel [log|query]" in inbox[-1]["text"], inbox[-1]["text"]

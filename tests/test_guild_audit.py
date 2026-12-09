@@ -121,7 +121,7 @@ async def main():
         players = []
         try:
             # --- surface: the new action is routed, listed and read-only ---
-            assert srv.HANDLERS["guild"] is srv.cmd_guild
+            assert srv.COMMANDS["guild"].game is srv.cmd_guild
             assert srv._command_ticks_buffs("guild", {"action": "audit"}) is False
             aria = mkplayer("Aria", 70501, gold=1000, inventory=["rat_tail"])
             bram = mkplayer("Bram", 70502, gold=100)

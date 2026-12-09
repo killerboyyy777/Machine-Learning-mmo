@@ -23,6 +23,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from os.path import abspath, dirname, join
 
@@ -4489,38 +4490,13 @@ def _player_buff_amount(player, category):
     return int(value.get("amount", 0)) if value.get("remaining", 0) > 0 else 0
 
 
-# Commands with no game effect never consume action-based buffs (#237).
-# quest is mixed: only its list sub-action is read-only.
-NO_BUFF_TICK = frozenset(
-    {
-        "login",
-        "look",
-        "inventory",
-        "stats",
-        "who",
-        "leaderboard",
-        "help",
-        "intel",
-        "claim",
-        "commission_list",
-        "party_info",
-        "market_list",
-    }
-)
-
-
 def _command_ticks_buffs(cmd, msg):
     """Pure gate for buff consumption (unit-testable without dispatch)."""
-    msg = msg or {}
-    action = str(msg.get("action") or "").lower()
-    return (
-        cmd not in NO_BUFF_TICK
-        and not (cmd == "quest" and action == "list")
-        and not (cmd == "bank" and action in ("", "balance"))
-        and not (cmd == "craft" and action == "status")
-        and not (cmd == "guild" and action in ("", "info", "audit"))
-        and not (cmd == "guild" and action == "vault" and not msg.get("op"))
-    )
+    spec = COMMANDS.get(cmd)
+    if spec is None:
+        return True
+    policy = spec.ticks_buffs
+    return policy(msg or {}) if callable(policy) else policy
 
 
 def _tick_player_buffs(player):
@@ -15108,20 +15084,6 @@ async def cmd_gm_companion_grant(player, msg):
     )
 
 
-GM_HANDLERS = {
-    "gm_reward": cmd_gm_reward,
-    "gm_buff": cmd_gm_buff,
-    "gm_boss": cmd_gm_boss,
-    "gm_announce": cmd_gm_announce,
-    "gm_heal": cmd_gm_heal,
-    "gm_teleport": cmd_gm_teleport,
-    "gm_slay": cmd_gm_slay,
-    "gm_kick": cmd_gm_kick,
-    "gm_tables": cmd_gm_tables,
-    "gm_companion_grant": cmd_gm_companion_grant,
-}
-
-
 def _gm_origin_ok(ws):
     """True when the browser Origin (if any) names this machine's GM stream.
 
@@ -15160,44 +15122,8 @@ async def handle_gm_connection(ws):
     player = GMStream(ws)
     GM_STREAMS.add(player)
     writer_task = asyncio.create_task(_outbound_writer(player))
-    last_cmd_at = 0.0
     try:
-        async for raw in ws:
-            try:
-                msg = safe_json_loads(raw)
-            except (ValueError, RecursionError):
-                await send(player, {"type": "error", "text": "invalid JSON"})
-                continue
-            if not isinstance(msg, dict):
-                await send(
-                    player,
-                    {"type": "error", "text": "GM messages must be JSON objects"},
-                )
-                continue
-            cmd = msg.get("cmd")
-            if not isinstance(cmd, str):
-                await send(player, {"type": "error", "text": "invalid command"})
-                continue
-            handler = GM_HANDLERS.get(cmd)
-            if not handler:
-                await send(
-                    player, {"type": "error", "text": f"Unknown GM command '{cmd}'."}
-                )
-                continue
-            if time.monotonic() - last_cmd_at < GM_CMD_COOLDOWN_SECONDS:
-                await send(
-                    player,
-                    {
-                        "type": "error",
-                        "text": "GM command rate limit exceeded; slow down.",
-                    },
-                )
-                continue
-            last_cmd_at = time.monotonic()
-            try:
-                await handler(player, msg)
-            except Exception as e:
-                await send(player, {"type": "error", "text": f"GM command failed: {e}"})
+        await GMPort(player).serve(ws)
     except Exception:
         pass
     finally:
@@ -15553,38 +15479,6 @@ ARENA_SPECTATOR_EVENTS = 12
 # Sub-actions a watcher keeps: reading, plus the two ways out. Everything
 # else would put them in a queue while still attached to a pit.
 ARENA_SPECTATOR_ACTIONS = frozenset({"status", "ladder", "watch", "unwatch", "leave"})
-# A match moves no value: no loot, no gold, no gear, no potions. Refusing the
-# world verbs at dispatch is what keeps that true by construction instead of
-# by every handler remembering to check.
-ARENA_BLOCKED_COMMANDS = frozenset(
-    {
-        "take",
-        "drop",
-        "equip",
-        "gather",
-        "buy",
-        "sell",
-        "craft",
-        "quest",
-        "freight",
-        "rest",
-        "heal",
-        "bank",
-        "use",
-        "market_post",
-        "market_cancel",
-        "market_buy",
-        "market_expand",
-        "market_buy_order",
-        "market_buy_modify",
-        "commission_post",
-        "commission_fill",
-        "commission_cancel",
-        "guild",
-        "intel",
-        "companion",
-    }
-)
 
 ARENA_MATCHES = {}
 ARENA_QUEUES = {size: [] for size in ARENA_TEAM_SIZES}
@@ -15702,7 +15596,8 @@ def arena_watch_blocks(player, cmd):
     but the server has no chat command, so the permitted verb is the arena one
     that detaches the feed; naming it keeps the refusal self-explanatory.
     """
-    return bool(player.arena_spectating and cmd not in ("arena", "help"))
+    spec = COMMANDS.get(cmd)
+    return bool(player.arena_spectating and not (spec and spec.watch_allowed))
 
 
 def arena_spectator_view(match):
@@ -16242,93 +16137,347 @@ async def cmd_arena(player, msg):
     )
 
 
-HANDLERS = {
-    "login": cmd_login,
-    "look": cmd_look,
-    "move": cmd_move,
-    "attack": cmd_attack,
-    "take": cmd_take,
-    "flee": cmd_flee,
-    "gather": cmd_gather,
-    "drop": cmd_drop,
-    "equip": cmd_equip,
-    "use": cmd_use,
-    "rest": cmd_rest,
-    "heal": cmd_heal,
-    "bank": cmd_bank,
-    "companion": cmd_companion,
-    "buy": cmd_buy,
-    "sell": cmd_sell,
-    "craft": cmd_craft,
-    "inventory": cmd_inventory,
-    "stats": cmd_stats,
-    "who": cmd_who,
-    "leaderboard": cmd_leaderboard,
-    "help": cmd_help,
-    "party_invite": cmd_party_invite,
-    "party_accept": cmd_party_accept,
-    "party_leave": cmd_party_leave,
-    "party_info": cmd_party_info,
-    "market_list": cmd_market_list,
-    "market_post": cmd_market_post,
-    "market_cancel": cmd_market_cancel,
-    "market_buy": cmd_market_buy,
-    "market_expand": cmd_market_expand,
-    "market_buy_order": cmd_market_buy_order,
-    "market_buy_modify": cmd_market_buy_modify,
-    "quest": cmd_quest,
-    "commission_post": cmd_commission_post,
-    "commission_list": cmd_commission_list,
-    "commission_fill": cmd_commission_fill,
-    "commission_cancel": cmd_commission_cancel,
-    "guild": cmd_guild,
-    "intel": cmd_intel,
-    "claim": cmd_claim,
-    "freight": cmd_freight,
-    "arena": cmd_arena,
+@dataclass(frozen=True)
+class Command:
+    """One command's identity across every port and policy table.
+
+    The six tables this replaces each held one attribute of the same command;
+    a row here holds them all, so adding a command is one edit.
+    """
+
+    name: str
+    game: Callable | None = None
+    gm: Callable | None = None
+    score_arg: Callable | None = None
+    string_args: tuple = ()
+    # A match moves no value (no loot, gold, gear or potions), so world verbs
+    # are refused at dispatch instead of by every handler remembering to check.
+    arena_blocked: bool = False
+    # A spectator is read-only by construction: only these verbs may run
+    # while watching (the arena one detaches the feed, help explains it).
+    watch_allowed: bool = False
+    # Read-only commands never consume action-based buffs (#237). True ticks,
+    # False never does, and a callable decides from the message (mixed verbs).
+    ticks_buffs: bool | Callable = True
+
+
+def _lower_arg(key):
+    return lambda msg: str(msg.get(key, "")).lower()
+
+
+def _quest_ticks_buffs(msg):
+    return str(msg.get("action") or "").lower() != "list"
+
+
+def _bank_ticks_buffs(msg):
+    return str(msg.get("action") or "").lower() not in ("", "balance")
+
+
+def _craft_ticks_buffs(msg):
+    return str(msg.get("action") or "").lower() != "status"
+
+
+def _guild_ticks_buffs(msg):
+    action = str(msg.get("action") or "").lower()
+    if action in ("", "info", "audit"):
+        return False
+    return action != "vault" or bool(msg.get("op"))
+
+
+COMMANDS = {
+    spec.name: spec
+    for spec in (
+        Command("login", game=cmd_login, ticks_buffs=False),
+        Command("look", game=cmd_look, ticks_buffs=False),
+        Command(
+            "move",
+            game=cmd_move,
+            score_arg=_lower_arg("dir"),
+            string_args=("dir",),
+        ),
+        Command(
+            "attack",
+            game=cmd_attack,
+            score_arg=_lower_arg("target"),
+            string_args=("target",),
+        ),
+        Command(
+            "take",
+            game=cmd_take,
+            score_arg=_lower_arg("item"),
+            string_args=("item",),
+            arena_blocked=True,
+        ),
+        Command("flee", game=cmd_flee),
+        Command(
+            "gather",
+            game=cmd_gather,
+            score_arg=lambda msg: str(msg.get("node") or msg.get("item", "")).lower(),
+            arena_blocked=True,
+        ),
+        Command(
+            "drop",
+            game=cmd_drop,
+            score_arg=_lower_arg("item"),
+            arena_blocked=True,
+        ),
+        Command("equip", game=cmd_equip, string_args=("item",), arena_blocked=True),
+        Command("use", game=cmd_use, string_args=("item",), arena_blocked=True),
+        Command(
+            "rest", game=cmd_rest, score_arg=lambda msg: "rest", arena_blocked=True
+        ),
+        Command(
+            "heal", game=cmd_heal, score_arg=lambda msg: "heal", arena_blocked=True
+        ),
+        Command(
+            "bank",
+            game=cmd_bank,
+            score_arg=_lower_arg("action"),
+            arena_blocked=True,
+            ticks_buffs=_bank_ticks_buffs,
+        ),
+        Command("companion", game=cmd_companion, arena_blocked=True),
+        Command(
+            "buy",
+            game=cmd_buy,
+            score_arg=_lower_arg("item"),
+            arena_blocked=True,
+        ),
+        Command(
+            "sell",
+            game=cmd_sell,
+            score_arg=_lower_arg("item"),
+            string_args=("item",),
+            arena_blocked=True,
+        ),
+        Command(
+            "craft",
+            game=cmd_craft,
+            score_arg=_lower_arg("recipe"),
+            arena_blocked=True,
+            ticks_buffs=_craft_ticks_buffs,
+        ),
+        Command("inventory", game=cmd_inventory, ticks_buffs=False),
+        Command("stats", game=cmd_stats, ticks_buffs=False),
+        Command("who", game=cmd_who, ticks_buffs=False),
+        Command("leaderboard", game=cmd_leaderboard, ticks_buffs=False),
+        Command("help", game=cmd_help, ticks_buffs=False, watch_allowed=True),
+        Command("party_invite", game=cmd_party_invite, string_args=("target",)),
+        Command("party_accept", game=cmd_party_accept),
+        Command("party_leave", game=cmd_party_leave),
+        Command("party_info", game=cmd_party_info, ticks_buffs=False),
+        Command("market_list", game=cmd_market_list, ticks_buffs=False),
+        Command(
+            "market_post",
+            game=cmd_market_post,
+            score_arg=_lower_arg("item"),
+            string_args=("item",),
+            arena_blocked=True,
+        ),
+        Command("market_cancel", game=cmd_market_cancel, arena_blocked=True),
+        Command(
+            "market_buy",
+            game=cmd_market_buy,
+            score_arg=_lower_arg("id"),
+            arena_blocked=True,
+        ),
+        Command("market_expand", game=cmd_market_expand, arena_blocked=True),
+        Command(
+            "market_buy_order",
+            game=cmd_market_buy_order,
+            score_arg=_lower_arg("item"),
+            arena_blocked=True,
+        ),
+        Command(
+            "market_buy_modify",
+            game=cmd_market_buy_modify,
+            score_arg=_lower_arg("id"),
+            arena_blocked=True,
+        ),
+        Command(
+            "quest",
+            game=cmd_quest,
+            score_arg=_lower_arg("action"),
+            arena_blocked=True,
+            ticks_buffs=_quest_ticks_buffs,
+        ),
+        Command(
+            "commission_post",
+            game=cmd_commission_post,
+            score_arg=lambda msg: str(
+                msg.get("target") or msg.get("required_kills", "")
+            ).lower(),
+            arena_blocked=True,
+        ),
+        Command("commission_list", game=cmd_commission_list, ticks_buffs=False),
+        Command(
+            "commission_fill",
+            game=cmd_commission_fill,
+            score_arg=_lower_arg("commission_id"),
+            arena_blocked=True,
+        ),
+        Command(
+            "commission_cancel",
+            game=cmd_commission_cancel,
+            score_arg=_lower_arg("commission_id"),
+            arena_blocked=True,
+        ),
+        Command(
+            "guild", game=cmd_guild, arena_blocked=True, ticks_buffs=_guild_ticks_buffs
+        ),
+        Command("intel", game=cmd_intel, arena_blocked=True, ticks_buffs=False),
+        Command("claim", game=cmd_claim, ticks_buffs=False),
+        Command(
+            "freight",
+            game=cmd_freight,
+            score_arg=lambda msg: str(
+                msg.get("id", msg.get("contract_id", ""))
+            ).lower(),
+            arena_blocked=True,
+        ),
+        Command("arena", game=cmd_arena, watch_allowed=True),
+        # GM stream commands
+        Command("gm_reward", gm=cmd_gm_reward),
+        Command("gm_buff", gm=cmd_gm_buff),
+        Command("gm_boss", gm=cmd_gm_boss),
+        Command("gm_announce", gm=cmd_gm_announce),
+        Command("gm_heal", gm=cmd_gm_heal),
+        Command("gm_teleport", gm=cmd_gm_teleport),
+        Command("gm_slay", gm=cmd_gm_slay),
+        Command("gm_kick", gm=cmd_gm_kick),
+        Command("gm_tables", gm=cmd_gm_tables),
+        Command("gm_companion_grant", gm=cmd_gm_companion_grant),
+    )
 }
 
-SCORE_ARG_EXTRACTORS = {
-    "attack": lambda msg: str(msg.get("target", "")).lower(),
-    "move": lambda msg: str(msg.get("dir", "")).lower(),
-    "take": lambda msg: str(msg.get("item", "")).lower(),
-    "gather": lambda msg: str(msg.get("node") or msg.get("item", "")).lower(),
-    "drop": lambda msg: str(msg.get("item", "")).lower(),
-    "craft": lambda msg: str(msg.get("recipe", "")).lower(),
-    "buy": lambda msg: str(msg.get("item", "")).lower(),
-    "sell": lambda msg: str(msg.get("item", "")).lower(),
-    "rest": lambda msg: "rest",
-    "heal": lambda msg: "heal",
-    "bank": lambda msg: str(msg.get("action", "")).lower(),
-    "market_post": lambda msg: str(msg.get("item", "")).lower(),
-    "market_buy": lambda msg: str(msg.get("id", "")).lower(),
-    "market_buy_order": lambda msg: str(msg.get("item", "")).lower(),
-    "market_buy_modify": lambda msg: str(msg.get("id", "")).lower(),
-    "quest": lambda msg: str(msg.get("action", "")).lower(),
-    "commission_post": lambda msg: str(
-        msg.get("target") or msg.get("required_kills", "")
-    ).lower(),
-    "commission_fill": lambda msg: str(msg.get("commission_id", "")).lower(),
-    "freight": lambda msg: str(msg.get("id", msg.get("contract_id", ""))).lower(),
-    "commission_cancel": lambda msg: str(msg.get("commission_id", "")).lower(),
-}
 
-# Fields these handlers read as strings. Numeric fields such as take.amount
-# and market_post.price stay out so legal input keeps working.
-STRING_COMMAND_ARGS = {
-    "move": ("dir",),
-    "attack": ("target",),
-    "take": ("item",),
-    "equip": ("item",),
-    "use": ("item",),
-    "sell": ("item",),
-    "market_post": ("item",),
-    "party_invite": ("target",),
-}
+class CommandPort:
+    """One command-speaking WebSocket port.
+
+    The frame envelope (JSON, object, string cmd, error text) is shared; a
+    port decides what a command resolves to and which guards run in between.
+    """
+
+    non_object_text = "message must be a JSON object"
+    bad_cmd_text = "missing command 'cmd'"
+
+    def __init__(self, player):
+        self.player = player
+
+    async def error(self, text):
+        await send(self.player, {"type": "error", "text": text})
+
+    def handler_for(self, spec):
+        raise NotImplementedError
+
+    async def dispatch(self, cmd, msg):
+        raise NotImplementedError
+
+    async def serve(self, ws):
+        # Envelope errors are replies, not disconnects: malformed input from
+        # an untrusted client must never take the connection down (#190).
+        async for raw in ws:
+            try:
+                msg = safe_json_loads(raw)
+            except (ValueError, RecursionError):
+                await self.error("invalid JSON")
+                continue
+            if not isinstance(msg, dict):
+                await self.error(self.non_object_text)
+                continue
+            cmd = msg.get("cmd")
+            if not isinstance(cmd, str):
+                await self.error(self.bad_cmd_text)
+                continue
+            await self.dispatch(cmd, msg)
+
+
+class GamePort(CommandPort):
+    """The player-facing port: login, arena and input guards, then the handler."""
+
+    def handler_for(self, spec):
+        return spec.game
+
+    async def dispatch(self, cmd, msg):
+        player = self.player
+        if cmd.startswith("gm_"):
+            await self.error("GM actions are not available on this port.")
+            return
+        if not player.logged_in and cmd != "login":
+            await self.error("You must 'login' first.")
+            return
+        spec = COMMANDS.get(cmd)
+        handler = self.handler_for(spec) if spec else None
+        if not handler:
+            await self.error(f"Unknown command '{cmd}'.")
+            return
+        # A match owns what a session may do: world verbs would either crash
+        # on an instanced room or move value in or out of the pit.
+        if player.arena_match and spec.arena_blocked:
+            await self.error(f"You cannot '{cmd}' during a match.")
+            return
+        # A watcher is read-only by construction: the only verb that may run
+        # is the one that stops watching or asks about the arena.
+        if arena_watch_blocks(player, cmd):
+            await self.error("You are watching a match; 'arena unwatch' first.")
+            return
+        bad_arg = bad_string_arg(cmd, msg)
+        if bad_arg is not None:
+            await self.error(f"'{bad_arg}' must be a string")
+            return
+        try:
+            log_command(player.name, cmd, msg)
+            if player.logged_in and spec.score_arg:
+                # Pre-login commands carry an empty name: recording them
+                # mints a SCORES[""] junk entry.
+                record_action(player.name, (cmd, spec.score_arg(msg)))
+            if player.logged_in and _command_ticks_buffs(cmd, msg):
+                _tick_player_buffs(player)
+            await handler(player, msg)
+        except Exception as e:
+            # Untrusted input reaches this net on EVERY malformed message,
+            # so a traceback here is a disk-fill vector (stdout/stderr go
+            # to TEXTMMO_LOG_FILE when set): one line always, full
+            # traceback only in verbose mode for real debugging.
+            if VERBOSE:
+                traceback.print_exc()
+            else:
+                print(f"handler error on {cmd}: {type(e).__name__}: {e}", flush=True)
+            await self.error(f"command '{cmd}' failed on that input")
+
+
+class GMPort(CommandPort):
+    """The loopback GM stream: its own rate limit, no login or arena state."""
+
+    non_object_text = "GM messages must be JSON objects"
+    bad_cmd_text = "invalid command"
+
+    def __init__(self, player):
+        super().__init__(player)
+        self.last_cmd_at = 0.0
+
+    def handler_for(self, spec):
+        return spec.gm
+
+    async def dispatch(self, cmd, msg):
+        spec = COMMANDS.get(cmd)
+        handler = self.handler_for(spec) if spec else None
+        if not handler:
+            await self.error(f"Unknown GM command '{cmd}'.")
+            return
+        if time.monotonic() - self.last_cmd_at < GM_CMD_COOLDOWN_SECONDS:
+            await self.error("GM command rate limit exceeded; slow down.")
+            return
+        self.last_cmd_at = time.monotonic()
+        try:
+            await handler(self.player, msg)
+        except Exception as e:
+            await self.error(f"GM command failed: {e}")
 
 
 def bad_string_arg(cmd, msg):
-    for key in STRING_COMMAND_ARGS.get(cmd, ()):
+    spec = COMMANDS.get(cmd)
+    for key in spec.string_args if spec else ():
         if key in msg and not isinstance(msg[key], str):
             return key
     return None
@@ -18625,92 +18774,7 @@ async def handle_connection(ws):
     writer_task = asyncio.create_task(_outbound_writer(player))
     vlog(f"connection {pid} opened from {getattr(ws, 'remote_address', '?')}")
     try:
-        async for raw in ws:
-            try:
-                msg = safe_json_loads(raw)
-            except (ValueError, RecursionError):
-                await send(player, {"type": "error", "text": "invalid JSON"})
-                continue
-            # Top guard (#190): malformed input must error, never drop the
-            # connection. Non-dict JSON dies on .get(); non-string cmd dies
-            # on startswith()/dict lookup (unhashable).
-            if not isinstance(msg, dict):
-                await send(
-                    player, {"type": "error", "text": "message must be a JSON object"}
-                )
-                continue
-            cmd = msg.get("cmd")
-            if not isinstance(cmd, str):
-                await send(player, {"type": "error", "text": "missing command 'cmd'"})
-                continue
-            if cmd.startswith("gm_"):
-                await send(
-                    player,
-                    {
-                        "type": "error",
-                        "text": "GM actions are not available on this port.",
-                    },
-                )
-                continue
-            if not player.logged_in and cmd != "login":
-                await send(player, {"type": "error", "text": "You must 'login' first."})
-                continue
-            handler = HANDLERS.get(cmd)
-            if not handler:
-                await send(
-                    player, {"type": "error", "text": f"Unknown command '{cmd}'."}
-                )
-                continue
-            # A match owns what a session may do: world verbs would either
-            # crash on an instanced room or move value in or out of the pit.
-            if player.arena_match and cmd in ARENA_BLOCKED_COMMANDS:
-                await send(
-                    player,
-                    {"type": "error", "text": f"You cannot '{cmd}' during a match."},
-                )
-                continue
-            # A watcher is read-only by construction: the only verb that may
-            # run is the one that stops watching or asks about the arena.
-            if arena_watch_blocks(player, cmd):
-                await send(
-                    player,
-                    {
-                        "type": "error",
-                        "text": "You are watching a match; 'arena unwatch' first.",
-                    },
-                )
-                continue
-            bad_arg = bad_string_arg(cmd, msg)
-            if bad_arg is not None:
-                await send(
-                    player,
-                    {"type": "error", "text": f"'{bad_arg}' must be a string"},
-                )
-                continue
-            try:
-                log_command(player.name, cmd, msg)
-                if player.logged_in and cmd in SCORE_ARG_EXTRACTORS:
-                    # Pre-login commands carry an empty name: recording them
-                    # mints a SCORES[""] junk entry.
-                    record_action(player.name, (cmd, SCORE_ARG_EXTRACTORS[cmd](msg)))
-                if player.logged_in and _command_ticks_buffs(cmd, msg):
-                    _tick_player_buffs(player)
-                await handler(player, msg)
-            except Exception as e:
-                # Untrusted input reaches this net on EVERY malformed message,
-                # so a traceback here is a disk-fill vector (stdout/stderr go
-                # to TEXTMMO_LOG_FILE when set): one line always, full
-                # traceback only in verbose mode for real debugging.
-                if VERBOSE:
-                    traceback.print_exc()
-                else:
-                    print(
-                        f"handler error on {cmd}: {type(e).__name__}: {e}", flush=True
-                    )
-                await send(
-                    player,
-                    {"type": "error", "text": f"command '{cmd}' failed on that input"},
-                )
+        await GamePort(player).serve(ws)
     except websockets.ConnectionClosed:
         pass
     finally:

@@ -10,6 +10,7 @@ bound so a tokenless login cannot mint unbounded SCORES keys pre-auth.
 
 import asyncio
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -149,9 +150,9 @@ async def test_non_string_args():
         calls.append(msg["cmd"])
 
     real_writer = srv._outbound_writer
-    real_handlers = {cmd: srv.HANDLERS[cmd] for cmd in fields}
+    real_handlers = {cmd: srv.COMMANDS[cmd] for cmd in fields}
     for cmd in fields:
-        srv.HANDLERS[cmd] = spy
+        srv.COMMANDS[cmd] = dataclasses.replace(srv.COMMANDS[cmd], game=spy)
     INBOX.clear()
     drop_entry("ArgTypeBot")
     try:
@@ -160,8 +161,8 @@ async def test_non_string_args():
             await srv.handle_connection(ArgWS(payloads))
     finally:
         srv._outbound_writer = real_writer
-        for cmd, handler in real_handlers.items():
-            srv.HANDLERS[cmd] = handler
+        for cmd, spec in real_handlers.items():
+            srv.COMMANDS[cmd] = spec
         drop_entry("ArgTypeBot")
     replies = [m.get("text", "") for m in INBOX if isinstance(m, dict)]
     assert sum("must be a string" in text for text in replies) == len(fields), replies

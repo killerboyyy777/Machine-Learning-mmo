@@ -278,8 +278,8 @@ async def main():
             calls.append(msg)
             await srv.send(player, {"type": "message", "text": "GM: pong"})
 
-        real_handlers = srv.GM_HANDLERS
-        srv.GM_HANDLERS = {"gm_pong": fake_gm_pong}
+        real_commands = srv.COMMANDS
+        srv.COMMANDS = {"gm_pong": srv.Command("gm_pong", gm=fake_gm_pong)}
         try:
             for origin, label in (
                 (None, "no-origin"),
@@ -308,12 +308,12 @@ async def main():
                 ), f"{label}: expected non-string cmd guard error: {inbox}"
                 print(f"GM_ACCEPT_{label.upper()}_OK")
         finally:
-            srv.GM_HANDLERS = real_handlers
+            srv.COMMANDS = real_commands
 
         # --- GM stream per-connection rate limit / cooldown -------------------
         inbox.clear()
         calls.clear()
-        srv.GM_HANDLERS = {"gm_pong": fake_gm_pong}
+        srv.COMMANDS = {"gm_pong": srv.Command("gm_pong", gm=fake_gm_pong)}
         ws = FakeGMWS(origin=None)
         task = asyncio.create_task(srv.handle_gm_connection(ws))
         await asyncio.sleep(0)
@@ -324,7 +324,7 @@ async def main():
         assert len(calls) == 1, f"cooldown must drop the second GM command: {calls}"
         assert any("rate limit" in m.get("text", "") for m in inbox), inbox
         print("GM_RATE_LIMIT_OK")
-        srv.GM_HANDLERS = real_handlers
+        srv.COMMANDS = real_commands
     finally:
         unplayer(gm)
         if rich is not None:

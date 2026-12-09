@@ -11,7 +11,7 @@ import websockets
 REPO = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(REPO))
 
-from server import HANDLERS  # noqa: E402
+from server import COMMANDS  # noqa: E402
 
 
 def room_view(room_id, npcs=None, items=None, gold=0):
@@ -57,7 +57,7 @@ async def main():
         async for raw in ws:
             msg = json.loads(raw)
             cmd = msg.get("cmd")
-            if cmd not in HANDLERS:
+            if cmd not in COMMANDS or COMMANDS[cmd].game is None:
                 await ws.send(
                     json.dumps({"type": "error", "text": f"unknown command {cmd}"})
                 )

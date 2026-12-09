@@ -241,7 +241,7 @@ def test_router_gate():
 def test_guild_verb_ships_so_the_skip_must_fail():
     import server as srv
 
-    assert srv.HANDLERS.get("guild") is srv.cmd_guild
+    assert srv.COMMANDS["guild"].game is srv.cmd_guild
 
     inbox = []
 

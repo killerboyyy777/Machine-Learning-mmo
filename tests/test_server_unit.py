@@ -6917,12 +6917,12 @@ async def main():
 
     # --- Server-consistency fixes (#755) --------------------------------
     selfcheck_src = read_bytes(os.path.join(ROOT, "server.py")).decode("utf-8")
-    gm_guard = selfcheck_src.split('if cmd.startswith("gm_")', 1)[1].split(
-        "continue", 1
-    )[0]
+    gm_guard = selfcheck_src.split('if cmd.startswith("gm_")', 1)[1].split("return", 1)[
+        0
+    ]
     assert "127.0.0.1" not in gm_guard, gm_guard
     assert "GM_PORT" not in gm_guard, gm_guard
-    assert '"type": "error"' in gm_guard and "GM actions" in gm_guard, gm_guard
+    assert 'self.error("GM actions' in gm_guard, gm_guard
     print("GM_PORT_NO_LOOPBACK_LEAK_OK")
 
     qd_name = "QuestDeny755"

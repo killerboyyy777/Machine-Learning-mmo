@@ -129,8 +129,8 @@ async def main():
             gid = 1
 
             # --- the verb is wired like every other top-level command -----
-            assert srv.HANDLERS["intel"] is srv.cmd_intel
-            assert "intel" not in srv.SCORE_ARG_EXTRACTORS
+            assert srv.COMMANDS["intel"].game is srv.cmd_intel
+            assert srv.COMMANDS["intel"].score_arg is None
             assert srv._command_ticks_buffs("intel", {}) is False
             inbox.clear()
             await srv.cmd_help(aria, {})
