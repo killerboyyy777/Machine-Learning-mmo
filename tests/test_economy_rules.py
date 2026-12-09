@@ -147,6 +147,11 @@ def test_gm_costs_match_old_expressions():
     for max_hp in (None, 0, 1, 9, 10, 11, 50, 120):
         want = max(10, (max_hp or 10) * 1)
         assert rules.gm_slay_cost(max_hp) == want, max_hp
+    # The engine passes its live globals; the parameter must win over the default.
+    assert rules.gm_buff_cost(2, 7) == 14
+    assert rules.gm_boss_cost(2, 7) == 14
+    assert rules.gm_heal_cost(2, 7) == 14
+    assert rules.gm_slay_cost(12, 2, 30) == 30
     print("GM_OK")
 
 
@@ -234,6 +239,27 @@ def test_dashboard_mirror_pinned():
     assert "GM_RULES.slay_min_cost" in html
     assert "gmCostText(buffMin * 50)" not in html
     assert "gmCostText(bossStr * 100)" not in html
+    # The selector labels are generated from the same mirror, not typed in.
+    for old in (
+        "World buff (50 tax/min)",
+        "Spawn boss (100 tax/star)",
+        "Announce (25 tax flat)",
+        "Heal player (2 tax/HP)",
+        "Teleport player (50 tax flat)",
+        "Slay NPC (1 tax/HP, min 10)",
+        "\u2605 (100 tax)",
+    ):
+        assert old not in html, old
+    for expr in (
+        "GM_RULES.buff_cost_per_minute} tax/min",
+        "GM_RULES.boss_cost_per_strength} tax/star",
+        "GM_RULES.announce_cost} tax flat",
+        "GM_RULES.heal_cost_per_hp} tax/HP",
+        "GM_RULES.teleport_cost} tax flat",
+        "GM_RULES.slay_min_cost",
+        "n * GM_RULES.boss_cost_per_strength} tax",
+    ):
+        assert expr in html, expr
     print("DASHBOARD_MIRROR_OK")
 
 

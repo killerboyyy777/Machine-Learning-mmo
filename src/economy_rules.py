@@ -4,8 +4,10 @@ the dashboard.
 The values here are the defaults. The engine may override some of them at
 runtime from server_config.json, so its call sites pass their live globals
 into these formulas; agents and harnesses that import this module directly
-get the defaults. The formulas themselves live once, here, so a rules change
-lands in one place instead of drifting between copies.
+get the defaults. Default arguments are captured when the module is imported,
+so code that mutates a module-level value must pass it explicitly rather
+than rely on the default. The formulas themselves live once, here, so a rules
+change lands in one place instead of drifting between copies.
 """
 
 import re
@@ -45,7 +47,6 @@ def settle_sale(price, rate=TAX_RATE, minimum=TAX_MINIMUM):
 HISTORY_PRICE = "price"
 HISTORY_TAX = "tax"
 HISTORY_PAYOUT = "payout"
-
 
 # --- Bid management fees --------------------------------------------------
 
@@ -139,20 +140,20 @@ GM_SLAY_COST_PER_HP = 1
 GM_SLAY_MIN_COST = 10
 
 
-def gm_buff_cost(minutes):
-    return minutes * GM_BUFF_COST_PER_MINUTE
+def gm_buff_cost(minutes, per_minute=GM_BUFF_COST_PER_MINUTE):
+    return minutes * per_minute
 
 
-def gm_boss_cost(strength):
-    return strength * GM_BOSS_COST_PER_STRENGTH
+def gm_boss_cost(strength, per_strength=GM_BOSS_COST_PER_STRENGTH):
+    return strength * per_strength
 
 
-def gm_heal_cost(missing_hp):
-    return missing_hp * GM_HEAL_COST_PER_HP
+def gm_heal_cost(missing_hp, per_hp=GM_HEAL_COST_PER_HP):
+    return missing_hp * per_hp
 
 
-def gm_slay_cost(max_hp):
-    return max(GM_SLAY_MIN_COST, (max_hp or 10) * GM_SLAY_COST_PER_HP)
+def gm_slay_cost(max_hp, per_hp=GM_SLAY_COST_PER_HP, minimum=GM_SLAY_MIN_COST):
+    return max(minimum, (max_hp or 10) * per_hp)
 
 
 # --- Commission rows ------------------------------------------------------

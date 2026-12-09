@@ -14351,9 +14351,9 @@ async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
             "buyer": buyer_name,
             "seller": seller_name,
             "item": ITEM_DEFS.get(iid, {}).get("name", iid),
-            "price": price,
-            "tax": tax,
-            "payout": seller_payout,
+            economy_rules.HISTORY_PRICE: price,
+            economy_rules.HISTORY_TAX: tax,
+            economy_rules.HISTORY_PAYOUT: seller_payout,
             "via": via,
         }
     )
@@ -14743,7 +14743,7 @@ async def cmd_gm_buff(player, msg):
     except (TypeError, ValueError):
         minutes = 5
     minutes = max(1, min(60, minutes))
-    cost = economy_rules.gm_buff_cost(minutes)
+    cost = economy_rules.gm_buff_cost(minutes, GM_BUFF_COST_PER_MINUTE)
     if not await _spend_tax(player, cost, f"{kind} buff x{minutes}m"):
         return
     buffs[kind] = time.time() + minutes * 60
@@ -14772,7 +14772,7 @@ async def cmd_gm_boss(player, msg):
     except (TypeError, ValueError):
         strength = 1
     strength = max(1, min(5, strength))
-    cost = economy_rules.gm_boss_cost(strength)
+    cost = economy_rules.gm_boss_cost(strength, GM_BOSS_COST_PER_STRENGTH)
     if not await _spend_tax(player, cost, f"boss s{strength}"):
         return
     bid = f"boss_{next(_id_counter)}"
@@ -14835,7 +14835,7 @@ async def cmd_gm_heal(player, msg):
             },
         )
         return
-    cost = economy_rules.gm_heal_cost(missing)
+    cost = economy_rules.gm_heal_cost(missing, GM_HEAL_COST_PER_HP)
     if not await _spend_tax(player, cost, f"heal {target.name}"):
         return
     target.hp = target.max_hp
@@ -14921,7 +14921,9 @@ async def cmd_gm_slay(player, msg):
         )
         return
     npc = next((m for m in matches if str(m["id"]).lower() == target), matches[0])
-    cost = economy_rules.gm_slay_cost(npc.get("max_hp", 10))
+    cost = economy_rules.gm_slay_cost(
+        npc.get("max_hp", 10), GM_SLAY_COST_PER_HP, GM_SLAY_MIN_COST
+    )
     if not await _spend_tax(player, cost, f"slay {npc['name']}"):
         return
     npc["alive"] = False
