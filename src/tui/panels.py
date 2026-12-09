@@ -140,11 +140,80 @@ def _as_float(value, default=0.0):
         return default
 
 
-def _table(columns):
-    """Header-only rich table: no box, dim headers, expanded to width."""
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
+def _table(columns, header_style="dim", expand=True):
+    """Header-only rich table: no box, expanded to width by default."""
+    table = Table(
+        box=None,
+        show_header=True,
+        header_style=header_style,
+        expand=expand,
+    )
     for label, kwargs in columns:
         table.add_column(label, **kwargs)
+    return table
+
+
+def _card_grid(cards, columns=CARD_COLUMNS):
+    """Label/value cards in rows of `columns`, values above their labels."""
+    grid = Table.grid(padding=(0, 2))
+    for _ in range(columns):
+        grid.add_column(justify="right")
+    for start in range(0, len(cards), columns):
+        chunk = cards[start : start + columns]
+        grid.add_row(*[Text(value, style="bold") for _, value in chunk])
+        grid.add_row(*[Text(label, style="dim") for label, _ in chunk])
+    return grid
+
+
+PLAYER_COLUMNS = (
+    ("#", {"justify": "right", "no_wrap": True}),
+    ("name", {"no_wrap": True}),
+    ("lv", {"justify": "right", "no_wrap": True}),
+    ("score", {"justify": "right", "no_wrap": True}),
+    ("kills", {"justify": "right", "no_wrap": True}),
+    ("deaths", {"justify": "right", "no_wrap": True}),
+    ("gold", {"justify": "right", "no_wrap": True}),
+    ("hp", {"justify": "right", "no_wrap": True}),
+    ("room", {"overflow": "ellipsis", "style": "dim"}),
+)
+
+
+def _player_score(player):
+    return _as_float(player.get("score"))
+
+
+def _player_cells(rank, player):
+    """One roster row in PLAYER_COLUMNS order."""
+    return (
+        str(rank),
+        str(player.get("name") or "?"),
+        str(player.get("level") or 1),
+        f"{_as_float(player.get('score')):.1f}",
+        str(player.get("kills") or 0),
+        str(player.get("deaths") or 0),
+        f"{_as_float(player.get('gold')):.0f}",
+        f"{_as_float(player.get('hp')):.0f}/{_as_float(player.get('max_hp')):.0f}",
+        str(player.get("room") or "-"),
+    )
+
+
+def _action_feed(entries, rows=ACTIVITY_ROWS, who=False):
+    """Action table; `who` adds the acting player's name."""
+    columns = [("time", {"no_wrap": True})]
+    if who:
+        columns.append(("player", {"no_wrap": True}))
+    columns += [
+        ("cmd", {"no_wrap": True, "style": "magenta"}),
+        ("detail", {"overflow": "ellipsis", "style": "dim"}),
+    ]
+    table = _table(columns)
+    for entry in entries[:rows]:
+        cells = [str(entry.get("time") or "-")]
+        if who:
+            cells.append(str(entry.get("who") or "?"))
+        cells.append(str(entry.get("cmd") or "-"))
+        cells.append(str(entry.get("detail") or ""))
+        table.add_row(*cells)
     return table
 
 
@@ -179,14 +248,7 @@ def _health_cards(snapshot):
             "healthy" if players_online > 0 else "idle",
         ),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in range(CARD_COLUMNS):
-        grid.add_column(justify="right")
-    for start in range(0, len(cards), CARD_COLUMNS):
-        chunk = cards[start : start + CARD_COLUMNS]
-        grid.add_row(*[Text(value, style="bold") for _, value in chunk])
-        grid.add_row(*[Text(label, style="dim") for label, _ in chunk])
-    return grid
+    return _card_grid(cards)
 
 
 def _trends(snapshot, width=40):
@@ -246,11 +308,14 @@ def _activity(snapshot, rows=ACTIVITY_ROWS):
     ]
     if not entries:
         return Text("no activity yet", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("time", no_wrap=True)
-    table.add_column("player", no_wrap=True)
-    table.add_column("cmd", no_wrap=True)
-    table.add_column("detail", overflow="ellipsis")
+    table = _table(
+        [
+            ("time", {"no_wrap": True}),
+            ("player", {"no_wrap": True}),
+            ("cmd", {"no_wrap": True}),
+            ("detail", {"overflow": "ellipsis"}),
+        ]
+    )
     for entry in reversed(entries):  # newest first, like the dashboard
         level = entry.get("level") or 0
         name = entry.get("name") or "-"
@@ -286,14 +351,17 @@ def _rooms_table(snapshot):
     rooms = [room for room in (snapshot.get("rooms") or []) if isinstance(room, dict)]
     if not rooms:
         return Text("no rooms in snapshot", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("room", no_wrap=True)
-    table.add_column("tags", no_wrap=True, style="dim")
-    table.add_column("players", overflow="fold")
-    table.add_column("npcs", overflow="fold")
-    table.add_column("items", overflow="fold")
-    table.add_column("gold", justify="right", no_wrap=True)
-    table.add_column("exits", overflow="fold", style="dim")
+    table = _table(
+        [
+            ("room", {"no_wrap": True}),
+            ("tags", {"no_wrap": True, "style": "dim"}),
+            ("players", {"overflow": "fold"}),
+            ("npcs", {"overflow": "fold"}),
+            ("items", {"overflow": "fold"}),
+            ("gold", {"justify": "right", "no_wrap": True}),
+            ("exits", {"overflow": "fold", "style": "dim"}),
+        ]
+    )
     for room in sorted(rooms, key=lambda entry: str(entry.get("name") or "")):
         table.add_row(
             str(room.get("name") or room.get("id") or "?"),
@@ -379,32 +447,10 @@ def _performance_table(snapshot):
     players = [p for p in (snapshot.get("players") or []) if isinstance(p, dict)]
     if not players:
         return Text("no players online", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    for label, kwargs in (
-        ("#", {"justify": "right", "no_wrap": True}),
-        ("name", {"no_wrap": True}),
-        ("lv", {"justify": "right", "no_wrap": True}),
-        ("score", {"justify": "right", "no_wrap": True}),
-        ("kills", {"justify": "right", "no_wrap": True}),
-        ("deaths", {"justify": "right", "no_wrap": True}),
-        ("gold", {"justify": "right", "no_wrap": True}),
-        ("hp", {"justify": "right", "no_wrap": True}),
-        ("room", {"overflow": "ellipsis", "style": "dim"}),
-    ):
-        table.add_column(label, **kwargs)
-    ordered = sorted(players, key=lambda p: _as_float(p.get("score")), reverse=True)
+    table = _table(PLAYER_COLUMNS)
+    ordered = sorted(players, key=_player_score, reverse=True)
     for rank, player in enumerate(ordered, start=1):
-        table.add_row(
-            str(rank),
-            str(player.get("name") or "?"),
-            str(player.get("level") or 1),
-            f"{_as_float(player.get('score')):.1f}",
-            str(player.get("kills") or 0),
-            str(player.get("deaths") or 0),
-            f"{_as_float(player.get('gold')):.0f}",
-            f"{_as_float(player.get('hp')):.0f}/{_as_float(player.get('max_hp')):.0f}",
-            str(player.get("room") or "-"),
-        )
+        table.add_row(*_player_cells(rank, player))
     return table
 
 
@@ -412,11 +458,14 @@ def _scores_table(snapshot):
     scores = [s for s in (snapshot.get("scores") or []) if isinstance(s, dict)][:10]
     if not scores:
         return Text("no scores recorded yet", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("#", justify="right", no_wrap=True)
-    table.add_column("name", no_wrap=True)
-    table.add_column("lv", justify="right", no_wrap=True)
-    table.add_column("score", justify="right", no_wrap=True)
+    table = _table(
+        [
+            ("#", {"justify": "right", "no_wrap": True}),
+            ("name", {"no_wrap": True}),
+            ("lv", {"justify": "right", "no_wrap": True}),
+            ("score", {"justify": "right", "no_wrap": True}),
+        ]
+    )
     for rank, score in enumerate(scores, start=1):
         table.add_row(
             str(rank),
@@ -446,17 +495,7 @@ def _tracker(snapshot, rows=ACTIVITY_ROWS):
     meta = Text.assemble((str(top.get("name") or "?"), "bold"), (meta_text, "dim"))
     if not actions:
         return Group(meta, Text("no tracked actions yet", style="dim italic"))
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("time", no_wrap=True)
-    table.add_column("cmd", no_wrap=True, style="magenta")
-    table.add_column("detail", overflow="ellipsis", style="dim")
-    for action in actions[-rows:]:
-        table.add_row(
-            str(action.get("time") or "-"),
-            str(action.get("cmd") or "-"),
-            str(action.get("detail") or ""),
-        )
-    return Group(meta, table)
+    return Group(meta, _action_feed(actions[-rows:], rows))
 
 
 def render_market(snapshot, rows=ACTIVITY_ROWS):
@@ -495,26 +534,22 @@ def _market_summary(market):
         ("best ask", _gold(best_ask)),
         ("spread", _gold(gap)),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in range(3):
-        grid.add_column(justify="right")
-    for start in range(0, len(cards), 3):
-        chunk = cards[start : start + 3]
-        grid.add_row(*[Text(value, style="bold") for _, value in chunk])
-        grid.add_row(*[Text(label, style="dim") for label, _ in chunk])
-    return grid
+    return _card_grid(cards, 3)
 
 
 def _book_table(entries, who):
     rows = [entry for entry in (entries or []) if isinstance(entry, dict)]
     if not rows:
         return Text("none", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("id", no_wrap=True)
-    table.add_column("item", overflow="ellipsis")
-    table.add_column("price", justify="right", no_wrap=True)
-    table.add_column(who, no_wrap=True)
-    table.add_column("time", no_wrap=True, style="dim")
+    table = _table(
+        [
+            ("id", {"no_wrap": True}),
+            ("item", {"overflow": "ellipsis"}),
+            ("price", {"justify": "right", "no_wrap": True}),
+            (who, {"no_wrap": True}),
+            ("time", {"no_wrap": True, "style": "dim"}),
+        ]
+    )
     for row in sorted(rows, key=lambda entry: _as_float(entry.get("price"))):
         table.add_row(
             str(row.get("id", "?")),
@@ -530,14 +565,17 @@ def _trades_table(history, rows=ACTIVITY_ROWS):
     trades = [trade for trade in (history or []) if isinstance(trade, dict)]
     if not trades:
         return Text("no trades yet", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("time", no_wrap=True)
-    table.add_column("buyer", no_wrap=True)
-    table.add_column("seller", no_wrap=True)
-    table.add_column("item", overflow="ellipsis")
-    table.add_column("price", justify="right", no_wrap=True)
-    table.add_column("tax", justify="right", no_wrap=True)
-    table.add_column("payout", justify="right", no_wrap=True)
+    table = _table(
+        [
+            ("time", {"no_wrap": True}),
+            ("buyer", {"no_wrap": True}),
+            ("seller", {"no_wrap": True}),
+            ("item", {"overflow": "ellipsis"}),
+            ("price", {"justify": "right", "no_wrap": True}),
+            ("tax", {"justify": "right", "no_wrap": True}),
+            ("payout", {"justify": "right", "no_wrap": True}),
+        ]
+    )
     ordered = sorted(trades, key=lambda trade: _as_float(trade.get("ts")), reverse=True)
     for trade in ordered[:rows]:
         table.add_row(
@@ -561,13 +599,16 @@ def _by_item_table(market):
     )
     if not items:
         return Text("no market items yet", style="dim italic")
-    table = Table(box=None, show_header=True, header_style="dim", expand=True)
-    table.add_column("item", overflow="ellipsis")
-    table.add_column("low ask", justify="right", no_wrap=True)
-    table.add_column("high bid", justify="right", no_wrap=True)
-    table.add_column("spread", justify="right", no_wrap=True)
-    table.add_column("median", justify="right", no_wrap=True)
-    table.add_column("volume", justify="right", no_wrap=True)
+    table = _table(
+        [
+            ("item", {"overflow": "ellipsis"}),
+            ("low ask", {"justify": "right", "no_wrap": True}),
+            ("high bid", {"justify": "right", "no_wrap": True}),
+            ("spread", {"justify": "right", "no_wrap": True}),
+            ("median", {"justify": "right", "no_wrap": True}),
+            ("volume", {"justify": "right", "no_wrap": True}),
+        ]
+    )
     for item in items:
         asks = [_as_float(o.get("price")) for o in orders if str(o.get("item")) == item]
         bid_prices = [
@@ -789,12 +830,7 @@ def _dungeon_clears(snapshot):
         ("solo max floor", str(int(_as_float(clears.get("solo_max_floor"))))),
         ("group max floor", str(int(_as_float(clears.get("group_max_floor"))))),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in cards:
-        grid.add_column(justify="right")
-    grid.add_row(*[Text(value, style="bold") for _, value in cards])
-    grid.add_row(*[Text(label, style="dim") for label, _ in cards])
-    return grid
+    return _card_grid(cards)
 
 
 def _dungeons(snapshot):
@@ -870,41 +906,21 @@ def _agents_table(snapshot):
     if not players:
         return Text("no agents online", style="dim italic")
     table = _table(
-        [
-            ("#", {"justify": "right", "no_wrap": True}),
-            ("name", {"no_wrap": True}),
-            ("lv", {"justify": "right", "no_wrap": True}),
-            ("score", {"justify": "right", "no_wrap": True}),
-            ("kills", {"justify": "right", "no_wrap": True}),
-            ("deaths", {"justify": "right", "no_wrap": True}),
-            ("gold", {"justify": "right", "no_wrap": True}),
-            ("hp", {"justify": "right", "no_wrap": True}),
-            ("room", {"overflow": "ellipsis", "style": "dim"}),
+        PLAYER_COLUMNS
+        + (
             ("last action", {"overflow": "ellipsis"}),
             ("companion", {"overflow": "ellipsis"}),
-        ]
+        )
     )
     for rank, player in enumerate(
-        sorted(players, key=_agent_score, reverse=True), start=1
+        sorted(players, key=_player_score, reverse=True), start=1
     ):
         table.add_row(
-            str(rank),
-            str(player.get("name") or "?"),
-            str(player.get("level") or 1),
-            f"{_as_float(player.get('score')):.1f}",
-            str(player.get("kills") or 0),
-            str(player.get("deaths") or 0),
-            f"{_as_float(player.get('gold')):.0f}",
-            f"{_as_float(player.get('hp')):.0f}/{_as_float(player.get('max_hp')):.0f}",
-            str(player.get("room") or "-"),
+            *_player_cells(rank, player),
             str(player.get("last_action") or "-"),
             _companion_cell(player),
         )
     return table
-
-
-def _agent_score(player):
-    return _as_float(player.get("score"))
 
 
 def _agent_feed(snapshot, rows=ACTIVITY_ROWS):
@@ -917,23 +933,8 @@ def _agent_feed(snapshot, rows=ACTIVITY_ROWS):
                 feed.append({**action, "who": player.get("name") or "?"})
     if not feed:
         return Text("no tracked actions yet", style="dim italic")
-    table = _table(
-        [
-            ("time", {"no_wrap": True}),
-            ("player", {"no_wrap": True}),
-            ("cmd", {"no_wrap": True, "style": "magenta"}),
-            ("detail", {"overflow": "ellipsis", "style": "dim"}),
-        ]
-    )
     ordered = sorted(feed, key=_action_seq, reverse=True)
-    for action in ordered[:rows]:
-        table.add_row(
-            str(action.get("time") or "-"),
-            str(action.get("who") or "?"),
-            str(action.get("cmd") or "-"),
-            str(action.get("detail") or ""),
-        )
-    return table
+    return _action_feed(ordered, rows, who=True)
 
 
 def _action_seq(action):
@@ -952,11 +953,16 @@ def render_plugins(snapshot, rows=ACTIVITY_ROWS, plugins=None):
         return Text(str(plugins["error"]), style="bold red")
     admitted = plugins.get("plugins") or []
     refused = plugins.get("rejected") or []
-    body = Table(show_header=True, header_style="bold", box=None)
-    body.add_column("Plugin", style="cyan")
-    body.add_column("Source")
-    body.add_column("Agent type")
-    body.add_column("Config fields")
+    body = _table(
+        [
+            ("Plugin", {"style": "cyan"}),
+            ("Source", {}),
+            ("Agent type", {}),
+            ("Config fields", {}),
+        ],
+        header_style="bold",
+        expand=False,
+    )
     for plugin in admitted:
         fields = plugin.get("config_schema") or {}
         body.add_row(
@@ -1012,12 +1018,7 @@ def _quest_summary(snapshot):
         ("active", str(int(sum(_as_float(v) for v in active.values())))),
         ("turn-ins last min", str(int(_as_float(quests.get("turnins_last_min"))))),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in cards:
-        grid.add_column(justify="right")
-    grid.add_row(*[Text(value, style="bold") for _, value in cards])
-    grid.add_row(*[Text(label, style="dim") for label, _ in cards])
-    return grid
+    return _card_grid(cards, 2)
 
 
 def _quest_catalog(snapshot):
@@ -1325,14 +1326,8 @@ def _command_flow(snapshot):
         label = lookup.get(str(entry.get("cmd") or "").lower())
         if label:
             counts[label] += 1
-    grid = Table.grid(padding=(0, 2))
-    for _ in FLOW_COMMANDS:
-        grid.add_column(justify="right")
-    grid.add_row(
-        *[Text(str(counts[label]), style="bold") for label, _ in FLOW_COMMANDS]
-    )
-    grid.add_row(*[Text(label, style="dim") for label, _ in FLOW_COMMANDS])
-    return grid
+    cards = [(label, str(counts[label])) for label, _ in FLOW_COMMANDS]
+    return _card_grid(cards, len(FLOW_COMMANDS))
 
 
 def render_guilds(snapshot, rows=ACTIVITY_ROWS):
@@ -1364,14 +1359,7 @@ def _guild_cards(guilds):
         ("invites", str(int(_as_float(guilds.get("invites_pending"))))),
         ("audit entries", str(int(_as_float(guilds.get("audit_entries_written"))))),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in range(CARD_COLUMNS):
-        grid.add_column(justify="right")
-    for start in range(0, len(cards), CARD_COLUMNS):
-        chunk = cards[start : start + CARD_COLUMNS]
-        grid.add_row(*[Text(value, style="bold") for _, value in chunk])
-        grid.add_row(*[Text(label, style="dim") for label, _ in chunk])
-    return grid
+    return _card_grid(cards)
 
 
 def _guild_feed(guilds, rows=ACTIVITY_ROWS):
@@ -1446,12 +1434,7 @@ def _config_summary(config, files):
         ("fields", str(len(fields))),
         ("overrides", str(overrides)),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in cards:
-        grid.add_column(justify="right")
-    grid.add_row(*[Text(value, style="bold") for _, value in cards])
-    grid.add_row(*[Text(label, style="dim") for label, _ in cards])
-    lines = [grid]
+    lines = [_card_grid(cards)]
     if config.get("error"):
         lines.append(Text(str(config["error"]), style="red"))
     for file in files:
@@ -1539,12 +1522,7 @@ def _run_summary(runs, items):
         ("metrics", str(len(runs.get("fields") or []))),
         ("index", str(runs.get("root_name") or "-")),
     )
-    grid = Table.grid(padding=(0, 2))
-    for _ in cards:
-        grid.add_column(justify="right")
-    grid.add_row(*[Text(value, style="bold") for _, value in cards])
-    grid.add_row(*[Text(label, style="dim") for label, _ in cards])
-    return grid
+    return _card_grid(cards)
 
 
 def _runs_table(items, rows=ACTIVITY_ROWS):
