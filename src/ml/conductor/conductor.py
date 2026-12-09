@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .churn import ChurnManager, wave_startup
+from .lifecycle import AgentLifecycle
 from .metrics import MetricsLogger
 from .mixer import Mixer
 from .pbt import PBTManager
@@ -137,6 +138,7 @@ class Conductor:
         self.telemetry = telemetry
         self.structured_log = structured_log
         self._watcher = CheckpointWatcher(reload, interval=5.0) if reload else None
+        self.lifecycle = AgentLifecycle()
 
         self.registry = create_registry_backend(
             self.base_dir, max_agents, backend=registry_backend
@@ -173,6 +175,7 @@ class Conductor:
             episode_hook=self._on_episode,
             transcript_dir=transcript_dir,
             structured_log=structured_log,
+            lifecycle=self.lifecycle,
         )
         self._agent_saves = {}
         # Slots (#152): weighted round-robin over agent kinds. `runners`
@@ -208,8 +211,11 @@ class Conductor:
             else None
         )
 
-        self._running = False
         self._start_time = None
+
+    @property
+    def _running(self):
+        return self.lifecycle.running
 
     def _on_episode(self, agent_id, event):
         """Charge churn, then feed PBT exactly one fitness per episode."""
@@ -492,7 +498,7 @@ class Conductor:
 
         Stage 1 defaults: 50 agents, 1-hour soak, waves of 10.
         """
-        self._running = True
+        self.lifecycle.start()
         self._start_time = time.time()
         try:
             await self._run_loop(duration_seconds, wave_size, wave_delay)
@@ -500,8 +506,9 @@ class Conductor:
             # Ctrl-C under asyncio.run cancels this task, and a crash unwinds
             # here too: both skip the loop exit, so the run's record (registry
             # row, buffered metrics) is written from finally, not the happy
-            # path.
-            self._running = False
+            # path. stop() keeps the first reason, so an interrupt is not
+            # overwritten by this teardown request.
+            self.lifecycle.stop("run ended")
             try:
                 await self.supervisor.stop_all()
             finally:
@@ -509,6 +516,7 @@ class Conductor:
                 # written even then.
                 self.registry.save()
                 self.metrics.flush()
+                self.lifecycle.finish()
         elapsed = time.time() - self._start_time
         print(
             f"[conductor] Run complete: {elapsed:.0f}s, "
@@ -533,7 +541,8 @@ class Conductor:
         needed = max(0, target - len(self.registry.alive_agents()))
         wave_count = 0
         for delay in wave_startup(needed, wave_size, wave_delay):
-            if not self._running:
+            await self._wait_while_paused()
+            if self.lifecycle.stopping:
                 break
             await asyncio.sleep(delay)
             agent_id = self.churn._spawn_one()
@@ -566,8 +575,10 @@ class Conductor:
         last_rebalance = time.time()
         last_pbt = time.time()
 
-        while self._running and time.time() < end_time:
+        while not self.lifecycle.stopping and time.time() < end_time:
             await asyncio.sleep(1.0)
+            if self.lifecycle.paused:
+                continue
             now = time.time()
 
             # Churn: spawn new agents, kill expired ones
@@ -653,8 +664,22 @@ class Conductor:
             if alive < target * 0.8:
                 print(f"[conductor] Low agent count: {alive}/{target}")
 
-    def stop(self):
-        self._running = False
+    async def _wait_while_paused(self):
+        """Hold a startup wave while the run is paused (stop still exits)."""
+        while self.lifecycle.paused:
+            await asyncio.sleep(0.5)
+
+    def stop(self, reason="stop requested"):
+        """Request shutdown; run()'s teardown records the end."""
+        return self.lifecycle.stop(reason)
+
+    def pause(self):
+        """Hold the run loop without tearing agents down."""
+        return self.lifecycle.pause()
+
+    def resume(self):
+        """Leave a pause."""
+        return self.lifecycle.resume()
 
     def status(self):
         snap = self.registry.snapshot()

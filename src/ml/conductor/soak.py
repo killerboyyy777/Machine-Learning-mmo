@@ -550,7 +550,7 @@ async def main():
             # raising KeyboardInterrupt inside the coroutine; run()'s finally
             # has already stopped the agents and saved the registry.
             print("[soak] Interrupted, shutting down...")
-            cond.stop()
+            cond.stop("interrupted")
         st = cond.status()
         alive = st["registry"]["alive"]
         running = st["supervisor"]["running"]
