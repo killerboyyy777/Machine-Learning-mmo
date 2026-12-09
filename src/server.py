@@ -30,6 +30,7 @@ from os.path import abspath, dirname, join
 import websockets
 
 import config_schema
+import economy_rules
 from ml import pet_breeding
 from ml.league import expected_score
 from ml.modes import (
@@ -432,14 +433,16 @@ def _sanitize_floor_params(builtin, override):
     return params
 
 
-TAX_RATE = 0.10
+# Defaults live in economy_rules; these globals stay the runtime source so
+# server_config.json can override them.
+TAX_RATE = economy_rules.TAX_RATE
 # The 1g floor is load-bearing, not rounding slack: a measured 2h window had a
 # median trade price of 4g, so 10% would round to 0 on ~87% of fills and the
 # floor was the tax on 99.4% of them (21.9% realized vs 10% nominal). It stays
 # because it is the whole of treasury income at this price scale; the realized
 # rate is published next to the nominal one (market.tax_effective_pct) instead
 # of pretending 10% is what the market pays.
-TAX_MINIMUM = 1
+TAX_MINIMUM = economy_rules.TAX_MINIMUM
 # Treasury sink (#403). The soak ratcheted one way (+37k over 8h) because tax
 # and fees were the only inflows and nothing spent them fast enough. The
 # treasury is a budget with a working reserve, not a vault: every coin above
@@ -463,9 +466,9 @@ BANK_ROOMS = frozenset({"town_square", "market"})
 # Extra slots are bought with `market_expand` for gold (fee -> treasury):
 # the n-th extra slot costs MARKET_SLOT_PRICE_BASE * 2**(n-1), so expanding
 # is cheap early and a real late-game gold sink.
-MARKET_ORDER_SLOTS_BASE = 3
-MARKET_SLOT_PRICE_BASE = 50
-MARKET_SLOTS_MAX = 64
+MARKET_ORDER_SLOTS_BASE = economy_rules.MARKET_ORDER_SLOTS_BASE
+MARKET_SLOT_PRICE_BASE = economy_rules.MARKET_SLOT_PRICE_BASE
+MARKET_SLOTS_MAX = economy_rules.MARKET_SLOTS_MAX
 # Stale market listings: shelves, not storage. A day is generous for a live
 # game and bounds forgotten listings. Expired items go back to online
 # sellers; offline sellers keep listings until they return -- there is no
@@ -709,14 +712,14 @@ def _apply_config():
 # QUESTS), not here: every overridable global must exist before the single
 # apply pass, or whole config sections silently miss (#251).
 
-GM_BUFF_COST_PER_MINUTE = 50
-GM_BOSS_COST_PER_STRENGTH = 100
-GM_BUFF_MULT = 2.0
-GM_ANNOUNCE_COST = 25
-GM_HEAL_COST_PER_HP = 2
-GM_TELEPORT_COST = 50
-GM_SLAY_COST_PER_HP = 1
-GM_SLAY_MIN_COST = 10
+GM_BUFF_COST_PER_MINUTE = economy_rules.GM_BUFF_COST_PER_MINUTE
+GM_BOSS_COST_PER_STRENGTH = economy_rules.GM_BOSS_COST_PER_STRENGTH
+GM_BUFF_MULT = economy_rules.GM_BUFF_MULT
+GM_ANNOUNCE_COST = economy_rules.GM_ANNOUNCE_COST
+GM_HEAL_COST_PER_HP = economy_rules.GM_HEAL_COST_PER_HP
+GM_TELEPORT_COST = economy_rules.GM_TELEPORT_COST
+GM_SLAY_COST_PER_HP = economy_rules.GM_SLAY_COST_PER_HP
+GM_SLAY_MIN_COST = economy_rules.GM_SLAY_MIN_COST
 GM_CMD_COOLDOWN_SECONDS = 1.0
 
 
@@ -5582,13 +5585,13 @@ TRUST_ROWS = load_trust()
 # Standing-bid (buy order) fees (#158): broker fee on bid creation, relist
 # fee on bid modify, both as a percent of the (new) bid value, sunk to the
 # GM treasury. Config-overridable like every other economy knob.
-BROKER_FEE_PCT = 5.0
-RELIST_FEE_PCT = 5.0
+BROKER_FEE_PCT = economy_rules.BROKER_FEE_PCT
+RELIST_FEE_PCT = economy_rules.RELIST_FEE_PCT
 
 
 def _broker_fee(value, pct):
     """Sunk bid-management fee: percent of value, at least 1 gold."""
-    return max(1, int(value * pct / 100 + 0.5))
+    return economy_rules.broker_fee(value, pct)
 
 
 def item_suggested_price(iid):
@@ -5597,8 +5600,12 @@ def item_suggested_price(iid):
 
 def market_slot_price(current_slots):
     """Gold cost of the next stall slot: doubling from the base price."""
-    extra = max(0, min(current_slots, MARKET_SLOTS_MAX) - MARKET_ORDER_SLOTS_BASE)
-    return MARKET_SLOT_PRICE_BASE * (2**extra)
+    return economy_rules.market_slot_price(
+        current_slots,
+        MARKET_SLOT_PRICE_BASE,
+        MARKET_ORDER_SLOTS_BASE,
+        MARKET_SLOTS_MAX,
+    )
 
 
 def _market_order_dict(order):
@@ -8600,15 +8607,13 @@ async def cmd_buy(player, msg):
 # gathered copy printed gold on demand. Only copies the player actually
 # harvested carry the discount; loot, ground stock and bought copies settle
 # at full static value even when they share an item id.
-GATHER_BUYBACK_DIVISOR = 4
+GATHER_BUYBACK_DIVISOR = economy_rules.GATHER_BUYBACK_DIVISOR
 
 
 def merchant_sell_value(iid, gathered=False):
     """Gold paid for one unit; a harvested unit pays a quarter, floor 1."""
     value = ITEM_DEFS.get(iid, {}).get("value", 1)
-    if gathered:
-        value = max(1, (value or 1) // GATHER_BUYBACK_DIVISOR)
-    return value
+    return economy_rules.merchant_sell_value(value, gathered, GATHER_BUYBACK_DIVISOR)
 
 
 def _gather_credits(name):
@@ -9437,26 +9442,41 @@ async def cmd_commission_list(player, msg):
     open_cmds = [c for c in _commissions.values() if c["status"] == "open"]
     if not open_cmds:
         await send(
-            player, {"type": "message", "text": "No open commissions right now."}
+            player,
+            {
+                "type": "message",
+                "text": "No open commissions right now.",
+                "commissions": [],
+            },
         )
         await send(player, stats_view(player))
         return
-    lines = []
+    rows = []
     for c in open_cmds:
         # Standing rows skip collusion like fills do (mult 1.0): this also
         # keeps the read path from minting a score entry for the guild name.
         mult = (
             1.0 if c.get("standing") else collusion_multiplier(c["poster"], player.name)
         )
-        # Same 0-guard as the fill path: a 0g offer lists as 0g, never 1g.
-        eg = max(1, int(c["reward_gold"] * mult)) if c["reward_gold"] > 0 else 0
-        ex = max(0, int(c["reward_xp"] * mult))
-        tag = "" if mult >= 1.0 else f" (your rate: x{mult:.1f})"
-        lines.append(
-            f"#{c['id']}: slay {c['required_kills']}x {c['target']} — reward {eg}g + {ex}xp{tag} (posted by {c['poster']})"
+        rows.append(
+            economy_rules.commission_row(
+                c["id"],
+                c["required_kills"],
+                c["target"],
+                c["reward_gold"],
+                c["reward_xp"],
+                mult,
+                c["poster"],
+            )
         )
+    lines = [economy_rules.commission_line(row) for row in rows]
     await send(
-        player, {"type": "message", "text": "Open commissions:\n" + "\n".join(lines)}
+        player,
+        {
+            "type": "message",
+            "text": "Open commissions:\n" + "\n".join(lines),
+            "commissions": rows,
+        },
     )
     await send(player, stats_view(player))
 
@@ -14049,10 +14069,12 @@ def _realized_tax_pct():
     The nominal TAX_RATE is unreachable at a 4g median price (see the
     TAX_MINIMUM comment), so the honest number is the measured one.
     """
-    gross = sum(float(h.get("price", 0) or 0) for h in market_history)
+    gross = sum(
+        float(h.get(economy_rules.HISTORY_PRICE, 0) or 0) for h in market_history
+    )
     if gross <= 0:
         return 0.0
-    paid = sum(float(h.get("tax", 0) or 0) for h in market_history)
+    paid = sum(float(h.get(economy_rules.HISTORY_TAX, 0) or 0) for h in market_history)
     return round(100.0 * paid / gross, 2)
 
 
@@ -14307,11 +14329,7 @@ async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
     # Python's banker's half-even (round(2.5) == 2 surprises sellers), and
     # the tax never eats the whole price -- 1g trades used to pay the
     # seller 0. Conservation holds: tax + payout == price, always.
-    if price > 1:
-        tax = min(price - 1, max(TAX_MINIMUM, int(price * TAX_RATE + 0.5)))
-    else:
-        tax = 0
-    seller_payout = price - tax
+    tax, seller_payout = economy_rules.settle_sale(price, TAX_RATE, TAX_MINIMUM)
     _treasury_credit(tax)
     buyer_entry = get_score_entry(buyer_name)
     seller_entry = get_score_entry(seller_name)
@@ -14335,9 +14353,9 @@ async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
             "buyer": buyer_name,
             "seller": seller_name,
             "item": ITEM_DEFS.get(iid, {}).get("name", iid),
-            "price": price,
-            "tax": tax,
-            "payout": seller_payout,
+            economy_rules.HISTORY_PRICE: price,
+            economy_rules.HISTORY_TAX: tax,
+            economy_rules.HISTORY_PAYOUT: seller_payout,
             "via": via,
         }
     )
@@ -14727,7 +14745,7 @@ async def cmd_gm_buff(player, msg):
     except (TypeError, ValueError):
         minutes = 5
     minutes = max(1, min(60, minutes))
-    cost = minutes * GM_BUFF_COST_PER_MINUTE
+    cost = economy_rules.gm_buff_cost(minutes, GM_BUFF_COST_PER_MINUTE)
     if not await _spend_tax(player, cost, f"{kind} buff x{minutes}m"):
         return
     buffs[kind] = time.time() + minutes * 60
@@ -14756,7 +14774,7 @@ async def cmd_gm_boss(player, msg):
     except (TypeError, ValueError):
         strength = 1
     strength = max(1, min(5, strength))
-    cost = strength * GM_BOSS_COST_PER_STRENGTH
+    cost = economy_rules.gm_boss_cost(strength, GM_BOSS_COST_PER_STRENGTH)
     if not await _spend_tax(player, cost, f"boss s{strength}"):
         return
     bid = f"boss_{next(_id_counter)}"
@@ -14819,7 +14837,7 @@ async def cmd_gm_heal(player, msg):
             },
         )
         return
-    cost = missing * GM_HEAL_COST_PER_HP
+    cost = economy_rules.gm_heal_cost(missing, GM_HEAL_COST_PER_HP)
     if not await _spend_tax(player, cost, f"heal {target.name}"):
         return
     target.hp = target.max_hp
@@ -14905,7 +14923,9 @@ async def cmd_gm_slay(player, msg):
         )
         return
     npc = next((m for m in matches if str(m["id"]).lower() == target), matches[0])
-    cost = max(GM_SLAY_MIN_COST, (npc.get("max_hp", 10) or 10) * GM_SLAY_COST_PER_HP)
+    cost = economy_rules.gm_slay_cost(
+        npc.get("max_hp", 10), GM_SLAY_COST_PER_HP, GM_SLAY_MIN_COST
+    )
     if not await _spend_tax(player, cost, f"slay {npc['name']}"):
         return
     npc["alive"] = False

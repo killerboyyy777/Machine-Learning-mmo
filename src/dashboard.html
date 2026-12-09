@@ -726,12 +726,12 @@
       <select id="gm-action">
         <option value="gold">Reward gold (1:1 tax)</option>
         <option value="item">Drop item (floor value)</option>
-        <option value="buff">World buff (50 tax/min)</option>
-        <option value="boss">Spawn boss (100 tax/star)</option>
-        <option value="announce">Announce (25 tax flat)</option>
-        <option value="heal">Heal player (2 tax/HP)</option>
-        <option value="teleport">Teleport player (50 tax flat)</option>
-        <option value="slay">Slay NPC (1 tax/HP, min 10)</option>
+        <option value="buff" id="gm-opt-buff">World buff</option>
+        <option value="boss" id="gm-opt-boss">Spawn boss</option>
+        <option value="announce" id="gm-opt-announce">Announce</option>
+        <option value="heal" id="gm-opt-heal">Heal player</option>
+        <option value="teleport" id="gm-opt-teleport">Teleport player</option>
+        <option value="slay" id="gm-opt-slay">Slay NPC</option>
         <option value="kick">Kick player (free)</option>
       </select>
     </div>
@@ -783,11 +783,11 @@
       <input id="gm-boss-room" list="gm-rooms" placeholder="room id">
       <label for="gm-boss-str">Strength</label>
       <select id="gm-boss-str">
-        <option value="1">★ (100 tax)</option>
-        <option value="2">★★ (200 tax)</option>
-        <option value="3" selected>★★★ (300 tax)</option>
-        <option value="4">★★★★ (400 tax)</option>
-        <option value="5">★★★★★ (500 tax)</option>
+        <option value="1" id="gm-boss-opt-1">★</option>
+        <option value="2" id="gm-boss-opt-2">★★</option>
+        <option value="3" id="gm-boss-opt-3" selected>★★★</option>
+        <option value="4" id="gm-boss-opt-4">★★★★</option>
+        <option value="5" id="gm-boss-opt-5">★★★★★</option>
       </select>
       <label>Cost</label><span id="gm-boss-cost" class="gm-cost"></span>
       <label></label><button id="gm-send-boss">Spawn boss</button>
@@ -3574,6 +3574,32 @@ function gmNpcMaxHp(name) {
   return null;
 }
 
+// GM command prices, mirrored from src/economy_rules.py (the engine is the
+// source of truth; tests/test_economy_rules.py pins this block to it).
+const GM_RULES = {
+  "buff_cost_per_minute": 50,
+  "boss_cost_per_strength": 100,
+  "announce_cost": 25,
+  "teleport_cost": 50,
+  "heal_cost_per_hp": 2,
+  "slay_cost_per_hp": 1,
+  "slay_min_cost": 10
+};
+
+function gmRuleLabels() {
+  const set = (id, text) => { $(id).textContent = text; };
+  set("gm-opt-buff", `World buff (${GM_RULES.buff_cost_per_minute} tax/min)`);
+  set("gm-opt-boss", `Spawn boss (${GM_RULES.boss_cost_per_strength} tax/star)`);
+  set("gm-opt-announce", `Announce (${GM_RULES.announce_cost} tax flat)`);
+  set("gm-opt-heal", `Heal player (${GM_RULES.heal_cost_per_hp} tax/HP)`);
+  set("gm-opt-teleport", `Teleport player (${GM_RULES.teleport_cost} tax flat)`);
+  set("gm-opt-slay", `Slay NPC (${GM_RULES.slay_cost_per_hp} tax/HP, min ${GM_RULES.slay_min_cost})`);
+  for (let n = 1; n <= 5; n++) {
+    set(`gm-boss-opt-${n}`, `${"★".repeat(n)} (${n * GM_RULES.boss_cost_per_strength} tax)`);
+  }
+}
+gmRuleLabels();
+
 function gmCostText(cost) {
   const treasury = parseFloat($("g-treasury").textContent) || 0;
   if (cost == null) return `treasury: ${treasury}`;
@@ -3585,19 +3611,19 @@ function updateGMCosts() {
   const buffMin = Math.min(60, Math.max(1, parseInt($("gm-buff-min").value, 10) || 5));
   const bossStr = Math.min(5, Math.max(1, parseInt($("gm-boss-str").value, 10) || 3));
   $("gm-gold-cost").textContent = gmCostText(parseInt($("gm-gold-amount").value, 10) || 0);
-  $("gm-buff-cost").textContent = gmCostText(buffMin * 50);
-  $("gm-boss-cost").textContent = gmCostText(bossStr * 100);
-  $("gm-announce-cost").textContent = gmCostText(25);
-  $("gm-teleport-cost").textContent = gmCostText(50);
+  $("gm-buff-cost").textContent = gmCostText(buffMin * GM_RULES.buff_cost_per_minute);
+  $("gm-boss-cost").textContent = gmCostText(bossStr * GM_RULES.boss_cost_per_strength);
+  $("gm-announce-cost").textContent = gmCostText(GM_RULES.announce_cost);
+  $("gm-teleport-cost").textContent = gmCostText(GM_RULES.teleport_cost);
   $("gm-kick-cost").textContent = gmCostText(0);
   const healTarget = gmPlayerByName($("gm-heal-player").value.trim());
   if (healTarget && healTarget.max_hp > healTarget.hp) {
-    $("gm-heal-cost").textContent = gmCostText((healTarget.max_hp - healTarget.hp) * 2);
+    $("gm-heal-cost").textContent = gmCostText((healTarget.max_hp - healTarget.hp) * GM_RULES.heal_cost_per_hp);
   } else {
     $("gm-heal-cost").textContent = healTarget ? "already full (no charge)" : gmCostText(null);
   }
   const slayHp = gmNpcMaxHp($("gm-slay-target").value.trim());
-  $("gm-slay-cost").textContent = slayHp == null ? gmCostText(null) : gmCostText(Math.max(10, slayHp));
+  $("gm-slay-cost").textContent = slayHp == null ? gmCostText(null) : gmCostText(Math.max(GM_RULES.slay_min_cost, slayHp * GM_RULES.slay_cost_per_hp));
 }
 
 $("gm-send-gold").addEventListener("click", () => {

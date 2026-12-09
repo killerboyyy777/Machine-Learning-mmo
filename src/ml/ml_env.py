@@ -136,7 +136,6 @@ import json
 import math
 import os
 import random
-import re
 import sys
 import time
 
@@ -147,6 +146,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config_schema
 import websockets
 
+import economy_rules
 import server as srv
 
 # Absolute, not relative: this module is imported both as ml.ml_env and as a
@@ -195,14 +195,21 @@ HEAL_ITEM_NAMES = {
     v["name"] for v in srv.ITEM_DEFS.values() if v.get("heal_amount", 0) > 0
 }
 
-# Stall-slot terms, mirroring server.py (getattr fallbacks as elsewhere).
-MARKET_SLOTS_BASE = getattr(srv, "MARKET_ORDER_SLOTS_BASE", 3)
-MARKET_SLOT_PRICE_BASE = getattr(srv, "MARKET_SLOT_PRICE_BASE", 50)
+# Stall-slot terms, read from the engine at import (getattr fallbacks as
+# elsewhere); the rule itself lives in economy_rules.
+MARKET_SLOTS_BASE = getattr(
+    srv, "MARKET_ORDER_SLOTS_BASE", economy_rules.MARKET_ORDER_SLOTS_BASE
+)
+MARKET_SLOT_PRICE_BASE = getattr(
+    srv, "MARKET_SLOT_PRICE_BASE", economy_rules.MARKET_SLOT_PRICE_BASE
+)
 
 
 def market_slot_price(slots):
     """Gold cost of the next stall slot (doubling from the base price)."""
-    return MARKET_SLOT_PRICE_BASE * (2 ** max(0, slots - MARKET_SLOTS_BASE))
+    return economy_rules.market_slot_price(
+        slots, MARKET_SLOT_PRICE_BASE, MARKET_SLOTS_BASE
+    )
 
 
 def merchant_value(iid, gathered=False):
@@ -213,23 +220,13 @@ def merchant_value(iid, gathered=False):
 def best_market_ask(orders, iid, exclude_seller=None):
     """Cheapest open ask for an item from other sellers (None if unlisted)."""
     name = srv.ITEM_DEFS.get(iid, {}).get("name", iid)
-    asks = [
-        o["price"]
-        for o in orders or []
-        if o.get("item") == name and o.get("seller") != exclude_seller
-    ]
-    return min(asks) if asks else None
+    return economy_rules.best_ask(orders, name, exclude_seller)
 
 
 def best_market_bid(bids, iid, exclude_buyer=None):
     """Highest open bid for an item from other buyers (None if no bids)."""
     name = srv.ITEM_DEFS.get(iid, {}).get("name", iid)
-    prices = [
-        b["price"]
-        for b in bids or []
-        if b.get("item") == name and b.get("buyer") != exclude_buyer
-    ]
-    return max(prices) if prices else None
+    return economy_rules.best_bid(bids, name, exclude_buyer)
 
 
 def flip_margin(iid, orders, exclude_seller=None, gathered=False):
@@ -237,9 +234,9 @@ def flip_margin(iid, orders, exclude_seller=None, gathered=False):
     minus merchant value. None when no comparable ask exists (the market
     hasn't priced it yet -- first listings do price discovery)."""
     ask = best_market_ask(orders, iid, exclude_seller)
-    if ask is None:
-        return None
-    return market_net(ask) - merchant_value(iid, gathered)
+    return economy_rules.flip_margin(
+        ask, merchant_value(iid, gathered), TAX_RATE, TAX_MINIMUM
+    )
 
 
 # Item ids the agent must never liquidate blindly (resolved once; rules
@@ -253,45 +250,21 @@ NON_HOSTILE_NAMES = {
     v["name"] for v in srv.WORLD["npcs"].values() if not v.get("hostile")
 }
 
-# Open-commission list lines look like:
-#   #12: slay 5x Giant Rat -- reward 25g + 50xp (posted by Alice)
-# with an optional discounted-rate tag inserted before the poster:
-#   #13: slay 5x Giant Rat -- reward 25g + 50xp (your rate: x0.5) (posted by Alice)
-# Anchor on #id (not the reward-adjacent "(posted by"): the old pattern
-# required the poster tag immediately after the reward, so discounted
-# lines -- exactly the collusion-shaped traffic agents must see -- parsed
-# to nothing and the bounties vanished from agent state (#191).
-_COMMISSION_RE = re.compile(
-    r"#(\d+):\s*slay\s+(\d+)\s*x\s+(.+?)\s*[-\u2013\u2014]+\s*reward\s+(\d+)\s*g\s*\+\s*(\d+)\s*xp"
-    r"(?:\s*\(\s*your rate:\s*x([\d.]+)\s*\))?\s*\(\s*posted by\s+([^)]+)\)",
-    re.IGNORECASE,
-)
 
-
+# Open-commission list lines used to be parsed from prose; the engine now
+# also sends structured rows and the parser in economy_rules stays for older
+# servers. Kept under its old name for importers.
 def _parse_commissions(text):
     """Best-effort parse of a commission_list message; [] when unparsable."""
-    out = []
-    for m in _COMMISSION_RE.finditer(text or ""):
-        cid, kills, target, gold, xp, rate, poster = m.groups()
-        out.append(
-            {
-                "id": int(cid),
-                "kills": int(kills),
-                "target": target.strip(),
-                "gold": int(gold),
-                "xp": int(xp),
-                "rate": float(rate) if rate else None,
-                "poster": poster.strip(),
-            }
-        )
-    return out
+    return economy_rules.parse_commission_list(text)
 
 
-# Market tax terms, mirroring server.py so the env (and any importer) can
-# compute exactly what a trade nets. The getattr fallbacks keep this file
-# importable even if the server module ever drops the constants.
-TAX_RATE = getattr(srv, "TAX_RATE", 0.10)
-TAX_MINIMUM = getattr(srv, "TAX_MINIMUM", 1)
+# Market tax terms, read from the engine at import so the env (and any
+# importer) computes exactly what a trade nets; the formula lives in
+# economy_rules. The getattr fallbacks keep this file importable even if the
+# server module ever drops the constants.
+TAX_RATE = getattr(srv, "TAX_RATE", economy_rules.TAX_RATE)
+TAX_MINIMUM = getattr(srv, "TAX_MINIMUM", economy_rules.TAX_MINIMUM)
 
 # Server difficulty curve (server.py compute_diminish): marginal score gains
 # shrink as total score grows, so the social bonus below is scaled by the
@@ -459,13 +432,11 @@ _apply_ml_config()
 
 
 def market_tax(price):
-    """Gold taken by the treasury on a sale at `price` (server formula:
-    commercial half-up rounding, minimum 1 gold, never the whole price --
-    1g trades pay out in full with 0 tax). Mirrors cmd_market_buy exactly.
+    """Gold taken by the treasury on a sale at `price` (formula in
+    economy_rules: commercial half-up rounding, minimum 1 gold, never the
+    whole price -- 1g trades pay out in full with 0 tax).
     """
-    if price > 1:
-        return min(price - 1, max(TAX_MINIMUM, int(price * TAX_RATE + 0.5)))
-    return 0
+    return economy_rules.market_tax(price, TAX_RATE, TAX_MINIMUM)
 
 
 def market_net(price):
@@ -517,15 +488,15 @@ def attribute_market_pnl(
     return credited, min(pool, outstanding)
 
 
-# Standing-bid broker terms, mirroring server.py (#158; getattr fallbacks
-# as elsewhere).
-BROKER_FEE_PCT = getattr(srv, "BROKER_FEE_PCT", 5.0)
+# Standing-bid broker terms, read from the engine at import; the formula
+# lives in economy_rules (getattr fallbacks as elsewhere).
+BROKER_FEE_PCT = getattr(srv, "BROKER_FEE_PCT", economy_rules.BROKER_FEE_PCT)
 
 
 def broker_fee(price):
-    """Gold sunk to the treasury on bid create/modify (server formula:
-    percent of value, minimum 1 gold). Mirrors _broker_fee exactly."""
-    return max(1, int(price * BROKER_FEE_PCT / 100 + 0.5))
+    """Gold sunk to the treasury on bid create/modify: percent of value,
+    minimum 1 gold."""
+    return economy_rules.broker_fee(price, BROKER_FEE_PCT)
 
 
 def _credit_counts(credits):
@@ -1542,11 +1513,15 @@ class TextMMOEnv:
             self._state["guild_members"] = int(payload.get("member_count", 0) or 0)
             self._state["guild_vault_gold"] = int(payload.get("vault_gold", 0) or 0)
         elif t == "message":
-            # Only structured use: commission_list replies, parsed
-            # best-effort into the open-bounty list (stale until the
-            # next list call; fill/cancel treat it as advisory).
+            # The engine sends commission rows as data; older engines only
+            # send the prose, so parse that as a fallback. The open-bounty
+            # list stays stale until the next list call (fill/cancel treat
+            # it as advisory).
             text = event.get("text", "")
-            if "Open commissions:" in text:
+            rows = event.get("commissions")
+            if rows is not None:
+                self._state["open_commissions"] = list(rows)
+            elif "Open commissions:" in text:
                 self._state["open_commissions"] = _parse_commissions(text)
             elif "No open commissions" in text:
                 self._state["open_commissions"] = []

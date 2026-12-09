@@ -1021,6 +1021,8 @@ def derive(samples, ledger=None, telemetry=None):
     stability_agents = []
 
     previous_t = None
+    from economy_rules import HISTORY_PAYOUT, HISTORY_PRICE, HISTORY_TAX
+
     for sample in samples:
         t = _num(sample.get("t")) or 0.0
         state = _state(sample)
@@ -1142,9 +1144,9 @@ def derive(samples, ledger=None, telemetry=None):
                     trade.get("ts"),
                     buyer,
                     trade.get("item"),
-                    trade.get("price"),
-                    trade.get("tax"),
-                    trade.get("payout"),
+                    trade.get(HISTORY_PRICE),
+                    trade.get(HISTORY_TAX),
+                    trade.get(HISTORY_PAYOUT),
                 )
             )
 

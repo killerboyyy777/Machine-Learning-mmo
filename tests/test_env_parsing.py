@@ -75,6 +75,37 @@ def test_discounted_commission_parses():
     print("COMMISSION_PARSE_OK")
 
 
+def test_structured_commission_rows_win_over_prose():
+    e = TextMMOEnv("ParseRows")
+    rows = [
+        {
+            "id": 7,
+            "kills": 2,
+            "target": "Bat",
+            "gold": 3,
+            "xp": 4,
+            "rate": None,
+            "poster": "Alice",
+        }
+    ]
+    text = "Open commissions:\n#7: slay 2x Bat -- reward 3g + 4xp (posted by Alice)"
+    e._apply_event({"type": "message", "text": text, "commissions": rows})
+    assert e._state["open_commissions"] == rows
+    # Older engines send prose only: the fallback still parses it.
+    e._apply_event({"type": "message", "text": text})
+    assert e._state["open_commissions"][0]["id"] == 7
+    # The empty reply carries an empty row list, not a stale one.
+    e._apply_event(
+        {
+            "type": "message",
+            "text": "No open commissions right now.",
+            "commissions": [],
+        }
+    )
+    assert e._state["open_commissions"] == []
+    print("COMMISSION_ROWS_OK")
+
+
 def _env_with_pack(names, units):
     e = TextMMOEnv("ParseT")
     e._state["inv_names"] = list(names)
@@ -907,6 +938,7 @@ test_reader_survives_recursion_error()
 test_arena_room_uses_guild_hall_bucket()
 test_readme_ml_dimensions_match_env()
 test_discounted_commission_parses()
+test_structured_commission_rows_win_over_prose()
 test_pack_masks_from_server_count()
 test_arrow_family_uses_server_ids()
 test_ammo_best_norm_requires_ranged_weapon()
