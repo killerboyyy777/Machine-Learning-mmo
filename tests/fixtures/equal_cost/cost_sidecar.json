@@ -1,0 +1,25 @@
+{
+  "bounded": false,
+  "cost_capped": false,
+  "cost_usd": 0.0,
+  "elapsed_s": 6.599723,
+  "input_tokens": 0,
+  "manifest": {
+    "currency": "USD",
+    "max_cost_usd": 0.5,
+    "model": "textmmo-soak-cpu",
+    "provider": "local",
+    "schema": "equal_cost_manifest/v1",
+    "unit_prices": {
+      "input_per_mtok_usd": 0.0,
+      "output_per_mtok_usd": 0.0
+    }
+  },
+  "output_tokens": 0,
+  "schema": "equal_cost_sidecar/v1",
+  "source_steps": 40,
+  "steps": 40,
+  "stopped_reason": "end",
+  "trace_fingerprint": "86c0ecc8683a7a8b774352c3e20b2b89cd2576bd6bf4477ea3f3b4b8820e1abf",
+  "usage_missing": 40
+}

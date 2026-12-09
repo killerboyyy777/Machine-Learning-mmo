@@ -40,6 +40,7 @@ Task: record per-agent transcripts during a soak, then replay one offline and ke
 - Replay is informational. It never feeds a ranking signal.
 - The artifact carries a fingerprint of the full trace, so two artifacts compare in one place.
 - Drop `--fast` to play the steps at their recorded wall clock.
+- To compare two agents on one trace at equal recorded wall clock, continue with [Compare agents at equal cost](equal-cost-replay.md).
 
 ## The complete result
 

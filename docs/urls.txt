@@ -46,6 +46,12 @@ docs/guides/customize-the-world.md#steps
 docs/guides/customize-the-world.md#the-complete-result
 docs/guides/customize-the-world.md#what-it-assumes
 docs/guides/customize-the-world.md#what-to-know
+docs/guides/equal-cost-replay.md
+docs/guides/equal-cost-replay.md#compare-agents-at-equal-cost
+docs/guides/equal-cost-replay.md#steps
+docs/guides/equal-cost-replay.md#the-complete-result
+docs/guides/equal-cost-replay.md#what-it-assumes
+docs/guides/equal-cost-replay.md#what-to-know
 docs/guides/replay-a-run.md
 docs/guides/replay-a-run.md#replay-a-run
 docs/guides/replay-a-run.md#steps
@@ -255,6 +261,10 @@ SECURITY.md#security
 SECURITY.md#see-also
 SECURITY.md#what-is-not-a-defect
 SECURITY.md#what-is-worth-reporting
+tests/fixtures/equal_cost/README.md
+tests/fixtures/equal_cost/README.md#equal-cost-replay-fixture-629
+tests/fixtures/equal_cost/README.md#provenance
+tests/fixtures/equal_cost/README.md#regenerate
 THIRD_PARTY_NOTICES.md
 THIRD_PARTY_NOTICES.md#third-party-notices
 THIRD_PARTY_NOTICES.md#uplot-1632
