@@ -5,8 +5,8 @@ and launch specs lived in Supervisor as two dicts and an anonymous nine-field
 tuple, policy-worker bookkeeping sat beside them, and teardown was a supervisor
 method. Pause/resume had no owner at all. Here they are one module: explicit
 run states, a named launch spec, the live task table, the policy workers, and
-the bounded teardown. Conductor, Supervisor, PBT and Soak call it instead of
-each writing a piece of the lifecycle.
+the bounded teardown. Conductor and Supervisor call it directly, and PBT and
+Soak reach it through them instead of each writing a piece of the lifecycle.
 """
 
 import asyncio
@@ -115,6 +115,11 @@ class AgentLifecycle:
         return self._state is RunState.RUNNING
 
     @property
+    def active(self):
+        """True while the run is alive, paused included."""
+        return self._state in (RunState.RUNNING, RunState.PAUSED)
+
+    @property
     def paused(self):
         return self._state is RunState.PAUSED
 
@@ -139,13 +144,12 @@ class AgentLifecycle:
         return self._policy_users
 
     def start(self):
-        """Enter the running state; a finished run can be started again.
+        """Begin a run, clearing any earlier stop request.
 
-        Returns False only while a previous run is still stopping, so a
-        second run() on the same conductor behaves as it did with a boolean.
+        The old boolean was set True by run() unconditionally, so starting
+        after a stop must still proceed; the state machine keeps the reason
+        only until the next run starts.
         """
-        if self._state is RunState.STOPPING:
-            return False
         self._stop_reason = None
         self._state = RunState.RUNNING
         return True
@@ -283,5 +287,5 @@ class AgentLifecycle:
                 await asyncio.wait_for(asyncio.shield(task), 5.0)
             except (asyncio.CancelledError, Exception):
                 pass
-        if release is not None and (task is None or task.done()):
-            release(at)
+        if task is None or task.done():
+            (release or self.release_policy)(at)

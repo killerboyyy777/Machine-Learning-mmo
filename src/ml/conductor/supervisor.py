@@ -765,7 +765,7 @@ class Supervisor:
 
     async def _shutdown(self, at):
         """Cancel a task and close its env (bounded, idempotent, no raise)."""
-        await self._lifecycle.shutdown(at, self._release_policy)
+        await self._lifecycle.shutdown(at)
 
     async def stop_agent(self, agent_id):
         async with self._lock:

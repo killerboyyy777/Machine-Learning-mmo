@@ -26,23 +26,23 @@ from ml.conductor.lifecycle import (  # noqa: E402
 def test_run_state_machine():
     lc = AgentLifecycle()
     assert lc.state is RunState.STARTING
-    assert not lc.running and not lc.paused and not lc.stopping
+    assert not lc.running and not lc.paused and not lc.stopping and not lc.active
     assert lc.resume() is False  # not paused yet
     assert lc.start() is True
-    assert lc.running
+    assert lc.running and lc.active
     assert lc.pause() is True
-    assert lc.paused and not lc.running
+    assert lc.paused and not lc.running and lc.active
     assert lc.pause() is False
     assert lc.resume() is True
     assert lc.running
     assert lc.stop("interrupted") is True
     assert lc.stopping and lc.stop_reason == "interrupted"
     assert lc.stop("again") is False and lc.stop_reason == "interrupted"
-    assert lc.start() is False  # still stopping
     assert lc.finish() is True
     assert lc.state is RunState.STOPPED
     assert lc.finish() is False
-    # A finished run can start again, as the boolean could.
+    # A finished run can start again, as the boolean could: the stop
+    # request belongs to the run that ended.
     assert lc.start() is True
     assert lc.stop_reason is None
     print("LIFECYCLE_STATES_OK")
@@ -196,8 +196,16 @@ def test_conductor_run_state():
         )
         assert cond._running is False
         assert cond.pause() is False  # nothing is running yet
+        ticks = []
+        tick = cond.churn.tick
+
+        def counting(*args, **kwargs):
+            ticks.append(1)
+            return tick(*args, **kwargs)
+
+        cond.churn.tick = counting
         run = asyncio.create_task(
-            cond.run(duration_seconds=2, wave_size=1, wave_delay=0.01)
+            cond.run(duration_seconds=15, wave_size=1, wave_delay=0.01)
         )
         for _ in range(100):
             if cond.lifecycle.running:
@@ -205,19 +213,60 @@ def test_conductor_run_state():
             await asyncio.sleep(0.02)
         assert cond.lifecycle.running
         assert cond.pause() is True
-        assert cond.lifecycle.paused and cond._running is False
-        await asyncio.sleep(0.2)
+        assert cond.lifecycle.paused and cond._running is True
+        await asyncio.sleep(0.3)
+        held = len(ticks)
+        await asyncio.sleep(1.5)
+        assert len(ticks) == held, (len(ticks), held)
         assert cond.resume() is True
-        assert cond.lifecycle.running
+        await asyncio.sleep(1.5)
+        assert len(ticks) > held
+        assert cond.pause() is True
         assert cond.stop("test") is True
         await run
         assert cond.lifecycle.state is RunState.STOPPED
         assert cond.lifecycle.stop_reason == "test"
         assert cond._running is False
-        assert cond.status()["running"] is False
+        status = cond.status()
+        assert status["running"] is False
+        assert status["state"] == "stopped"
+        assert status["stop_reason"] == "test"
+        # A second run on the same conductor starts again.
+        await cond.run(duration_seconds=0, wave_size=1, wave_delay=0.01)
+        assert cond.lifecycle.state is RunState.STOPPED
+        assert cond.lifecycle.stop_reason == "run ended"
+        # A stop before the run starts does not swallow the run, as before.
+        cond.stop("early")
+        await cond.run(duration_seconds=0, wave_size=1, wave_delay=0.01)
+        assert cond.lifecycle.stop_reason == "run ended"
 
     asyncio.run(flow())
     print("CONDUCTOR_RUN_STATE_OK")
+
+
+def test_interrupted_run_is_classified():
+    async def flow():
+        cond = Conductor(
+            tempfile.mkdtemp(), max_agents=0, arrivals_per_minute=0, resume=False
+        )
+        run = asyncio.create_task(
+            cond.run(duration_seconds=30, wave_size=1, wave_delay=0.01)
+        )
+        for _ in range(100):
+            if cond.lifecycle.running:
+                break
+            await asyncio.sleep(0.02)
+        assert cond.lifecycle.running
+        run.cancel()
+        try:
+            await run
+        except asyncio.CancelledError:
+            pass
+        assert cond.lifecycle.state is RunState.STOPPED
+        assert cond.lifecycle.stop_reason == "interrupted"
+
+    asyncio.run(flow())
+    print("INTERRUPT_CLASSIFICATION_OK")
 
 
 if __name__ == "__main__":
@@ -228,4 +277,5 @@ if __name__ == "__main__":
     test_shutdown_is_bounded_and_releases_once()
     test_conductor_shares_one_lifecycle_with_supervisor()
     test_conductor_run_state()
+    test_interrupted_run_is_classified()
     print("ALL_LIFECYCLE_OK")

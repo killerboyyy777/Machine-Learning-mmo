@@ -215,7 +215,7 @@ class Conductor:
 
     @property
     def _running(self):
-        return self.lifecycle.running
+        return self.lifecycle.active
 
     def _on_episode(self, agent_id, event):
         """Charge churn, then feed PBT exactly one fitness per episode."""
@@ -502,6 +502,12 @@ class Conductor:
         self._start_time = time.time()
         try:
             await self._run_loop(duration_seconds, wave_size, wave_delay)
+        except asyncio.CancelledError:
+            # Ctrl-C under asyncio.run cancels this task. Classify it here:
+            # Soak's handler runs only after gather has waited for this task,
+            # so a stop(reason) there would arrive too late.
+            self.lifecycle.stop("interrupted")
+            raise
         finally:
             # Ctrl-C under asyncio.run cancels this task, and a crash unwinds
             # here too: both skip the loop exit, so the run's record (registry
@@ -545,6 +551,9 @@ class Conductor:
             if self.lifecycle.stopping:
                 break
             await asyncio.sleep(delay)
+            await self._wait_while_paused()
+            if self.lifecycle.stopping:
+                break
             agent_id = self.churn._spawn_one()
             entry = self.registry.get(agent_id)
             # Log + assign only for agents that actually started
@@ -674,7 +683,10 @@ class Conductor:
         return self.lifecycle.stop(reason)
 
     def pause(self):
-        """Hold the run loop without tearing agents down."""
+        """Hold the run loop without tearing agents down.
+
+        The duration is wall clock, so paused time still counts against it.
+        """
         return self.lifecycle.pause()
 
     def resume(self):
@@ -697,6 +709,8 @@ class Conductor:
             del cell["reward"]
         return {
             "running": self._running,
+            "state": self.lifecycle.state.value,
+            "stop_reason": self.lifecycle.stop_reason,
             "uptime": time.time() - self._start_time if self._start_time else 0,
             "registry": snap,
             "by_type": by_type,
