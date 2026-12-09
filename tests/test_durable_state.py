@@ -1,0 +1,281 @@
+"""The durable-state module interface: round trip, rotation, recovery,
+blocked files, dirty batching, explicit load order and the settlement step.
+
+Run from the repo root:  python tests/test_durable_state.py
+"""
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+sys.path.insert(0, ROOT)
+import durable_state as ds  # noqa: E402
+
+
+def _ref(obj, name):
+    return ds.Ref(lambda: getattr(obj, name), lambda value: setattr(obj, name, value))
+
+
+def _write(path, payload):
+    with open(path, "w") as handle:
+        json.dump(payload, handle)
+
+
+def _read(path):
+    with open(path) as handle:
+        return json.load(handle)
+
+
+class Demo:
+    """One adapter over a rows list, with every policy knob observable."""
+
+    def __init__(self, directory, name="demo", version=1, generations=None, order=None):
+        self.name = name
+        self.path = os.path.join(directory, name + ".json")
+        self.rows = []
+        self.blocked = False
+        self.recovered = False
+        self.dirty = False
+        self.pending = None
+        self.settled = []
+        self.order = [] if order is None else order
+        self.generations = generations
+        self.adapter = ds.Adapter(
+            name=name,
+            path=lambda: self.path,
+            decode=self.decode,
+            encode=lambda: {"version": version, "rows": self.rows},
+            empty=lambda: {"rows": []},
+            versions=(version,),
+            blocked=_ref(self, "blocked"),
+            recovered=_ref(self, "recovered"),
+            dirty=_ref(self, "dirty"),
+            pending=_ref(self, "pending"),
+            generations=self.generation_count,
+            clear_dirty_on_save=True,
+        )
+
+    def decode(self, data, source, path):
+        self.order.append(self.name)
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return ds.RETRY
+        good = [row for row in rows if isinstance(row, dict)]
+        bad = [row for row in rows if not isinstance(row, dict)]
+        if not bad:
+            return {"rows": good}, None
+        recovery = ds.Recovery(
+            path=self.path,
+            write=lambda: ds.atomic_write(self.path, {"version": 1, "rows": good}),
+            settle=lambda: self.settle(bad),
+        )
+        return {"rows": good}, recovery
+
+    def settle(self, rows):
+        # The clean payload must already be on disk when settlement runs.
+        assert _read(self.path)["rows"] == [
+            row for row in _read(self.path)["rows"] if isinstance(row, dict)
+        ]
+        self.settled.extend(rows)
+
+    def generation_count(self):
+        if self.recovered:
+            return 0
+        if self.generations is not None:
+            return self.generations
+        return 1
+
+
+def test_round_trip():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        durable = ds.Durable()
+        store = durable.register(demo.adapter)
+        demo.rows = [{"id": 1}, {"id": 2}]
+        store.mark_dirty()
+        assert store.is_dirty() is True
+        assert store.save() is True
+        assert store.is_dirty() is False
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 1}, {"id": 2}]}, opened
+        assert opened.blocked is False
+        assert opened.recovered is False
+    print("ROUND_TRIP_OK")
+
+
+def test_rotation():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        demo.rows = [{"id": 1}]
+        assert store.save() is True
+        first = _read(demo.path)
+        demo.rows = [{"id": 2}]
+        assert store.save() is True
+        assert _read(demo.path) == {"version": 1, "rows": [{"id": 2}]}
+        assert _read(demo.path + ".1") == first
+        assert not os.path.exists(demo.path + ".2")
+    print("ROTATION_OK")
+
+
+def test_recovery_from_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path + ".1", {"version": 1, "rows": [{"id": 9}]})
+        with open(demo.path, "w") as handle:
+            handle.write("{torn")
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 9}]}, opened
+        assert opened.recovered is True
+        # A recovered read suppresses the next rotation so .1 survives.
+        demo.rows = [{"id": 10}]
+        assert store.save() is True
+        assert _read(demo.path + ".1") == {"version": 1, "rows": [{"id": 9}]}
+        assert demo.recovered is False
+    print("RECOVERY_FROM_BACKUP_OK")
+
+
+def test_shape_falls_back_to_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        demo.adapter.shape_falls_back = True
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, [])
+        _write(demo.path + ".1", {"version": 1, "rows": [{"id": 3}]})
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 3}]}, opened
+    print("SHAPE_FALLBACK_OK")
+
+
+def test_blocked_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp, version=2)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 2, "rows": []})
+        demo.adapter.versions = (1,)
+        opened = store.open()
+        assert opened.state == {"rows": []}, opened
+        assert opened.blocked is True
+        assert store.save() is False
+        assert not os.path.exists(demo.path + ".1")
+        demo.blocked = False
+        assert store.save() is True
+    print("BLOCKED_FILE_OK")
+
+
+def test_dirty_batching():
+    with tempfile.TemporaryDirectory() as tmp:
+        durable = ds.Durable()
+        first = Demo(tmp, "first")
+        second = Demo(tmp, "second")
+        store_a = durable.register(first.adapter)
+        store_b = durable.register(second.adapter)
+        store_a.mark_dirty()
+        store_b.mark_dirty()
+        assert durable.dirty_names() == {"first", "second"}
+        assert store_a.save() is True
+        assert durable.dirty_names() == {"second"}
+        assert store_b.save() is True
+        assert durable.dirty_names() == set()
+    print("DIRTY_BATCHING_OK")
+
+
+def test_save_loop_batches():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        ticks = []
+
+        async def run():
+            task = asyncio.create_task(store.save_loop(0.01, lambda: ticks.append(1)))
+            store.mark_dirty()
+            await asyncio.sleep(0.05)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(run())
+        assert ticks, "save loop never ran"
+        assert store.is_dirty() is False
+        assert _read(demo.path) == {"version": 1, "rows": []}
+    print("SAVE_LOOP_OK")
+
+
+def test_explicit_load_order():
+    with tempfile.TemporaryDirectory() as tmp:
+        durable = ds.Durable()
+        seen = []
+        demos = [Demo(tmp, name, order=seen) for name in ("alpha", "beta", "gamma")]
+        for demo in demos:
+            durable.register(demo.adapter)
+            _write(demo.path, {"version": 1, "rows": []})
+        durable.open_all(("gamma", "alpha", "beta"))
+        assert seen == ["gamma", "alpha", "beta"], seen
+    print("LOAD_ORDER_OK")
+
+
+def test_settlement_at_open():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 1, "rows": [{"id": 1}, "bad", {"id": 2}]})
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 1}, {"id": 2}]}, opened
+        assert demo.settled == ["bad"]
+        assert _read(demo.path)["rows"] == [{"id": 1}, {"id": 2}]
+    print("SETTLEMENT_AT_OPEN_OK")
+
+
+def test_settlement_defers_when_clean_write_fails():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 1, "rows": [{"id": 1}, "bad"]})
+        real_write = ds.atomic_write
+        ds.atomic_write = lambda *args, **kwargs: False
+        try:
+            opened = store.open()
+            demo.rows = opened.state["rows"]
+            assert opened.state == {"rows": [{"id": 1}]}, opened
+            assert demo.settled == []
+            assert demo.pending is not None
+            assert demo.blocked is True
+            assert _read(demo.path)["rows"] == [{"id": 1}, "bad"]
+            assert store.save() is False
+        finally:
+            ds.atomic_write = real_write
+        assert store.save() is True
+        assert demo.settled == ["bad"]
+        assert demo.pending is None
+        assert demo.blocked is False
+        assert _read(demo.path)["rows"] == [{"id": 1}]
+    print("SETTLEMENT_DEFERRED_OK")
+
+
+def test_atomic_write_failure():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "missing", "state.json")
+        assert ds.atomic_write(path, {"a": 1}) is False
+        assert not os.path.exists(path + ".tmp")
+    print("ATOMIC_WRITE_FAILURE_OK")
+
+
+if __name__ == "__main__":
+    test_round_trip()
+    test_rotation()
+    test_recovery_from_backup()
+    test_shape_falls_back_to_backup()
+    test_blocked_file()
+    test_dirty_batching()
+    test_save_loop_batches()
+    test_explicit_load_order()
+    test_settlement_at_open()
+    test_settlement_defers_when_clean_write_fails()
+    test_atomic_write_failure()
+    print("ALL_DURABLE_STATE_OK")

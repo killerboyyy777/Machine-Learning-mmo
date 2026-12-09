@@ -10,8 +10,11 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# State-file reads live in durable_state.py now, so the count floor below is
+# lower than before the store migration; every read that remains is checked.
 TARGETS = (
     "src/server.py",
+    "src/durable_state.py",
     "src/ml/conductor/registry.py",
     "src/ml/conductor/registry_store.py",
 )
@@ -83,7 +86,7 @@ def test_json_reads_are_utf8():
         found += len(records)
         for lineno, line, encoding in records:
             assert encoding == "utf-8", f"{rel}:{lineno}: {line}"
-    assert found >= 12, found
+    assert found >= 7, found
     print("JSON_READS_UTF8_OK")
 
 
