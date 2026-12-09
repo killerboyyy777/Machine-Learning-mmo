@@ -106,6 +106,97 @@ def test_structured_commission_rows_win_over_prose():
     print("COMMISSION_ROWS_OK")
 
 
+def test_obs_spec_matches_legacy_vector():
+    e = TextMMOEnv("ObsSpec")
+    obs = e._build_obs()
+    # The pre-spec concatenation, kept as the reference the table must match.
+    legacy = (
+        obs["room_onehot"]
+        + [obs["is_dungeon"], obs["floor_norm"]]
+        + obs["exits_mask"]
+        + obs["npc_presence"]
+        + [obs["npc_unknown_count"]]
+        + obs["item_presence"]
+        + obs["inv_presence"]
+        + [obs["equipped_flag"], obs["inv_unknown_flag"]]
+        + [
+            obs["hp_frac"],
+            obs["gold_norm"],
+            obs["score_norm"],
+            obs["variety"],
+            obs["allies_norm"],
+            obs["party_norm"],
+            obs["level_norm"],
+            obs["xp_progress"],
+            obs["market_norm"],
+            obs["market_any"],
+            obs["tax_rate"],
+            obs["tax_min_norm"],
+            obs["own_net_norm"],
+            obs["flip_margin_norm"],
+            obs["inv_value_norm"],
+        ]
+        + [
+            obs["quest_active"],
+            obs["quest_ready"],
+            obs["quest_has_charm"],
+            obs["quest_mat_bark"],
+            obs["quest_mat_hide"],
+            obs["quest_mat_ecto"],
+            obs["quest_giver_here"],
+        ]
+        + [obs["quest2_active"], obs["quest2_ready"], obs["quest2_giver_here"]]
+        + [obs["quest3_active"], obs["quest3_ready"], obs["quest3_giver_here"]]
+        + [obs["quest4_active"], obs["quest4_ready"], obs["quest4_giver_here"]]
+        + [obs["arrows_norm"]]
+        + [obs["buff_attack"], obs["buff_dr"]]
+        + [obs["ammo_best_norm"], obs["defense_norm"]]
+        + [obs.get("adaptive_score", 0.0)]
+        + [obs.get("wild_flag", 0.0), obs.get("indoor_flag", 0.0)]
+        + [obs.get("bank_norm", 0.0)]
+        + obs.get("ammo_effect_flags", [0.0] * len(ml_env.AMMO_EFFECT_KINDS))
+    )
+    flat = flatten_obs(obs)
+    assert flat == legacy
+    assert len(flat) == OBS_SIZE == sum(f.width for f in ml_env.OBS_FIELDS)
+    for field in ml_env.OBS_FIELDS:
+        value = obs[field.key]
+        width = len(value) if field.width > 1 else 1
+        assert width == field.width, field.key
+    # The builder's contract check catches a declared field nobody fills.
+    try:
+        ml_env.declared_obs({})
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("declared_obs accepted an empty observation")
+    print("OBS_SPEC_OK")
+
+
+def test_mask_plan_is_pure():
+    e = TextMMOEnv("MaskPure")
+    e._build_obs()
+    e._state["market_state"] = {
+        "orders": [{"id": 7, "seller": e.name, "price": 5, "item": "X"}],
+        "bids": [],
+    }
+    e._state["market_slots"] = 5
+    e._pending_market_list = False
+    e._refresh_mask_cache()
+    assert e._pending_market_list is False
+    # Planning never changes state, for any action.
+    for action in ACTIONS:
+        e._plan_action(action)
+        assert e._pending_market_list is False, action
+    # The command path still asks for a market refresh, driven by the table.
+    assert e._action_to_cmd("market_list") == {"cmd": "market_list"}
+    assert e._pending_market_list is False
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    assert e._pending_market_list is True
+    assert "market_cancel" in ml_env.REFRESH_MARKET_ACTIONS
+    print("MASK_PURE_OK")
+
+
 def _env_with_pack(names, units):
     e = TextMMOEnv("ParseT")
     e._state["inv_names"] = list(names)
@@ -939,6 +1030,8 @@ test_arena_room_uses_guild_hall_bucket()
 test_readme_ml_dimensions_match_env()
 test_discounted_commission_parses()
 test_structured_commission_rows_win_over_prose()
+test_obs_spec_matches_legacy_vector()
+test_mask_plan_is_pure()
 test_pack_masks_from_server_count()
 test_arrow_family_uses_server_ids()
 test_ammo_best_norm_requires_ranged_weapon()

@@ -717,7 +717,7 @@ DIRECTIONS = sorted(set(DIRECTIONS) | {srv.DUNGEON_ENTRANCE_DIR, "up", "down"})
 # Discrete action space. "attack"/"take"/"buy"/... act on whichever npc/item
 # is first in the room's list -- a fixed-size discrete space can't easily
 # parameterize "attack THIS specific one of N targets" without a more complex
-# action head, so this is the practical MVP. Extend ACTION_TO_CMD below if
+# action head, so this is the practical MVP. Extend _action_cmd below if
 # you want to add targeted actions, multi-discrete spaces, etc.
 #
 # Client-verifiable gating: actions whose prerequisites are visibly missing
@@ -1046,6 +1046,14 @@ STAGE3_UNLOCK = {
     "bank_withdraw",
 }
 
+# Action metadata: market actions whose command asks the server for a fresh
+# market snapshot, so the next observation sees the new book. Every market
+# action except the read-only list changes the book; the plan for an action
+# carries this flag, and applying it is the caller's job.
+REFRESH_MARKET_ACTIONS = frozenset(
+    a for a in ACTIONS if a.startswith("market_") and a != "market_list"
+)
+
 # Recipe ids the generic "craft" action may emit (kept in check so it never
 # picks an unmapped recipe like mule_deed). Simpler recipes first.
 _GENERIC_CRAFT_RECIPES = [
@@ -1066,94 +1074,134 @@ _GENERIC_CRAFT_RECIPES = [
 ]
 
 
+_MISSING = object()
+
+
+class ObsField:
+    """One declared component of the flat observation vector.
+
+    `width` is 1 for a scalar and the vector length otherwise; `default`
+    marks a field the flattener may omit (hand-built test dicts predating
+    it), while a field without one must be present.
+    """
+
+    __slots__ = ("key", "width", "default")
+
+    def __init__(self, key, width, default=_MISSING):
+        self.key = key
+        self.width = width
+        self.default = default
+
+    def value(self, obs):
+        if self.default is _MISSING:
+            return obs[self.key]
+        return obs.get(self.key, self.default)
+
+
+# The observation schema, declared once. Order is the flat vector order, so
+# new fields are appended and earlier indices never shift (a pre-existing
+# checkpoint with a different size restarts fresh anyway). The builder,
+# flatten_obs and OBS_SIZE all read this table.
+OBS_FIELDS = (
+    ObsField("room_onehot", len(ROOM_LIST)),
+    ObsField("is_dungeon", 1),
+    ObsField("floor_norm", 1),
+    ObsField("exits_mask", len(DIRECTIONS)),
+    ObsField("npc_presence", len(NPC_LIST)),
+    ObsField("npc_unknown_count", 1),
+    ObsField("item_presence", len(ITEM_LIST)),
+    ObsField("inv_presence", len(ITEM_LIST)),
+    ObsField("equipped_flag", 1),
+    ObsField("inv_unknown_flag", 1),
+    # Scalars: hp_frac, gold_norm, score_norm, variety, allies_norm,
+    # party_norm, level_norm, xp_progress, market_norm, market_any,
+    # tax_rate, tax_min_norm, own_net_norm, flip_margin_norm, inv_value_norm.
+    ObsField("hp_frac", 1),
+    ObsField("gold_norm", 1),
+    ObsField("score_norm", 1),
+    ObsField("variety", 1),
+    ObsField("allies_norm", 1),
+    ObsField("party_norm", 1),
+    ObsField("level_norm", 1),
+    ObsField("xp_progress", 1),
+    ObsField("market_norm", 1),
+    ObsField("market_any", 1),
+    ObsField("tax_rate", 1),
+    ObsField("tax_min_norm", 1),
+    ObsField("own_net_norm", 1),
+    ObsField("flip_margin_norm", 1),
+    ObsField("inv_value_norm", 1),
+    # Quest block: active/ready/has_charm/3 mats/giver_here.
+    ObsField("quest_active", 1),
+    ObsField("quest_ready", 1),
+    ObsField("quest_has_charm", 1),
+    ObsField("quest_mat_bark", 1),
+    ObsField("quest_mat_hide", 1),
+    ObsField("quest_mat_ecto", 1),
+    ObsField("quest_giver_here", 1),
+    # Delver quest block.
+    ObsField("quest2_active", 1),
+    ObsField("quest2_ready", 1),
+    ObsField("quest2_giver_here", 1),
+    # Maren chains (#183): remedy then tonic, appended after the others.
+    ObsField("quest3_active", 1),
+    ObsField("quest3_ready", 1),
+    ObsField("quest3_giver_here", 1),
+    ObsField("quest4_active", 1),
+    ObsField("quest4_ready", 1),
+    ObsField("quest4_giver_here", 1),
+    # Ammo count (bows eat one per shot) and the buff/gear block.
+    ObsField("arrows_norm", 1),
+    ObsField("buff_attack", 1),
+    ObsField("buff_dr", 1),
+    ObsField("ammo_best_norm", 1),
+    ObsField("defense_norm", 1),
+    # Descent-readiness hint (#335), terrain flags (#424), bank (#153) and
+    # loaded ammo effects (#986): appended last, defaults so older hand-built
+    # observation dicts still flatten.
+    ObsField("adaptive_score", 1, 0.0),
+    ObsField("wild_flag", 1, 0.0),
+    ObsField("indoor_flag", 1, 0.0),
+    ObsField("bank_norm", 1, 0.0),
+    ObsField(
+        "ammo_effect_flags",
+        len(AMMO_EFFECT_KINDS),
+        [0.0] * len(AMMO_EFFECT_KINDS),
+    ),
+)
+
+
 def flatten_obs(obs):
     """Turn the structured observation dict into one flat list of floats,
     e.g. for np.array(flatten_obs(obs)) or torch.tensor(...). Kept as a
     plain list (no numpy dependency in this file) so it's usable regardless
     of what ML framework you're using."""
-    return (
-        obs["room_onehot"]
-        + [obs["is_dungeon"], obs["floor_norm"]]
-        + obs["exits_mask"]
-        + obs["npc_presence"]
-        + [obs["npc_unknown_count"]]
-        + obs["item_presence"]
-        + obs["inv_presence"]
-        + [obs["equipped_flag"], obs["inv_unknown_flag"]]
-        + [
-            obs["hp_frac"],
-            obs["gold_norm"],
-            obs["score_norm"],
-            obs["variety"],
-            obs["allies_norm"],
-            obs["party_norm"],
-            obs["level_norm"],
-            obs["xp_progress"],
-            obs["market_norm"],
-            obs["market_any"],
-            obs["tax_rate"],
-            obs["tax_min_norm"],
-            obs["own_net_norm"],
-            obs["flip_margin_norm"],
-            obs["inv_value_norm"],
-        ]
-        # Quest block appended last so earlier indices never shift.
-        + [
-            obs["quest_active"],
-            obs["quest_ready"],
-            obs["quest_has_charm"],
-            obs["quest_mat_bark"],
-            obs["quest_mat_hide"],
-            obs["quest_mat_ecto"],
-            obs["quest_giver_here"],
-        ]
-        + [obs["quest2_active"], obs["quest2_ready"], obs["quest2_giver_here"]]
-        # Maren chains (#183) appended last, same never-shift rule.
-        # Breaks pre-#194 checkpoints (fixed-size input); they restart
-        # fresh like the 44->45 market_expand growth did.
-        + [obs["quest3_active"], obs["quest3_ready"], obs["quest3_giver_here"]]
-        + [obs["quest4_active"], obs["quest4_ready"], obs["quest4_giver_here"]]
-        + [obs["arrows_norm"]]
-        + [obs["buff_attack"], obs["buff_dr"]]
-        + [obs["ammo_best_norm"], obs["defense_norm"]]
-        + [
-            obs.get("adaptive_score", 0.0)
-        ]  # descent-readiness hint (#335), appended last
-        # Terrain flags (#424) appended last, same never-shift rule; .get so a
-        # hand-built obs dict (tests) predating the flag still flattens.
-        + [obs.get("wild_flag", 0.0), obs.get("indoor_flag", 0.0)]
-        # Bank balance (#153) appended last, same never-shift rule.
-        + [obs.get("bank_norm", 0.0)]
-        # Loaded ammo effect (#986) appended last; .get lets older hand-built
-        # obs dicts still flatten.
-        + obs.get("ammo_effect_flags", [0.0] * len(AMMO_EFFECT_KINDS))
-    )
+    out = []
+    for field in OBS_FIELDS:
+        value = field.value(obs)
+        if field.width == 1:
+            out.append(value)
+        else:
+            out.extend(value)
+    return out
 
 
-OBS_SIZE = (
-    len(ROOM_LIST)
-    + 2  # room one-hot + is_dungeon + floor
-    + len(DIRECTIONS)  # exit mask
-    + len(NPC_LIST)
-    + 1  # npc presence + unknown-npc count
-    + len(ITEM_LIST)
-    + len(ITEM_LIST)
-    + 2  # ground + inventory presence + flags
-    + 15  # scalars (hp_frac, gold_norm, score_norm, variety,
-    # allies_norm, party_norm, level_norm, xp_progress,
-    # market_norm, market_any, tax_rate, tax_min_norm,
-    # own_net_norm, flip_margin_norm, inv_value_norm)
-    + 7  # quest block (active/ready/has_charm/3 mats/giver_here)
-    + 3  # delver quest block (active/ready/giver_here)
-    + 6  # Maren chains (remedy + tonic active/ready/giver_here)
-    + 1  # arrows_norm (ammo-family count; bows eat one per shot)
-    + 2  # buff block (attack active, damage-reduction active)
-    + 2  # gear block (best ammo bonus, worn defense)
-    + 1  # adaptive descent-readiness hint (#335)
-    + 2  # terrain flags (#424): wild, indoor
-    + 1  # bank_norm (#153), appended last
-    + len(AMMO_EFFECT_KINDS)  # loaded ammo effect flags (#986)
-)
+OBS_SIZE = sum(field.width for field in OBS_FIELDS)
+
+
+def declared_obs(obs):
+    """The builder's contract check: every declared field present, in order.
+
+    Optional fields are filled with their defaults; a missing required one
+    fails here instead of producing a short flat vector later. Extra keys
+    (debug-only readouts) pass through untouched.
+    """
+    for field in OBS_FIELDS:
+        if field.key not in obs:
+            if field.default is _MISSING:
+                raise KeyError(f"observation missing declared field {field.key!r}")
+            obs[field.key] = field.default
+    return obs
 
 
 class TextMMOEnv:
@@ -2348,22 +2396,28 @@ class TextMMOEnv:
     def _first_ground_item(self):
         return (self._state["item_names"] or [None])[0]
 
+    def _refresh_mask_cache(self):
+        """Rebuild the action mask from the current state: the one owner of
+        `_mask_cache` and the per-mask item-type cache."""
+        self._inv_type_cache = {}
+        self._mask_cache = [
+            1 if self._plan_action(a)[0] is not None else 0 for a in ACTIONS
+        ]
+
+    def _mask(self):
+        if getattr(self, "_mask_cache", None) is None:
+            self._flip_table = getattr(self, "_flip_table", [])
+            self._refresh_holdings()
+            self._refresh_mask_cache()
+        return self._mask_cache
+
     def valid_action_mask(self):
         """1/0 per action in ACTIONS order: 1 when the action maps to a real
         command in the current state (never a guaranteed-error pick).
 
         Served from the per-observation cache refreshed by _build_obs
         (computed on demand before the first observation lands)."""
-        if getattr(self, "_mask_cache", None) is None:
-            for attr, default in (("_flip_table", []), ("_inv_type_cache", {})):
-                if not hasattr(self, attr):
-                    setattr(self, attr, default)
-            self._refresh_holdings()
-            self._mask_cache = [
-                1 if self._action_to_cmd(a, dry_run=True) is not None else 0
-                for a in ACTIONS
-            ]
-        return list(self._mask_cache)
+        return list(self._mask())
 
     def _curriculum_gated(self, action):
         """True when the action is locked below the current curriculum stage."""
@@ -2408,7 +2462,25 @@ class TextMMOEnv:
         self._state["guild_vault_gold"] = 0
         self._state["guild_cycle"] = int(self._state.get("guild_cycle", 0) or 0) + 1
 
-    def _action_to_cmd(self, action, dry_run=False):
+    def _plan_action(self, action):
+        """(cmd, refresh_market) for one action: what it would do, with no
+        state change. The mask predicate and the command path share it."""
+        cmd = self._action_cmd(action)
+        return cmd, cmd is not None and action in REFRESH_MARKET_ACTIONS
+
+    def _action_to_cmd(self, action):
+        """The command for one action, applying the market refresh it asks."""
+        cmd, refresh_market = self._plan_action(action)
+        if refresh_market:
+            self._pending_market_list = True
+        return cmd
+
+    def _action_cmd(self, action):
+        """The command one action maps to in the current state, or None.
+
+        Pure command builder: reads state and memo caches only. The flags an
+        action implies are added by _plan_action from REFRESH_MARKET_ACTIONS.
+        """
         s = self._state
         if self._curriculum_gated(action):
             return None
@@ -2915,8 +2987,6 @@ class TextMMOEnv:
                 else None
             )
             price = max(1, ask - 1) if ask else max(1, cands[0][1] + 1)
-            if not dry_run:
-                self._pending_market_list = True
             return {"cmd": "market_post", "item": cands[0][2], "price": price}
         if action == "market_buy":
             # A full pack bounces server-side (gold never charged), so skip.
@@ -2934,8 +3004,6 @@ class TextMMOEnv:
                 cheapest = min(o.get("price", 0) for o in others)
                 if s.get("gold", 0) < cheapest:
                     return None
-            if not dry_run:
-                self._pending_market_list = True
             return {"cmd": "market_buy"}
         if action == "market_buy_order":
             # Standing bid from the market room only (#158): escrow the bid
@@ -2962,8 +3030,6 @@ class TextMMOEnv:
             price = max(merchant_value(iid) + 1, top.get("price", 0) - 1)
             if s.get("gold", 0) < price + broker_fee(price):
                 return None
-            if not dry_run:
-                self._pending_market_list = True
             return {"cmd": "market_buy_order", "item": top.get("item"), "price": price}
         if action == "market_cancel":
             # Cancel our own cheapest standing order if we have any (asks
@@ -2972,14 +3038,10 @@ class TextMMOEnv:
             if ms and ms.get("orders"):
                 mine = [o for o in ms["orders"] if o.get("seller") == self.name]
                 if mine:
-                    if not dry_run:
-                        self._pending_market_list = True
                     return {"cmd": "market_cancel", "id": mine[0]["id"]}
             if s.get("room_id") == "market" and ms and ms.get("bids"):
                 mine_b = [b for b in ms["bids"] if b.get("buyer") == self.name]
                 if mine_b:
-                    if not dry_run:
-                        self._pending_market_list = True
                     return {"cmd": "market_cancel", "id": mine_b[0]["id"]}
             return None
         if action == "market_list":
@@ -3020,8 +3082,6 @@ class TextMMOEnv:
             if own_open < slots:
                 return None
             if s.get("gold", 0) >= market_slot_price(slots):
-                if not dry_run:
-                    self._pending_market_list = True
                 return {"cmd": "market_expand"}
             return None
         if action == "party_invite":
@@ -3425,14 +3485,10 @@ class TextMMOEnv:
         }
         for kind, flag in zip(AMMO_EFFECT_KINDS, ammo_effect_flags, strict=False):
             obs["ammo_effect_" + kind] = flag
-        # Refresh per-observation caches for the mask below (holdings table
-        # is already fresh from the disposition features above).
-        self._inv_type_cache = {}
-        self._mask_cache = [
-            1 if self._action_to_cmd(a, dry_run=True) is not None else 0
-            for a in ACTIONS
-        ]
-        return obs
+        # Refresh per-observation caches for the mask (holdings table is
+        # already fresh from the disposition features above).
+        self._refresh_mask_cache()
+        return declared_obs(obs)
 
 
 # ---------------------------------------------------------------------------
