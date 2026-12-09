@@ -721,7 +721,7 @@ def test_gcrl_farm_legacy_args():
     runner = Runner(0, farm)
     assert getattr(args, "her", False) is False
     assert runner.achieved == [0.0] * gcrl.GOAL_DIM
-    assert runner.transition_targets({"gold_raw": 0}, [], {})[3] == 0.0
+    assert runner.shaper.shape(farm.agent, {"gold_raw": 0}, [], {}).quest_reward == 0.0
     print("GCRL_LEGACY_ARGS_OK")
 
 
