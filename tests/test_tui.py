@@ -21,6 +21,7 @@ and nowhere else, which is what keeps the engine websockets-only.
 """
 
 import contextlib
+import hashlib
 import http.client
 import http.server
 import io
@@ -1201,6 +1202,86 @@ def test_all_tabs_have_panels():
     print("TAB_PARITY_OK")
 
 
+def test_presentation_vocabulary():
+    """#1457: panels compose one table, card grid, player row and action feed."""
+    from tui.panels import (
+        PLAYER_COLUMNS,
+        _action_feed,
+        _card_grid,
+        _player_cells,
+        _table,
+    )
+
+    cards = _plain(_card_grid([("one", "1"), ("two", "2"), ("three", "3")], 2))
+    lines = [line for line in cards.splitlines() if line.strip()]
+    assert lines[0].split() == ["1", "2"], cards
+    assert lines[1].split() == ["one", "two"], cards
+    assert lines[2].split() == ["3"], cards
+    assert lines[3].split() == ["three"], cards
+
+    player = {
+        "name": "p",
+        "level": 3,
+        "score": 4.25,
+        "kills": 2,
+        "deaths": 1,
+        "gold": 7,
+        "hp": 5,
+        "max_hp": 10,
+        "room": "Hall",
+    }
+    cells = _player_cells(2, player)
+    assert len(PLAYER_COLUMNS) == 9, PLAYER_COLUMNS
+    assert cells == ("2", "p", "3", "4.2", "2", "1", "7", "5/10", "Hall"), cells
+
+    actions = [
+        {"time": "t2", "who": "b", "cmd": "look", "detail": "2"},
+        {"time": "t1", "who": "a", "cmd": "go", "detail": "1"},
+    ]
+    named = _plain(_action_feed(actions, rows=1, who=True))
+    assert "t2" in named and "b" in named and "t1" not in named, named
+    anonymous = _plain(_action_feed(actions))
+    assert "player" not in anonymous and "b look" not in anonymous, anonymous
+
+    body = _table([("h", {})], header_style="bold", expand=False)
+    assert body.header_style == "bold" and body.expand is False
+    print("PRESENTATION_VOCABULARY_OK")
+
+
+# One sha256 per tab of the 100-column plain render with the shared fixture.
+# Regenerate only when a panel's output is meant to change.
+PANEL_DIGESTS = {
+    "overview": "6e4b0251e3996e00cc47b0b193cab7ce9072c81f84c4b3ba6a3b71b3a933493c",
+    "world": "d9fb2dd579aaa34e2fb0816eb1c2404b2d7ff33a0a6801b1acdfabc052fe8a02",
+    "players": "face0db99c66d38476d198809fd380e1099467881629306d0347bf9132cdf7dd",
+    "market": "51d3574d9552964ae076b54414c5a2c2c828cb8532bfef4adc93078fb2d959e6",
+    "dungeon": "35a11b54a813f56880413bca9a7ee7478b4032ee5fd1dfa38f2fd86a61dc517a",
+    "arena": "b68ffd1acc1c3bd11aeba4704a32556ad8e4d53c265bd0d8eaf88f7994c8950f",
+    "agents": "47b65a7c8cc6cc38e9873a7670b914d3b36b586f969c6a354fb7b9db8d539209",
+    "plugins": "3f1daf772fa29accd35e6e9e756ca76602fa25e4c47bc17ad75f19e7c65b3418",
+    "quests": "868011b3957f12a8700cb25040c0c97858f662eb011b0d3ba4ae0b9db79ee384",
+    "crafting": "2faa137d1b3953b63579e807825b93265a621eec44ba2db56e1f461045f0c223",
+    "guilds": "ea7614f70b6a80cc9bc4be3023eb63a70572218a1c8362f6604916453acd40e3",
+    "config": "45efccc8454b5bfc8512dacf3c3e415fe2ffc54bd8c808092656c619cc061f89",
+    "runs": "e99515146da823900b86c2d68f5ec0da7a14b2d563e2665bc9313531ca123907",
+    "gm": "ead8111507c4c4f826514d390d8e03e4de4f5105ab2871e530cfe0c391234dc6",
+}
+
+
+def test_panel_render_snapshots():
+    """#1457: every panel renders exactly as it did before the vocabulary."""
+    extras = {
+        "config": config_fixture(),
+        "runs": runs_fixture(),
+        "plugins": plugins_fixture(),
+    }
+    for tab in TAB_IDS:
+        text = _plain(render_panel(tab, snapshot_fixture(), rows=5, extras=extras))
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        assert digest == PANEL_DIGESTS[tab], f"{tab} render changed:\n{text}"
+    print("PANEL_SNAPSHOTS_OK")
+
+
 SPARK_FIRST = "."
 SPARK_LAST = "@"
 
@@ -1738,6 +1819,8 @@ def main():
         test_panels_plugins()
         test_extras_panels_without_snapshot()
         test_all_tabs_have_panels()
+        test_presentation_vocabulary()
+        test_panel_render_snapshots()
         test_unknown_tab_placeholder()
         test_app_shell()
         test_interactive_needs_stdout_tty()
@@ -1765,6 +1848,8 @@ def main():
         print("PLUGINS_OK skipped (rich not installed)")
         print("EXTRAS_WITHOUT_SNAPSHOT_OK skipped (rich not installed)")
         print("TAB_PARITY_OK skipped (rich not installed)")
+        print("PRESENTATION_VOCABULARY_OK skipped (rich not installed)")
+        print("PANEL_SNAPSHOTS_OK skipped (rich not installed)")
         print("UNKNOWN_TAB_PLACEHOLDER_OK skipped (rich not installed)")
         print("APP_SHELL_OK skipped (rich not installed)")
         print("STDOUT_TTY_GUARD_OK skipped (rich not installed)")
