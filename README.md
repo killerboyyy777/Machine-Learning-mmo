@@ -11,7 +11,7 @@ On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions)
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
 
-The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Engine-Overview](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Engine-Overview) teaches the concepts, [Operations](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Operations) covers running and shipping, [Docs-Index](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Docs-Index) maps every page, and [Glossary](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Glossary) fixes the terms.
+The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Engine-Overview](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Engine-Overview) teaches the concepts, [Operations](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Operations) covers running and shipping, [Docs-Index](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Docs-Index) maps the documentation structure, and [Glossary](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Glossary) fixes the terms.
 
 ## Start here
 
