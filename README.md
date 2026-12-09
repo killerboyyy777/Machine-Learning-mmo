@@ -264,7 +264,7 @@ A mode never mutates engine state directly. It gets a [`ModeContext`](docs/refer
 
 Modes register under a name and are selected per server with `--mode` or `TEXTMMO_MODE`, with `--mode-config` pointing at a JSON file of `{mode: {knob: value}}` overrides. An unknown name fails at startup. [Arena](#arena) is the built-in mode.
 
-Tournaments sit above the arena ladder as a record layer, not a second ladder. `src/ml/modes/tournament.py` owns brackets and season boundaries in a versioned state file, `arena_tournaments.json`, while the server keeps the authoritative ratings. Pairings use a private seeded RNG, so scheduling a tournament cannot shift combat or spawn rolls. Standings, season rotation, and match records come from the same module.
+Tournaments sit above the league book and the arena ladder as a record layer, not a second ladder. `src/ml/league.py` owns the ML-side rating store, `LeagueBook`: ratings, standings, bout recording, and season rotation share its row schema with the arena ladder. `src/ml/modes/tournament.py` owns brackets and match history in a versioned state file, `arena_tournaments.json`, which nests one league record, while the server keeps the authoritative arena ratings in its own file. Pairings use a private seeded RNG, so scheduling a tournament cannot shift combat or spawn rolls.
 
 ## Balance measurement
 
