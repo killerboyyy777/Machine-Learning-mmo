@@ -60,6 +60,7 @@ jobs:
       - run: python tests/test_mcp_tools.py
       - run: python tests/test_snapshot_contract.py
       - run: python tests/test_scores_backup.py
+      - run: python tests/test_durable_state.py
       - run: python tests/test_escrow_persistence.py
       - run: python tests/test_compose_packaging.py
       - run: python tests/test_smoke_bundle.py

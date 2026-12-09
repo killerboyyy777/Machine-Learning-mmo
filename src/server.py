@@ -16,7 +16,6 @@ import os
 import queue
 import random
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +29,7 @@ from os.path import abspath, dirname, join
 import websockets
 
 import config_schema
+import durable_state
 import economy_rules
 from ml import pet_breeding
 from ml.league import expected_score
@@ -44,6 +44,10 @@ from ml.modes import (
 # Mutable state must not land in site-packages for a wheel install. Bundled
 # inputs (world.json, server_config.json, ml config) stay with the package.
 DATA_DIR = abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd())
+
+# Every persisted state file goes through this registry: one dirty set, one
+# read/normalize/write/rotate policy, and one settlement step at open.
+DURABLE = durable_state.Durable()
 
 WORLD_FILE = join(dirname(abspath(__file__)), "world.json")
 SCORES_FILE = join(DATA_DIR, "scores.json")
@@ -1794,32 +1798,11 @@ _last_scores_backup_rotation = 0.0
 
 
 def _atomic_json_write(path, payload, generations=1):
-    # Backups are copied, never moved: the live path must stay present even
-    # if the final replace or a backup copy fails (#810, #811).
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(payload, f)
-            f.flush()
-            os.fsync(f.fileno())
-        for i in range(generations, 0, -1):
-            src = path if i == 1 else f"{path}.{i - 1}"
-            dst = f"{path}.{i}"
-            if os.path.exists(src):
-                try:
-                    if os.path.exists(dst):
-                        os.remove(dst)
-                    shutil.copyfile(src, dst)
-                except OSError:
-                    pass
-        os.replace(tmp, path)
-    except (OSError, TypeError, ValueError):
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False
-    return True
+    """One atomic write policy, with the historical one-generation default.
+
+    The name stays so existing callers and probes can still patch it.
+    """
+    return durable_state.atomic_write(path, payload, generations)
 
 
 def _finite_number(value):
@@ -2112,93 +2095,105 @@ def _normalize_score_entry(entry):
     return norm
 
 
+def _decode_scores(data, source, path):
+    entries = data.get("scores")
+    if entries is None:
+        entries = {k: v for k, v in data.items() if k != "version"}
+    if not isinstance(entries, dict):
+        # A torn primary must not hide a good backup (#1385).
+        print(f"Warning: {os.path.basename(source)} entries are not an object")
+        return durable_state.RETRY
+    loaded = {}
+    for key, entry in entries.items():
+        if not isinstance(key, str) or not key or not isinstance(entry, dict):
+            print(f"Warning: {os.path.basename(source)} skipped invalid entry {key!r}")
+            continue
+        folded = key.lower()
+        if folded in loaded:
+            print(
+                f"Warning: {os.path.basename(source)} duplicate score key "
+                f"{folded!r} from {key!r}; last entry wins"
+            )
+        normal = _normalize_score_entry(entry)
+        if normal is not None:
+            loaded[folded] = normal
+    return loaded, None
+
+
+def _set_scores_blocked(value):
+    global SCORES_FILE_BLOCKED
+    SCORES_FILE_BLOCKED = value
+
+
+def _set_scores_dirty(value):
+    global _scores_dirty
+    _scores_dirty = value
+
+
+def _warn_scores_blocked():
+    global _scores_blocked_warning_at
+    now = time.time()
+    if now - _scores_blocked_warning_at >= SCORES_BLOCKED_WARNING_SECONDS:
+        _scores_blocked_warning_at = now
+        print(
+            "Warning: scores.json is blocked by an unsupported version; "
+            "score saves are disabled",
+            flush=True,
+        )
+
+
+def _reset_scores_warning():
+    global _scores_blocked_warning_at
+    _scores_blocked_warning_at = 0.0
+
+
+_scores_rotation_at = 0.0
+
+
+def _scores_backup_generations():
+    global _scores_rotation_at
+    now = time.time()
+    if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
+        _scores_rotation_at = now
+        return SCORES_BACKUP_GENERATIONS
+    return 0
+
+
+def _scores_backup_rotated():
+    global _last_scores_backup_rotation
+    _last_scores_backup_rotation = _scores_rotation_at
+
+
+_SCORES_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="scores",
+        path=lambda: SCORES_FILE,
+        decode=_decode_scores,
+        encode=lambda: {"version": SCORES_VERSION, "scores": SCORES},
+        empty=dict,
+        versions=(SCORES_VERSION,),
+        unversioned_version=SCORES_VERSION,
+        read_generations=lambda: SCORES_BACKUP_GENERATIONS,
+        quiet_read_errors=True,
+        blocked=durable_state.Ref(lambda: SCORES_FILE_BLOCKED, _set_scores_blocked),
+        dirty=durable_state.Ref(lambda: _scores_dirty, _set_scores_dirty),
+        clear_blocked_on_open=True,
+        generations=_scores_backup_generations,
+        rotation_committed=_scores_backup_rotated,
+        on_opened=_reset_scores_warning,
+        on_blocked_save=_warn_scores_blocked,
+    )
+)
+
+
 def load_scores():
-    global SCORES_FILE_BLOCKED, _scores_blocked_warning_at
-    # Prefer the primary file; fall back to rotated backups so one torn
-    # write or corrupt save never loses the whole world (#166).
-    candidates = [SCORES_FILE] + [
-        f"{SCORES_FILE}.{i}" for i in range(1, SCORES_BACKUP_GENERATIONS + 1)
-    ]
-    for path in candidates:
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
-            continue
-        # An unversioned file is the pre-v1 flat layout; "{}" is how a fresh
-        # server is seeded. A foreign version is left untouched (#980).
-        if (
-            not isinstance(data, dict)
-            or data.get("version", SCORES_VERSION) != SCORES_VERSION
-        ):
-            if path == SCORES_FILE:
-                SCORES_FILE_BLOCKED = True
-            print(
-                f"Warning: {os.path.basename(path)} version is not "
-                f"{SCORES_VERSION}; not loaded"
-            )
-            return {}
-        entries = data.get("scores")
-        if entries is None:
-            entries = {k: v for k, v in data.items() if k != "version"}
-        if not isinstance(entries, dict):
-            # A torn primary must not hide a good backup (#1385).
-            print(f"Warning: {os.path.basename(path)} entries are not an object")
-            continue
-        loaded = {}
-        for key, entry in entries.items():
-            if not isinstance(key, str) or not key or not isinstance(entry, dict):
-                print(
-                    f"Warning: {os.path.basename(path)} skipped invalid entry {key!r}"
-                )
-                continue
-            folded = key.lower()
-            if folded in loaded:
-                print(
-                    f"Warning: {os.path.basename(path)} duplicate score key "
-                    f"{folded!r} from {key!r}; last entry wins"
-                )
-            normal = _normalize_score_entry(entry)
-            if normal is not None:
-                loaded[folded] = normal
-        if path != SCORES_FILE:
-            print(
-                f"Warning: {os.path.basename(SCORES_FILE)} missing/corrupt, "
-                f"recovered from {os.path.basename(path)}"
-            )
-        SCORES_FILE_BLOCKED = False
-        _scores_blocked_warning_at = 0.0
-        return loaded
-    return {}
+    return _SCORES_STORE.open().state
 
 
 def save_scores():
-    global SCORES_FILE_BLOCKED, _scores_blocked_warning_at
-    global _last_scores_backup_rotation
-    if SCORES_FILE_BLOCKED:
-        now = time.time()
-        if now - _scores_blocked_warning_at >= SCORES_BLOCKED_WARNING_SECONDS:
-            _scores_blocked_warning_at = now
-            print(
-                "Warning: scores.json is blocked by an unsupported version; "
-                "score saves are disabled",
-                flush=True,
-            )
-        return False
-    now = time.time()
-    rotate = 0
-    if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
-        rotate = SCORES_BACKUP_GENERATIONS
     # Serialization failures report False like I/O errors; callers must not
     # clear-dirty on failure (#373).
-    ok = _atomic_json_write(
-        SCORES_FILE,
-        {"version": SCORES_VERSION, "scores": SCORES},
-        rotate,
-    )
-    if ok and rotate:
-        _last_scores_backup_rotation = now
-    return ok
+    return _SCORES_STORE.save()
 
 
 SCORES = load_scores()
@@ -2215,8 +2210,7 @@ _last_score_prune = 0.0
 
 
 def mark_scores_dirty():
-    global _scores_dirty
-    _scores_dirty = True
+    DURABLE.mark_dirty("scores")
 
 
 def prune_score_entries(now=None):
@@ -2254,12 +2248,7 @@ def prune_score_entries(now=None):
 
 
 async def scores_save_loop():
-    global _scores_dirty
-    while True:
-        await asyncio.sleep(SCORES_SAVE_SECONDS)
-        prune_score_entries()
-        if _scores_dirty and save_scores():
-            _scores_dirty = False
+    await DURABLE.save_loop("scores", SCORES_SAVE_SECONDS, prune_score_entries)
 
 
 COMPANION_VERSION = 2
@@ -2344,49 +2333,10 @@ COMPANION_FILE_BLOCKED = False
 _COMPANIONS_RECOVERED_FROM_BACKUP = False
 
 
-def load_companions(path=None):
-    global COMPANION_FILE_BLOCKED, _COMPANIONS_RECOVERED_FROM_BACKUP
-    _COMPANIONS_RECOVERED_FROM_BACKUP = False
-    path = path or COMPANIONS_FILE
-    loaded_from = None
-    for candidate in (path, path + ".1"):
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            continue
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
-            continue
-        loaded_from = candidate
-        if (
-            not isinstance(data, dict)
-            or data.get("version") not in COMPANION_LOADABLE_VERSIONS
-        ):
-            # Leave an unknown version on disk untouched so a newer server can
-            # still read it after a rollback. A stale backup must never block
-            # a healthy primary.
-            if loaded_from == path and os.path.abspath(path) == os.path.abspath(
-                COMPANIONS_FILE
-            ):
-                COMPANION_FILE_BLOCKED = True
-            print(
-                f"Warning: {os.path.basename(candidate)} version is not in "
-                f"{COMPANION_LOADABLE_VERSIONS}; not loaded"
-            )
-            return {}
-        if candidate != path:
-            print(
-                f"Warning: {os.path.basename(path)} missing/corrupt, "
-                f"recovered from {os.path.basename(candidate)}"
-            )
-            _COMPANIONS_RECOVERED_FROM_BACKUP = True
-        break
-    if loaded_from is None:
-        return {}
+def _decode_companions(data, source, path):
     raw_players = data.get("players")
     if not isinstance(raw_players, dict):
-        return {}
+        return {}, None
     loaded = {}
     for key, row in raw_players.items():
         if len(loaded) >= COMPANION_MAX_PLAYERS:
@@ -2419,25 +2369,62 @@ def load_companions(path=None):
             "active": active,
             "updated_at": updated_at,
         }
-    return loaded
+    return loaded, None
+
+
+def _set_companions_blocked(value):
+    global COMPANION_FILE_BLOCKED
+    COMPANION_FILE_BLOCKED = value
+
+
+def _set_companions_recovered(value):
+    global _COMPANIONS_RECOVERED_FROM_BACKUP
+    _COMPANIONS_RECOVERED_FROM_BACKUP = value
+
+
+def _set_companions_dirty(value):
+    global _companions_dirty
+    _companions_dirty = value
+
+
+def _companion_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _COMPANIONS_RECOVERED_FROM_BACKUP else 1
+
+
+_COMPANIONS_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="companions",
+        path=lambda: COMPANIONS_FILE,
+        decode=_decode_companions,
+        encode=lambda: {
+            "version": COMPANION_VERSION,
+            "players": COMPANION_PLAYERS,
+        },
+        empty=dict,
+        versions=COMPANION_LOADABLE_VERSIONS,
+        blocked=durable_state.Ref(
+            lambda: COMPANION_FILE_BLOCKED, _set_companions_blocked
+        ),
+        recovered=durable_state.Ref(
+            lambda: _COMPANIONS_RECOVERED_FROM_BACKUP, _set_companions_recovered
+        ),
+        dirty=durable_state.Ref(lambda: _companions_dirty, _set_companions_dirty),
+        reset_recovered_on_open=True,
+        open_blocks_default_path_only=True,
+        blocked_save_scope="default",
+        generations=_companion_generations,
+    )
+)
+
+
+def load_companions(path=None):
+    return _COMPANIONS_STORE.open(path).state
 
 
 def save_companions(path=None):
-    global _COMPANIONS_RECOVERED_FROM_BACKUP
-    if path is None and COMPANION_FILE_BLOCKED:
-        return False
-    path = path or COMPANIONS_FILE
-    # The primary is still corrupt after a backup recovery. Rotating it into
-    # .1 would destroy the only readable copy before the new primary lands.
-    generations = 0 if _COMPANIONS_RECOVERED_FROM_BACKUP else 1
-    ok = _atomic_json_write(
-        path,
-        {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS},
-        generations,
-    )
-    if ok:
-        _COMPANIONS_RECOVERED_FROM_BACKUP = False
-    return ok
+    return _COMPANIONS_STORE.save(path)
 
 
 COMPANION_PLAYERS = load_companions()
@@ -2445,40 +2432,56 @@ _companions_dirty = False
 
 
 def mark_companions_dirty():
-    global _companions_dirty
-    _companions_dirty = True
+    DURABLE.mark_dirty("companions")
 
 
 async def companions_save_loop():
-    global _companions_dirty
-    while True:
-        await asyncio.sleep(COMPANION_SAVE_SECONDS)
-        expire_breed_offers()
-        if _companions_dirty and save_companions():
-            _companions_dirty = False
+    await DURABLE.save_loop("companions", COMPANION_SAVE_SECONDS, expire_breed_offers)
 
 
 BREED_JOURNAL_FILE_BLOCKED = False
 
 
-def _load_breeding_journal_payload():
+def _set_breed_journal_blocked(value):
     global BREED_JOURNAL_FILE_BLOCKED
-    try:
-        with open(BREED_JOURNAL_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
-        return None
-    if not isinstance(data, dict) or data.get("version") != BREED_JOURNAL_VERSION:
-        # Leave a foreign version on disk untouched: a rollback must still be
-        # able to read its pending breeds.
-        if not BREED_JOURNAL_FILE_BLOCKED:
-            print(
-                f"Warning: {os.path.basename(BREED_JOURNAL_FILE)} version is not "
-                f"{BREED_JOURNAL_VERSION}; not loaded"
-            )
-        BREED_JOURNAL_FILE_BLOCKED = True
-        return None
-    return data
+    BREED_JOURNAL_FILE_BLOCKED = value
+
+
+def _decode_breeding_journal(data, source, path):
+    return data, None
+
+
+def _write_breeding_journal_file(path, payload, generations, json_kwargs):
+    return _atomic_json_write(path, payload, generations)
+
+
+# The journal is a write-ahead log with its own commit protocol, so it gets no
+# rotation and every save supplies its payload. It still shares the module's
+# version gate, blocked flag, dirty policy and atomic writer.
+_BREED_JOURNAL_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="breeding_journal",
+        path=lambda: BREED_JOURNAL_FILE,
+        decode=_decode_breeding_journal,
+        empty=lambda: None,
+        versions=(BREED_JOURNAL_VERSION,),
+        # A journal never rotates, so it has no backup generation to read.
+        read_generations=lambda: 0,
+        quiet_read_errors=True,
+        blocked=durable_state.Ref(
+            lambda: BREED_JOURNAL_FILE_BLOCKED, _set_breed_journal_blocked
+        ),
+        generations=lambda: 0,
+        write=_write_breeding_journal_file,
+        quiet_bad_version=lambda: BREED_JOURNAL_FILE_BLOCKED,
+    )
+)
+
+
+def _load_breeding_journal_payload():
+    # A foreign version stays on disk untouched: a rollback must still be able
+    # to read its pending breeds.
+    return _BREED_JOURNAL_STORE.open().state
 
 
 def _load_breeding_journal():
@@ -2737,7 +2740,7 @@ def _write_breeding_journal(entries):
         result["lineage"] = _lineage_with_window(base, [], facts)
         result["lineage_base"] = base
         result["lineage_rows"] = facts
-    return _atomic_json_write(BREED_JOURNAL_FILE, result, generations=0)
+    return _BREED_JOURNAL_STORE.save(payload=result)
 
 
 def _treasury_preview(amount):
@@ -3227,23 +3230,6 @@ def _distinct_recovery(rows, retained):
     return chosen
 
 
-def _finish_freight_cleanup(path, rows, stats, recovery):
-    """Clean the file before payout, or hold the rows and block saves (#1237)."""
-    global FREIGHT_FILE_BLOCKED, _FREIGHT_PENDING_CLEANUP
-    if not _save_freight_rows(path, rows, stats):
-        _FREIGHT_PENDING_CLEANUP = (path, rows, stats, recovery)
-        FREIGHT_FILE_BLOCKED = True
-        print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
-        return False
-    for row in recovery:
-        _recover_freight_row(row)
-    mark_freight_dirty()
-    if _FREIGHT_PENDING_CLEANUP is not None and _FREIGHT_PENDING_CLEANUP[0] == path:
-        _FREIGHT_PENDING_CLEANUP = None
-        FREIGHT_FILE_BLOCKED = False
-    return True
-
-
 def _freight_recovery_money(row):
     """Escrow a rejected row could have held, or zero when it cannot be trusted."""
     money = {
@@ -3320,37 +3306,14 @@ def _recover_freight_row(row):
     mark_scores_dirty()
 
 
-def load_freight(path=None):
-    global FREIGHT_FILE_BLOCKED, _FREIGHT_RECOVERED_FROM_BACKUP
+def _settle_freight_rows(rows):
+    for row in rows:
+        _recover_freight_row(row)
+    mark_freight_dirty()
+
+
+def _decode_freight(data, source, path):
     global _freight_counter, FREIGHT_DUPLICATE_IDS
-    path = path or FREIGHT_FILE
-    data = None
-    loaded_from = None
-    for candidate in (path, path + ".1"):
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                data = json.load(f)
-            loaded_from = candidate
-            break
-        except FileNotFoundError:
-            continue
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
-            continue
-    if data is None:
-        return {}
-    if not isinstance(data, dict) or data.get("version") != FREIGHT_VERSION:
-        # Only a bad primary may veto writes; a stale backup must never stop
-        # a healthy primary from persisting (#978).
-        if loaded_from == path:
-            FREIGHT_FILE_BLOCKED = True
-        print(
-            f"Warning: {os.path.basename(loaded_from)} version is not "
-            f"{FREIGHT_VERSION}; not loaded"
-        )
-        return {}
-    if loaded_from != path:
-        _FREIGHT_RECOVERED_FROM_BACKUP = True
     stats = data.get("stats")
     if isinstance(stats, dict):
         for key in FREIGHT_STAT_KEYS:
@@ -3359,7 +3322,7 @@ def load_freight(path=None):
                 FREIGHT_STATS[key] = value
     raw = data.get("contracts")
     if not isinstance(raw, list):
-        return {}
+        return {}, None
     loaded = {}
     rejected = []
     duplicates = []
@@ -3383,31 +3346,54 @@ def load_freight(path=None):
     if duplicates:
         FREIGHT_DUPLICATE_IDS += len(duplicates)
         print(
-            f"Warning: {os.path.basename(loaded_from)} has duplicate freight "
+            f"Warning: {os.path.basename(source)} has duplicate freight "
             f"contract ids; keeping the first row and recovering the rest"
         )
+    recovery = None
     if rejected or duplicates:
-        recovery = list(rejected)
-        recovery.extend(_distinct_recovery(duplicates, loaded))
+        rows = list(rejected)
+        rows.extend(_distinct_recovery(duplicates, loaded))
+        clean_rows = list(loaded.values())
+        clean_stats = dict(FREIGHT_STATS)
         # The bad rows are gone from disk before any payout, so a crash cannot
         # pay the same claim twice after a restart.
-        _finish_freight_cleanup(
-            loaded_from, list(loaded.values()), dict(FREIGHT_STATS), recovery
+        recovery = durable_state.Recovery(
+            path=source,
+            write=lambda: _save_freight_rows(source, clean_rows, clean_stats),
+            settle=lambda: _settle_freight_rows(rows),
         )
     _freight_counter = itertools.count(max(loaded) + 1 if loaded else 1)
-    return loaded
+    return loaded, recovery
 
 
-def save_freight(path=None):
-    global _freight_dirty, _FREIGHT_RECOVERED_FROM_BACKUP
-    path = path or FREIGHT_FILE
-    if _FREIGHT_PENDING_CLEANUP is not None:
-        pending = _FREIGHT_PENDING_CLEANUP
-        if not _finish_freight_cleanup(pending[0], pending[1], pending[2], pending[3]):
-            return False
-    elif FREIGHT_FILE_BLOCKED:
-        return False
-    payload = {
+def _set_freight_blocked(value):
+    global FREIGHT_FILE_BLOCKED
+    FREIGHT_FILE_BLOCKED = value
+
+
+def _set_freight_recovered(value):
+    global _FREIGHT_RECOVERED_FROM_BACKUP
+    _FREIGHT_RECOVERED_FROM_BACKUP = value
+
+
+def _set_freight_dirty(value):
+    global _freight_dirty
+    _freight_dirty = value
+
+
+def _set_freight_pending(value):
+    global _FREIGHT_PENDING_CLEANUP
+    _FREIGHT_PENDING_CLEANUP = value
+
+
+def _freight_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _FREIGHT_RECOVERED_FROM_BACKUP else 1
+
+
+def _freight_payload():
+    return {
         "version": FREIGHT_VERSION,
         # A station consignment that still holds units is ground stock, and
         # the ground is not persisted: saving it would duplicate it on the
@@ -3419,38 +3405,45 @@ def save_freight(path=None):
         ][-FREIGHT_MAX_CONTRACTS:],
         "stats": FREIGHT_STATS,
     }
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(payload, f, separators=(",", ":"))
-        # The primary is still corrupt after a backup recovery. Rotating it
-        # into .1 would destroy the only readable copy before the new primary
-        # lands.
-        if not _FREIGHT_RECOVERED_FROM_BACKUP and os.path.exists(path):
-            os.replace(path, path + ".1")
-        os.replace(tmp, path)
-    except (OSError, TypeError, ValueError) as e:
-        print(f"Warning: could not save {os.path.basename(path)}: {e}")
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False
-    _freight_dirty = False
-    _FREIGHT_RECOVERED_FROM_BACKUP = False
-    return True
+
+
+_FREIGHT_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="freight",
+        path=lambda: FREIGHT_FILE,
+        decode=_decode_freight,
+        encode=_freight_payload,
+        empty=dict,
+        versions=(FREIGHT_VERSION,),
+        blocked=durable_state.Ref(lambda: FREIGHT_FILE_BLOCKED, _set_freight_blocked),
+        recovered=durable_state.Ref(
+            lambda: _FREIGHT_RECOVERED_FROM_BACKUP, _set_freight_recovered
+        ),
+        dirty=durable_state.Ref(lambda: _freight_dirty, _set_freight_dirty),
+        pending=durable_state.Ref(
+            lambda: _FREIGHT_PENDING_CLEANUP, _set_freight_pending
+        ),
+        generations=_freight_generations,
+        clear_dirty_on_save=True,
+        json_kwargs={"separators": (",", ":")},
+    )
+)
+
+
+def load_freight(path=None):
+    return _FREIGHT_STORE.open(path).state
+
+
+def save_freight(path=None):
+    return _FREIGHT_STORE.save(path)
 
 
 def mark_freight_dirty():
-    global _freight_dirty
-    _freight_dirty = True
+    DURABLE.mark_dirty("freight")
 
 
 async def freight_save_loop():
-    while True:
-        await asyncio.sleep(30)
-        if _freight_dirty:
-            save_freight()
+    await DURABLE.save_loop("freight", 30)
 
 
 GUILD_TRANSFERS = {}
@@ -3517,25 +3510,7 @@ def _recover_duplicate_guild(record):
     mark_scores_dirty()
 
 
-def _finish_guild_cleanup(path, clean, recovery):
-    """Clean the file before banking vaults, or block saves until retry (#1237)."""
-    global GUILDS_FILE_BLOCKED, _GUILDS_PENDING_CLEANUP
-    if not _atomic_json_write(path, clean, generations=0):
-        _GUILDS_PENDING_CLEANUP = (path, clean, recovery)
-        GUILDS_FILE_BLOCKED = True
-        print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
-        return False
-    for record in recovery:
-        _recover_duplicate_guild(record)
-    if _GUILDS_PENDING_CLEANUP is not None and _GUILDS_PENDING_CLEANUP[0] == path:
-        _GUILDS_PENDING_CLEANUP = None
-        GUILDS_FILE_BLOCKED = False
-    return True
-
-
-def load_guilds(path=None):
-    global GUILDS_FILE_BLOCKED, GUILD_ID_COLLISIONS
-    global _GUILDS_RECOVERED_FROM_BACKUP
+def _reset_guild_transfers():
     global GUILD_TRANSFERS, GUILD_TRANSFER_INCOMING, _guild_transfer_ids
     global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
     GUILD_TRANSFERS = {}
@@ -3544,178 +3519,186 @@ def load_guilds(path=None):
     GUILD_TRANSFERS_EXPIRED = 0
     GUILD_GOLD_TRANSFERRED = 0
     _guild_transfer_ids = itertools.count(1)
-    path = path or GUILDS_FILE
-    for candidate in (path, path + ".1"):
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            continue
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
-            continue
-        if not isinstance(data, dict) or data.get("version") != GUILD_VERSION:
-            if candidate == path:
-                GUILDS_FILE_BLOCKED = True
-            print(
-                f"Warning: {os.path.basename(candidate)} version is not "
-                f"{GUILD_VERSION}; not loaded"
+
+
+def _decode_guilds(data, source, path):
+    global GUILD_ID_COLLISIONS, _guild_transfer_ids
+    global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
+    guilds = {}
+    duplicates = []
+    raw_guilds = data.get("guilds")
+    if isinstance(raw_guilds, dict):
+        for key, rec in raw_guilds.items():
+            try:
+                guild_id = int(key)
+            except (TypeError, ValueError):
+                continue
+            record = _normalize_guild_record(guild_id, rec)
+            if record is None:
+                continue
+            if guild_id in guilds:
+                # The first key wins. The later record is cleaned from
+                # disk and its vault is banked to a real player.
+                duplicates.append(record)
+                continue
+            guilds[guild_id] = record
+    if duplicates:
+        GUILD_ID_COLLISIONS += len(duplicates)
+        print(
+            f"Warning: {os.path.basename(source)} has guild keys that "
+            f"normalize to the same id; keeping the first row and banking the rest"
+        )
+    raw_tombstones = data.get("tombstones")
+    tombstones = []
+    if isinstance(raw_tombstones, list):
+        now = time.time()
+        for row in raw_tombstones:
+            if not isinstance(row, dict):
+                continue
+            key = row.get("name_key")
+            if not isinstance(key, str) or not key.strip():
+                continue
+            ts = _finite_number(row.get("disbanded_ts"))
+            if ts is None or ts > now + GUILD_TIME_SKEW_SECONDS:
+                continue
+            tombstones.append(
+                {
+                    "name": str(row.get("name") or key),
+                    "name_key": key.strip().lower(),
+                    "disbanded_ts": ts,
+                }
             )
-            return {}, []
-        if candidate != path:
-            print(
-                f"Warning: {os.path.basename(path)} missing/corrupt, "
-                f"recovered from {os.path.basename(candidate)}"
-            )
-            _GUILDS_RECOVERED_FROM_BACKUP = True
-        guilds = {}
-        duplicates = []
-        raw_guilds = data.get("guilds")
-        if isinstance(raw_guilds, dict):
-            for key, rec in raw_guilds.items():
-                try:
-                    guild_id = int(key)
-                except (TypeError, ValueError):
-                    continue
-                record = _normalize_guild_record(guild_id, rec)
-                if record is None:
-                    continue
-                if guild_id in guilds:
-                    # The first key wins. The later record is cleaned from
-                    # disk and its vault is banked to a real player.
-                    duplicates.append(record)
-                    continue
-                guilds[guild_id] = record
-        if duplicates:
-            GUILD_ID_COLLISIONS += len(duplicates)
-            print(
-                f"Warning: {os.path.basename(candidate)} has guild keys that "
-                f"normalize to the same id; keeping the first row and banking the rest"
-            )
-        raw_tombstones = data.get("tombstones")
-        tombstones = []
-        if isinstance(raw_tombstones, list):
-            now = time.time()
-            for row in raw_tombstones:
+    raw_transfers = data.get("transfers")
+    if isinstance(raw_transfers, dict):
+        for key, row in raw_transfers.items():
+            try:
+                tid = int(key)
+            except (TypeError, ValueError):
+                continue
+            if _valid_guild_transfer(row, tid):
+                GUILD_TRANSFERS[tid] = row
+        _guild_transfer_ids = itertools.count(max(GUILD_TRANSFERS, default=0) + 1)
+    raw_incoming = data.get("transfer_incoming")
+    if isinstance(raw_incoming, dict):
+        now = time.time()
+        for key, rows in raw_incoming.items():
+            try:
+                gid = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(rows, list):
+                continue
+            kept = []
+            for row in rows:
                 if not isinstance(row, dict):
                     continue
-                key = row.get("name_key")
-                if not isinstance(key, str) or not key.strip():
+                ts = _finite_number(row.get("ts"))
+                source_id = row.get("from")
+                if (
+                    ts is None
+                    or ts > now + GUILD_TIME_SKEW_SECONDS
+                    or not isinstance(source_id, int)
+                    or isinstance(source_id, bool)
+                    or source_id <= 0
+                ):
                     continue
-                ts = _finite_number(row.get("disbanded_ts"))
-                if ts is None or ts > now + GUILD_TIME_SKEW_SECONDS:
-                    continue
-                tombstones.append(
-                    {
-                        "name": str(row.get("name") or key),
-                        "name_key": key.strip().lower(),
-                        "disbanded_ts": ts,
-                    }
-                )
-        raw_transfers = data.get("transfers")
-        if isinstance(raw_transfers, dict):
-            for key, row in raw_transfers.items():
-                try:
-                    tid = int(key)
-                except (TypeError, ValueError):
-                    continue
-                if _valid_guild_transfer(row, tid):
-                    GUILD_TRANSFERS[tid] = row
-            _guild_transfer_ids = itertools.count(max(GUILD_TRANSFERS, default=0) + 1)
-        raw_incoming = data.get("transfer_incoming")
-        if isinstance(raw_incoming, dict):
-            now = time.time()
-            for key, rows in raw_incoming.items():
-                try:
-                    gid = int(key)
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(rows, list):
-                    continue
-                kept = []
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    ts = _finite_number(row.get("ts"))
-                    source = row.get("from")
-                    if (
-                        ts is None
-                        or ts > now + GUILD_TIME_SKEW_SECONDS
-                        or not isinstance(source, int)
-                        or isinstance(source, bool)
-                        or source <= 0
-                    ):
-                        continue
-                    clean = dict(row)
-                    clean["ts"] = ts
-                    kept.append(clean)
-                if kept:
-                    GUILD_TRANSFER_INCOMING[gid] = kept
-        stats = data.get("transfer_stats")
-        if isinstance(stats, dict):
-            for name in ("completed", "expired"):
-                value = stats.get(name)
-                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                    continue
-                if name == "completed":
-                    GUILD_TRANSFERS_COMPLETED = value
-                else:
-                    GUILD_TRANSFERS_EXPIRED = value
-            gold = stats.get("gold_transferred")
-            if (
-                isinstance(gold, (int, float))
-                and not isinstance(gold, bool)
-                and gold >= 0
-            ):
-                GUILD_GOLD_TRANSFERRED = gold
-        if duplicates:
-            clean = dict(data)
-            clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
-            # An identical row is the same persisted vault, not a second one.
-            recovery = _distinct_recovery(duplicates, guilds)
-            _finish_guild_cleanup(candidate, clean, recovery)
-        return guilds, tombstones
-    return {}, []
+                clean = dict(row)
+                clean["ts"] = ts
+                kept.append(clean)
+            if kept:
+                GUILD_TRANSFER_INCOMING[gid] = kept
+    stats = data.get("transfer_stats")
+    if isinstance(stats, dict):
+        for name in ("completed", "expired"):
+            value = stats.get(name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                continue
+            if name == "completed":
+                GUILD_TRANSFERS_COMPLETED = value
+            else:
+                GUILD_TRANSFERS_EXPIRED = value
+        gold = stats.get("gold_transferred")
+        if isinstance(gold, (int, float)) and not isinstance(gold, bool) and gold >= 0:
+            GUILD_GOLD_TRANSFERRED = gold
+    recovery = None
+    if duplicates:
+        clean = dict(data)
+        clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
+        # An identical row is the same persisted vault, not a second one.
+        rows = _distinct_recovery(duplicates, guilds)
+        recovery = durable_state.Recovery(
+            path=source,
+            write=lambda: _atomic_json_write(source, clean, generations=0),
+            settle=lambda: [_recover_duplicate_guild(record) for record in rows],
+        )
+    return (guilds, tombstones), recovery
+
+
+def _set_guilds_blocked(value):
+    global GUILDS_FILE_BLOCKED
+    GUILDS_FILE_BLOCKED = value
+
+
+def _set_guilds_recovered(value):
+    global _GUILDS_RECOVERED_FROM_BACKUP
+    _GUILDS_RECOVERED_FROM_BACKUP = value
+
+
+def _set_guilds_dirty(value):
+    global _guilds_dirty
+    _guilds_dirty = value
+
+
+def _set_guilds_pending(value):
+    global _GUILDS_PENDING_CLEANUP
+    _GUILDS_PENDING_CLEANUP = value
+
+
+def _guild_generations():
+    return 0 if _GUILDS_RECOVERED_FROM_BACKUP else 1
+
+
+def _guilds_payload():
+    return {
+        "version": GUILD_VERSION,
+        "guilds": GUILDS,
+        "tombstones": GUILD_TOMBSTONES,
+        "transfers": GUILD_TRANSFERS,
+        "transfer_incoming": GUILD_TRANSFER_INCOMING,
+        "transfer_stats": {
+            "completed": GUILD_TRANSFERS_COMPLETED,
+            "expired": GUILD_TRANSFERS_EXPIRED,
+            "gold_transferred": GUILD_GOLD_TRANSFERRED,
+        },
+    }
+
+
+_GUILDS_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="guilds",
+        path=lambda: GUILDS_FILE,
+        decode=_decode_guilds,
+        encode=_guilds_payload,
+        empty=lambda: ({}, []),
+        versions=(GUILD_VERSION,),
+        blocked=durable_state.Ref(lambda: GUILDS_FILE_BLOCKED, _set_guilds_blocked),
+        recovered=durable_state.Ref(
+            lambda: _GUILDS_RECOVERED_FROM_BACKUP, _set_guilds_recovered
+        ),
+        dirty=durable_state.Ref(lambda: _guilds_dirty, _set_guilds_dirty),
+        pending=durable_state.Ref(lambda: _GUILDS_PENDING_CLEANUP, _set_guilds_pending),
+        generations=_guild_generations,
+        on_open_start=_reset_guild_transfers,
+    )
+)
+
+
+def load_guilds(path=None):
+    return _GUILDS_STORE.open(path).state
 
 
 def save_guilds(path=None):
-    global _GUILDS_RECOVERED_FROM_BACKUP
-    path = path or GUILDS_FILE
-    if _GUILDS_PENDING_CLEANUP is not None:
-        pending = _GUILDS_PENDING_CLEANUP
-        if not _finish_guild_cleanup(pending[0], pending[1], pending[2]):
-            return False
-    elif GUILDS_FILE_BLOCKED:
-        return False
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(
-                {
-                    "version": GUILD_VERSION,
-                    "guilds": GUILDS,
-                    "tombstones": GUILD_TOMBSTONES,
-                    "transfers": GUILD_TRANSFERS,
-                    "transfer_incoming": GUILD_TRANSFER_INCOMING,
-                    "transfer_stats": {
-                        "completed": GUILD_TRANSFERS_COMPLETED,
-                        "expired": GUILD_TRANSFERS_EXPIRED,
-                        "gold_transferred": GUILD_GOLD_TRANSFERRED,
-                    },
-                },
-                f,
-            )
-        if not _GUILDS_RECOVERED_FROM_BACKUP and os.path.exists(path):
-            os.replace(path, path + ".1")
-        os.replace(tmp, path)
-    except (OSError, TypeError, ValueError):
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False
-    _GUILDS_RECOVERED_FROM_BACKUP = False
-    return True
+    return _GUILDS_STORE.save(path)
 
 
 GUILD_BY_MEMBER = {}
@@ -3724,16 +3707,11 @@ _guilds_dirty = False
 
 
 def mark_guilds_dirty():
-    global _guilds_dirty
-    _guilds_dirty = True
+    DURABLE.mark_dirty("guilds")
 
 
 async def guilds_save_loop():
-    global _guilds_dirty
-    while True:
-        await asyncio.sleep(GUILD_SAVE_SECONDS)
-        if _guilds_dirty and save_guilds():
-            _guilds_dirty = False
+    await DURABLE.save_loop("guilds", GUILD_SAVE_SECONDS)
 
 
 GUILD_VAULT_GOLD_IN_TOTAL = 0
@@ -4042,86 +4020,82 @@ INTEL_FILE_BLOCKED = False
 _INTEL_RECOVERED_FROM_BACKUP = False
 
 
-def load_intel(path=None):
-    """(rows, seq) from intel.json, else from its single rotated generation.
+def _decode_intel(data, source, path):
+    """(rows, seq) normalized from intel.json.
 
-    A file whose version is not INTEL_VERSION is left untouched and blocks
-    saving, so a rollback can still read what a newer build wrote.
+    A file whose version is not INTEL_VERSION is rejected by the store before
+    this runs, and the store leaves it untouched and blocks saving, so a
+    rollback can still read what a newer build wrote.
     """
-    global INTEL_FILE_BLOCKED, _INTEL_RECOVERED_FROM_BACKUP
-    path = path or INTEL_FILE
-    for candidate in (path, path + ".1"):
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            continue
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
-            continue
-        if not isinstance(data, dict) or data.get("version") != INTEL_VERSION:
-            if candidate == path:
-                INTEL_FILE_BLOCKED = True
-            print(
-                f"Warning: {os.path.basename(candidate)} version is not "
-                f"{INTEL_VERSION}; not loaded"
-            )
-            return [], 0
-        if candidate != path:
-            print(
-                f"Warning: {os.path.basename(path)} missing/corrupt, "
-                f"recovered from {os.path.basename(candidate)}"
-            )
-            _INTEL_RECOVERED_FROM_BACKUP = True
-        rows = []
-        seen = set()
-        raw_rows = data.get("observations")
-        if isinstance(raw_rows, list):
-            for rec in raw_rows:
-                row = _normalize_intel_row(rec)
-                if row is None or row["seq"] in seen:
-                    continue
-                seen.add(row["seq"])
-                rows.append(row)
-        file_seq = _finite_int(data.get("seq", 0), minimum=0)
-        if file_seq is None:
-            file_seq = 0
-        seq = max([file_seq] + [row["seq"] for row in rows])
-        # Load-time trimming moves no counters: a restart must not read as a
-        # cap event or an expiry in the telemetry deltas.
-        _intel_prune(rows)
-        _intel_compact(rows)
-        return rows, seq
-    return [], 0
+    rows = []
+    seen = set()
+    raw_rows = data.get("observations")
+    if isinstance(raw_rows, list):
+        for rec in raw_rows:
+            row = _normalize_intel_row(rec)
+            if row is None or row["seq"] in seen:
+                continue
+            seen.add(row["seq"])
+            rows.append(row)
+    file_seq = _finite_int(data.get("seq", 0), minimum=0)
+    if file_seq is None:
+        file_seq = 0
+    seq = max([file_seq] + [row["seq"] for row in rows])
+    # Load-time trimming moves no counters: a restart must not read as a
+    # cap event or an expiry in the telemetry deltas.
+    _intel_prune(rows)
+    _intel_compact(rows)
+    return (rows, seq), None
+
+
+def _set_intel_blocked(value):
+    global INTEL_FILE_BLOCKED
+    INTEL_FILE_BLOCKED = value
+
+
+def _set_intel_recovered(value):
+    global _INTEL_RECOVERED_FROM_BACKUP
+    _INTEL_RECOVERED_FROM_BACKUP = value
+
+
+def _set_intel_dirty(value):
+    global _intel_dirty
+    _intel_dirty = value
+
+
+def _intel_generations():
+    return 0 if _INTEL_RECOVERED_FROM_BACKUP else 1
+
+
+_INTEL_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="intel",
+        path=lambda: INTEL_FILE,
+        decode=_decode_intel,
+        encode=lambda: {
+            "version": INTEL_VERSION,
+            "seq": INTEL_SEQ,
+            "observations": INTEL_ROWS,
+        },
+        empty=lambda: ([], 0),
+        versions=(INTEL_VERSION,),
+        blocked=durable_state.Ref(lambda: INTEL_FILE_BLOCKED, _set_intel_blocked),
+        recovered=durable_state.Ref(
+            lambda: _INTEL_RECOVERED_FROM_BACKUP, _set_intel_recovered
+        ),
+        dirty=durable_state.Ref(lambda: _intel_dirty, _set_intel_dirty),
+        blocked_save_scope="default",
+        generations=_intel_generations,
+    )
+)
+
+
+def load_intel(path=None):
+    return _INTEL_STORE.open(path).state
 
 
 def save_intel(path=None):
-    global _INTEL_RECOVERED_FROM_BACKUP
-    if path is None and INTEL_FILE_BLOCKED:
-        return False
-    path = path or INTEL_FILE
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump(
-                {
-                    "version": INTEL_VERSION,
-                    "seq": INTEL_SEQ,
-                    "observations": INTEL_ROWS,
-                },
-                f,
-            )
-        if not _INTEL_RECOVERED_FROM_BACKUP and os.path.exists(path):
-            os.replace(path, path + ".1")
-        os.replace(tmp, path)
-    except (OSError, TypeError, ValueError):
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False
-    _INTEL_RECOVERED_FROM_BACKUP = False
-    return True
+    return _INTEL_STORE.save(path)
 
 
 # Filled by the load at the module bottom, after _apply_config(), so the
@@ -4141,21 +4115,19 @@ _intel_dirty = False
 
 
 def mark_intel_dirty():
-    global _intel_dirty
-    _intel_dirty = True
+    DURABLE.mark_dirty("intel")
     INTEL_QUERY_CACHE.clear()
 
 
+def _intel_before_save():
+    expired = _intel_prune(INTEL_ROWS)
+    INTEL_STATS["entries_expired"] += expired
+    if expired:
+        mark_intel_dirty()
+
+
 async def intel_save_loop():
-    global _intel_dirty
-    while True:
-        await asyncio.sleep(INTEL_SAVE_SECONDS)
-        expired = _intel_prune(INTEL_ROWS)
-        INTEL_STATS["entries_expired"] += expired
-        if expired:
-            mark_intel_dirty()
-        if _intel_dirty and save_intel():
-            _intel_dirty = False
+    await DURABLE.save_loop("intel", INTEL_SAVE_SECONDS, _intel_before_save)
 
 
 def get_score_entry(name):
@@ -5112,44 +5084,6 @@ MARKET_SAVE_SECONDS = 5.0
 COMMISSIONS_SAVE_SECONDS = 5.0
 
 
-def _load_versioned_state(path, version):
-    """Read a versioned state file, falling back to its rotated copy.
-
-    An unknown version loads empty without blocking later saves: unlike a
-    vault, escrow must not wedge the server after a downgrade or bad write.
-    """
-    for candidate in (path, path + ".1"):
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            continue
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
-            continue
-        if not isinstance(data, dict):
-            # Valid JSON of the wrong shape is a bad write, not a foreign
-            # version: the rotated copy may still hold the good state (#1415).
-            print(
-                f"Warning: {os.path.basename(candidate)} is not a versioned "
-                "state object; trying backup"
-            )
-            continue
-        if data.get("version") != version:
-            print(
-                f"Warning: {os.path.basename(candidate)} version is not "
-                f"{version}; not loaded"
-            )
-            return None
-        if candidate != path:
-            print(
-                f"Warning: {os.path.basename(path)} missing/corrupt, "
-                f"recovered from {os.path.basename(candidate)}"
-            )
-        return data
-    return None
-
-
 # --- Unverified claims and per-receiver trust (#627) -------------------------
 CLAIM_ROWS = []
 CLAIM_SEQ = 0
@@ -5191,11 +5125,7 @@ def _valid_claim_row(row, seen):
     return True
 
 
-def load_claims(path=None):
-    path = path or CLAIM_FILE
-    data = _load_versioned_state(path, CLAIM_VERSION)
-    if data is None:
-        return [], 0
+def _decode_claims(data, source, path):
     rows = []
     seen = set()
     raw = data.get("claims")
@@ -5209,14 +5139,33 @@ def load_claims(path=None):
     if seq is None:
         seq = 0
     seq = max([seq] + [row["id"] for row in rows])
-    return rows[-CLAIM_MAX_ENTRIES:], seq
+    return (rows[-CLAIM_MAX_ENTRIES:], seq), None
+
+
+_CLAIMS_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="claims",
+        path=lambda: CLAIM_FILE,
+        decode=_decode_claims,
+        encode=lambda: {
+            "version": CLAIM_VERSION,
+            "seq": CLAIM_SEQ,
+            "claims": CLAIM_ROWS,
+        },
+        empty=lambda: ([], 0),
+        versions=(CLAIM_VERSION,),
+        shape_falls_back=True,
+        bad_version_blocks=False,
+    )
+)
+
+
+def load_claims(path=None):
+    return _CLAIMS_STORE.open(path).state
 
 
 def save_claims(path=None):
-    path = path or CLAIM_FILE
-    return _atomic_json_write(
-        path, {"version": CLAIM_VERSION, "seq": CLAIM_SEQ, "claims": CLAIM_ROWS}
-    )
+    return _CLAIMS_STORE.save(path)
 
 
 def _valid_trust_receiver(receiver, record):
@@ -5250,14 +5199,10 @@ def _valid_reported_outcomes(raw):
     return loaded
 
 
-def load_trust(path=None):
-    path = path or TRUST_FILE
-    data = _load_versioned_state(path, TRUST_VERSION)
-    if data is None:
-        return {}
+def _decode_trust(data, source, path):
     raw = data.get("receivers")
     if not isinstance(raw, dict):
-        return {}
+        return {}, None
     loaded = {}
     for receiver, record in raw.items():
         if not _valid_trust_receiver(receiver, record):
@@ -5266,27 +5211,46 @@ def load_trust(path=None):
         if not key:
             continue
         loaded[key] = {
-            str(source)
+            str(source_name)
             .strip()
             .lower(): {
                 "honest": int(row["honest"]),
                 "total": int(row["total"]),
             }
-            for source, row in record.items()
-            if isinstance(source, str) and source.strip()
+            for source_name, row in record.items()
+            if isinstance(source_name, str) and source_name.strip()
         }
     _REPORTED_OUTCOMES.clear()
     _REPORTED_OUTCOMES.update(_valid_reported_outcomes(data.get("reported")))
-    return loaded
+    return loaded, None
+
+
+_TRUST_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="trust",
+        path=lambda: TRUST_FILE,
+        decode=_decode_trust,
+        encode=lambda: {
+            "version": TRUST_VERSION,
+            "receivers": TRUST_ROWS,
+            "reported": [
+                [receiver, cid] for receiver, cid in sorted(_REPORTED_OUTCOMES)
+            ],
+        },
+        empty=dict,
+        versions=(TRUST_VERSION,),
+        shape_falls_back=True,
+        bad_version_blocks=False,
+    )
+)
+
+
+def load_trust(path=None):
+    return _TRUST_STORE.open(path).state
 
 
 def save_trust(path=None):
-    path = path or TRUST_FILE
-    reported = [[receiver, cid] for receiver, cid in sorted(_REPORTED_OUTCOMES)]
-    return _atomic_json_write(
-        path,
-        {"version": TRUST_VERSION, "receivers": TRUST_ROWS, "reported": reported},
-    )
+    return _TRUST_STORE.save(path)
 
 
 def _trust_update(receiver, source, honest, trust=None):
@@ -5365,29 +5329,15 @@ def _save_market_rows(path, orders, bids):
     )
 
 
-def _finish_market_cleanup(path, orders, bids, recovery):
-    """Clean the file before refunding, or hold the rows and block saves (#1412)."""
-    global _MARKET_PENDING_CLEANUP
-    if not _save_market_rows(path, orders, bids):
-        if _MARKET_PENDING_CLEANUP is None:
-            print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
-        _MARKET_PENDING_CLEANUP = (path, orders, bids, recovery)
-        return False
-    for row, owner_key in recovery:
+def _settle_market_rows(recovery_rows):
+    for row, owner_key in recovery_rows:
         _refund_market_row(row, owner_key)
     mark_market_dirty()
-    if _MARKET_PENDING_CLEANUP is not None and _MARKET_PENDING_CLEANUP[0] == path:
-        _MARKET_PENDING_CLEANUP = None
-    return True
 
 
-def load_market(path=None):
+def _decode_market(data, source, path):
     global _id_counter
-    path = path or MARKET_FILE
-    data = _load_versioned_state(path, MARKET_VERSION)
     orders, bids = [], []
-    if data is None:
-        return orders, bids
     seen = set()
     invalid = []
     for key, owner_key, target in (
@@ -5403,24 +5353,60 @@ def load_market(path=None):
                 continue
             seen.add(row["id"])
             target.append(row)
+    recovery = None
     if invalid:
         # Drop the bad rows on disk before banking their escrow: a crash
         # after a score flush must not pay the same refund twice. A failed
         # write holds the rows and blocks market saves until it lands.
-        _finish_market_cleanup(path, orders, bids, invalid)
+        recovery = durable_state.Recovery(
+            path=path,
+            write=lambda: _save_market_rows(path, orders, bids),
+            settle=lambda: _settle_market_rows(invalid),
+        )
     if seen:
         current = next(_id_counter)
         _id_counter = itertools.count(max(current, max(seen)) + 1)
-    return orders, bids
+    return (orders, bids), recovery
+
+
+def _set_market_dirty(value):
+    global _market_dirty
+    _market_dirty = value
+
+
+def _set_market_pending(value):
+    global _MARKET_PENDING_CLEANUP
+    _MARKET_PENDING_CLEANUP = value
+
+
+_MARKET_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="market",
+        path=lambda: MARKET_FILE,
+        decode=_decode_market,
+        encode=lambda: {
+            "version": MARKET_VERSION,
+            "orders": market_orders,
+            "bids": market_bids,
+        },
+        empty=lambda: ([], []),
+        versions=(MARKET_VERSION,),
+        shape_falls_back=True,
+        bad_version_blocks=False,
+        dirty=durable_state.Ref(lambda: _market_dirty, _set_market_dirty),
+        pending=durable_state.Ref(lambda: _MARKET_PENDING_CLEANUP, _set_market_pending),
+        block_on_pending_failure=False,
+        warn_pending_once=True,
+    )
+)
+
+
+def load_market(path=None):
+    return _MARKET_STORE.open(path).state
 
 
 def save_market(path=None):
-    path = path or MARKET_FILE
-    if _MARKET_PENDING_CLEANUP is not None:
-        pending = _MARKET_PENDING_CLEANUP
-        if not _finish_market_cleanup(*pending):
-            return False
-    return _save_market_rows(path, market_orders, market_bids)
+    return _MARKET_STORE.save(path)
 
 
 def _valid_commission_row(row, cid):
@@ -5474,35 +5460,22 @@ def _save_commission_rows(path, rows):
     )
 
 
-def _finish_commission_cleanup(path, rows, recovery):
-    """Clean the file before refunding, or hold the rows and block saves (#1412)."""
-    global _COMMISSIONS_PENDING_CLEANUP
-    if not _save_commission_rows(path, rows):
-        if _COMMISSIONS_PENDING_CLEANUP is None:
-            print(f"Warning: could not clean {os.path.basename(path)}; saves blocked")
-        _COMMISSIONS_PENDING_CLEANUP = (path, rows, recovery)
-        return False
-    for row in recovery:
+def _settle_commission_rows(recovery_rows):
+    for row in recovery_rows:
         _refund_commission_row(row)
     mark_commissions_dirty()
-    if (
-        _COMMISSIONS_PENDING_CLEANUP is not None
-        and _COMMISSIONS_PENDING_CLEANUP[0] == path
-    ):
-        _COMMISSIONS_PENDING_CLEANUP = None
-    return True
 
 
-def load_commissions(path=None):
+def _reset_commission_counter():
     global _commission_counter
-    path = path or COMMISSIONS_FILE
-    data = _load_versioned_state(path, COMMISSIONS_VERSION)
     _commission_counter = itertools.count(1)
-    if data is None:
-        return {}
+
+
+def _decode_commissions(data, source, path):
+    global _commission_counter
     rows = data.get("commissions")
     if not isinstance(rows, list):
-        return {}
+        return {}, None
     loaded = {}
     invalid = []
     for row in rows:
@@ -5516,20 +5489,58 @@ def load_commissions(path=None):
             invalid.append(row)
             continue
         loaded[cid] = row
+    recovery = None
     if invalid:
         clean = list(loaded.values())
-        _finish_commission_cleanup(path, clean, invalid)
+        recovery = durable_state.Recovery(
+            path=path,
+            write=lambda: _save_commission_rows(path, clean),
+            settle=lambda: _settle_commission_rows(invalid),
+        )
     _commission_counter = itertools.count(max(loaded, default=0) + 1)
-    return loaded
+    return loaded, recovery
+
+
+def _set_commissions_dirty(value):
+    global _commissions_dirty
+    _commissions_dirty = value
+
+
+def _set_commissions_pending(value):
+    global _COMMISSIONS_PENDING_CLEANUP
+    _COMMISSIONS_PENDING_CLEANUP = value
+
+
+_COMMISSIONS_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="commissions",
+        path=lambda: COMMISSIONS_FILE,
+        decode=_decode_commissions,
+        encode=lambda: {
+            "version": COMMISSIONS_VERSION,
+            "commissions": list(_commissions.values()),
+        },
+        empty=dict,
+        versions=(COMMISSIONS_VERSION,),
+        shape_falls_back=True,
+        bad_version_blocks=False,
+        dirty=durable_state.Ref(lambda: _commissions_dirty, _set_commissions_dirty),
+        pending=durable_state.Ref(
+            lambda: _COMMISSIONS_PENDING_CLEANUP, _set_commissions_pending
+        ),
+        block_on_pending_failure=False,
+        warn_pending_once=True,
+        on_open_start=_reset_commission_counter,
+    )
+)
+
+
+def load_commissions(path=None):
+    return _COMMISSIONS_STORE.open(path).state
 
 
 def save_commissions(path=None):
-    path = path or COMMISSIONS_FILE
-    if _COMMISSIONS_PENDING_CLEANUP is not None:
-        pending = _COMMISSIONS_PENDING_CLEANUP
-        if not _finish_commission_cleanup(*pending):
-            return False
-    return _save_commission_rows(path, list(_commissions.values()))
+    return _COMMISSIONS_STORE.save(path)
 
 
 _MARKET_PENDING_CLEANUP = None
@@ -5539,29 +5550,19 @@ _commissions_dirty = False
 
 
 def mark_market_dirty():
-    global _market_dirty
-    _market_dirty = True
+    DURABLE.mark_dirty("market")
 
 
 def mark_commissions_dirty():
-    global _commissions_dirty
-    _commissions_dirty = True
+    DURABLE.mark_dirty("commissions")
 
 
 async def market_save_loop():
-    global _market_dirty
-    while True:
-        await asyncio.sleep(MARKET_SAVE_SECONDS)
-        if _market_dirty and save_market():
-            _market_dirty = False
+    await DURABLE.save_loop("market", MARKET_SAVE_SECONDS)
 
 
 async def commissions_save_loop():
-    global _commissions_dirty
-    while True:
-        await asyncio.sleep(COMMISSIONS_SAVE_SECONDS)
-        if _commissions_dirty and save_commissions():
-            _commissions_dirty = False
+    await DURABLE.save_loop("commissions", COMMISSIONS_SAVE_SECONDS)
 
 
 _commissions = load_commissions()
@@ -13587,14 +13588,18 @@ except ImportError:
 _apply_config()
 _sync_extra_spawns()
 _refresh_quests()
-INTEL_ROWS, INTEL_SEQ = load_intel()
-# Loaded HERE, after every helper their recovery paths call: a rejected row
-# banks property through get_score_entry/_credit_gathered, which used to be
-# undefined when these ran at their own sections (#1380, #1432).
-FREIGHT = load_freight()
-GUILDS, GUILD_TOMBSTONES = load_guilds()
+# The load order is part of the durable-state interface, not an accident of
+# where each section sits: a store whose recovery settles into SCORES opens
+# after every helper it calls exists, and guilds opens before its derived
+# member index is rebuilt (#1380, #1432).
+LOAD_ORDER = ("intel", "freight", "guilds", "market")
+_opened = DURABLE.open_all(LOAD_ORDER)
+INTEL_ROWS, INTEL_SEQ = _opened["intel"].state
+FREIGHT = _opened["freight"].state
+GUILDS, GUILD_TOMBSTONES = _opened["guilds"].state
 _rebuild_guild_index()
-market_orders, market_bids = load_market()
+market_orders, market_bids = _opened["market"].state
+del _opened
 
 
 def quest_delver_ready(entry):
@@ -15230,8 +15235,7 @@ _arena_dirty = False
 
 
 def mark_arena_dirty():
-    global _arena_dirty
-    _arena_dirty = True
+    DURABLE.mark_dirty("arena")
 
 
 def _arena_num(value, default=0.0):
@@ -15275,72 +15279,68 @@ def _normalize_rating_row(key, rec):
     }
 
 
-def load_arena(path=None):
+def _decode_arena(data, source, path):
+    ratings = {}
+    raw_ratings = data.get("ratings")
+    if isinstance(raw_ratings, dict):
+        for key, rec in raw_ratings.items():
+            row = _normalize_rating_row(key, rec)
+            if row is not None:
+                ratings[str(key).lower()] = row
+    raw_history = data.get("history")
+    history = (
+        [row for row in raw_history if isinstance(row, dict)][-ARENA_HISTORY_MAX:]
+        if isinstance(raw_history, list)
+        else []
+    )
+    return (
+        ratings,
+        history,
+        max(0, int(_arena_num(data.get("clamps"), 0))),
+    ), None
+
+
+def _set_arena_blocked(value):
     global ARENA_FILE_BLOCKED
-    path = path or ARENA_FILE
-    for candidate in (path, path + ".1"):
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            continue
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-            print(f"Warning: could not load {os.path.basename(candidate)}: {e}")
-            continue
-        if not isinstance(data, dict) or data.get("version") != ARENA_VERSION:
-            if candidate == path:
-                ARENA_FILE_BLOCKED = True
-            print(
-                f"Warning: {os.path.basename(candidate)} version is not "
-                f"{ARENA_VERSION}; not loaded"
-            )
-            return {}, [], 0
-        if candidate != path:
-            print(
-                f"Warning: {os.path.basename(path)} missing/corrupt, "
-                f"recovered from {os.path.basename(candidate)}"
-            )
-        ratings = {}
-        raw_ratings = data.get("ratings")
-        if isinstance(raw_ratings, dict):
-            for key, rec in raw_ratings.items():
-                row = _normalize_rating_row(key, rec)
-                if row is not None:
-                    ratings[str(key).lower()] = row
-        raw_history = data.get("history")
-        history = (
-            [row for row in raw_history if isinstance(row, dict)][-ARENA_HISTORY_MAX:]
-            if isinstance(raw_history, list)
-            else []
-        )
-        return ratings, history, max(0, int(_arena_num(data.get("clamps"), 0)))
-    return {}, [], 0
+    ARENA_FILE_BLOCKED = value
 
 
-def save_arena(path=None):
+def _set_arena_dirty(value):
     global _arena_dirty
-    if path is None and ARENA_FILE_BLOCKED:
-        return False
-    path = path or ARENA_FILE
-    if not _atomic_json_write(
-        path,
-        {
+    _arena_dirty = value
+
+
+_ARENA_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="arena",
+        path=lambda: ARENA_FILE,
+        decode=_decode_arena,
+        encode=lambda: {
             "version": ARENA_VERSION,
             "ratings": ARENA_RATINGS,
             "history": ARENA_HISTORY[-ARENA_HISTORY_MAX:],
             "clamps": ARENA_RATING_CLAMPS,
         },
-    ):
-        return False
-    _arena_dirty = False
-    return True
+        empty=lambda: ({}, [], 0),
+        versions=(ARENA_VERSION,),
+        blocked=durable_state.Ref(lambda: ARENA_FILE_BLOCKED, _set_arena_blocked),
+        dirty=durable_state.Ref(lambda: _arena_dirty, _set_arena_dirty),
+        blocked_save_scope="default",
+        clear_dirty_on_save=True,
+    )
+)
+
+
+def load_arena(path=None):
+    return _ARENA_STORE.open(path).state
+
+
+def save_arena(path=None):
+    return _ARENA_STORE.save(path)
 
 
 async def arena_save_loop():
-    while True:
-        await asyncio.sleep(ARENA_SAVE_SECONDS)
-        if _arena_dirty:
-            save_arena()
+    await DURABLE.save_loop("arena", ARENA_SAVE_SECONDS)
 
 
 ARENA_RATINGS, ARENA_HISTORY, ARENA_RATING_CLAMPS = load_arena()
