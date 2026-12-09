@@ -74,6 +74,17 @@ def test_package_data_covers_assets():
     print("PACKAGE_DATA_OK")
 
 
+def test_py_modules_cover_src():
+    # A top-level module outside py-modules is not shipped, and server imports
+    # several of them at module level (#1480).
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    declared = set(data["tool"]["setuptools"]["py-modules"])
+    present = {path.stem for path in SRC.glob("*.py")}
+    missing = sorted(present - declared)
+    assert not missing, f"top-level modules are not packaged: {missing}"
+    print("PY_MODULES_OK")
+
+
 def test_manifest_includes_assets():
     text = MANIFEST.read_text(encoding="utf-8")
     for name in ("dashboard.html", "uplot.min.js", "world.json", "server_config.json"):
@@ -122,12 +133,16 @@ def test_wheel_archive():
             names = set(archive.namelist())
         missing = [rel for rel in ASSETS if rel not in names]
         assert not missing, f"wheel is missing runtime assets: {missing}"
+        modules = {path.name for path in SRC.glob("*.py")}
+        missing_modules = sorted(modules - names)
+        assert not missing_modules, f"wheel is missing modules: {missing_modules}"
     print("WHEEL_ARCHIVE_OK")
 
 
 if __name__ == "__main__":
     test_assets_exist()
     test_package_data_covers_assets()
+    test_py_modules_cover_src()
     test_manifest_includes_assets()
     test_wheel_archive()
     print("WHEEL_ASSETS_OK")
