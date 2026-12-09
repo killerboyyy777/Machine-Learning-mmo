@@ -169,6 +169,19 @@ def test_ordering_keys_and_duplicates():
     actions, stats = index_actions([row(0, 5), row(0, 6), {"action": 7}, row(1, 8)])
     assert actions[step_key(row(0, 0))]["action"] == 5, "first winning row is kept"
     assert stats == {"rows": 4, "duplicates": 1, "unkeyed": 1}, stats
+
+    # Exact ties resolve by content, never by file order.
+    tied = [row(0, 5, elapsed=2.0), row(0, 6, elapsed=2.0)]
+    forward, _ = index_actions(tied)
+    backward, _ = index_actions(list(reversed(tied)))
+    assert forward == backward, (forward, backward)
+
+    try:
+        index_actions([row(0, 5, agent_id="a1"), row(0, 6, agent_id="b2")])
+    except ValueError as exc:
+        assert "several agents" in str(exc), exc
+    else:
+        raise AssertionError("a multi-agent candidate file must be refused")
     print("EQUAL_COST_ALIGNMENT_OK")
 
 
@@ -257,6 +270,27 @@ def test_compare_is_deterministic_and_informational():
     assert short["trace"]["steps"] < 10 and short["trace"]["truncated"] is True
     assert short["trace"]["fingerprint"] != short["trace"]["source_fingerprint"]
     assert any("cut the trace" in note for note in short["notes"])
+
+    # A candidate that covers only part of the window says so, and a row with
+    # no action never agrees with a trace row that also has none.
+    missing = [row(index, index % 3) for index in range(4)]
+    partial = [row(index, index % 3) for index in range(5)]
+    partial.append({**row(5, 0), "action": None})
+    no_action_trace = trace[:5] + [{**trace[5], "action": None}]
+    report = compare(
+        no_action_trace,
+        {"missing": index_actions(missing), "partial": index_actions(partial)},
+        manifest(),
+        budget_s=60.0,
+    )
+    by_name = {item["name"]: item for item in report["candidates"]}
+    assert by_name["missing"]["covered"] == 4 and by_name["missing"]["steps"] == 6
+    assert by_name["missing"]["coverage"] == round(4 / 6, 6)
+    assert by_name["partial"]["covered"] == 6
+    assert (
+        by_name["partial"]["matched"] == 5
+    ), "a None action must not match a None trace action"
+    assert any("has no action for 2 step(s)" in note for note in report["notes"])
     print("EQUAL_COST_REPORT_OK")
 
 
@@ -343,7 +377,12 @@ def test_record_bounds_and_cost_cap():
         max_cost_usd=0.0000015,
     )
     rows = [
-        row(index, index, elapsed=float(index), usage={"input_tokens": 1})
+        row(
+            index,
+            index,
+            elapsed=float(index),
+            usage={"input_tokens": 1, "output_tokens": 0},
+        )
         for index in range(5)
     ]
     fixture, sidecar = record(rows, priced)
@@ -360,6 +399,22 @@ def test_record_bounds_and_cost_cap():
     fixture, sidecar = record(rows, unbounded, budget_s=2.0)
     assert [step["step"] for step in fixture] == [0, 1, 2]
     assert sidecar["stopped_reason"] == "budget"
+    assert sidecar["budget_s"] == 2.0 and sidecar["max_steps"] == MAX_FIXTURE_STEPS
+    # A numeric string is validated and then compared as the number it names.
+    assert record(rows, unbounded, budget_s="2")[1] == sidecar
+
+    # A nonzero price with no token count stops the run instead of pricing
+    # the step as free; zero prices make missing usage harmless.
+    fixture, sidecar = record([row(index, index) for index in range(3)], unbounded)
+    assert fixture == [] and sidecar["stopped_reason"] == "usage_missing"
+    assert sidecar["cost_usd"] == 0.0 and sidecar["usage_missing"] == 1
+    free = manifest(
+        unit_prices={"input_per_mtok_usd": 0.0, "output_per_mtok_usd": 0.0},
+        max_cost_usd=10.0,
+    )
+    fixture, sidecar = record([row(index, index) for index in range(3)], free)
+    assert len(fixture) == 3 and sidecar["stopped_reason"] == "end"
+    assert sidecar["usage_missing"] == 3
 
     fixture, sidecar = record([], unbounded)
     assert fixture == [] and sidecar["steps"] == 0 and sidecar["elapsed_s"] == 0.0
@@ -372,6 +427,65 @@ def test_record_bounds_and_cost_cap():
         else:
             raise AssertionError(f"max_steps {bad!r} must be refused")
     print("EQUAL_COST_RECORD_OK")
+
+
+def test_cli_record_writes_fixture_and_sidecar():
+    with tempfile.TemporaryDirectory() as tmp:
+        transcript = os.path.join(tmp, "raw.jsonl")
+        manifest_path = os.path.join(tmp, "manifest.json")
+        out = os.path.join(tmp, "fixture.jsonl")
+        cost_out = os.path.join(tmp, "sidecar.json")
+        write_jsonl(
+            transcript,
+            [
+                row(index, index, elapsed=float(index), usage={"input_tokens": 10})
+                for index in range(5)
+            ],
+        )
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "provider": "test",
+                    "model": "tiny",
+                    "unit_prices": {
+                        "input_per_mtok_usd": 1.0,
+                        "output_per_mtok_usd": 0.0,
+                    },
+                    "max_cost_usd": 0.01,
+                },
+                handle,
+            )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "ml.equal_cost",
+                "record",
+                "--transcript",
+                transcript,
+                "--manifest",
+                manifest_path,
+                "--out",
+                out,
+                "--cost-out",
+                cost_out,
+                "--max-steps",
+                "3",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "EQUAL_COST_RECORDED steps=3" in proc.stdout, proc.stdout
+        assert len(load_rows(out)) == 3
+        sidecar = json.load(open(cost_out, encoding="utf-8"))
+        assert sidecar["steps"] == 3 and sidecar["max_steps"] == 3
+        assert sidecar["input_tokens"] == 30
+    print("EQUAL_COST_RECORD_CLI_OK")
 
 
 def test_committed_fixture_replays_deterministically():
@@ -393,11 +507,23 @@ def test_committed_fixture_replays_deterministically():
     assert by_name["peer"]["agreement"] < 1.0
     assert first["trace"]["fingerprint"] == trace_fingerprint(trace)
 
+    # --agent narrows the trace only: a peer candidate from another agent
+    # still covers every step.
+    agent = trace[0]["agent_id"]
+    assert len(load_trace(trace_path, agent_id=agent)) == len(trace)
+    scoped = compare(load_trace(trace_path, agent_id=agent), candidates, cost_manifest)
+    assert all(item["covered"] == item["steps"] for item in scoped["candidates"])
+
     with open(os.path.join(FIXTURE, "cost_sidecar.json"), encoding="utf-8") as handle:
         sidecar = json.load(handle)
     assert sidecar["schema"] == SIDECAR_SCHEMA
+    assert 0 < sidecar["max_steps"] <= MAX_FIXTURE_STEPS
+    assert sidecar["budget_s"] == 60.0
     _, rebuilt = record(
-        load_rows(trace_path), cost_manifest, max_steps=MAX_FIXTURE_STEPS
+        load_rows(trace_path),
+        cost_manifest,
+        max_steps=sidecar["max_steps"],
+        budget_s=sidecar["budget_s"],
     )
     assert rebuilt == sidecar, "the committed sidecar must match a fresh record"
     print("EQUAL_COST_FIXTURE_OK")
@@ -419,6 +545,7 @@ def main():
     test_budget_prefix_is_equal_cost()
     test_compare_is_deterministic_and_informational()
     test_cli_compare_never_fails_on_disagreement()
+    test_cli_record_writes_fixture_and_sidecar()
     test_record_bounds_and_cost_cap()
     test_committed_fixture_replays_deterministically()
     test_replay_stays_out_of_soak()

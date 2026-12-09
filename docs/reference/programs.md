@@ -64,6 +64,19 @@ Replays a transcript in timeline order and optionally writes the comparison arti
 
 [Observability](../../README.md#observability)
 
+## equal_cost.py
+
+```text
+python -m ml.equal_cost compare --trace PATH --candidate NAME=PATH [--candidate NAME=PATH ...]
+    --manifest PATH [--budget-s S] [--agent ID] [--out FILE]
+python -m ml.equal_cost record --transcript PATH --manifest PATH --out FILE
+    [--cost-out FILE] [--budget-s S] [--max-steps N] [--agent ID]
+```
+
+Compares agents on one recorded trajectory at equal recorded wall clock, and cuts a raw transcript into a bounded fixture with its cost sidecar. The report is informational and never gates CI.
+
+[Observability](../../README.md#observability)
+
 ## server.py
 
 ```text

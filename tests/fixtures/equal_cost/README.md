@@ -11,8 +11,9 @@ model and no API call is involved.
   slot and one torch slot, 30 seconds) and then cut with
   `python -m ml.equal_cost record --max-steps 40 --budget-s 60`.
 - `trace_source.jsonl` holds the same agent's recorded actions, projected to
-  identity, action, reward and timing. Replaying it against the trace gives an
-  agreement of 1.0, which proves the step keys line up.
+  identity, action, reward, done, timing and the action name. Replaying it
+  against the trace gives an agreement of 1.0, which proves the step keys line
+  up.
 - `second_slot.jsonl` holds the other slot's recorded actions over the same
   window. It is a real second policy, not an LLM, and it mostly repeats one
   action, so its agreement is low.

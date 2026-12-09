@@ -33,7 +33,7 @@ Task: score two or more agents on one recorded trajectory at the same recorded w
        --max-steps 200 --budget-s 60
    ```
 
-3. Compare candidates on the fixture. Each `NAME=PATH` is an action transcript for one agent, such as the CPU DQN farm and an LLM-driven harness agent recorded through MCP. Every candidate sees the same prefix:
+3. Compare candidates on the fixture. Each `NAME=PATH` is an action transcript for one agent, such as the CPU DQN farm and an LLM-driven harness agent recorded through MCP. Every candidate sees the same prefix. `--agent` narrows the trace to one recorded agent; each candidate file is read whole, so keep one agent per candidate file.
 
    ```bash
    PYTHONPATH=src python -m ml.equal_cost compare \
@@ -51,7 +51,7 @@ Task: score two or more agents on one recorded trajectory at the same recorded w
 
 - The comparison is informational. The report sets `gating: false`, the command exits zero whatever the agreement is, and the soak liveness verdict never reads it.
 - Equal cost means equal recorded wall clock: the budget is measured from the first step's recorded `elapsed_s`, and every candidate is scored on exactly the same rows.
-- A candidate's cost is the sum of its `info.usage` token counts at the manifest prices over that window. Rows without usage count as missing, not as free.
+- A candidate's cost is the sum of its `info.usage` token counts at the manifest prices over that window. A missing count under a nonzero price is never treated as free: `record` stops before that step with `stopped_reason: usage_missing`, and `compare` reports it in `usage_missing` without pricing it.
 - The report is deterministic: sorted keys, rounded numbers, no paths or timestamps. The same inputs produce the same bytes.
 - The repository fixture in `tests/fixtures/equal_cost` is a real 40 step soak recording with two recorded policies and a zero-priced local manifest. Swap in a priced LLM transcript to measure that side.
 

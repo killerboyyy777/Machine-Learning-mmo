@@ -1,5 +1,6 @@
 {
   "bounded": false,
+  "budget_s": 60.0,
   "cost_capped": false,
   "cost_usd": 0.0,
   "elapsed_s": 6.599723,
@@ -15,6 +16,7 @@
       "output_per_mtok_usd": 0.0
     }
   },
+  "max_steps": 40,
   "output_tokens": 0,
   "schema": "equal_cost_sidecar/v1",
   "source_steps": 40,

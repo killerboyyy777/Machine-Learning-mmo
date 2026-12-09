@@ -176,6 +176,7 @@ docs/reference/plugins.md#register
 docs/reference/plugins.md#registry
 docs/reference/programs.md
 docs/reference/programs.md#balancepy
+docs/reference/programs.md#equal_costpy
 docs/reference/programs.md#evalpy
 docs/reference/programs.md#harness
 docs/reference/programs.md#ml_botfarmpy

@@ -30,7 +30,6 @@ import sys
 
 from ml.transcript import read_transcript
 
-SCHEMA_VERSION = 1
 REPORT_SCHEMA = "equal_cost_report/v1"
 MANIFEST_SCHEMA = "equal_cost_manifest/v1"
 SIDECAR_SCHEMA = "equal_cost_sidecar/v1"
@@ -85,10 +84,11 @@ def step_key(row):
 
 
 def order_rows(rows, agent_id=None):
-    """One deterministic timeline: incarnation, episode, step, elapsed, file order.
+    """One deterministic timeline: incarnation, episode, step, elapsed, content.
 
-    Ties keep file order through the enumerated index, so two readers of the
-    same file agree and a shuffled copy does not change the result.
+    Ties are broken by the row's canonical JSON, not by file position, so a
+    shuffled copy of the same rows orders identically. Only byte-identical
+    duplicates keep file order, and they carry the same action anyway.
     """
     selected = []
     for index, row in enumerate(rows):
@@ -103,6 +103,7 @@ def order_rows(rows, agent_id=None):
             _finite(pair[1].get("episode")) or 0,
             _finite(pair[1].get("step")) or 0,
             _finite(pair[1].get("elapsed_s")) or 0,
+            json.dumps(pair[1], sort_keys=True, default=str),
             pair[0],
         )
     )
@@ -257,7 +258,23 @@ def step_cost(manifest, input_tokens, output_tokens):
     return tokens / 1_000_000
 
 
+def step_cost_known(manifest, input_tokens, output_tokens):
+    """(cost, priced): priced is False when a nonzero price has no token count.
+
+    A missing count cannot be treated as free: the spend would be unknown and
+    the cap unenforceable, so a recording must stop instead.
+    """
+    prices = manifest["unit_prices"]
+    if prices["input_per_mtok_usd"] > 0 and input_tokens is None:
+        return 0.0, False
+    if prices["output_per_mtok_usd"] > 0 and output_tokens is None:
+        return 0.0, False
+    return step_cost(manifest, input_tokens, output_tokens), True
+
+
 def _same_action(left, right):
+    if left is None or right is None:
+        return False
     if isinstance(left, bool) or isinstance(right, bool):
         return left is right
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
@@ -266,7 +283,12 @@ def _same_action(left, right):
 
 
 def index_actions(rows, agent_id=None):
-    """Map step keys to candidate action rows, keeping the first of a duplicate."""
+    """Map step keys to candidate action rows, keeping the first of a duplicate.
+
+    A step key that two different agents claim is an error: silently keeping
+    one of them would attribute another agent's action to the trace. Use one
+    agent per candidate file, or filter the file first.
+    """
     actions = {}
     ordered = order_rows(rows, agent_id)
     duplicates = 0
@@ -277,6 +299,12 @@ def index_actions(rows, agent_id=None):
             unkeyed += 1
             continue
         if key in actions:
+            if actions[key].get("agent_id") != row.get("agent_id"):
+                raise ValueError(
+                    f"candidate file holds several agents for step {key}: "
+                    f"{actions[key].get('agent_id')!r} and {row.get('agent_id')!r}; "
+                    "use one agent per candidate file"
+                )
             duplicates += 1
             continue
         actions[key] = row
@@ -397,8 +425,11 @@ def record(
     The run stops at the first limit it reaches: the step bound, the recorded
     wall-clock budget, or the manifest's cost cap. A step that would push the
     spend over the cap is not recorded, so the sidecar's cost never exceeds it.
+    A step whose tokens a nonzero price cannot price stops the run as
+    ``usage_missing`` instead of counting as free.
     """
-    if _finite(budget_s) is None or budget_s <= 0:
+    budget = _finite(budget_s)
+    if budget is None or budget <= 0:
         raise ValueError("budget_s must be a positive number")
     if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps <= 0:
         raise ValueError("max_steps must be a positive integer")
@@ -423,13 +454,16 @@ def record(
             last = start
         if elapsed is None:
             elapsed = last
-        if elapsed - start > budget_s:
+        if elapsed - start > budget:
             reason = "budget"
             break
         used_in, used_out = usage_tokens(row)
         if used_in is None and used_out is None:
             usage_missing += 1
-        price = step_cost(manifest, used_in, used_out)
+        price, priced = step_cost_known(manifest, used_in, used_out)
+        if not priced:
+            reason = "usage_missing"
+            break
         if cost + price > manifest["max_cost_usd"]:
             reason = "cost_cap"
             break
@@ -442,6 +476,8 @@ def record(
     sidecar = {
         "schema": SIDECAR_SCHEMA,
         "manifest": manifest,
+        "budget_s": _round(budget),
+        "max_steps": max_steps,
         "steps": len(fixture),
         "source_steps": len(ordered),
         "elapsed_s": _round(span),
@@ -516,7 +552,9 @@ def main(argv=None):
         default=DEFAULT_BUDGET_S,
         help=f"recorded wall-clock budget (default {DEFAULT_BUDGET_S:g}s)",
     )
-    compare_p.add_argument("--agent", default=None, help="select one agent id")
+    compare_p.add_argument(
+        "--agent", default=None, help="select one agent id in the trace"
+    )
     compare_p.add_argument("--out", default=None, help="write the report JSON")
 
     record_p = sub.add_parser("record", help="cut a raw transcript into a fixture")
@@ -551,13 +589,14 @@ def main(argv=None):
             for name, path in args.candidate:
                 if name in candidates:
                     parser.error(f"duplicate candidate name: {name}")
-                actions, stats = index_actions(load_rows(path), agent_id=args.agent)
+                actions, stats = index_actions(load_rows(path))
                 candidates[name] = (actions, stats)
             report = compare(trace_steps, candidates, manifest, budget_s=args.budget_s)
             if args.out is not None:
                 _write_json(args.out, report)
             summary = " ".join(
-                f"{item['name']}:agreement={item['agreement']}"
+                f"{item['name']}:agreement={item['agreement']} "
+                f"coverage={item['coverage']}"
                 for item in report["candidates"]
             )
             print(
