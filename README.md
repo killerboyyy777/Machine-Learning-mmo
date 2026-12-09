@@ -11,52 +11,97 @@ On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions)
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
 
-## Setup
+## Start here
 
-Install the released package and run the console script:
+Pick the mode you came for. Each quick start ends with working code.
 
-```bash
-pip install small-text-mmo-engine
-small-text-mmo              # world on ws://0.0.0.0:8765
-# open http://localhost:8766/ for the live dashboard
-```
+| Mode | Quick start |
+| --- | --- |
+| Run the game server | [Run the server](docs/quickstart/server.md) |
+| Train agents with the ML stack | [Train an agent](docs/quickstart/training.md) |
+| Run the conductor or a soak | [Run the conductor](docs/quickstart/conductor.md) |
+| Watch or drive the dashboard | [Use the dashboard](docs/quickstart/dashboard.md) |
+| Write or run plugins | [Use plugins](docs/quickstart/plugins.md) |
 
-Or run from a checkout:
+The concept sections below are Learn: each teaches one concept, in the order they build on each other. The operational sections near the end cover configuration, packaging, and project history. The [docs index](docs/README.md) maps the task recipes in [docs/guides](docs/guides/) and the Reference in [docs/reference](docs/reference/), which has one entry per public export. [GLOSSARY.md](GLOSSARY.md) fixes the terms.
 
-```bash
-pip install -r requirements.txt
-python3 src/server.py          # world on ws://0.0.0.0:8765
-# open http://localhost:8766/ for the live dashboard
-```
+## Rooms
 
-Both paths write mutable state to the directory you launch from; see [State files](#state-files). Run `python src/start.py` on any OS to start the server with a banner. Add `--roles "gather:8,dungeon:4,market:3,commissioner:2"` to also start bots. Edit `src/world.json` for your own rooms, NPCs, and items. The [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) covers game systems, the ML guide, and the API.
+The world is a graph of rooms, defined in `src/world.json`. Each room has an id, a name, exits, and flags such as `wild` or `shelter`. The world in this repository holds 43 rooms in the map. NPCs, ground items, gather nodes, merchants, and players all live in a room, and most commands act only on what shares the room: `take`, `attack`, `buy`, `gather`, `heal`.
 
-## Configuration
+`world.json` also defines NPCs, items, recipes, companions, gather nodes, regions, and the start room. Edit it and restart the server to load changes. Validation at load (`validate_world`) rejects inconsistent content, such as a gather node that yields a fighter-only material.
 
-Environment variables are read at startup. A boolean option is enabled by `1`, `true`, `yes`, or `on` (case-insensitive); unset or any other value leaves it off.
+## The tick
 
-| Variable | Default | Effect |
+The server is one asyncio process, and the world advances in ticks. The NPC loop runs every 3 seconds (`NPC_TICK_SECONDS`): it moves NPCs, respawns them and their gather nodes, applies burn and buff ticks, and drives the other timed world rules. Craft jobs count ticks. Bank interest pays on a world tick. A fire arrow burns for two world ticks.
+
+The simulation advances in steps, not wall-clock time, so a fingerprint of simulation state is comparable across runs.
+
+## The protocol
+
+A client sends a JSON object with a `cmd` field, and the server replies with typed events that carry a `type` field. It is not JSON-RPC. The protocol is the contract between the server and every client, so a change to a command, event, or observation shape is a breaking change.
+
+The server speaks protocol version 2 (`PROTOCOL_VERSION = 2`). Login carries the client version, and a client that sends a different one is refused with a message naming the server's version.
+
+| Port | Surface | Exposure |
 | --- | --- | --- |
-| `TEXTMMO_GM_SEED` | `0` | World RNG seed and starting GM treasury. Set it for reproducible runs and the live tests. |
-| `TEXTMMO_DATA_DIR` | current directory | Directory for mutable state files and their backups (`scores.json`, `arena.json`, `guilds.json`, `freight.json`, `companions.json`, `breeding_journal.json`, `intel.json`, `claims.json`, `trust.json`, `market.json`, `commissions.json`). Bundled inputs (`world.json`, `server_config.json`, `ml/ml_config.json`) stay with the installed package. |
-| `TEXTMMO_CLAIMS` | off | Enable the unverified claim channel. Accepts `1`, `true`, `yes` or `on` (case-insensitive); unset or any other value leaves it off. Guild members can then send claims for a sunk fee of 5 percent of the stated worth, at least 1 gold. Verified `intel` is unaffected. |
-| `TEXTMMO_GM_HOST` | `127.0.0.1` | Bind address for the GM stream on port 8767. That stream has no auth, so `0.0.0.0` opts into Docker-network reachability only; keep the port unpublished (see [SECURITY.md](SECURITY.md)). |
-| `TEXTMMO_HTTP_HOST` | `127.0.0.1` | Bind address for the dashboard on port 8766. The dashboard has no auth, so `0.0.0.0` opts into LAN exposure. Passing `--http-host` to `src/server.py` does the same (see [SECURITY.md](SECURITY.md)). |
-| `TEXTMMO_REQUIRE_TOKEN` | off | Security-sensitive: require a login token for every account. Unset leaves the server-wide gate off, but a name with existing progress still needs a token. |
-| `TEXTMMO_ALLOW_LEGACY_TOKEN_CLAIM` | off | Security-sensitive: let an account with no stored token hash claim a token at login. Off by default; only a server that never issued tokens should enable it. |
-| `TEXTMMO_MAX_CONNECTIONS` | `1000` | Cap on total connections. |
-| `TEXTMMO_MAX_ROOM_PLAYERS` | `12` | Cap on players per room. |
-| `TEXTMMO_OUTBOUND_QUEUE` | `64` | Cap on the outbound queue. |
-| `TEXTMMO_VERBOSE` | off | Print extra server logs and full tracebacks for handler errors. |
-| `TEXTMMO_LOG_FILE` | unset | Append server stdout and stderr to this file instead of the console. |
-| `TEXTMMO_METRICS` | off | Serve `/metrics` on the dashboard port. Passing `--metrics` to `src/server.py` does the same; see [Observability](#observability). |
-| `TEXTMMO_TELEMETRY` | off | Conductor/soak only: write `telemetry.jsonl` for a run. |
-| `TEXTMMO_STRUCTURED_LOG` | off | Conductor/soak only: write the `structured.jsonl` event log. |
-| `TEXTMMO_RELOAD` | off | Conductor/soak only: watch the reload directory for changed checkpoints. |
+| 8765 | game WebSocket | `--host`, all interfaces by default |
+| 8766 | dashboard HTTP | `--http-host`, loopback by default |
+| 8767 | GM stream | loopback-only gate, no auth |
 
-The claim channel is separate from `intel`. `intel log` records what the server observed, while `claim send` records a player's unverified statement about a route, price or loot. Neither sender nor reader gains a bonus from a claim. Only guild members can send claims, and the fee is sunk to the treasury. The `claim` command takes `send`, `query` and `outcome`, with `query` as the default. Successful replies are `claim` messages: `send` carries `id` and `cost`, `query` carries `room`, `kind`, `subject`, `count` and `rows` of unverified claims, and `outcome` carries `source` and the caller's `score` for that source. Bad requests and a disabled channel get an `error` message. The [Protocol wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Protocol) lists each field.
+The GM stream has no authentication, so the loopback gate is the boundary. Keep port 8767 unpublished. [SECURITY.md](SECURITY.md) covers the exposure model.
 
-## State files
+The `claim` channel is part of the protocol. `intel log` records what the server observed, while `claim send` records a player's unverified statement about a route, price, or loot. Neither sender nor reader gains a bonus from a claim. Only guild members can send claims, and the fee is sunk to the treasury. The `claim` command takes `send`, `query`, and `outcome`, with `query` as the default. Successful replies are `claim` messages: `send` carries `id` and `cost`, `query` carries `room`, `kind`, `subject`, `count`, and `rows` of unverified claims, and `outcome` carries `source` and the caller's `score` for that source. Bad requests and a disabled channel get an `error` message.
+
+## Actions and observations
+
+An action is an integer index into `ACTIONS`, which has 69 entries: movement, `attack`, `take`, `rest`, `look`, `buy`, `sell`, `equip`, `use`, `craft`, `gather`, `heal`, market and commission commands, quest commands, and the rest. `valid_action_mask()` returns 1 or 0 per action, and a policy must pick an allowed one.
+
+An observation is a flat vector of 228 floats (`OBS_SIZE`): a room one-hot, an exit mask, NPC and item presence, and scalars such as HP fraction, gold, score, level progress, and market values.
+
+[`TextMMOEnv`](docs/reference/env.md#textmmoenv) wraps the protocol as a Gym-style environment. `reset()` connects a character and returns an observation. `step(action_idx)` sends one action and returns `(obs, reward, done, info)`. The reward follows `--reward-mode` (`score`, `xp`, or `econ`) or a reward formula. The env also reports a reward vector over seven goal axes (`GOAL_AXES`: score, xp, gold, inv, social, quest, novelty), which goal-conditioned training consumes.
+
+The [`TextMMOEnv`](docs/reference/env.md#textmmoenv) entry lists its methods. The module docstring of `src/ml/ml_env.py` holds the full action and observation contract.
+
+## Agents
+
+An agent is a policy that reads observations and returns actions. The server treats every client the same, so a human at a terminal, a scripted bot, a linear Q learner, a DQN, and an LLM agent share one interface. What differs is how the policy is built and trained.
+
+Four agent types exist ([`KNOWN_AGENT_TYPES`](docs/reference/plugins.md#known_agent_types)): `linear`, `scripted`, `torch`, and `custom`. A linear agent is a linear-Q checkpoint with epsilon-greedy exploration. A scripted agent is a behavior-tree baseline with no learning. A torch agent is a DQN checkpoint, with optional curiosity and goal conditioning. A custom agent is anything a drop-in plugin defines.
+
+Training follows the usual loop: connect, observe, choose an epsilon-greedy action among the valid ones, step, learn, and checkpoint on an interval. [Checkpoints](#checkpoints) records what a saved policy carries.
+
+### Drop-in agent plugins
+
+The conductor loads custom agents from Python files in the top-level `plugins/` directory. Each file registers an [`AgentPlugin`](docs/reference/plugins.md#agentplugin) subclass with a unique ASCII name, an `agent_type` of `linear`, `scripted`, `torch`, or `custom`, a typed `config_schema()`, and an `act()` policy. Admission refuses invalid manifests and reports the reason without discarding other valid plugins. The [plugin guide](plugins/README.md) has the full contract and a runnable example.
+
+Start a conductor with a plugin slot. The directory defaults to `<repo>/plugins`; override it with `--plugin-dir`.
+
+```bash
+python3 src/ml/conductor/soak.py --agents 4 --slot hello:speed=5
+```
+
+A plugin may also implement the optional episode, reward, learning, and checkpoint hooks described in the plugin guide. Plugins run inside the conductor process. Admission validates a plugin before use, but it is not a security sandbox. A blocking or failing policy can still affect the run: with `--policy-timeout` set, a hung call is abandoned on a daemon worker, so it cannot hold the process open at shutdown, though the call itself keeps running until the process exits.
+
+## The dashboard
+
+The dashboard is a static HTML page, `src/dashboard.html`, served on port 8766. It polls `GET /api/state` and renders 14 tabs: Overview, World, Players, Market, Dungeons, Arena, Agents, Plugins, Quests, Crafting, Guilds, Config, Runs, and GM. It has no build step and loads no CDN.
+
+The HTTP surface on port 8766:
+
+- `/api/state` returns the full snapshot.
+- `/health` reports liveness.
+- `/api/arena/<match_id>` returns one live match and 404 once it ends.
+- `/api/runs`, `/api/trainers`, `/api/train/status`, `/api/agents/status`, and `/api/plugins` feed the run and trainer views.
+- `/api/config`, `/api/train/start`, `/api/train/stop`, and `/api/agents/stop` are write gates. They refuse non-loopback peers, a non-loopback `Origin`, and bodies that are not `application/json`.
+- `/api/activity/stream` publishes the command log, refuses non-loopback peers, and caps each peer at four slots.
+- `/metrics` serves Prometheus text when enabled; [Observability](#observability) covers it.
+
+The dashboard's reads have no auth. [SECURITY.md](SECURITY.md) covers the exposure model, and [Configuration](#configuration) lists the bind variables.
+
+`python -m tui` mirrors the same tabs in a terminal over `/api/state`, so operating the server needs no browser.
+
+## Save files and backups
 
 The server keeps durable state in JSON files in `TEXTMMO_DATA_DIR`, which defaults to the directory you start the server from. A pip-installed server therefore writes state to a user-writable directory, never into `site-packages`. Set `TEXTMMO_DATA_DIR` to keep runs in separate directories. Saves go through a temporary file, and most files rotate the previous copy to a `.1` name first, so a crash mid-write cannot leave a truncated file.
 
@@ -74,158 +119,108 @@ The server keeps durable state in JSON files in `TEXTMMO_DATA_DIR`, which defaul
 | `trust.json` | Honest and total counts recorded by `claim outcome`, keyed by receiver and source, and the claim ids each receiver already reported. | Trust history is lost; a receiver can report an old claim again. |
 | `freight.json` | Freight contracts and the contract counter. | Freight state is lost. |
 
-`world.json` and `server_config.json` are inputs you edit, not saved state. Checkpoints record a canonical `world.json` hash alongside the config hash, so changing rooms, NPCs, items or recipes marks older checkpoints as world drift; checkpoints saved before that field existed are treated as compatible. The rotated backups are safe to delete only while their primary file is present and valid: `scores.json.1`, `scores.json.2`, and `scores.json.3` are its three generations, while `companions.json`, `guilds.json`, `market.json`, `commissions.json`, `intel.json`, `claims.json`, `trust.json`, `freight.json`, and `arena.json` keep one `.1` copy each. A missing or unreadable primary falls back to a backup with a warning; a file written by a newer version is left on disk but not loaded. If both the primary and its backups are gone, that state is lost permanently.
+`world.json` and `server_config.json` are inputs you edit, not saved state.
 
-Market and commission rows that fail validation are dropped with a warning, and their escrow is banked to the owner for the next login. An unknown version loads empty without blocking later saves. `scores.json` now carries a `version` field and a `scores` object; an unversioned file is read as version 1, invalid entries are skipped with a warning instead of breaking login, and a foreign version is left untouched and blocks later saves until it is moved away. Companions loaded with an out-of-range level are clamped to 1-10, and rows with non-finite XP or timestamps are dropped.
+The rotated backups are safe to delete only while their primary file is present and valid: `scores.json.1`, `scores.json.2`, and `scores.json.3` are its three generations, while `companions.json`, `guilds.json`, `market.json`, `commissions.json`, `intel.json`, `claims.json`, `trust.json`, `freight.json`, and `arena.json` keep one `.1` copy each. A missing or unreadable primary falls back to a backup with a warning; a file written by a newer version is left on disk but not loaded. If both the primary and its backups are gone, that state is lost permanently.
 
-`server_config.json` overrides are limited to keys declared in `src/config_schema.py` and must fall inside that file's min/max bounds; out-of-range values are skipped with a warning and the code default stays in force. `AUTH_TOKEN_REQUIRED` remains a valid legacy boolean override outside the schema. `GROUND_ITEM_CAP` (default 200) and `GROUND_ITEM_TTL_SECONDS` (default 21600) bound the ground piles in persistent rooms: excess or expired drops become gold on that room's floor, so their value is not destroyed. `GROUND_GOLD_CAP` (default 100000) caps each floor pile; overflow is banked in the GM treasury. Freight poster and hauler names are stored and compared case-insensitively, and a future-version freight backup beside a healthy primary no longer blocks saves. A socket whose outbound writer fails is closed immediately, releasing its room and connection slots.
+<details>
+<summary>What the loaders do with damaged or old files</summary>
 
-## Docker
+Market and commission rows that fail validation are dropped with a warning, and their escrow is banked to the owner for the next login. An unknown version loads empty without blocking later saves. `scores.json` carries a `version` field and a `scores` object; an unversioned file is read as version 1, invalid entries are skipped with a warning instead of breaking login, and a foreign version is left untouched and blocks later saves until it is moved away. Companions loaded with an out-of-range level are clamped to 1-10, and rows with non-finite XP or timestamps are dropped.
 
-The full stack needs no local Python install.
+</details>
 
-```bash
-docker compose up                  # server + dashboard + 4 scripted bots
-# open http://localhost:8766/ (game on ws://localhost:8765)
-docker compose --profile soak up soak        # one-shot conductor soak
-docker compose --profile torch up --build    # torch farm (builds CPU torch)
-```
+## Checkpoints
 
-`compose.yaml` builds one small image from `python:3.14-slim` and `requirements.txt`. Torch is only in the `torch` profile. The published dashboard needs `TEXTMMO_HTTP_HOST=0.0.0.0` inside the container; a standalone server binds 127.0.0.1 until you pass `--http-host` or set that variable. The `soak` service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 is not published to the host, and GM has no authentication, so leave it that way; publishing it does not bypass the gate (see [SECURITY.md](SECURITY.md)). The server uses protocol v2 (`PROTOCOL_VERSION = 2`; see the [Protocol](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Protocol) page).
+A checkpoint is a saved policy, not world state. Every save embeds provenance through [`checkpoint_version()`](docs/reference/ml.md#checkpoint_version): the git SHA, a config hash over `server_config.json` and `ml_config.json`, the canonical `world.json` hash, the observation and action dimensions, and a timestamp. The world hash is a separate field, so checkpoints saved before it existed keep their old config hash and are treated as world-compatible. Changing rooms, NPCs, items, or recipes changes the world hash and marks older checkpoints as world drift.
 
-### Prebuilt images
+Loaders enforce the dimensions structurally, so a checkpoint trained against a different observation or action size is refused, and an agent retrains after an observation change. Goal-conditioned training with HER widens the policy input, so a checkpoint saved without it is refused on load.
 
-Images are published to GitHub Container Registry, so a server needs only Docker.
+## The registry
 
-```bash
-docker run --detach --publish 8765:8765 --publish 8766:8766 \
-  --env TEXTMMO_GM_SEED=700 \
-  --env TEXTMMO_HTTP_HOST=0.0.0.0 \
-  ghcr.io/killerboyyy777/machine-learning-mmo:edge
-# open http://localhost:8766/ (game on ws://localhost:8765)
-```
+The registry is the conductor's pool of agents, implemented by [`Registry`](docs/reference/conductor.md#registry) and [`AgentEntry`](docs/reference/conductor.md#agententry) in `src/ml/conductor/registry.py`. Each entry tracks an agent id, its type, its branch (`stable` or `experimental`), its character name, its checkpoint path, its lineage and parent, its episode count, its total reward, its goal, and whether it is alive.
 
-The extra `TEXTMMO_HTTP_HOST` env var is what binds the dashboard to the container's wildcard address, so the published port answers. Leave it out when the dashboard does not need to leave the machine it runs on.
+The two branches per agent type let a run keep a known-good policy and a training policy at once. Holdout episodes alternate between them, and the experimental branch is promoted when it outperforms stable over a window.
 
-The publishing workflow builds images for `linux/amd64` and `linux/arm64` and pushes these tags to GHCR:
+The registry persists under the run's base directory and resumes by default. The reset ladder chooses how much to forget before a run: `none` resumes as-is, `lineage` forgets ancestry, `cell` also forgets learned weights, and `all` starts fresh. In-memory history and lineage views are capped at 512 entries so a long soak cannot pin every id it has seen. An opt-in Redis backend stores the registry for runs that share it.
 
-- `edge` follows pushes to `master`. It is a moving tag for the newest development build.
-- `edge-<short-sha>` names the specific master commit used for a build. Use it to pin an edge image instead of following the moving tag.
-- `X.Y.Z` and `X.Y` come from version tags such as `vX.Y.Z`.
-- `latest` moves only for stable `v*` release tags. Prerelease tags do not move it.
+## The conductor
 
-Use `edge` for the current development image. Replace the tag with a version or commit tag to pin a build. Port 8767 stays unpublished, as above.
+The conductor orchestrates many agents against one live server. It owns the agent lifecycle: startup waves, episode ends, crash recovery, policy timeouts, checkpoint reloads, and [PBT](#pbt) rounds. Its pieces are the [registry](#the-registry), a supervisor that isolates each agent task, a churn model for arrivals and lifetimes, a mixer that reallocates agents across dungeon cells, metrics, and the PBT manager.
 
-## Standalone bundle
+The conductor runs 50 agents by default. [`Conductor(pbt={})`](docs/reference/conductor.md#conductor) enables PBT for custom experiments, and `src/ml/conductor/soak.py` is the CLI that drives a conductor run. [Soak](#soak) covers that CLI.
 
-Version tags attach one zip per platform to the [latest release](https://github.com/killerboyyy777/Machine-Learning-mmo/releases/latest). Each zip holds a single executable and needs no Python install. Download the zip, extract it anywhere, then run the executable:
+## Soak
+
+A soak is a long conductor run that proves the server and the agent population stay alive under load. The CLI is `src/ml/conductor/soak.py`:
 
 ```bash
-./small-text-mmo          # Linux and macOS
-small-text-mmo.exe        # Windows
+python3 src/ml/conductor/soak.py --agents 50 --duration 3600
 ```
 
-Open http://localhost:8766/ for the dashboard. Game clients connect to ws://localhost:8765. Stop the server with Ctrl+C.
+The defaults are 50 agents, a one-hour duration, and `--min-agents 40`. The run writes `soak_report.json` and a status JSONL under `--base-dir` (default `soak_run`), and it can also write telemetry, a structured event log, and per-agent transcripts when asked. Resume is on by default; `--no-resume` starts empty, and `--reset all` wipes first.
 
-| Asset suffix | Supported platform |
-| --- | --- |
-| `linux-x86_64.zip` | Linux on x86_64 |
-| `windows-x86_64.zip` | Windows on x86_64 |
-| `macos-arm64.zip` | macOS on Apple silicon, built on `macos-latest` |
+The `--min-agents` gate is honest: fewer agents alive at the end is a failure, not a warning. Soak runs are also where churn parameters matter: `--arrivals` and `--lifetime` shape how many agents arrive and how long they last, and the defaults hold the cap with headroom for churn dips.
 
-Every zip has a `.sha256` file beside it in the release. On Linux and macOS, run `sha256sum -c small-text-mmo-<version>-<platform>.zip.sha256` from the download folder. On Windows, run `certutil -hashfile small-text-mmo-<version>-<platform>.zip SHA256` and compare the output with the hash in the `.sha256` file.
+The Docker compose stack can run a soak for you: the `soak` profile starts a one-shot conductor, and [Docker](#docker) has the command. That service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 is not published to the host, and GM has no authentication, so leave it that way; publishing it does not bypass the gate (see [SECURITY.md](SECURITY.md)).
 
-The bundle contains the server, the dashboard files, `world.json`, `uplot.min.js`, and the config files. It excludes the torch farm and the training agents. Mutable state goes into a `data` folder beside the executable, so extracting a newer bundle over the same folder keeps progress. Set `TEXTMMO_DATA_DIR` before starting to put that state elsewhere. The GM port 8767 stays bound to loopback by default; see [SECURITY.md](SECURITY.md).
+## PBT
 
-The one-download idea started in [#323](https://github.com/killerboyyy777/Machine-Learning-mmo/issues/323), which is now a test-only in-process lab. This bundle is the distribution work tracked in [#841](https://github.com/killerboyyy777/Machine-Learning-mmo/issues/841).
+Population-based training treats the agent pool as a population under selection. Each agent's episode reports one fitness number. After a round, the exploit step copies the best weights over the worst agents, and the explore step perturbs their hyperparameters. Selection therefore improves both the policy and its settings.
 
-## Quickstart
-
-```bash
-python3 src/server.py                      # terminal 1: world
-python3 src/ml/ml_client.py                # terminal 2: learning agent
-python3 src/ml/ml_botfarm.py --bots 4      # or a 4-bot training farm
-# Optional, only for the PyTorch DQN / Torch agents:
-pip install -r requirements-train.txt
-python3 src/torch_agents/dqn_agent.py --steps 5000   # or the PyTorch DQN
-```
-
-Both torch trainers accept `--her` for goal-conditioned Q learning with hindsight replay (#39). Each episode samples goal weights over the `GOAL_AXES` reward flows from `ml_env.sample_goal`. The policy sees those weights concatenated with the observation. The sparse reward is 1.0 when every axis with a positive goal weight has reached at least that weight of cumulative flow, and 0.0 otherwise. Hindsight relabeling gives a failed transition a goal reached elsewhere in the same minibatch and recomputes its reward. The flag widens the policy input, so a checkpoint saved without it is refused on load. The `torch` plugin enables the same path with `her=True` in its slot config.
-
-The torch farm has an opt-in distributed mode. Launch the same arguments on every rank with `torchrun --nproc_per_node=4 src/torch_agents/torch_farm.py --distributed --steps 1000000`, or set `TEXTMMO_DISTRIBUTED=1` under torchrun. The layer reads `RANK` and `WORLD_SIZE` to scope character names and gives every rank the same step budget, rounded down from the requested total. Each reserved step contributes one collective, with zeros when that step had no learn, so a lost connection or an uneven total cannot leave a rank waiting. Gradients are averaged between backward and the optimizer step, and checkpoint writes stay on rank 0. Rank 0 also averages the RND running stats at the final checkpoint, and HER episodes carry a rank prefix so ranks never share a suffix index. A plain launch ignores the torchrun variables and keeps the single-process behavior. A rank or runner failure invalidates a distributed run, so restart the full torchrun group instead of resuming. A local alignment check detects diverging collective counts, and on shutdown the farm writes its checkpoint before the final collectives, skipping them when the sync is not aligned. gloo reduces only CPU tensors, so a distributed run trains on CPU unless `--dist-backend nccl` keeps the model on each rank's GPU.
-
-Scale gate evidence is opt-in and separate from the gate checks. Capture a fixed-seed `balance run` on one rank and another on multiple ranks at the same per-agent step budget, and pass `--save-measurements` on both. Then run `python3 src/ml/balance.py scale-evidence --single FILE --multi FILE --single-ranks 1 --multi-ranks 4 --multi-total-steps 2000 --single-actual-steps 500 --multi-actual-steps 500 --out balance/distributed-scale-evidence.json`. Pass the observed steps per agent from each captured run. Stored measurements record the requested budget, not the steps each agent took, so both actual-step flags are required. Omitting one leaves `step_budget.complete` false and the command exits 2; a requested budget match never stands in for observed execution. The command writes a machine-readable report that compares fingerprints, episodes, score, survival, per-agent steps and throughput. It never changes a gate verdict and never asserts an absolute timing value. The fingerprint hashes simulation state only. Server wall-clock fields (`bank.last_tick`, `intel.since`, `intel.ages`, `npc_ai.since` and each acquisition source's `first_earn_at`) are separated into a `wall_clock` block in the measurements instead of entering the hash. The fingerprint comparison expects exact equality. Episode, score and survival counts use a documented 5 percent tolerance because environment steps are scheduled asynchronously. The report records that accepted nondeterminism, and throughput stays as review evidence.
-
-Trainer CLIs reject out-of-range settings with an argparse error before opening a server connection or a run record: `--steps < 0`, `--save-every 0`, `--epsilon-decay-steps 0`, epsilon endpoints outside `[0, 1]`, `--reward-window < 1`, and `--eval-every <= 0`. Shared farms reserve a step before awaiting the environment step, so `--steps` caps total attempts across all bots; a step that loses its connection still spends its slot. The torch farm stops the remaining runners when one crashes and exits 1 for a failed run; a clean stop, Ctrl+C, and step-limit completion exit 0. Policies pass an integer action index to `TextMMOEnv.step()`; booleans are rejected.
-
-```bash
-python3 tests/test_server_unit.py   # offline checks
-echo '{}' > scores.json
-TEXTMMO_GM_SEED=700 python3 src/server.py   # terminal 1 (fresh world)
-python3 tests/test_live.py              # terminal 2 (protocol E2E)
-```
-
-Units you actually harvest at a gathering node sell to merchants for a quarter of their static value (at least 1 gold). The same item id looted from an NPC, picked up off the ground, bought or crafted still sells for full value. Station freight settles on delivery or expiry only - even a player named after the station cannot cancel or claim it.
+`python3 src/ml/conductor/soak.py --pbt` enrolls agents, reports one fitness per episode, and emits exploit and reload events in the metrics and structured logs. The [PBT manager entry](docs/reference/conductor.md#pbtmanager) covers the class.
 
 ## Crafting economy
 
-Common inputs come from gathering nodes in rooms without the wild flag. An herb node in the Adventurers Guild hall and a berry patch on Artisan Row yield healing herbs and mountain berries for characters that avoid combat. These feed recipes such as blood arrows, field rations and fortitude tonics, though some recipes still need combat inputs such as rat tails. Each node yields one or two units and respawns on a 45 second timer, and a mule companion adds one more unit. Harvested units settle at the quarter buyback, so the nodes add no gold at the merchant.
+Common inputs come from gathering nodes in rooms without the wild flag. An herb node in the Adventurers Guild hall and a berry patch on Artisan Row yield healing herbs and mountain berries for characters that avoid combat. These feed recipes such as blood arrows, field rations, and fortitude tonics, though some recipes still need combat inputs such as rat tails. Each node yields one or two units and respawns on a 45 second timer, and a mule companion adds one more unit. Harvested units settle at the quarter buyback, so the nodes add no gold at the merchant.
 
-Fighter materials come only from NPC loot tables. Rat tails, wolf pelts, treant bark, troll hides, ectoplasm, serpent scales, warden trophies, glacier cores and abyssal hearts never appear on a gather node. World validation rejects a node that yields one of them.
+Fighter materials come only from NPC loot tables. Rat tails, wolf pelts, treant bark, troll hides, ectoplasm, serpent scales, warden trophies, glacier cores, and abyssal hearts never appear on a gather node. World validation rejects a node that yields one of them.
 
-Crafting records total crafts, a count per recipe and per tier, the recipes a character discovered and the running net material value of each result. Score and XP scale with recipe tier, and the first craft of a recipe pays a one-time bonus. These counters live in scores.json with the rest of the score entry. The command, stats event and dashboard snapshot shapes are unchanged.
+Crafting records total crafts, a count per recipe and per tier, the recipes a character discovered, and the running net material value of each result. Score and XP scale with recipe tier, and the first craft of a recipe pays a one-time bonus. These counters live in `scores.json` with the rest of the score entry. The command, stats event, and dashboard snapshot shapes are unchanged.
+
+Units you actually harvest at a gathering node sell to merchants for a quarter of their static value (at least 1 gold). The same item id looted from an NPC, picked up off the ground, bought, or crafted still sells for full value.
 
 ## Bank
 
-Gold stays in the purse until a character deposits it in Town Square or the Market. `bank balance` reports both balances anywhere. `bank deposit` and `bank withdraw` take a positive whole `gold` amount and work only in those two rooms. Each command returns a `bank` event with `action`, `amount`, `purse` and `bank`, and `stats` adds a `bank` field.
+Gold stays in the purse until a character deposits it in Town Square or the Market. `bank balance` reports both balances anywhere. `bank deposit` and `bank withdraw` take a positive whole `gold` amount and work only in those two rooms. Each command returns a `bank` event with `action`, `amount`, `purse`, and `bank`, and `stats` adds a `bank` field.
 
-Death hits only the purse, which drops 40 percent as a floor pile and sinks 10 percent. Banked gold is untouched, though it still raises the score penalty for a death. Rest, heal and shop fees come from the purse, so a character with an empty purse must withdraw before buying. Gold that arrives while a character is offline, including bid refunds, commission refunds and GM grants, lands in the bank. Older scores.json entries without a bank field start at zero.
+Death hits only the purse, which drops 40 percent as a floor pile and sinks 10 percent. Banked gold is untouched, though it still raises the score penalty for a death. Rest, heal, and shop fees come from the purse, so a character with an empty purse must withdraw before buying. Gold that arrives while a character is offline, including bid refunds, commission refunds, and GM grants, lands in the bank. Older `scores.json` entries without a bank field start at zero.
 
-Interest pays on a world tick. Each tranche pays its rate on up to `BANK_INTEREST_TRANCHE_SIZE` gold, rates come from `BANK_INTEREST_RATES`, and `BANK_INTEREST_CAP` limits the payout. Gold past the last rate earns nothing. `BANK_INTEREST_SOURCE` defaults to 0, which pays only from available treasury gold and leaves the treasury at or above zero. Set it to 1 to mint the payout. That option stays off by default because it creates new gold. The dashboard Market tab shows bank totals and the GM stream carries `bank_interest` and `bank_change` events.
+Interest pays on a world tick. Each tranche pays its rate on up to `BANK_INTEREST_TRANCHE_SIZE` gold, rates come from `BANK_INTEREST_RATES`, and `BANK_INTEREST_CAP` limits the payout. Gold past the last rate earns nothing. `BANK_INTEREST_SOURCE` defaults to 0, which pays only from available treasury gold and leaves the treasury at or above zero. Set it to 1 to mint the payout. That option stays off by default because it creates new gold. The dashboard Market tab shows bank totals, and the GM stream carries `bank_interest` and `bank_change` events.
 
-The ML environment reads banked gold from `stats` into the `bank_norm` observation and exposes `bank_deposit` and `bank_withdraw`. The mask checks the bank rooms, a purse reserve for fees and the bank balance.
+The ML environment reads banked gold from `stats` into the `bank_norm` observation and exposes `bank_deposit` and `bank_withdraw`. The mask checks the bank rooms, a purse reserve for fees, and the bank balance.
 
 ## Ammo
 
-A bow fires the best arrow in the ammo family you carry: Arrow (+0), Iron Arrow (+1), Steel Arrow (+2), Fire Arrow (+3) or Blood Arrow (+4). One arrow is consumed per shot, and the best variant in the family wins regardless of the order you hold them.
+A bow fires the best arrow in the ammo family you carry: Arrow (+0), Iron Arrow (+1), Steel Arrow (+2), Fire Arrow (+3), or Blood Arrow (+4). One arrow is consumed per shot, and the best variant in the family wins regardless of the order you hold them.
 
-Fire Arrows set the target ablaze for two world ticks, chipping 2 HP per tick. The burn cannot land the killing blow, so loot, gold and credit stay with direct shots. Blood Arrows restore 2 HP to the shooter on each hit, capped at maximum HP. Both effects ride on top of the flat bonus and are crafted with the `fire_arrows` and `blood_arrows` recipes.
+Fire Arrows set the target ablaze for two world ticks, chipping 2 HP per tick. The burn cannot land the killing blow, so loot, gold, and credit stay with direct shots. Blood Arrows restore 2 HP to the shooter on each hit, capped at maximum HP. Both effects ride on top of the flat bonus and are crafted with the `fire_arrows` and `blood_arrows` recipes.
 
 `stats` lists every ammo variant, including variants with a zero count. The dashboard Players table and character tracker show only the variants a player carries. The server picks the best arrow in the worn weapon's ammo family on each shot. There is no ammo-select action. This auto-select is a fixed design constraint.
 
-The ML observation's `ammo_best_norm` reports that arrow's bonus scaled by the family maximum (4), so it stays in [0, 1] as variants are added. The `ammo_effect_none`, `ammo_effect_burn` and `ammo_effect_heal` flags report the selected arrow's `ammo_effect` kind from world data. A burn load and a heal load with the same bonus produce different observations. With a sword equipped, or no weapon at all, the bonus is 0 and the none flag is 1 even when arrows are carried. That matches the server's damage gating.
+The ML observation's `ammo_best_norm` reports that arrow's bonus scaled by the family maximum (4), so it stays in [0, 1] as variants are added. The `ammo_effect_none`, `ammo_effect_burn`, and `ammo_effect_heal` flags report the selected arrow's `ammo_effect` kind from world data. A burn load and a heal load with the same bonus produce different observations. With a sword equipped, or no weapon at all, the bonus is 0 and the none flag is 1 even when arrows are carried. That matches the server's damage gating.
 
 The effect flags add three dimensions, from 225 to 228. A checkpoint trained with 225 inputs cannot load into the 228-input environment, so agents must retrain.
 
-## Drop-in agents
-
-The conductor loads custom agents from Python files in the top-level `plugins/` directory. Each file registers an `AgentPlugin` subclass with a unique ASCII name, an `agent_type` of `linear`, `scripted`, `torch`, or `custom`, a typed `config_schema()`, and an `act()` policy. Admission refuses invalid manifests and reports the reason without discarding other valid plugins. The [plugin guide](plugins/README.md) has the full contract and a runnable example.
-
-Start a conductor with a plugin slot. The directory defaults to `<repo>/plugins`; override it with `--plugin-dir`.
-
-```bash
-python3 src/ml/conductor/soak.py --agents 4 --slot hello:speed=5
-```
-
-A plugin may also implement the optional episode, reward, learning, and checkpoint hooks described in the plugin guide. Plugins run inside the conductor process. Admission validates a plugin before use, but it is not a security sandbox. A blocking or failing policy can still affect the run: with `--policy-timeout` set, a hung call is abandoned on a daemon worker, so it cannot hold the process open at shutdown, though the call itself keeps running until the process exits.
-
 ## Companions
 
-Adopt a wolf, mule, or sheep companion, then summon it. Companions earn a share of your XP and level up to 10; the wiki has the details. The `stats` command returns a read-only companion sheet with `name, species, level, hp, max_hp, attack, defense, passive, script_state`. The dashboard Agents tab and the TUI Agents panel show the same fields. DroneLang scripts drive companion actions through `companion script set|show|clear`.
+Adopt a wolf, mule, or sheep companion, then summon it. Companions earn a share of your XP and level up to 10; the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) has the details. The `stats` command returns a read-only companion sheet with `name, species, level, hp, max_hp, attack, defense, passive, script_state`. The dashboard Agents tab and the TUI Agents panel show the same fields. DroneLang scripts drive companion actions through `companion script set|show|clear`.
 
-`companion breed <player>` sends an offer. It charges nobody and creates no offspring until the target opts in. The target accepts with `companion breed_accept <offer id>` and declines with `companion breed_decline <offer id>`. The sender withdraws with `companion breed_cancel <offer id>`. Offers expire after 60 seconds, the queue holds 32, and a target can hold four. Acceptance rechecks both players online in the same room, both pets awake above 60% health, passive traits within 0.25 of each other, both balances, and both pet caps. Only acceptance debits both owners, credits the treasury, and adds the offspring to the sender's stable. The weaker pet costs more. The offspring blends passive traits with a bounded mutation and inherits drifted caps. A versioned journal in `breeding_journal.json` records the debit, treasury credit and offspring delta before either save; startup replays a pending entry so a restart cannot keep one side. Pending entries are never dropped. A new breed is refused while 16 entries are pending. A state file written by an unsupported version stays untouched on disk, and its entry waits for a restart that can read it. Traits and caps stay in the companion file and never enter agent observations.
+`companion breed <player>` sends an offer. It charges nobody and creates no offspring until the target opts in. The target accepts with `companion breed_accept <offer id>` and declines with `companion breed_decline <offer id>`. The sender withdraws with `companion breed_cancel <offer id>`. Offers expire after 60 seconds, the queue holds 32, and a target can hold four. Acceptance rechecks both players online in the same room, both pets awake above 60% health, passive traits within 0.25 of each other, both balances, and both pet caps. Only acceptance debits both owners, credits the treasury, and adds the offspring to the sender's stable. The weaker pet costs more. The offspring blends passive traits with a bounded mutation and inherits drifted caps.
+
+A versioned journal in `breeding_journal.json` records the debit, treasury credit, and offspring delta before either save; startup replays a pending entry so a restart cannot keep one side. Pending entries are never dropped. A new breed is refused while 16 entries are pending. A state file written by an unsupported version stays untouched on disk, and its entry waits for a restart that can read it. Traits and caps stay in the companion file and never enter agent observations.
 
 ## Guilds
 
 Found and run a guild at the Adventurers Guild hall. A guild has a shared vault, three ranks (member, officer, leader), a configurable permission table, and a 500-entry audit log. `guild transfer` proposes gold to another guild and `guild accept` completes it. Nothing is escrowed, and the server re-checks the sending vault when the offer is accepted. Either side can close a proposal early. The receiver runs `guild decline` (leader or officer) and the sender runs `guild cancel`. Both write terminal audit rows on each side and notify the other guild.
 
-An offer costs the target an audit row whether or not anyone accepts it. Both the queue and the day are bounded: three offers waiting with one guild, twenty in total, an hour to answer, and per target ten received from any one sender and twenty from everyone combined in a rolling day. Declining frees the queue, not the day. Pending offers and the rolling caps are stored in `guilds.json` and survive a restart. The wiki covers the vault, rank, and withdrawal rules.
+An offer costs the target an audit row whether or not anyone accepts it. Both the queue and the day are bounded: three offers waiting with one guild, twenty in total, an hour to answer, and per target ten received from any one sender and twenty from everyone combined in a rolling day. Declining frees the queue, not the day. Pending offers and the rolling caps are stored in `guilds.json` and survive a restart. The [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) covers the vault, rank, and withdrawal rules.
 
 ## Arena
 
 `arena enter` queues a session for a 1v1 match, and `arena enter 2v2` queues for two-a-side. `arena status` reports the queue, the match id, the round, and both team rosters. `arena leave` forfeits. A table pairs as soon as enough live sessions are queued. A session that disconnects forfeits and frees its opponents at once.
 
-A match lives in its own instanced room named `a_<match_id>`. That room is not a key in `ROOMS`, so the world map, its NPCs, the ML action space, and `/api/state` never see it. Rounds last 90 seconds, first to two rounds, and a timed-out round is scored on remaining HP. Attacking a player resolves only inside a fighting match, with the same weapon roll and armour reduction as an NPC hit. Outside a match the target is still "not here".
+A match lives in its own instanced room named `a_<match_id>`. That room is not a key in `ROOMS`, so the world map, its NPCs, the ML action space, and `/api/state` never see it. Rounds last 90 seconds, first to two rounds wins, and a timed-out round is scored on remaining HP. Attacking a player resolves only inside a fighting match, with the same weapon roll and armour reduction as an NPC hit. Outside a match the target is still "not here".
 
 A match moves no value. A downed fighter loses no gold, items, or gear, does not enter the death log, and does not count toward the civilian or wild death counters. Gathering, trading, crafting, quests, healing, item use, and equipment changes are refused during a match.
 
@@ -260,6 +255,16 @@ Run four agents with the role using the conductor's repeatable slot option.
 ```bash
 python3 src/ml/conductor/soak.py --agents 4 --slot arena
 ```
+
+## Modes and tournaments
+
+A mode is a ruleset layered on the engine, and the mode seam is the extension point. The engine owns transport, the world simulation, and persistence; a mode owns lifecycle hooks, spawn placement, and its own scoring. [`BaseMode`](docs/reference/modes.md#basemode) defines the hooks: login, respawn, tick, kill scoring, death cost, and kill and death side effects. Every hook passes through by default, so the open world is the base mode.
+
+A mode never mutates engine state directly. It gets a [`ModeContext`](docs/reference/modes.md#modecontext) with a read-only view of the world and a private ledger keyed by mode name, so an experimental ruleset cannot pollute the main leaderboard or another mode's scores. A hook that raises is logged and the engine carries on as if it had returned its default, so a mode cannot break another player's tick.
+
+Modes register under a name and are selected per server with `--mode` or `TEXTMMO_MODE`, with `--mode-config` pointing at a JSON file of `{mode: {knob: value}}` overrides. An unknown name fails at startup. [Arena](#arena) is the built-in mode.
+
+Tournaments sit above the arena ladder as a record layer, not a second ladder. `src/ml/modes/tournament.py` owns brackets and season boundaries in a versioned state file, `arena_tournaments.json`, while the server keeps the authoritative ratings. Pairings use a private seeded RNG, so scheduling a tournament cannot shift combat or spawn rolls. Standings, season rotation, and match records come from the same module.
 
 ## Balance measurement
 
@@ -311,15 +316,89 @@ PYTHONPATH=src python3 -m ml.replay transcript.jsonl --fast --out replay-artifac
 
 CI covers the other surfaces with `tests/test_metrics_route.py`, `tests/test_telemetry.py`, and `tests/test_structured_log.py`. Playback has its own suite in `tests/test_replay.py`.
 
-## Architecture
+## Configuration
 
-The engine is a WebSocket server that keeps world state in memory.
+Environment variables are read at startup. A boolean option is enabled by `1`, `true`, `yes`, or `on` (case-insensitive); unset or any other value leaves it off.
 
-- **Server.** Python reads a simple JSON message format: clients send a `cmd` command and receive typed events with a `type` field. It is not JSON-RPC.
-- **Dashboard.** Static HTML and JavaScript provide live monitoring through `/api/state`.
-- **ML stack.** A Gym environment wraps the game protocol, so DQN and other agents can play.
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `TEXTMMO_GM_SEED` | `0` | World RNG seed and starting GM treasury. Set it for reproducible runs and the live tests. |
+| `TEXTMMO_DATA_DIR` | current directory | Directory for mutable state files and their backups (`scores.json`, `arena.json`, `guilds.json`, `freight.json`, `companions.json`, `breeding_journal.json`, `intel.json`, `claims.json`, `trust.json`, `market.json`, `commissions.json`). Bundled inputs (`world.json`, `server_config.json`, `ml/ml_config.json`) stay with the installed package. |
+| `TEXTMMO_CLAIMS` | off | Enable the unverified claim channel. Guild members can then send claims for a sunk fee of 5 percent of the stated worth, at least 1 gold. The [protocol](#the-protocol) section explains the channel. Verified `intel` is unaffected. |
+| `TEXTMMO_GM_HOST` | `127.0.0.1` | Bind address for the GM stream on port 8767. That stream has no auth, so `0.0.0.0` opts into Docker-network reachability only; keep the port unpublished (see [SECURITY.md](SECURITY.md)). |
+| `TEXTMMO_HTTP_HOST` | `127.0.0.1` | Bind address for the dashboard on port 8766. The dashboard has no auth, so `0.0.0.0` opts into LAN exposure. Passing `--http-host` to `src/server.py` does the same (see [SECURITY.md](SECURITY.md)). |
+| `TEXTMMO_REQUIRE_TOKEN` | off | Security-sensitive: require a login token for every account. Unset leaves the server-wide gate off, but a name with existing progress still needs a token. |
+| `TEXTMMO_ALLOW_LEGACY_TOKEN_CLAIM` | off | Security-sensitive: let an account with no stored token hash claim a token at login. Off by default; only a server that never issued tokens should enable it. |
+| `TEXTMMO_MAX_CONNECTIONS` | `1000` | Cap on total connections. |
+| `TEXTMMO_MAX_ROOM_PLAYERS` | `12` | Cap on players per room. |
+| `TEXTMMO_OUTBOUND_QUEUE` | `64` | Cap on the outbound queue. |
+| `TEXTMMO_VERBOSE` | off | Print extra server logs and full tracebacks for handler errors. |
+| `TEXTMMO_LOG_FILE` | unset | Append server stdout and stderr to this file instead of the console. |
+| `TEXTMMO_METRICS` | off | Serve `/metrics` on the dashboard port. Passing `--metrics` to `src/server.py` does the same; see [Observability](#observability). |
+| `TEXTMMO_TELEMETRY` | off | Conductor/soak only: write `telemetry.jsonl` for a run. |
+| `TEXTMMO_STRUCTURED_LOG` | off | Conductor/soak only: write the `structured.jsonl` event log. |
+| `TEXTMMO_RELOAD` | off | Conductor/soak only: watch the reload directory for changed checkpoints. |
 
-The [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki) documents the protocol and the ML implementation in detail.
+`src/server_config.json` holds the game's tuning knobs, and `src/ml/ml_config.json` holds agent reward shaping. Overrides in `server_config.json` are limited to keys declared in `src/config_schema.py` and must fall inside that file's min/max bounds; out-of-range values are skipped with a warning and the code default stays in force. `AUTH_TOKEN_REQUIRED` remains a valid legacy boolean override outside the schema. `GROUND_ITEM_CAP` (default 200) and `GROUND_ITEM_TTL_SECONDS` (default 21600) bound the ground piles in persistent rooms: excess or expired drops become gold on that room's floor, so their value is not destroyed. `GROUND_GOLD_CAP` (default 100000) caps each floor pile; overflow is banked in the GM treasury. Freight poster and hauler names are stored and compared case-insensitively, and a future-version freight backup beside a healthy primary no longer blocks saves. A socket whose outbound writer fails is closed immediately, releasing its room and connection slots.
+
+## Docker
+
+The full stack needs no local Python install.
+
+```bash
+docker compose up                  # server + dashboard + 4 scripted bots
+# open http://localhost:8766/ (game on ws://localhost:8765)
+docker compose --profile soak up soak        # one-shot conductor soak
+docker compose --profile torch up --build    # torch farm (builds CPU torch)
+```
+
+`compose.yaml` builds one small image from `python:3.14-slim` and `requirements.txt`. Torch is only in the `torch` profile. The published dashboard needs `TEXTMMO_HTTP_HOST=0.0.0.0` inside the container; a standalone server binds 127.0.0.1 until you pass `--http-host` or set that variable.
+
+### Prebuilt images
+
+Images are published to GitHub Container Registry, so a server needs only Docker.
+
+```bash
+docker run --detach --publish 8765:8765 --publish 8766:8766 \
+  --env TEXTMMO_GM_SEED=700 \
+  --env TEXTMMO_HTTP_HOST=0.0.0.0 \
+  ghcr.io/killerboyyy777/machine-learning-mmo:edge
+# open http://localhost:8766/ (game on ws://localhost:8765)
+```
+
+The extra `TEXTMMO_HTTP_HOST` env var is what binds the dashboard to the container's wildcard address, so the published port answers. Leave it out when the dashboard does not need to leave the machine it runs on.
+
+The publishing workflow builds images for `linux/amd64` and `linux/arm64` and pushes these tags to GHCR:
+
+- `edge` follows pushes to `master`. It is a moving tag for the newest development build.
+- `edge-<short-sha>` names the specific master commit used for a build. Use it to pin an edge image instead of following the moving tag.
+- `X.Y.Z` and `X.Y` come from version tags such as `vX.Y.Z`.
+- `latest` moves only for stable `v*` release tags. Prerelease tags do not move it.
+
+Use `edge` for the current development image. Replace the tag with a version or commit tag to pin a build. Port 8767 stays unpublished, as above.
+
+## Standalone bundle
+
+Version tags attach one zip per platform to the [latest release](https://github.com/killerboyyy777/Machine-Learning-mmo/releases/latest). Each zip holds a single executable and needs no Python install. Download the zip, extract it anywhere, then run the executable:
+
+```bash
+./small-text-mmo          # Linux and macOS
+small-text-mmo.exe        # Windows
+```
+
+Open http://localhost:8766/ for the dashboard. Game clients connect to ws://localhost:8765. Stop the server with Ctrl+C.
+
+| Asset suffix | Supported platform |
+| --- | --- |
+| `linux-x86_64.zip` | Linux on x86_64 |
+| `windows-x86_64.zip` | Windows on x86_64 |
+| `macos-arm64.zip` | macOS on Apple silicon, built on `macos-latest` |
+
+Every zip has a `.sha256` file beside it in the release. On Linux and macOS, run `sha256sum -c small-text-mmo-<version>-<platform>.zip.sha256` from the download folder. On Windows, run `certutil -hashfile small-text-mmo-<version>-<platform>.zip SHA256` and compare the output with the hash in the `.sha256` file.
+
+The bundle contains the server, the dashboard files, `world.json`, `uplot.min.js`, and the config files. It excludes the torch farm and the training agents. Mutable state goes into a `data` folder beside the executable, so extracting a newer bundle over the same folder keeps progress. Set `TEXTMMO_DATA_DIR` before starting to put that state elsewhere. The GM port 8767 stays bound to loopback by default; see [SECURITY.md](SECURITY.md).
+
+The one-download idea started in [#323](https://github.com/killerboyyy777/Machine-Learning-mmo/issues/323), which is now a test-only in-process lab. This bundle is the distribution work tracked in [#841](https://github.com/killerboyyy777/Machine-Learning-mmo/issues/841).
 
 ## Release history
 

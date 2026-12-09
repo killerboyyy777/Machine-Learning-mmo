@@ -1,0 +1,9 @@
+{
+  "aliases": {
+    "README.md#state-files": "README.md#save-files-and-backups",
+    "README.md#drop-in-agents": "README.md#drop-in-agent-plugins",
+    "README.md#setup": "docs/quickstart/server.md",
+    "README.md#quickstart": "docs/quickstart/server.md",
+    "README.md#architecture": "README.md#the-protocol"
+  }
+}

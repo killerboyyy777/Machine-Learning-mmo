@@ -2,6 +2,8 @@
 
 Put a `*.py` file in this folder and the conductor can run it as an agent. There is nothing else to wire. The training entry point scans this directory on startup (`--plugin-dir`, which defaults to here), imports every file, and admits the plugins whose manifest is sound.
 
+[Agents](../README.md#agents) explains where plugins fit, and the [plugin Reference](../docs/reference/plugins.md) documents each export.
+
 ## The contract
 
 A plugin is a subclass of `AgentPlugin` that is registered and declares a name, a family, and a config schema.

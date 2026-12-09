@@ -42,7 +42,7 @@ This Code of Conduct applies in all community spaces, including the repository, 
 
 ## Reporting
 
-Report suspected violations privately through the private reporting channel configured for this repository (`[private reporting channel]`). Repository owners should replace the placeholder with the channel they maintain.
+Report suspected violations privately to the maintainers. Use the private reporting form on the repository's Security tab, the channel [SECURITY.md](SECURITY.md) describes, and say that the report is about conduct rather than a vulnerability. If the form is unavailable, contact a maintainer through their GitHub profile.
 
 Do not file conduct reports in public issues, discussions, or the dashboard. Public reports can expose the people involved.
 
