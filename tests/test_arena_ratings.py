@@ -341,10 +341,18 @@ async def main():
             )
             assert tour.save_state(tour_state, tour_path)
             tour_before = open(tour_path, "rb").read()
+            ladder_before = json.dumps(srv.ARENA_RATINGS, sort_keys=True)
+            history_before = json.dumps(srv.ARENA_HISTORY, sort_keys=True)
             shown = srv.tournament_snapshot(tour_path)
             assert (
                 open(tour_path, "rb").read() == tour_before
             ), "the server view wrote the tournament file"
+            assert (
+                json.dumps(srv.ARENA_RATINGS, sort_keys=True) == ladder_before
+            ), "the server view moved a ladder rating"
+            assert (
+                json.dumps(srv.ARENA_HISTORY, sort_keys=True) == history_before
+            ), "the server view wrote arena history"
             assert shown["bracket_count"] == 1, shown
             assert shown["brackets"][0]["champion"], shown["brackets"][0]
             assert shown["standings_size"] == len(tour.standings(tour_state))

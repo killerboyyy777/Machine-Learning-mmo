@@ -212,6 +212,9 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("{not json")
     assert t.load_state(path) == t.new_state(), "corrupt file was trusted"
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("[" * 200000 + "]" * 200000)
+    assert t.load_state(path) == t.new_state(), "deeply nested file was trusted"
     assert t.load_state(os.path.join(tmp, "absent.json")) == t.new_state()
 print("STATE_FILE_VERSION_OK")
 
@@ -508,6 +511,11 @@ with tempfile.TemporaryDirectory(prefix="arena-view-") as tmp:
     assert junk["past_seasons"][0]["standings_size"] == 1
     assert junk["past_seasons"][0]["standings"][0]["rating"] == 100.0
     assert junk["match_count"] == 0
+
+    capped = t.view(
+        {"tournaments": [{"id": 1, "entrants": [f"E{i}" for i in range(2000)]}]}
+    )
+    assert len(capped["brackets"][0]["entrants"]) == 1024
 print("VIEW_READ_ONLY_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

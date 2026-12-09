@@ -119,7 +119,10 @@ def load_state(path=None):
             data = json.load(handle)
     except FileNotFoundError:
         return new_state()
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+        # json.load overflows the stack on deeply nested input, and the server
+        # reads this file on every snapshot: a crash here would freeze the
+        # whole dashboard, not just the arena panel.
         print(f"Warning: could not load tournament state {path}: {e}")
         return new_state()
     if not isinstance(data, dict):
@@ -335,8 +338,9 @@ def _bracket_view(row):
         "seed": _count(row.get("seed")),
         "champion": str(row.get("champion") or ""),
         "entrants": [
-            str(name) for name in (entrants if isinstance(entrants, list) else [])
-        ][:1024],
+            str(name)
+            for name in (entrants if isinstance(entrants, list) else [])[:1024]
+        ],
         "rounds": rounds,
     }
 
