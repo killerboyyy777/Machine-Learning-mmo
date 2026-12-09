@@ -18,12 +18,25 @@ import os
 import random
 from os.path import abspath, join
 
-from ml.league import LeagueBook
+from ml.league import DEFAULT_SEASON_MATCHES, RATING_FLOOR, LeagueBook
 
 STATE_VERSION = 2
 DEFAULT_BRACKET_SIZE = 8
 MAX_TOURNAMENTS = 50
 MAX_HISTORY = 500
+
+# Display caps for view(): the state file is already bounded, but one long
+# season's standings are not, and a snapshot rebuilt every second must not
+# grow with the population.
+VIEW_STANDINGS = 20
+VIEW_BRACKETS = 4
+VIEW_SEASONS = 5
+VIEW_SEASON_STANDINGS = 8
+# A saved bracket row is not validated field by field on load, so the view
+# caps what it walks: a hand-edited round list must not turn into a million
+# copied matches in every snapshot.
+VIEW_BRACKET_ROUNDS = 16
+VIEW_BRACKET_MATCHES = 1024
 
 STATE_FILE = join(
     abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd()),
@@ -106,7 +119,10 @@ def load_state(path=None):
             data = json.load(handle)
     except FileNotFoundError:
         return new_state()
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+        # json.load overflows the stack on deeply nested input, and the server
+        # reads this file on every snapshot: a crash here would freeze the
+        # whole dashboard, not just the arena panel.
         print(f"Warning: could not load tournament state {path}: {e}")
         return new_state()
     if not isinstance(data, dict):
@@ -259,3 +275,128 @@ def run_tournament(
             )
     state["history"] = state["history"][-MAX_HISTORY:]
     return tournament, rotate_season(state, matches_per_season)
+
+
+def _standing_row(row):
+    """One display row from a stored standing, or None when it is unusable."""
+    if not isinstance(row, dict):
+        return None
+    name = str(row.get("name") or "").strip()
+    if not name:
+        return None
+    rating = max(RATING_FLOOR, _number(row.get("rating"), 0.0))
+    return {
+        "name": name,
+        "rating": round(rating, 2),
+        "peak": round(max(rating, _number(row.get("peak"), rating)), 2),
+        "wins": _count(row.get("wins")),
+        "losses": _count(row.get("losses")),
+        "draws": _count(row.get("draws")),
+        "matches": _count(row.get("matches")),
+    }
+
+
+def _bracket_view(row):
+    """One bracket as display copies, or None for a malformed record."""
+    if not isinstance(row, dict):
+        return None
+    rounds = []
+    budget = VIEW_BRACKET_MATCHES
+    raw_rounds = row.get("rounds")
+    for rnd in (raw_rounds if isinstance(raw_rounds, list) else [])[
+        :VIEW_BRACKET_ROUNDS
+    ]:
+        if not isinstance(rnd, dict):
+            continue
+        matches = []
+        raw_matches = rnd.get("matches")
+        for match in raw_matches if isinstance(raw_matches, list) else []:
+            if budget <= 0:
+                break
+            if not isinstance(match, dict):
+                continue
+            budget -= 1
+            deltas = match.get("deltas")
+            matches.append(
+                {
+                    "a": str(match.get("a") or ""),
+                    "b": str(match.get("b") or ""),
+                    "score_a": round(
+                        min(1.0, max(0.0, _number(match.get("score_a"), 0.5))), 2
+                    ),
+                    "deltas": [
+                        round(_number(delta, 0.0), 2)
+                        for delta in (deltas if isinstance(deltas, list) else [])[:2]
+                    ],
+                }
+            )
+        rounds.append({"round": _count(rnd.get("round")), "matches": matches})
+    entrants = row.get("entrants")
+    return {
+        "id": _count(row.get("id")),
+        "season": _count(row.get("season")),
+        "seed": _count(row.get("seed")),
+        "champion": str(row.get("champion") or ""),
+        "entrants": [
+            str(name)
+            for name in (entrants if isinstance(entrants, list) else [])[:1024]
+        ],
+        "rounds": rounds,
+    }
+
+
+def view(state):
+    """Read-only bracket and standings view for the server snapshot.
+
+    The server calls this with whatever load_state read and publishes the
+    result; nothing here records a bout, rotates a season or saves, so the
+    ladder file, the checkpoint and every stored total stay untouched. The
+    lists are display copies under fixed caps, so a long season or an old
+    bracket cannot grow the snapshot without bound.
+    """
+    data = state if isinstance(state, dict) else {}
+    league = LeagueBook(data.get("league")).snapshot()
+    standings = LeagueBook(league).standings()
+    seasons = []
+    for row in league["past_seasons"][-VIEW_SEASONS:]:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get("standings")
+        rows = [
+            clean
+            for clean in (
+                _standing_row(standing)
+                for standing in (raw if isinstance(raw, list) else [])
+            )
+            if clean is not None
+        ]
+        seasons.append(
+            {
+                "season": _count(row.get("season")),
+                "matches": _count(row.get("matches")),
+                "standings": rows[:VIEW_SEASON_STANDINGS],
+                "standings_size": len(rows),
+            }
+        )
+    tournaments = data.get("tournaments")
+    tournaments = tournaments if isinstance(tournaments, list) else []
+    brackets = [
+        clean
+        for clean in (_bracket_view(row) for row in tournaments[-VIEW_BRACKETS:])
+        if clean is not None
+    ]
+    history = data.get("history")
+    return {
+        "version": STATE_VERSION,
+        "season": league["season"],
+        "season_matches": league["season_matches"],
+        "season_limit": DEFAULT_SEASON_MATCHES,
+        "clamps": league["clamps"],
+        "standings": standings[:VIEW_STANDINGS],
+        "standings_size": len(standings),
+        "past_seasons": seasons,
+        "past_season_count": len(league["past_seasons"]),
+        "brackets": brackets,
+        "bracket_count": len(tournaments),
+        "match_count": len(history) if isinstance(history, list) else 0,
+    }

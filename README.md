@@ -234,7 +234,7 @@ The ladder is durable, so it does not live in `scores.json`, which evicts entrie
 
 A player with fewer than five completed matches is provisional. Their rating still moves and still shows, but every provisional row sorts below every established one, so one lucky first win cannot outrank a season of wins. The `min_matches` field in the payloads below gives the count needed.
 
-`arena ladder` returns `{"type": "arena_ladder", "ladder", "ladder_size", "ranked_size", "min_matches", "you"}`. `/api/state` carries an additive `arena` block with `queues`, `live`, `ladder`, `ladder_size`, `ranked_size`, `provisional_size`, `min_matches`, `recent`, and `rating_clamps` for the dashboard. Provisional ladder rows carry `"provisional": true`. The `you` object carries `rank` (null while unrated) next to `rating`, `matches`, and `provisional`.
+`arena ladder` returns `{"type": "arena_ladder", "ladder", "ladder_size", "ranked_size", "min_matches", "you"}`. `/api/state` carries an additive `arena` block with `queues`, `live`, `ladder`, `ladder_size`, `ranked_size`, `provisional_size`, `min_matches`, `recent`, `rating_clamps`, and `tournaments` for the dashboard. The `tournaments` block is the read-only bracket and standings view described under [Modes and tournaments](#modes-and-tournaments). Provisional ladder rows carry `"provisional": true`. The `you` object carries `rank` (null while unrated) next to `rating`, `matches`, and `provisional`.
 
 ### Watching
 
@@ -244,7 +244,7 @@ A watcher receives the score line and the combat lines as they happen, plus a `{
 
 HTTP clients get the same view. `/api/state` carries the lists, and `GET /api/arena/<match_id>` returns one live match in the `arena_view` shape, or 404 once it has ended. Both come from the builder the socket path uses, so the dashboard panel and a connected client cannot disagree.
 
-The dashboard Arena tab renders live matches, the ladder, and recent results. Its follow box polls the per-match endpoint every two seconds. The terminal UI mirrors it as the sixth tab over the same snapshot block.
+The dashboard Arena tab renders live matches, the ladder, tournament standings and brackets, and recent results. Its follow box polls the per-match endpoint every two seconds. The terminal UI mirrors it as the sixth tab over the same snapshot block.
 
 ### Scripted arena agents
 
@@ -265,6 +265,8 @@ A mode never mutates engine state directly. It gets a [`ModeContext`](docs/refer
 Modes register under a name and are selected per server with `--mode` or `TEXTMMO_MODE`, with `--mode-config` pointing at a JSON file of `{mode: {knob: value}}` overrides. An unknown name fails at startup. [Arena](#arena) is the built-in mode.
 
 Tournaments sit above the league book and the arena ladder as a record layer, not a second ladder. `src/ml/league.py` owns the ML-side rating store, `LeagueBook`: ratings, standings, bout recording, and season rotation share its row schema with the arena ladder. `src/ml/modes/tournament.py` owns brackets and match history in a versioned state file, `arena_tournaments.json`, which nests one league record, while the server keeps the authoritative arena ratings in its own file. Pairings use a private seeded RNG, so scheduling a tournament cannot shift combat or spawn rolls.
+
+The server reads `arena_tournaments.json` and publishes it in the `/api/state` arena block as a read-only view: the current season and standings, the latest brackets and the closed season summaries. The view never writes the file or `arena.json`, never starts a match and never changes a rating, so totals stay conserved and a closed season stays as it was recorded. A missing or corrupt file reads as an empty view, and a version 1 file is migrated in memory only. The dashboard Arena tab and the TUI render the same block.
 
 ## Balance measurement
 

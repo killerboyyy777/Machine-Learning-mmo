@@ -449,6 +449,18 @@
     <p class="empty" id="arenaNoLadder" style="display:none">Nobody is rated yet.</p>
   </div>
   <div class="panel">
+    <h2>Tournaments <span class="legend" id="arenaTournamentLegend" style="font-size:11px;color:var(--dim);font-weight:normal">read-only view of arena_tournaments.json</span></h2>
+    <div id="arenaSeason"></div>
+    <div id="arenaBrackets"></div>
+    <p class="empty" id="arenaNoBrackets" style="display:none">No tournaments recorded.</p>
+    <div class="tscroll"><table>
+      <thead><tr><th>#</th><th>competitor</th><th>rating</th><th>peak</th><th>W</th><th>L</th><th>D</th><th>matches</th></tr></thead>
+      <tbody id="arenaTournamentStandings"></tbody>
+    </table></div>
+    <p class="empty" id="arenaNoTournamentStandings" style="display:none">No tournament standings yet.</p>
+    <div id="arenaPastSeasons"></div>
+  </div>
+  <div class="panel">
     <h2>Recent results</h2>
     <div id="arenaRecent"></div>
   </div>
@@ -2856,6 +2868,7 @@ function renderArena(a) {
     const text = `zero-sum Elo, floor 100, top 20, full rank after ${fmtNum(a.min_matches)} matches (${fmtNum(a.ranked_size)} ranked, ${fmtNum(a.provisional_size)} provisional)`;
     if (legend.textContent !== text) legend.textContent = text;
   }
+  renderArenaTournaments(a.tournaments || {});
   const recent = a.recent || [];
   setHTML("arenaRecent", recent.length ? recent.slice().reverse().map(row => {
     const t1 = (row.teams && row.teams.team1) || [];
@@ -2863,6 +2876,39 @@ function renderArena(a) {
     const head = row.winner ? `team ${row.winner} won` : "draw";
     return `<div class="dim" style="padding:2px 0">#${esc(row.match_id)} &middot; ${esc(row.team_size)}v${esc(row.team_size)} &middot; ${head} ${esc(row.scores.team1)}-${esc(row.scores.team2)} &middot; ${esc(t1.join(", "))} vs ${esc(t2.join(", "))}</div>`;
   }).join("") : `<p class="empty">No rated matches yet.</p>`);
+}
+
+// Tournament brackets and standings (#1322). Read-only: the payload is the
+// server's view of arena_tournaments.json, and this renders it, never a write.
+function renderArenaTournaments(t) {
+  t = t || {};
+  const legend = $("arenaTournamentLegend");
+  if (legend) {
+    const text = `read-only: season ${fmtNum(t.season)} at ${fmtNum(t.season_matches)}/${fmtNum(t.season_limit)} matches - ${fmtNum(t.standings_size)} rated - ${fmtNum(t.bracket_count)} tournaments - ${fmtNum(t.clamps)} rating clamps`;
+    if (legend.textContent !== text) legend.textContent = text;
+  }
+  setHTML("arenaSeason", `<div class="dim">Season ${fmtNum(t.season)}: ${fmtNum(t.season_matches)} of ${fmtNum(t.season_limit)} matches. ${fmtNum(t.past_season_count)} closed seasons, ${fmtNum(t.match_count)} recorded tournament bouts.</div>`);
+  const brackets = (t.brackets || []).slice().reverse();
+  $("arenaNoBrackets").style.display = brackets.length ? "none" : "";
+  setHTML("arenaBrackets", brackets.map(b => {
+    const rounds = (b.rounds || []).map(r => {
+      const pairs = (r.matches || []).map(m =>
+        `${esc(m.a)} ${fmtNum(m.score_a)} ${esc(m.b)}`).join(" &middot; ");
+      return `<div class="dim">round ${esc(r.round)}: ${pairs || "-"}</div>`;
+    }).join("");
+    return `<div class="room"><div><b>#${esc(b.id)}</b> &middot; season ${esc(b.season)} &middot; seed ${esc(b.seed)} &middot; champion <b>${esc(b.champion || "?")}</b></div>${rounds}</div>`;
+  }).join(""));
+  const standings = t.standings || [];
+  $("arenaNoTournamentStandings").style.display = standings.length ? "none" : "";
+  setHTML("arenaTournamentStandings", standings.map((r, i) =>
+    `<tr><td>${i + 1}</td><td>${esc(r.name)}</td><td>${fmtNum(r.rating)}</td><td>${fmtNum(r.peak)}</td><td>${fmtNum(r.wins)}</td><td>${fmtNum(r.losses)}</td><td>${fmtNum(r.draws)}</td><td>${fmtNum(r.matches)}</td></tr>`).join(""));
+  const past = t.past_seasons || [];
+  setHTML("arenaPastSeasons", past.map(s => {
+    const rows = s.standings || [];
+    const top = rows.slice(0, 3).map((r, i) => `${i + 1}. ${esc(r.name)} ${fmtNum(r.rating)}`).join(" &middot; ");
+    const hidden = Math.max(0, (s.standings_size || rows.length) - Math.min(3, rows.length));
+    return `<div class="dim" style="padding:2px 0">Season ${esc(s.season)} closed after ${esc(s.matches)} matches: ${top}${hidden ? ` and ${hidden} more` : ""}</div>`;
+  }).join(""));
 }
 
 async function arenaFollowTick(id) {

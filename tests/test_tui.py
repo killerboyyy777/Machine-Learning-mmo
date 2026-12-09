@@ -993,6 +993,70 @@ def test_panels_dungeon():
     print("DUNGEON_OK")
 
 
+def test_panels_arena():
+    """Arena panel: live, ladder and the read-only tournament sections (#1322)."""
+    snap = snapshot_fixture()
+    snap["arena"] = {
+        "tournaments": {
+            "season": 3,
+            "season_matches": 5,
+            "season_limit": 24,
+            "standings": [
+                {
+                    "name": "A",
+                    "rating": 1016,
+                    "peak": 1020,
+                    "wins": 1,
+                    "losses": 0,
+                    "draws": 0,
+                    "matches": 1,
+                }
+            ],
+            "standings_size": 1,
+            "past_seasons": [
+                {
+                    "season": 2,
+                    "matches": 24,
+                    "standings": [{"name": "B", "rating": 990}],
+                    "standings_size": 9,
+                }
+            ],
+            "brackets": [
+                {
+                    "id": 4,
+                    "champion": "A",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "matches": [{"a": "A", "b": "B", "score_a": 1}],
+                        }
+                    ],
+                }
+            ],
+            "bracket_count": 4,
+        }
+    }
+    text = _plain(render_panel("arena", snap, rows=5))
+    assert "not ported" not in text, "arena panel should be implemented"
+    for heading in (
+        "Live matches",
+        "Ladder",
+        "Tournament standings",
+        "Brackets",
+        "Closed seasons",
+        "Recent results",
+    ):
+        assert heading in text, heading
+    assert "season 3: 5/24 matches" in text, text
+    assert "#4 champion A" in text and "A 1.0 B" in text, text
+    assert "season 2 (24 matches): 1. B 990 and 8 more" in text, text
+    empty = _plain(render_panel("arena", {}, rows=3))
+    assert "no tournament standings yet" in empty
+    assert "no tournaments recorded" in empty
+    assert "no closed seasons yet" in empty
+    print("ARENA_OK")
+
+
 def test_panels_agents():
     """Agents panel (TUI-3): roster with last action + merged feed."""
     snap = snapshot_fixture()
@@ -1256,7 +1320,7 @@ PANEL_DIGESTS = {
     "players": "344236ec208ee59617a61b4d1e3786ab79030c4cbb0943ab27adbbbe8d71e955",
     "market": "f3c5d59d876bd9218deae9bfa7027e2442c62b247ac0f7e3830c7dee4eeb2f6e",
     "dungeon": "10edec30633dba989c5b35c62a3d63a679ef1e22d9d2d33cce2ee4d7230a4cb1",
-    "arena": "b68ffd1acc1c3bd11aeba4704a32556ad8e4d53c265bd0d8eaf88f7994c8950f",
+    "arena": "61150b249ecaad41559baf2880782301e10c245fa64f62b9361e965d4b9f686d",
     "agents": "dae110ebdfcf91919e5254aa4972c87494bde1e3a56d35558f437aa1fbc177a0",
     "plugins": "3f1daf772fa29accd35e6e9e756ca76602fa25e4c47bc17ad75f19e7c65b3418",
     "quests": "4642e8efbd178f9902e72eda0a36bae2fbb86c9c4cc4eaecaf929ab160249abd",
@@ -1814,6 +1878,7 @@ def main():
         test_panels_players()
         test_panels_market()
         test_panels_dungeon()
+        test_panels_arena()
         test_panels_agents()
         test_panels_quests()
         test_panels_crafting()
@@ -1843,6 +1908,7 @@ def main():
         print("PLAYERS_OK skipped (rich not installed)")
         print("MARKET_OK skipped (rich not installed)")
         print("DUNGEON_OK skipped (rich not installed)")
+        print("ARENA_OK skipped (rich not installed)")
         print("AGENTS_OK skipped (rich not installed)")
         print("QUESTS_OK skipped (rich not installed)")
         print("CRAFTING_OK skipped (rich not installed)")

@@ -41,6 +41,7 @@ from ml.modes import (
     load_config as load_mode_config,
     select as select_mode,
 )
+from ml.modes import tournament as arena_tournament
 
 # Mutable state must not land in site-packages for a wheel install. Bundled
 # inputs (world.json, server_config.json, ml config) stay with the package.
@@ -62,6 +63,9 @@ FREIGHT_FILE = join(DATA_DIR, "freight.json")
 # Arena ratings keep one too: a ladder is durable, while scores.json evicts
 # entries on a TTL and a rating must outlive the session that earned it.
 ARENA_FILE = join(DATA_DIR, "arena.json")
+# The tournament record belongs to the ML side: the server reads it for the
+# read-only bracket view and never writes it.
+TOURNAMENT_FILE = join(DATA_DIR, "arena_tournaments.json")
 # Escrowed listings, bids and bounties outlive a score flush, so they get
 # versioned files like the vault does.
 MARKET_FILE = join(DATA_DIR, "market.json")
@@ -15425,6 +15429,30 @@ def arena_rank(name, rows=None):
     return None
 
 
+# One slot is enough: production reads one tournament file. The key includes
+# path, mtime and size, so an unchanged file is parsed once per snapshot
+# instead of every second, and a corrupt file warns once per change rather
+# than on every rebuild.
+_TOURNAMENT_CACHE = (None, None, None)
+
+
+def tournament_snapshot(path=None):
+    """Read-only bracket and standings view of the tournament record."""
+    global _TOURNAMENT_CACHE
+    path = path or TOURNAMENT_FILE
+    try:
+        info = os.stat(path)
+        stamp = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        stamp = None
+    cached_path, cached_stamp, cached_view = _TOURNAMENT_CACHE
+    if cached_path == path and cached_stamp == stamp:
+        return cached_view
+    view = arena_tournament.view(arena_tournament.load_state(path))
+    _TOURNAMENT_CACHE = (path, stamp, view)
+    return view
+
+
 def arena_snapshot():
     """Scoreboard slice of /api/state: what #654's panel will read."""
     live = [
@@ -15453,6 +15481,7 @@ def arena_snapshot():
         "min_matches": ARENA_LADDER_MIN_MATCHES,
         "recent": [dict(row) for row in ARENA_HISTORY[-ARENA_RECENT_SHOW:]],
         "rating_clamps": ARENA_RATING_CLAMPS,
+        "tournaments": tournament_snapshot(),
     }
 
 
