@@ -3574,6 +3574,18 @@ function gmNpcMaxHp(name) {
   return null;
 }
 
+// GM command prices, mirrored from src/economy_rules.py (the engine is the
+// source of truth; tests/test_economy_rules.py pins this block to it).
+const GM_RULES = {
+  "buff_cost_per_minute": 50,
+  "boss_cost_per_strength": 100,
+  "announce_cost": 25,
+  "teleport_cost": 50,
+  "heal_cost_per_hp": 2,
+  "slay_cost_per_hp": 1,
+  "slay_min_cost": 10
+};
+
 function gmCostText(cost) {
   const treasury = parseFloat($("g-treasury").textContent) || 0;
   if (cost == null) return `treasury: ${treasury}`;
@@ -3585,19 +3597,19 @@ function updateGMCosts() {
   const buffMin = Math.min(60, Math.max(1, parseInt($("gm-buff-min").value, 10) || 5));
   const bossStr = Math.min(5, Math.max(1, parseInt($("gm-boss-str").value, 10) || 3));
   $("gm-gold-cost").textContent = gmCostText(parseInt($("gm-gold-amount").value, 10) || 0);
-  $("gm-buff-cost").textContent = gmCostText(buffMin * 50);
-  $("gm-boss-cost").textContent = gmCostText(bossStr * 100);
-  $("gm-announce-cost").textContent = gmCostText(25);
-  $("gm-teleport-cost").textContent = gmCostText(50);
+  $("gm-buff-cost").textContent = gmCostText(buffMin * GM_RULES.buff_cost_per_minute);
+  $("gm-boss-cost").textContent = gmCostText(bossStr * GM_RULES.boss_cost_per_strength);
+  $("gm-announce-cost").textContent = gmCostText(GM_RULES.announce_cost);
+  $("gm-teleport-cost").textContent = gmCostText(GM_RULES.teleport_cost);
   $("gm-kick-cost").textContent = gmCostText(0);
   const healTarget = gmPlayerByName($("gm-heal-player").value.trim());
   if (healTarget && healTarget.max_hp > healTarget.hp) {
-    $("gm-heal-cost").textContent = gmCostText((healTarget.max_hp - healTarget.hp) * 2);
+    $("gm-heal-cost").textContent = gmCostText((healTarget.max_hp - healTarget.hp) * GM_RULES.heal_cost_per_hp);
   } else {
     $("gm-heal-cost").textContent = healTarget ? "already full (no charge)" : gmCostText(null);
   }
   const slayHp = gmNpcMaxHp($("gm-slay-target").value.trim());
-  $("gm-slay-cost").textContent = slayHp == null ? gmCostText(null) : gmCostText(Math.max(10, slayHp));
+  $("gm-slay-cost").textContent = slayHp == null ? gmCostText(null) : gmCostText(Math.max(GM_RULES.slay_min_cost, slayHp * GM_RULES.slay_cost_per_hp));
 }
 
 $("gm-send-gold").addEventListener("click", () => {

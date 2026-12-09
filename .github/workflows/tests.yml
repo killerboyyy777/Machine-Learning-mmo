@@ -69,6 +69,7 @@ jobs:
       - run: python tests/test_policy_budget.py
       - run: python tests/test_soak_args.py
       - run: python tests/test_gm_unit.py
+      - run: python tests/test_economy_rules.py
       - run: python tests/test_farm_resume.py
       - run: python tests/test_botfarm_checkpoint_defects.py
       - run: python tests/test_distributed.py
