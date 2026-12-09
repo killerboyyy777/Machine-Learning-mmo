@@ -34,12 +34,11 @@ area:ci:
           - .github/dependabot.yml
           - scripts/enable-protection.sh
 
-# area:docs - README, protocol docs
+# area:docs - README
 area:docs:
   - changed-files:
       - any-glob-to-any-file:
           - README.md
-          - docs/**/*
 
 # area:dashboard — live dashboard, GM panel, charts
 area:dashboard:
@@ -59,9 +58,3 @@ area:conductor:
           - src/ml/conductor/**/*
 
 # balance: intentionally not path-mapped (see area:market note above).
-
-# documentation — docs and guides
-documentation:
-  - changed-files:
-      - any-glob-to-any-file:
-          - docs/**/*
