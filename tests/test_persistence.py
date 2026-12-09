@@ -106,7 +106,7 @@ def torch_check(folder):
 
 
 def version_root_check(folder):
-    import dqn_agent
+    import versioning
 
     seen = {}
 
@@ -114,12 +114,12 @@ def version_root_check(folder):
         seen["root"] = root
         return {"git_sha": "probe", "config_hash": "0" * 16, "saved_at": "now"}
 
-    real = dqn_agent.checkpoint_version
-    dqn_agent.checkpoint_version = spy
+    real = versioning.checkpoint_version
+    versioning.checkpoint_version = spy
     try:
         TorchDQNAgent().save_weights(os.path.join(folder, "torch-root.pt"))
     finally:
-        dqn_agent.checkpoint_version = real
+        versioning.checkpoint_version = real
     assert seen.get("root") == ROOT, (seen, ROOT)
     print("TORCH_ROOT_OK")
 
@@ -138,10 +138,45 @@ def _same_torch_value(left, right):
     return left == right
 
 
+def _live_state(agent):
+    """Every field a load may touch, copied for an exact rollback check."""
+    import copy
+
+    return {
+        "q": copy.deepcopy(agent.q.state_dict()),
+        "target": copy.deepcopy(agent.target.state_dict()),
+        "optimizer": copy.deepcopy(agent.optimizer.state_dict()),
+        "rnd_pred": copy.deepcopy(agent.rnd_pred.state_dict()),
+        "rnd_target": copy.deepcopy(agent.rnd_target.state_dict()),
+        "rnd_opt": copy.deepcopy(agent.rnd_opt.state_dict()),
+        "rnd_mean": agent._rnd_mean,
+        "rnd_var": agent._rnd_var,
+        "ckpt_version": agent.ckpt_version,
+        "t_step": agent.t_step,
+        "learn_step": agent.learn_step,
+        "best_score": agent.best_score,
+    }
+
+
+def _put_state(agent, snapshot):
+    agent.q.load_state_dict(snapshot["q"])
+    agent.target.load_state_dict(snapshot["target"])
+    agent.optimizer.load_state_dict(snapshot["optimizer"])
+    agent.rnd_pred.load_state_dict(snapshot["rnd_pred"])
+    agent.rnd_target.load_state_dict(snapshot["rnd_target"])
+    agent.rnd_opt.load_state_dict(snapshot["rnd_opt"])
+    agent._rnd_mean = snapshot["rnd_mean"]
+    agent._rnd_var = snapshot["rnd_var"]
+    agent.ckpt_version = snapshot["ckpt_version"]
+    agent.t_step = snapshot["t_step"]
+    agent.learn_step = snapshot["learn_step"]
+    agent.best_score = snapshot["best_score"]
+
+
 def _assert_torch_state_equal(agent, before):
     """Every field the loader touches must match its pre-load value."""
-    after = agent._load_snapshot()
-    for key in ("q", "target", "optimizer", "rnd_pred", "rnd_opt"):
+    after = _live_state(agent)
+    for key in ("q", "target", "optimizer", "rnd_pred", "rnd_target", "rnd_opt"):
         assert _same_torch_value(after[key], before[key]), key
     for key in (
         "rnd_mean",
@@ -185,7 +220,7 @@ def torch_transactional_load_check(folder):
     agent.best_score = 89.5
     agent._rnd_mean = 0.75
     agent._rnd_var = 2.5
-    before = agent._load_snapshot()
+    before = _live_state(agent)
 
     # Positive control: a complete checkpoint still loads in full.
     assert agent.load_weights(path)
@@ -195,7 +230,7 @@ def torch_transactional_load_check(folder):
 
     # Negative controls: restore the distinctive live state, then fail once
     # the valid networks are already applied (bad optimizer, bad metadata).
-    agent._restore_load_snapshot(before)
+    _put_state(agent, before)
     good = torch.load(path, weights_only=True)
     bad_opt = os.path.join(folder, "transactional-bad-opt.pt")
     torch.save(dict(good, optimizer_state_dict={}), bad_opt)

@@ -212,6 +212,7 @@ jobs:
       - run: python tests/test_eval_rewards.py
       - run: python tests/test_her_fixes.py
       - run: python tests/test_distributed.py
+      - run: python tests/test_checkpoint_policy.py
       # Torch-capable suites whose torch halves would otherwise never run:
       # the offline job installs no torch, so they execute here as well.
       - run: python tests/test_training_health.py

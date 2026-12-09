@@ -1,0 +1,336 @@
+"""One owner for checkpoint bytes, the farm sidecar and device choice.
+
+The torch agent hands over its live state; this module decides what a save
+contains, what a resume accepts, where the farm's step counters persist and
+which device tensors live on. Farm, distributed and eval cross this one
+interface, so the schema, the sidecar staleness window and the RND restore
+chain cannot drift apart between call sites.
+
+Torch and the ml/ helpers are imported inside the functions that need them:
+distributed.py imports this module on machines without torch.
+"""
+
+import copy
+import json
+import os
+from pathlib import Path
+
+WEIGHTS_NAME = "ml_weights.json"
+SIDECAR_SUFFIX = ".farm.json"
+
+
+def default_weights_path():
+    """Where a single agent saves when the caller names no path."""
+    return str(Path(__file__).with_name(WEIGHTS_NAME))
+
+
+def sidecar_path(weights):
+    """Farm counters live next to the weights they describe."""
+    return str(weights) + SIDECAR_SUFFIX
+
+
+def resolve_device(override=None, config=None):
+    """The one answer for where tensors live, as a torch device string.
+
+    A distributed launch follows the collective backend: gloo reduces only
+    CPU tensors and nccl only CUDA ones, so the model must train where its
+    gradients can be reduced, on the rank's own GPU under torchrun. A plain
+    launch honors an explicit override, then cuda-if-available.
+    """
+    if config is not None and config.is_distributed:
+        if config.backend == "nccl":
+            return f"cuda:{config.local_rank}"
+        return "cpu"
+    if override:
+        return str(override)
+    try:
+        import torch
+    except ImportError:
+        # No tensor library, so no accelerator can be in play.
+        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _payload(agent):
+    from ml_env import N_ACTIONS, OBS_SIZE
+    from root_paths import asset_root
+    from versioning import checkpoint_version
+
+    return {
+        "q_state_dict": agent.q.state_dict(),
+        "target_state_dict": agent.target.state_dict(),
+        "optimizer_state_dict": agent.optimizer.state_dict(),
+        "rnd_pred_state_dict": agent.rnd_pred.state_dict(),
+        "rnd_target_state_dict": agent.rnd_target.state_dict(),
+        "rnd_opt_state_dict": agent.rnd_opt.state_dict(),
+        "rnd_mean": agent._rnd_mean,
+        "rnd_var": agent._rnd_var,
+        "epsilon": agent._epsilon(),
+        "training_steps": agent.t_step,
+        "learn_step": agent.learn_step,
+        "best_score": agent.best_score,
+        "obs_size": OBS_SIZE,
+        "n_actions": N_ACTIONS,
+        "policy_input_size": agent.policy_input_size,
+        "her": bool(agent.her),
+        "version": checkpoint_version(OBS_SIZE, N_ACTIONS, root=str(asset_root())),
+        # #416b provenance: the conditioning is part of the objective these
+        # weights were fit under, so it travels with the weights. Per-batch
+        # statistics deliberately stay out.
+        "td_norm": bool(agent.td_norm),
+        "td_clip": float(agent.td_clip),
+        "noop_penalty": float(agent.noop_penalty),
+    }
+
+
+def save(agent, path=None):
+    """Write the agent's full checkpoint atomically."""
+    if path is None:
+        path = default_weights_path()
+    import torch
+
+    tmp = str(path) + ".tmp"
+    torch.save(_payload(agent), tmp)
+    os.replace(tmp, path)
+    print(f"Weights saved to {path} (epsilon={agent._epsilon():.3f})")
+
+
+def _snapshot(agent):
+    """Live fields a failed load must put back exactly (#990)."""
+    return {
+        "q": copy.deepcopy(agent.q.state_dict()),
+        "target": copy.deepcopy(agent.target.state_dict()),
+        "optimizer": copy.deepcopy(agent.optimizer.state_dict()),
+        "rnd_pred": copy.deepcopy(agent.rnd_pred.state_dict()),
+        "rnd_target": copy.deepcopy(agent.rnd_target.state_dict()),
+        "rnd_opt": copy.deepcopy(agent.rnd_opt.state_dict()),
+        "rnd_mean": agent._rnd_mean,
+        "rnd_var": agent._rnd_var,
+        "ckpt_version": agent.ckpt_version,
+        "t_step": agent.t_step,
+        "learn_step": agent.learn_step,
+        "best_score": agent.best_score,
+    }
+
+
+def _restore(agent, snapshot):
+    # These state dicts came from the live modules, so restoring cannot
+    # fail on a shape mismatch the way the checkpoint itself can.
+    agent.q.load_state_dict(snapshot["q"])
+    agent.target.load_state_dict(snapshot["target"])
+    agent.optimizer.load_state_dict(snapshot["optimizer"])
+    agent.rnd_pred.load_state_dict(snapshot["rnd_pred"])
+    agent.rnd_target.load_state_dict(snapshot["rnd_target"])
+    agent.rnd_opt.load_state_dict(snapshot["rnd_opt"])
+    agent._rnd_mean = snapshot["rnd_mean"]
+    agent._rnd_var = snapshot["rnd_var"]
+    agent.ckpt_version = snapshot["ckpt_version"]
+    agent.t_step = snapshot["t_step"]
+    agent.learn_step = snapshot["learn_step"]
+    agent.best_score = snapshot["best_score"]
+
+
+def _load_rnd(agent, ckpt, path):
+    """Reconcile the RND group as one unit.
+
+    The predictor, its Adam state and the running stats only mean anything
+    against the frozen target they were fit to. Load the target first, and
+    when it is absent or mismatched keep the whole RND state fresh instead of
+    pairing an old predictor with a new target (#1420). A failed
+    load_state_dict has already copied the matching tensors, so each attempt
+    restores its snapshot before giving up.
+    """
+    rnd_target_ok = False
+    target_before = copy.deepcopy(agent.rnd_target.state_dict())
+    if "rnd_target_state_dict" in ckpt:
+        try:
+            agent.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
+            rnd_target_ok = True
+        except RuntimeError as e:
+            agent.rnd_target.load_state_dict(target_before)
+            print(f"RND target shape changed, starting fresh: {e}")
+    else:
+        print(
+            f"Checkpoint {path} predates RND target state; the fresh "
+            f"target defines a new novelty feature space."
+        )
+    rnd_pred_ok = False
+    pred_before = copy.deepcopy(agent.rnd_pred.state_dict())
+    if rnd_target_ok and "rnd_pred_state_dict" in ckpt:
+        try:
+            agent.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
+            rnd_pred_ok = True
+        except RuntimeError as e:
+            agent.rnd_pred.load_state_dict(pred_before)
+            print(f"RND predictor shape changed, starting fresh: {e}")
+    if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
+        try:
+            agent.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
+        except (RuntimeError, ValueError, KeyError):
+            pass
+    if rnd_pred_ok:
+        agent._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
+        agent._rnd_var = float(ckpt.get("rnd_var", 1.0))
+
+
+def _warn_objective_drift(agent, ckpt, path):
+    """Warn when the weights were fit under different conditioning.
+
+    It is not an error, warm-up still moves the objective, but silently
+    resuming across the switch is how a pilot concludes normalization
+    "does nothing" when the first N steps were spent unlearning the old fit.
+    """
+    saved_norm = ckpt.get("td_norm")
+    if saved_norm is None:
+        if agent.td_norm:
+            print(
+                f"Checkpoint {path} predates td_norm provenance; it was "
+                f"fit unconditioned, this run uses td_norm=True."
+            )
+    elif bool(saved_norm) != bool(agent.td_norm):
+        print(
+            f"Checkpoint {path} was saved with td_norm={bool(saved_norm)} "
+            f"but this run uses td_norm={bool(agent.td_norm)}; the loaded "
+            f"weights were fit under a different TD conditioning."
+        )
+    saved_clip = ckpt.get("td_clip")
+    if (
+        saved_clip is not None
+        and float(saved_clip) != float(agent.td_clip)
+        and agent.td_norm
+    ):
+        print(
+            f"Checkpoint {path} used td_clip={float(saved_clip)}, this run "
+            f"uses {agent.td_clip}."
+        )
+    saved_noop = ckpt.get("noop_penalty")
+    if saved_noop is None:
+        if agent.noop_penalty:
+            print(
+                f"Checkpoint {path} predates noop penalty provenance; it "
+                f"was fit unpenalized, this run uses "
+                f"noop_penalty={agent.noop_penalty}."
+            )
+    elif float(saved_noop) != float(agent.noop_penalty):
+        print(
+            f"Checkpoint {path} was saved with "
+            f"noop_penalty={float(saved_noop)}, this run uses "
+            f"{agent.noop_penalty}; the loaded weights were fit under a "
+            f"different TD target."
+        )
+
+
+def load(agent, path=None):
+    """Resume the agent from a checkpoint.
+
+    Returns False, with the agent unchanged, when the file is missing,
+    refuses this policy shape, or cannot be read. Every applied field is
+    reconciled here so a partial checkpoint cannot leave a half-resumed
+    agent (#990).
+    """
+    if path is None:
+        path = default_weights_path()
+    if not Path(path).exists():
+        print(f"No weights file at {path}, starting fresh.")
+        return False
+    import torch
+    from gcrl import checkpoint_refusal
+    from ml_env import N_ACTIONS, OBS_SIZE
+    from versioning import version_notes
+
+    snapshot = _snapshot(agent)
+    try:
+        ckpt = torch.load(path, map_location=agent.device, weights_only=True)
+        refusal = checkpoint_refusal(ckpt, agent.her)
+        saved_width = ckpt.get("policy_input_size")
+        if not refusal and not agent.her and saved_width is not None:
+            if int(saved_width) > OBS_SIZE:
+                refusal = (
+                    f"checkpoint was saved with goal-conditioned "
+                    f"policy_input_size={int(saved_width)}, this run has "
+                    f"her=False and input width {OBS_SIZE}"
+                )
+        if refusal:
+            print(f"Refusing checkpoint {path}: {refusal}; starting fresh.")
+            return False
+        agent.q.load_state_dict(ckpt["q_state_dict"])
+        if "target_state_dict" in ckpt:
+            agent.target.load_state_dict(ckpt["target_state_dict"])
+        else:
+            agent.target.load_state_dict(agent.q.state_dict())
+        if "optimizer_state_dict" in ckpt:
+            agent.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        _load_rnd(agent, ckpt, path)
+        agent.ckpt_version = ckpt.get("version")
+        notes = version_notes(agent.ckpt_version, OBS_SIZE, N_ACTIONS)
+        if notes:
+            print(f"Checkpoint {path} version notes: " + "; ".join(notes))
+        agent.t_step = int(ckpt.get("training_steps", 0))
+        agent.learn_step = int(ckpt.get("learn_step", 0))
+        agent.best_score = float(ckpt.get("best_score", agent.best_score))
+        _warn_objective_drift(agent, ckpt, path)
+    except Exception as e:
+        # Checkpoint bytes are untrusted: a shape mismatch, a truncated
+        # file, or plain garbage can surface as any number of exception
+        # types across torch versions. Restore every live field first: a
+        # failed load must not leave the agent half-resumed (#990).
+        _restore(agent, snapshot)
+        print(
+            f"Weights at {path} don't match current obs/action size "
+            f"(OBS_SIZE={OBS_SIZE}, N_ACTIONS={N_ACTIONS}), starting fresh: {e}"
+        )
+        return False
+    print(f"Weights loaded from {path}")
+    return True
+
+
+def resume(agent, weights, best_weights=None):
+    """Load the farm's weights, falling back to the best file.
+
+    Returns (loaded, from_best). The best file is only a fallback, so a
+    fresh primary is never masked by an older peak.
+    """
+    if load(agent, weights):
+        return True, False
+    if best_weights and os.path.exists(best_weights) and load(agent, best_weights):
+        return True, True
+    return False, False
+
+
+def read_farm_state(weights, model_steps, window):
+    """Resume the farm's lifetime counters from the sidecar, or None.
+
+    Persisted counters survive restarts: --steps is a lifetime total, so
+    resume continues the count instead of restarting it. The sidecar can
+    outlive the weights it described, and a few reserved steps in flight at
+    save time are normal. Beyond that window the model's own lifetime is the
+    only honest count, and the stale save mark would suppress the next
+    checkpoint.
+    """
+    try:
+        with open(sidecar_path(weights)) as f:
+            state = json.load(f)
+        if not isinstance(state, dict):
+            raise TypeError("sidecar root must be an object")
+        saved = int(state.get("steps", 0))
+        if 0 <= saved - int(model_steps) <= max(1, int(window)):
+            return saved, int(state.get("last_save_step", -1))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def write_farm_state(weights, steps):
+    """Persist the counters the saved weights describe, ignoring a full disk."""
+    try:
+        with open(sidecar_path(weights), "w") as f:
+            json.dump({"steps": steps, "last_save_step": steps}, f)
+    except OSError:
+        pass
+
+
+def reconcile_rnd(agent, average_pair):
+    """Average RND running stats across ranks into every local agent."""
+    mean, var = average_pair(agent._rnd_mean, agent._rnd_var)
+    agent._rnd_mean = mean
+    agent._rnd_var = var

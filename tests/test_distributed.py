@@ -21,13 +21,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src" / "torch_agents"))
 sys.path.insert(0, str(ROOT / "src"))
 
+from checkpoint import resolve_device  # noqa: E402
 from distributed import (  # noqa: E402
     ENV_FLAG,
     DistributedConfig,
     DistributedContext,
     StepSync,
     TorchProcessGroup,
-    agent_device,
     config_from_env,
     step_budget,
 )
@@ -284,11 +284,11 @@ def test_uneven_step_budgets_are_equal():
     print("EVEN_BUDGET_OK")
 
 
-def test_agent_device_follows_backend():
-    assert agent_device(DistributedConfig()) is None
-    assert agent_device(DistributedConfig(True, 1, 2, 1, "gloo")) == "cpu"
-    assert agent_device(DistributedConfig(True, 1, 2, 1, "nccl")) == "cuda:1"
-    print("AGENT_DEVICE_OK")
+def test_device_policy_follows_backend():
+    assert resolve_device("cpu", DistributedConfig()) == "cpu"
+    assert resolve_device(config=DistributedConfig(True, 1, 2, 1, "gloo")) == "cpu"
+    assert resolve_device(config=DistributedConfig(True, 1, 2, 1, "nccl")) == "cuda:1"
+    print("DEVICE_POLICY_OK")
 
 
 def test_zero_buffer_all_reduce_keeps_collective_order():
@@ -1420,7 +1420,7 @@ def main():
     test_rnd_stats_reconciled()
     test_rank_zero_only_writes_with_fakes()
     test_uneven_step_budgets_are_equal()
-    test_agent_device_follows_backend()
+    test_device_policy_follows_backend()
     test_zero_buffer_all_reduce_keeps_collective_order()
     test_two_farms_uneven_steps_stay_paired()
     test_misaligned_sync_fails_before_collective()
