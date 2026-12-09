@@ -22,7 +22,6 @@ Distributed training is opt in. Launch identical arguments on every rank:
 
 import argparse
 import asyncio
-import json
 import math
 import os
 import signal
@@ -58,9 +57,11 @@ from gcrl import (
     sample_goal,
     sparse_reward,
 )
-from distributed import StepSync, agent_device, build_context, config_from_env
+from distributed import StepSync, build_context, config_from_env
 from reward_dsl import RewardFormulaError, compile_formula, reference
 from runlog import seed_everything, start_run
+
+import checkpoint
 
 
 def open_run(args):
@@ -120,16 +121,14 @@ class TorchFarm:
             her_social=getattr(args, "her_social", False),
             # gloo collects on CPU, so a CUDA host must train there too;
             # nccl keeps the model on its rank's GPU (#1417).
-            device=agent_device(self.dist.config),
+            device=checkpoint.resolve_device(config=self.dist.config),
         )
         if self.dist.config.is_distributed:
             self.sync = StepSync(self.dist)
             self.agent.gradient_sync = self._distributed_sync
-        loaded = self.agent.load_weights(args.weights)
-        loaded_best = False
-        if not loaded and args.best_weights and os.path.exists(args.best_weights):
-            loaded = self.agent.load_weights(args.best_weights)
-            loaded_best = loaded
+        loaded, loaded_best = checkpoint.resume(
+            self.agent, args.weights, args.best_weights
+        )
         if loaded:
             # Seed from the restored peak: score > -inf is always true on
             # the first step, which used to clobber the best file with an
@@ -138,28 +137,13 @@ class TorchFarm:
         self.dist.broadcast_model(self.agent)
         if self.dist.config.is_distributed:
             self.last_best_score = self.agent.best_score
-        self._farm_state_path = args.weights + ".farm.json"
         self.steps = int(self.agent.t_step) if loaded else 0
         if loaded and not loaded_best:
-            try:
-                with open(self._farm_state_path) as f:
-                    _st = json.load(f)
-                if not isinstance(_st, dict):
-                    raise TypeError("sidecar root must be an object")
-                saved = int(_st.get("steps", 0))
-                # Persisted counters survive restarts: --steps is a lifetime
-                # total, so resume continues the count instead of restarting
-                # it. The sidecar can outlive the weights it described, and a
-                # few reserved steps in flight at save time are normal.
-                # Beyond that window the model's own lifetime is the only
-                # honest count, and the stale save mark would suppress the
-                # next checkpoint.
-                window = max(1, int(getattr(args, "agents", 0)))
-                if 0 <= saved - int(self.agent.t_step) <= window:
-                    self.steps = saved
-                    self.last_save_step = int(_st.get("last_save_step", -1))
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
+            resumed = checkpoint.read_farm_state(
+                args.weights, self.agent.t_step, getattr(args, "agents", 0)
+            )
+            if resumed is not None:
+                self.steps, self.last_save_step = resumed
         # Spawn spread (#417): round-robin over the safe room pool so the
         # farm does not train 16 identical first observations. Computed once
         # (world.json is static for a process) and reported in the banner.
@@ -258,11 +242,7 @@ class TorchFarm:
         # is captured before the await: runners keep advancing self.steps
         # while this thread runs, but the file describes saved weights.
         def _write_state():
-            try:
-                with open(self._farm_state_path, "w") as f:
-                    json.dump({"steps": saved_steps, "last_save_step": saved_steps}, f)
-            except OSError:
-                pass
+            checkpoint.write_farm_state(self.args.weights, saved_steps)
             self._sample_run(saved_steps)
 
         await asyncio.to_thread(_write_state)

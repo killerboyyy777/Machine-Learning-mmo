@@ -49,7 +49,6 @@ Key design:
 """
 
 import asyncio
-import copy
 import math
 import random
 import sys
@@ -60,7 +59,7 @@ from pathlib import Path
 # folder.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
-from root_paths import asset_root  # noqa: E402
+import checkpoint  # noqa: E402
 
 import torch
 from ml_env import (
@@ -83,7 +82,6 @@ from gcrl import (
     GROUP_AXES,
     add_vectors,
     build_episode_index,
-    checkpoint_refusal,
     flows_vector,
     goal_vector,
     her_candidates,
@@ -96,9 +94,6 @@ from gcrl import (
 )
 from runlog import seed_everything, start_run
 from torch import nn, optim
-from versioning import checkpoint_version, version_notes
-
-_REPO_ROOT = asset_root()
 
 
 def _fmt_loss(v) -> str:
@@ -263,11 +258,7 @@ class TorchDQNAgent:
     ):
         self.name = name
         self.url = url
-        self.device = (
-            torch.device(device)
-            if device
-            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        self.device = torch.device(checkpoint.resolve_device(device))
 
         self.her = bool(her)
         self.her_axes = GROUP_AXES if her_social else None
@@ -729,208 +720,10 @@ class TorchDQNAgent:
         }
 
     def save_weights(self, path: str | None = None) -> None:
-        if path is None:
-            path = str(Path(__file__).with_name("ml_weights.json"))
-        tmp = str(path) + ".tmp"
-        torch.save(
-            {
-                "q_state_dict": self.q.state_dict(),
-                "target_state_dict": self.target.state_dict(),
-                "optimizer_state_dict": self.optimizer.state_dict(),
-                "rnd_pred_state_dict": self.rnd_pred.state_dict(),
-                "rnd_target_state_dict": self.rnd_target.state_dict(),
-                "rnd_opt_state_dict": self.rnd_opt.state_dict(),
-                "rnd_mean": self._rnd_mean,
-                "rnd_var": self._rnd_var,
-                "epsilon": self._epsilon(),
-                "training_steps": self.t_step,
-                "learn_step": self.learn_step,
-                "best_score": self.best_score,
-                "obs_size": OBS_SIZE,
-                "n_actions": N_ACTIONS,
-                "policy_input_size": self.policy_input_size,
-                "her": bool(self.her),
-                "version": checkpoint_version(
-                    OBS_SIZE, N_ACTIONS, root=str(_REPO_ROOT)
-                ),
-                # #416b provenance: the conditioning is part of the
-                # objective these weights were fit under, so it has to
-                # travel with the weights or a resume cannot tell that
-                # the loaded Q was trained against a different target
-                # shape. Per-batch statistics deliberately stay out.
-                "td_norm": bool(self.td_norm),
-                "td_clip": float(self.td_clip),
-                "noop_penalty": float(self.noop_penalty),
-            },
-            tmp,
-        )
-        import os
-
-        os.replace(tmp, path)
-        print(f"Weights saved to {path} (epsilon={self._epsilon():.3f})")
-
-    def _load_snapshot(self):
-        return {
-            "q": copy.deepcopy(self.q.state_dict()),
-            "target": copy.deepcopy(self.target.state_dict()),
-            "optimizer": copy.deepcopy(self.optimizer.state_dict()),
-            "rnd_pred": copy.deepcopy(self.rnd_pred.state_dict()),
-            "rnd_target": copy.deepcopy(self.rnd_target.state_dict()),
-            "rnd_opt": copy.deepcopy(self.rnd_opt.state_dict()),
-            "rnd_mean": self._rnd_mean,
-            "rnd_var": self._rnd_var,
-            "ckpt_version": self.ckpt_version,
-            "t_step": self.t_step,
-            "learn_step": self.learn_step,
-            "best_score": self.best_score,
-        }
-
-    def _restore_load_snapshot(self, snapshot) -> None:
-        # These state dicts came from the live modules, so restoring cannot
-        # fail on a shape mismatch the way the checkpoint itself can.
-        self.q.load_state_dict(snapshot["q"])
-        self.target.load_state_dict(snapshot["target"])
-        self.optimizer.load_state_dict(snapshot["optimizer"])
-        self.rnd_pred.load_state_dict(snapshot["rnd_pred"])
-        self.rnd_target.load_state_dict(snapshot["rnd_target"])
-        self.rnd_opt.load_state_dict(snapshot["rnd_opt"])
-        self._rnd_mean = snapshot["rnd_mean"]
-        self._rnd_var = snapshot["rnd_var"]
-        self.ckpt_version = snapshot["ckpt_version"]
-        self.t_step = snapshot["t_step"]
-        self.learn_step = snapshot["learn_step"]
-        self.best_score = snapshot["best_score"]
+        checkpoint.save(self, path)
 
     def load_weights(self, path: str | None = None) -> bool:
-        if path is None:
-            path = str(Path(__file__).with_name("ml_weights.json"))
-        if not Path(path).exists():
-            print(f"No weights file at {path}, starting fresh.")
-            return False
-        snapshot = self._load_snapshot()
-        try:
-            ckpt = torch.load(path, map_location=self.device, weights_only=True)
-            refusal = checkpoint_refusal(ckpt, self.her)
-            saved_width = ckpt.get("policy_input_size")
-            if not refusal and not self.her and saved_width is not None:
-                if int(saved_width) > OBS_SIZE:
-                    refusal = (
-                        f"checkpoint was saved with goal-conditioned "
-                        f"policy_input_size={int(saved_width)}, this run has "
-                        f"her=False and input width {OBS_SIZE}"
-                    )
-            if refusal:
-                print(f"Refusing checkpoint {path}: {refusal}; starting fresh.")
-                return False
-            self.q.load_state_dict(ckpt["q_state_dict"])
-            if "target_state_dict" in ckpt:
-                self.target.load_state_dict(ckpt["target_state_dict"])
-            else:
-                self.target.load_state_dict(self.q.state_dict())
-            if "optimizer_state_dict" in ckpt:
-                self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-            # RND state: the predictor, its Adam state and the running stats
-            # only mean anything against the frozen target they were fit to.
-            # Load the target first, and when it is absent or mismatched keep
-            # the whole RND state fresh instead of pairing an old predictor
-            # with a new target (#1420). A failed load_state_dict has already
-            # copied the matching tensors, so each attempt restores its
-            # snapshot before giving up.
-            rnd_target_ok = False
-            target_before = copy.deepcopy(self.rnd_target.state_dict())
-            if "rnd_target_state_dict" in ckpt:
-                try:
-                    self.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
-                    rnd_target_ok = True
-                except RuntimeError as e:
-                    self.rnd_target.load_state_dict(target_before)
-                    print(f"RND target shape changed, starting fresh: {e}")
-            else:
-                print(
-                    f"Checkpoint {path} predates RND target state; the fresh "
-                    f"target defines a new novelty feature space."
-                )
-            rnd_pred_ok = False
-            pred_before = copy.deepcopy(self.rnd_pred.state_dict())
-            if rnd_target_ok and "rnd_pred_state_dict" in ckpt:
-                try:
-                    self.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
-                    rnd_pred_ok = True
-                except RuntimeError as e:
-                    self.rnd_pred.load_state_dict(pred_before)
-                    print(f"RND predictor shape changed, starting fresh: {e}")
-            if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
-                try:
-                    self.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
-                except (RuntimeError, ValueError, KeyError):
-                    pass
-            if rnd_pred_ok:
-                self._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
-                self._rnd_var = float(ckpt.get("rnd_var", 1.0))
-            self.ckpt_version = ckpt.get("version")
-            notes = version_notes(self.ckpt_version, OBS_SIZE, N_ACTIONS)
-            if notes:
-                print(f"Checkpoint {path} version notes: " + "; ".join(notes))
-            self.t_step = int(ckpt.get("training_steps", 0))
-            self.learn_step = int(ckpt.get("learn_step", 0))
-            self.best_score = float(ckpt.get("best_score", self.best_score))
-            # #416b: warn when the loaded weights were fit under a
-            # different conditioning than this run will use. It is not an
-            # error -- warm-up still moves the objective -- but silently
-            # resuming across the switch is exactly how a pilot concludes
-            # normalization "does nothing" when the first N steps were
-            # spent unlearning the old fit.
-            saved_norm = ckpt.get("td_norm")
-            if saved_norm is None:
-                if self.td_norm:
-                    print(
-                        f"Checkpoint {path} predates td_norm provenance; it was "
-                        f"fit unconditioned, this run uses td_norm=True."
-                    )
-            elif bool(saved_norm) != bool(self.td_norm):
-                print(
-                    f"Checkpoint {path} was saved with td_norm={bool(saved_norm)} "
-                    f"but this run uses td_norm={bool(self.td_norm)}; the loaded "
-                    f"weights were fit under a different TD conditioning."
-                )
-            saved_clip = ckpt.get("td_clip")
-            if (
-                saved_clip is not None
-                and float(saved_clip) != float(self.td_clip)
-                and self.td_norm
-            ):
-                print(
-                    f"Checkpoint {path} used td_clip={float(saved_clip)}, this run "
-                    f"uses {self.td_clip}."
-                )
-            saved_noop = ckpt.get("noop_penalty")
-            if saved_noop is None:
-                if self.noop_penalty:
-                    print(
-                        f"Checkpoint {path} predates noop penalty provenance; it "
-                        f"was fit unpenalized, this run uses "
-                        f"noop_penalty={self.noop_penalty}."
-                    )
-            elif float(saved_noop) != float(self.noop_penalty):
-                print(
-                    f"Checkpoint {path} was saved with "
-                    f"noop_penalty={float(saved_noop)}, this run uses "
-                    f"{self.noop_penalty}; the loaded weights were fit under a "
-                    f"different TD target."
-                )
-        except Exception as e:
-            # Checkpoint bytes are untrusted: a shape mismatch, a truncated
-            # file, or plain garbage can surface as any number of exception
-            # types across torch versions. Restore every live field first --
-            # a failed load must not leave the agent half-resumed (#990).
-            self._restore_load_snapshot(snapshot)
-            print(
-                f"Weights at {path} don't match current obs/action size "
-                f"(OBS_SIZE={OBS_SIZE}, N_ACTIONS={N_ACTIONS}), starting fresh: {e}"
-            )
-            return False
-        print(f"Weights loaded from {path}")
-        return True
+        return checkpoint.load(self, path)
 
     def log_reset_retry(self, attempt, delay, error):
         self.last_reset_error = f"reset attempt {attempt}: {error}"
