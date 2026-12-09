@@ -97,6 +97,7 @@
     {"name": "torch_farm.py", "page": "programs.md", "source": "src/torch_agents/torch_farm.py"},
     {"name": "eval.py", "page": "programs.md", "source": "src/torch_agents/eval.py"},
     {"name": "replay.py", "page": "programs.md", "source": "src/ml/replay.py"},
+    {"name": "equal_cost.py", "page": "programs.md", "source": "src/ml/equal_cost.py"},
     {"name": "tui", "page": "programs.md", "source": "src/tui/app.py"},
     {"name": "harness", "page": "programs.md", "source": "src/harness/__main__.py"}
   ],

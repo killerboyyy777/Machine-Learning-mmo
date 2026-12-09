@@ -310,7 +310,7 @@ Three measurement surfaces exist, all off by default. A normal server or soak ru
 - **Conductor telemetry.** `src/ml/conductor/soak.py` writes `telemetry.jsonl` and a summary `telemetry.json` in the run directory. Enable it with `TEXTMMO_TELEMETRY=1` or `--telemetry-dir DIR`. This is a conductor feature, not a server feature.
 - **Structured event log.** The conductor can append `structured.jsonl` records for episodes and run events. Enable it with `TEXTMMO_STRUCTURED_LOG=1` or `--structured-log-dir DIR`.
 
-Recorded agent steps can be replayed offline. `src/ml/replay.py` reads the JSONL written by the transcript writer, emits the steps in timeline order at their recorded wall clock, and writes an artifact with a fingerprint of the full trace. Use `--fast` to skip the waits. Playback is informational and never feeds a ranking signal.
+Recorded agent steps can be replayed offline. `src/ml/replay.py` reads the JSONL written by the transcript writer, emits the steps in timeline order at their recorded wall clock, and writes an artifact with a fingerprint of the full trace. Use `--fast` to skip the waits. Playback is informational and never feeds a ranking signal. `src/ml/equal_cost.py` scores two or more agents on one recorded trajectory at equal recorded wall clock, with a fixed cost manifest and a bounded fixture; see [Compare agents at equal cost](docs/guides/equal-cost-replay.md).
 
 ```bash
 PYTHONPATH=src python3 -m ml.replay transcript.jsonl --fast --out replay-artifact.json

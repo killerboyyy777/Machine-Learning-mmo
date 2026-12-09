@@ -1,0 +1,11 @@
+{
+  "schema": "equal_cost_manifest/v1",
+  "provider": "local",
+  "model": "textmmo-soak-cpu",
+  "currency": "USD",
+  "unit_prices": {
+    "input_per_mtok_usd": 0.0,
+    "output_per_mtok_usd": 0.0
+  },
+  "max_cost_usd": 0.5
+}

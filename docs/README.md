@@ -28,6 +28,7 @@ The in-repo documentation has four parts, and each owns one kind of fact.
 | Add a mode | [add-a-mode.md](guides/add-a-mode.md) |
 | Train with a reward formula | [train-with-a-reward-formula.md](guides/train-with-a-reward-formula.md) |
 | Replay a run | [replay-a-run.md](guides/replay-a-run.md) |
+| Compare agents at equal cost | [equal-cost-replay.md](guides/equal-cost-replay.md) |
 
 ## How these docs are checked
 
