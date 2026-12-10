@@ -195,7 +195,13 @@ def test_every_profile_scores_only_declared_scenarios():
             check_id, scenario = check[0], check[1]
             row = rows[check_id]
             if scenario in spec["scenarios"]:
-                assert row["status"] == "pass", (profile, check_id, row)
+                # A band the profile's horizon cannot exercise is an
+                # out_of_horizon skip (#1492), not a scored row.
+                if row.get("out_of_horizon"):
+                    assert row["status"] == "skip", (profile, check_id, row)
+                    assert row["blocking"] is False, (profile, check_id, row)
+                else:
+                    assert row["status"] == "pass", (profile, check_id, row)
                 assert "out_of_profile" not in row, row
             else:
                 assert row["status"] == "skip", (profile, check_id, row)
