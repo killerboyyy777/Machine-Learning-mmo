@@ -459,10 +459,210 @@ def test_banked_item_marks_scores_dirty():
     print("PERSIST_BANK_DIRTY_OK")
 
 
+def _reload_market(path):
+    srv.market_orders, srv.market_bids = srv.load_market(path)
+
+
+def _reload_commissions(path):
+    srv._commissions = srv.load_commissions(path)
+
+
+def _reload_arena(path):
+    srv.ARENA_RATINGS, srv.ARENA_HISTORY, srv.ARENA_RATING_CLAMPS = srv.load_arena(path)
+
+
+def _reload_claims(path):
+    srv.CLAIM_ROWS, srv.CLAIM_SEQ = srv.load_claims(path)
+
+
+def _reload_trust(path):
+    srv.TRUST_ROWS = srv.load_trust(path)
+
+
+def _assert_recovery_keeps_backup(path, backup, recovered_attr, version, load, save):
+    _write(path + ".1", backup)
+    _corrupt(path)
+    setattr(srv, recovered_attr, False)
+    load(path)
+    recovered = getattr(srv, recovered_attr, False)
+    assert save(path) is True
+    assert _read(path + ".1") == backup, "good backup rotated over"
+    assert recovered is True, "backup not marked recovered"
+    assert getattr(srv, recovered_attr) is False
+    assert save(path) is True
+    assert _read(path + ".1")["version"] == version
+
+
+def test_market_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "market.json")
+        backup = {"version": srv.MARKET_VERSION, "orders": [], "bids": []}
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._MARKET_PENDING_CLEANUP,
+            srv._market_dirty,
+        )
+        try:
+            srv.MARKET_FILE = path
+            srv.market_orders, srv.market_bids = [], []
+            srv._MARKET_PENDING_CLEANUP = None
+            srv._market_dirty = False
+            _assert_recovery_keeps_backup(
+                path,
+                backup,
+                "_MARKET_RECOVERED_FROM_BACKUP",
+                srv.MARKET_VERSION,
+                _reload_market,
+                srv.save_market,
+            )
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._MARKET_PENDING_CLEANUP,
+                srv._market_dirty,
+            ) = saved
+        print("PERSIST_MARKET_BACKUP_OK")
+
+
+def test_commissions_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "commissions.json")
+        backup = {"version": srv.COMMISSIONS_VERSION, "commissions": []}
+        saved = (
+            srv.COMMISSIONS_FILE,
+            srv._commissions,
+            srv._COMMISSIONS_PENDING_CLEANUP,
+            srv._commissions_dirty,
+            srv._commission_counter,
+        )
+        try:
+            srv.COMMISSIONS_FILE = path
+            srv._commissions = {}
+            srv._COMMISSIONS_PENDING_CLEANUP = None
+            srv._commissions_dirty = False
+            _assert_recovery_keeps_backup(
+                path,
+                backup,
+                "_COMMISSIONS_RECOVERED_FROM_BACKUP",
+                srv.COMMISSIONS_VERSION,
+                _reload_commissions,
+                srv.save_commissions,
+            )
+        finally:
+            (
+                srv.COMMISSIONS_FILE,
+                srv._commissions,
+                srv._COMMISSIONS_PENDING_CLEANUP,
+                srv._commissions_dirty,
+                srv._commission_counter,
+            ) = saved
+        print("PERSIST_COMMISSIONS_BACKUP_OK")
+
+
+def test_arena_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "arena.json")
+        backup = {
+            "version": srv.ARENA_VERSION,
+            "ratings": {},
+            "history": [],
+            "clamps": 0,
+        }
+        saved = (
+            srv.ARENA_FILE,
+            srv.ARENA_FILE_BLOCKED,
+            srv.ARENA_RATINGS,
+            srv.ARENA_HISTORY,
+            srv.ARENA_RATING_CLAMPS,
+            srv._arena_dirty,
+        )
+        try:
+            srv.ARENA_FILE = path
+            srv.ARENA_FILE_BLOCKED = False
+            srv.ARENA_RATINGS, srv.ARENA_HISTORY, srv.ARENA_RATING_CLAMPS = {}, [], 0
+            srv._arena_dirty = False
+            _assert_recovery_keeps_backup(
+                path,
+                backup,
+                "_ARENA_RECOVERED_FROM_BACKUP",
+                srv.ARENA_VERSION,
+                _reload_arena,
+                srv.save_arena,
+            )
+        finally:
+            (
+                srv.ARENA_FILE,
+                srv.ARENA_FILE_BLOCKED,
+                srv.ARENA_RATINGS,
+                srv.ARENA_HISTORY,
+                srv.ARENA_RATING_CLAMPS,
+                srv._arena_dirty,
+            ) = saved
+        print("PERSIST_ARENA_BACKUP_OK")
+
+
+def test_claims_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "claims.json")
+        backup = {"version": srv.CLAIM_VERSION, "seq": 0, "claims": []}
+        saved = (srv.CLAIM_FILE, srv.CLAIM_ROWS, srv.CLAIM_SEQ)
+        try:
+            srv.CLAIM_FILE = path
+            srv.CLAIM_ROWS, srv.CLAIM_SEQ = [], 0
+            _assert_recovery_keeps_backup(
+                path,
+                backup,
+                "_CLAIMS_RECOVERED_FROM_BACKUP",
+                srv.CLAIM_VERSION,
+                _reload_claims,
+                srv.save_claims,
+            )
+        finally:
+            srv.CLAIM_FILE, srv.CLAIM_ROWS, srv.CLAIM_SEQ = saved
+        print("PERSIST_CLAIMS_BACKUP_OK")
+
+
+def test_trust_backup_survives_save_after_recovery():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "trust.json")
+        backup = {"version": srv.TRUST_VERSION, "receivers": {}, "reported": []}
+        saved = (
+            srv.TRUST_FILE,
+            srv.TRUST_ROWS,
+            set(srv._REPORTED_OUTCOMES),
+        )
+        try:
+            srv.TRUST_FILE = path
+            srv.TRUST_ROWS = {}
+            srv._REPORTED_OUTCOMES.clear()
+            _assert_recovery_keeps_backup(
+                path,
+                backup,
+                "_TRUST_RECOVERED_FROM_BACKUP",
+                srv.TRUST_VERSION,
+                _reload_trust,
+                srv.save_trust,
+            )
+        finally:
+            srv.TRUST_FILE, srv.TRUST_ROWS, reported = saved
+            srv._REPORTED_OUTCOMES.clear()
+            srv._REPORTED_OUTCOMES.update(reported)
+        print("PERSIST_TRUST_BACKUP_OK")
+
+
 def main():
     test_freight_backup_survives_save_after_recovery()
     test_guild_backup_survives_save_after_recovery()
     test_intel_backup_survives_save_after_recovery()
+    test_market_backup_survives_save_after_recovery()
+    test_commissions_backup_survives_save_after_recovery()
+    test_arena_backup_survives_save_after_recovery()
+    test_claims_backup_survives_save_after_recovery()
+    test_trust_backup_survives_save_after_recovery()
     test_lineage_rows_stay_bounded()
     test_legacy_full_rows_do_not_double_count()
     test_foreign_journal_is_kept_and_blocks_writes()

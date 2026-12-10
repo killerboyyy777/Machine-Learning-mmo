@@ -5329,6 +5329,20 @@ def _decode_claims(data, source, path):
     return (rows[-CLAIM_MAX_ENTRIES:], seq), None
 
 
+_CLAIMS_RECOVERED_FROM_BACKUP = False
+
+
+def _set_claims_recovered(value):
+    global _CLAIMS_RECOVERED_FROM_BACKUP
+    _CLAIMS_RECOVERED_FROM_BACKUP = value
+
+
+def _claims_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _CLAIMS_RECOVERED_FROM_BACKUP else 1
+
+
 _CLAIMS_STORE = DURABLE.register(
     durable_state.Adapter(
         name="claims",
@@ -5342,6 +5356,10 @@ _CLAIMS_STORE = DURABLE.register(
         empty=lambda: ([], 0),
         versions=(CLAIM_VERSION,),
         shape_falls_back=True,
+        recovered=durable_state.Ref(
+            lambda: _CLAIMS_RECOVERED_FROM_BACKUP, _set_claims_recovered
+        ),
+        generations=_claims_generations,
     )
 )
 
@@ -5411,6 +5429,20 @@ def _decode_trust(data, source, path):
     return loaded, None
 
 
+_TRUST_RECOVERED_FROM_BACKUP = False
+
+
+def _set_trust_recovered(value):
+    global _TRUST_RECOVERED_FROM_BACKUP
+    _TRUST_RECOVERED_FROM_BACKUP = value
+
+
+def _trust_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _TRUST_RECOVERED_FROM_BACKUP else 1
+
+
 _TRUST_STORE = DURABLE.register(
     durable_state.Adapter(
         name="trust",
@@ -5426,6 +5458,10 @@ _TRUST_STORE = DURABLE.register(
         empty=dict,
         versions=(TRUST_VERSION,),
         shape_falls_back=True,
+        recovered=durable_state.Ref(
+            lambda: _TRUST_RECOVERED_FROM_BACKUP, _set_trust_recovered
+        ),
+        generations=_trust_generations,
     )
 )
 
@@ -5582,6 +5618,20 @@ def _set_market_pending(value):
     _MARKET_PENDING_CLEANUP = value
 
 
+_MARKET_RECOVERED_FROM_BACKUP = False
+
+
+def _set_market_recovered(value):
+    global _MARKET_RECOVERED_FROM_BACKUP
+    _MARKET_RECOVERED_FROM_BACKUP = value
+
+
+def _market_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _MARKET_RECOVERED_FROM_BACKUP else 1
+
+
 _MARKET_STORE = DURABLE.register(
     durable_state.Adapter(
         name="market",
@@ -5597,6 +5647,10 @@ _MARKET_STORE = DURABLE.register(
         shape_falls_back=True,
         dirty=durable_state.Ref(lambda: _market_dirty, _set_market_dirty),
         pending=durable_state.Ref(lambda: _MARKET_PENDING_CLEANUP, _set_market_pending),
+        recovered=durable_state.Ref(
+            lambda: _MARKET_RECOVERED_FROM_BACKUP, _set_market_recovered
+        ),
+        generations=_market_generations,
         block_on_pending_failure=False,
         warn_pending_once=True,
     )
@@ -5726,6 +5780,20 @@ def _set_commissions_pending(value):
     _COMMISSIONS_PENDING_CLEANUP = value
 
 
+_COMMISSIONS_RECOVERED_FROM_BACKUP = False
+
+
+def _set_commissions_recovered(value):
+    global _COMMISSIONS_RECOVERED_FROM_BACKUP
+    _COMMISSIONS_RECOVERED_FROM_BACKUP = value
+
+
+def _commissions_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _COMMISSIONS_RECOVERED_FROM_BACKUP else 1
+
+
 _COMMISSIONS_STORE = DURABLE.register(
     durable_state.Adapter(
         name="commissions",
@@ -5742,6 +5810,10 @@ _COMMISSIONS_STORE = DURABLE.register(
         pending=durable_state.Ref(
             lambda: _COMMISSIONS_PENDING_CLEANUP, _set_commissions_pending
         ),
+        recovered=durable_state.Ref(
+            lambda: _COMMISSIONS_RECOVERED_FROM_BACKUP, _set_commissions_recovered
+        ),
+        generations=_commissions_generations,
         block_on_pending_failure=False,
         warn_pending_once=True,
         on_open_start=_reset_commission_counter,
@@ -15495,6 +15567,7 @@ ARENA_RECENT_SHOW = 10
 
 ARENA_FILE_BLOCKED = False
 _arena_dirty = False
+_ARENA_RECOVERED_FROM_BACKUP = False
 
 
 def mark_arena_dirty():
@@ -15573,6 +15646,17 @@ def _set_arena_dirty(value):
     _arena_dirty = value
 
 
+def _set_arena_recovered(value):
+    global _ARENA_RECOVERED_FROM_BACKUP
+    _ARENA_RECOVERED_FROM_BACKUP = value
+
+
+def _arena_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _ARENA_RECOVERED_FROM_BACKUP else 1
+
+
 _ARENA_STORE = DURABLE.register(
     durable_state.Adapter(
         name="arena",
@@ -15588,6 +15672,10 @@ _ARENA_STORE = DURABLE.register(
         versions=(ARENA_VERSION,),
         blocked=durable_state.Ref(lambda: ARENA_FILE_BLOCKED, _set_arena_blocked),
         dirty=durable_state.Ref(lambda: _arena_dirty, _set_arena_dirty),
+        recovered=durable_state.Ref(
+            lambda: _ARENA_RECOVERED_FROM_BACKUP, _set_arena_recovered
+        ),
+        generations=_arena_generations,
         blocked_save_scope="default",
         clear_dirty_on_save=True,
     )
