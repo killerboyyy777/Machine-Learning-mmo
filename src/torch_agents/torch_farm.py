@@ -133,8 +133,10 @@ class TorchFarm:
         self.dist.broadcast_model(self.agent)
         if self.dist.config.is_distributed:
             self.last_best_score = self.agent.best_score
-        self.steps = int(self.agent.t_step) if loaded else 0
-        if loaded and not loaded_best:
+        self.steps = int(self.agent.t_step)
+        # The broadcast above is rank 0's resume view, so every rank seeds
+        # the same budget even when only some of them read the checkpoint.
+        if not loaded_best and (loaded or self.agent.t_step > 0):
             resumed = checkpoint.read_farm_state(
                 args.weights, self.agent.t_step, getattr(args, "agents", 0)
             )
@@ -170,6 +172,10 @@ class TorchFarm:
         reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
         self.pending_best = float("-inf")
         self._apply_best(reduced)
+        # One collective per reserved step on every rank, so its count is
+        # the one learning-step figure all ranks agree on. Adopting it keeps
+        # the target refresh on the same absolute step everywhere (#1513).
+        self.agent.adopt_learn_step(self.sync.collectives)
 
     def flush_pending_best(self):
         """Carry a final-step score to rank 0 before the process group closes."""

@@ -187,6 +187,11 @@ class TorchProcessGroup(ProcessGroup):
                 "rnd_mean": agent._rnd_mean,
                 "rnd_var": agent._rnd_var,
                 "best_score": agent.best_score,
+                # Counters decide the step budget and the target-refresh
+                # cadence, so a rank that failed to read the checkpoint must
+                # adopt rank 0's view instead of running its own (#1513).
+                "t_step": agent.t_step,
+                "learn_step": agent.learn_step,
             }
         else:
             state = None
@@ -204,6 +209,8 @@ class TorchProcessGroup(ProcessGroup):
         agent._rnd_mean = state["rnd_mean"]
         agent._rnd_var = state["rnd_var"]
         agent.best_score = state["best_score"]
+        agent.t_step = state["t_step"]
+        agent.learn_step = state["learn_step"]
 
     def all_reduce_grads(self, parameters, best=None):
         import torch
