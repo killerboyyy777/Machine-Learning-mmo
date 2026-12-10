@@ -47,6 +47,13 @@ rows stay in the report as non-blocking evidence. The two combat death-rate
 floors also keep a hard worst-seed guard at
 :data:`WORST_SEED_DEATHS_PER_HOUR_MIN` so a quiet seed cannot be averaged
 away.
+
+A band declares the minimum run duration it needs in
+:data:`CHECK_MIN_ELAPSED_S`. Below that horizon it is an ``out_of_horizon``
+skip with the reason recorded, never a coverage failure; a skip inside the
+horizon still fails coverage. The report's ``coverage`` block lists, per
+declared scenario, what the run's horizon could exercise, and ``matrix``
+prints each band's minimum.
 """
 
 import argparse
@@ -649,6 +656,24 @@ CHECKS = (
         True,
     ),
 )
+
+# Minimum run duration each band needs before it can be scored (#1492). Below
+# its horizon a band is an ``out_of_horizon`` skip with the reason recorded,
+# never a coverage failure; a skip inside the horizon still fails coverage.
+# Durations are mechanical, not statistical: the treasury band needs its
+# convergence window, and the stability slopes need the stability profile's
+# 24h series. Bands absent from this table need no minimum. Never raise a
+# minimum to hide a flaky band: fix the band instead. The bank-interest band
+# (#1489) declares its 6h tranche here when it lands.
+CHECK_MIN_ELAPSED_S = {
+    "treasury.band": 1800.0,
+    "treasury.sink_grew": 1800.0,
+    "treasury.not_monotonic": 1800.0,
+    "stability.economic_drift": 86400.0,
+    "stability.level_decline": 86400.0,
+    "stability.score_decline": 86400.0,
+    "stability.population_vitality": 86400.0,
+}
 
 # Metrics that are recorded but have no threshold in issue #537 section 4.
 OBSERVATIONS = (
@@ -1757,8 +1782,10 @@ def _limit_for(check, thresholds):
     return resolve_threshold(thresholds, limit_spec)
 
 
-def _check_row(check, measurements, thresholds):
+def _check_row(check, measurements, thresholds, horizon_s=None):
     check_id, scenario, metric_name, op, _, blocking = check
+    if horizon_s is not None and _min_elapsed_s(check) > horizon_s:
+        return _out_of_horizon_row(check, thresholds, horizon_s)
     value = _metric(measurements, thresholds, metric_name)
     row = {
         "id": check_id,
@@ -1804,6 +1831,90 @@ def _out_of_profile_row(check, profile, thresholds, suffix=""):
         "detail": f"scenario {scenario} is not in profile {profile} scenarios",
         "out_of_profile": True,
     }
+
+
+def _min_elapsed_s(check):
+    """Minimum run duration a band needs; 0 when it needs none."""
+    return CHECK_MIN_ELAPSED_S.get(check[0], 0.0)
+
+
+def _horizon_out(check_id, horizon_s):
+    """True when a band's minimum duration is beyond this horizon."""
+    return CHECK_MIN_ELAPSED_S.get(check_id, 0.0) > horizon_s
+
+
+def _run_horizon_s(measurements, profile):
+    """Declared horizon of one run: its own duration, else the profile's."""
+    meta = measurements.get("meta") or {}
+    duration = _num(meta.get("duration_s"))
+    if duration is None:
+        duration = PROFILES[profile]["duration_s"]
+    return duration
+
+
+def _out_of_horizon_row(check, thresholds, horizon_s, suffix=""):
+    check_id, scenario, metric_name, op, _, _ = check
+    need = _min_elapsed_s(check)
+    return {
+        "id": f"{check_id}{suffix}",
+        "scenario": scenario,
+        "metric": metric_name,
+        "op": op,
+        "value": None,
+        "limit": _limit_for(check, thresholds),
+        "blocking": False,
+        "provisional": False,
+        "status": "skip",
+        "out_of_horizon": True,
+        "min_elapsed_s": need,
+        "horizon_s": horizon_s,
+        "detail": (
+            f"band needs {need:.0f}s of run time; this horizon is {horizon_s:.0f}s"
+        ),
+    }
+
+
+def _coverage_rows(profile, checks, horizon_s):
+    """Per declared coverage scenario: scored, out of horizon, or still skipped."""
+    rows = []
+    for name in PROFILES[profile].get("coverage", ()):
+        own = [
+            check
+            for check in checks
+            if check["scenario"] == name and not check["id"].startswith("coverage.")
+        ]
+        evaluated = [check for check in own if check["status"] in ("pass", "fail")]
+        out = [check for check in own if check.get("out_of_horizon")]
+        needed = [check.get("min_elapsed_s", 0.0) for check in own]
+        if evaluated:
+            status = "scored"
+            reason = ""
+        elif own and len(out) == len(own):
+            status = "out_of_horizon"
+            reason = out[0].get("detail", "")
+        else:
+            status = "skipped"
+            reason = (
+                own[0].get("detail", "no evaluable measurement")
+                if own
+                else "no measurable data in this run"
+            )
+        rows.append(
+            {
+                "name": name,
+                "horizon_s": horizon_s,
+                "min_elapsed_s": max(needed) if needed else 0.0,
+                "status": status,
+                "checks": len(own),
+                "evaluated": len(evaluated),
+                "failing": [
+                    check["id"] for check in evaluated if check["status"] == "fail"
+                ],
+                "out_of_horizon": [check["id"] for check in out],
+                "reason": reason,
+            }
+        )
+    return rows
 
 
 def _median_across(values, op):
@@ -1888,7 +1999,7 @@ def _worst_seed_row(check, seed_rows, seeds):
     return row
 
 
-def _aggregate_rows(runs, thresholds, profile):
+def _aggregate_rows(runs, thresholds, profile, horizon_s):
     """One median-of-seeds row per thresholded metric, plus the guard rows."""
     seed_rows = {}
     for run in runs:
@@ -1904,6 +2015,14 @@ def _aggregate_rows(runs, thresholds, profile):
             rows.append(
                 {
                     **_out_of_profile_row(check, profile, thresholds, ".median"),
+                    "seed": None,
+                }
+            )
+            continue
+        if _min_elapsed_s(check) > horizon_s:
+            rows.append(
+                {
+                    **_out_of_horizon_row(check, thresholds, horizon_s, ".median"),
                     "seed": None,
                 }
             )
@@ -1932,7 +2051,15 @@ def _scenario_rows(profile, checks, derived):
             _metric({"derived": derived}, DEFAULT_THRESHOLDS, m) is not None
             for m in observed
         )
-        if evaluated:
+        out = [c for c in own if c.get("out_of_horizon")]
+        if own and len(out) == len(own):
+            row.update(
+                status="out_of_horizon",
+                reason=out[0].get("detail", ""),
+                evaluated=0,
+                checks=len(own),
+            )
+        elif evaluated:
             row.update(
                 status="ran", reason="", evaluated=len(evaluated), checks=len(own)
             )
@@ -1968,10 +2095,11 @@ def _scenario_rows(profile, checks, derived):
 def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
     """Score one run. Pure: no server, no clock beyond the report stamp."""
     scenarios_for_profile = PROFILES[profile]["scenarios"]
+    horizon_s = _run_horizon_s(measurements, profile)
     checks = []
     for check in CHECKS:
         if check[1] in scenarios_for_profile:
-            checks.append(_check_row(check, measurements, thresholds))
+            checks.append(_check_row(check, measurements, thresholds, horizon_s))
         else:
             checks.append(_out_of_profile_row(check, profile, thresholds))
     derived = measurements.get("derived") or {}
@@ -2064,12 +2192,48 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
                 }
             )
 
+    # Slopes need the stability profile's 24h series (#1492): below that
+    # horizon a failing slope is recorded as an out-of-horizon skip with its
+    # value kept as evidence, never as a blocking failure.
+    for row in checks:
+        if row["id"].startswith("stability.") and _horizon_out(row["id"], horizon_s):
+            need = CHECK_MIN_ELAPSED_S[row["id"]]
+            row.update(
+                status="skip",
+                blocking=False,
+                provisional=False,
+                out_of_horizon=True,
+                min_elapsed_s=need,
+                horizon_s=horizon_s,
+                detail=f"band needs {need:.0f}s of run time; "
+                f"this horizon is {horizon_s:.0f}s",
+            )
+
     # A coverage scenario with no evaluable check is a failed gate:
     # otherwise an empty run would pass with every check skipped. Scenarios
     # whose thresholds need a longer window (or telemetry this build does
     # not expose) record observations instead and are listed as skipped.
     for row in scenarios:
         if row["name"] not in coverage:
+            continue
+        if row["status"] == "out_of_horizon":
+            checks.append(
+                {
+                    "id": f"coverage.{row['name']}",
+                    "scenario": row["name"],
+                    "metric": row["name"],
+                    "op": "coverage",
+                    "value": None,
+                    "limit": "evaluable measurement",
+                    "blocking": False,
+                    "provisional": False,
+                    "status": "skip",
+                    "out_of_horizon": True,
+                    "horizon_s": horizon_s,
+                    "detail": f"scenario {row['name']} is out of horizon: "
+                    f"{row['reason']}",
+                }
+            )
             continue
         if row["status"] != "skipped" or row.get("evaluated"):
             continue
@@ -2092,9 +2256,14 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
     summary = _summarize(checks)
     return {
         "seed": seed,
+        "horizon_s": horizon_s,
         "verdict": "FAIL" if summary["blocking_fail"] else "PASS",
         "checks": checks,
         "scenarios": scenarios,
+        "coverage": {
+            "horizon_s": horizon_s,
+            "scenarios": _coverage_rows(profile, checks, horizon_s),
+        },
         "summary": summary,
     }
 
@@ -2157,7 +2326,9 @@ def _determinism_checks(measurements_by_run, runs):
                 "op": "is",
                 "value": status == "pass",
                 "limit": True,
-                "blocking": True,
+                # A single run cannot prove determinism: without a repeat the
+                # check is an explicit skip, not a blocking verdict (#1492).
+                "blocking": len(fingerprints) >= 2,
                 "provisional": True,
                 "status": status,
                 "detail": detail,
@@ -2208,7 +2379,9 @@ def evaluate_profile(measurements_by_run, thresholds, profile, baseline=None):
         run["verdict"] = "FAIL" if run["summary"]["blocking_fail"] else "PASS"
         for check in run["checks"]:
             all_checks.append({**check, "seed": run["seed"]})
-    all_checks.extend(_aggregate_rows(runs, thresholds, profile))
+    horizons = [run["horizon_s"] for run in runs if run.get("horizon_s") is not None]
+    horizon_s = min(horizons) if horizons else PROFILES[profile]["duration_s"]
+    all_checks.extend(_aggregate_rows(runs, thresholds, profile, horizon_s))
     summary = _summarize(all_checks)
     summary["verdict"] = "FAIL" if summary["blocking_fail"] else "PASS"
     first_derived = (
@@ -2223,11 +2396,16 @@ def evaluate_profile(measurements_by_run, thresholds, profile, baseline=None):
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "profile": profile,
         "provisional_thresholds": True,
+        "horizon_s": horizon_s,
         "thresholds": thresholds,
         "seeds": [run["seed"] for run in runs],
         "runs": runs,
         "checks": all_checks,
         "scenarios": _scenario_rows(profile, all_checks, first_derived),
+        "coverage": {
+            "horizon_s": horizon_s,
+            "scenarios": _coverage_rows(profile, all_checks, horizon_s),
+        },
         "summary": summary,
     }
     if baseline and measurements_by_run:
@@ -2720,7 +2898,12 @@ def _print_verdict(report):
         if check["status"] == "fail":
             print(f"[balance]   FAIL {check['id']}: {check.get('detail', '')}")
     for scenario in report["scenarios"]:
-        if scenario["status"] == "skipped":
+        if scenario["status"] == "out_of_horizon":
+            print(
+                f"[balance]   OUT_OF_HORIZON {scenario['name']}: "
+                f"{scenario['reason']}"
+            )
+        elif scenario["status"] == "skipped":
             print(f"[balance]   SKIP {scenario['name']}: {scenario['reason']}")
 
 
@@ -2752,6 +2935,9 @@ def cmd_matrix(args):
             f"min_agents={spec['min_agents']} seeds={spec['seeds']}\n"
             f"  scenarios={', '.join(spec['scenarios'])}"
         )
+    print("\nbands (minimum run duration before a band is scored):")
+    for check in CHECKS:
+        print(f"  {check[0]:<38} {check[1]:<14} {_min_elapsed_s(check):.0f}s")
     print(
         f"\nbaseline: {DEFAULT_BASELINE} (reference commit {DEFAULT_REFERENCE_COMMIT})"
     )

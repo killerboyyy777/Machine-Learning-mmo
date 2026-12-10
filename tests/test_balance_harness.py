@@ -325,6 +325,8 @@ def test_score_slope_from_leaderboard():
     assert bal._scale_score({"samples": make_samples()}) is None
 
     measurements = make_measurements(profile="stability", alive=16)
+    # The slope bands declare the stability profile's 24h horizon (#1492).
+    measurements["meta"]["duration_s"] = bal.PROFILES["stability"]["duration_s"]
     for index, sample in enumerate(measurements["samples"]):
         sample["state"]["scores"] = [
             {"name": "alpha", "level": 1, "score": 100.0 - index}
@@ -596,6 +598,82 @@ def test_gate_coverage_guard():
     assert row["status"] == "skipped"
     assert "no measurement" in row["reason"], row
     print("GATE_COVERAGE_GUARD_OK")
+
+
+def test_horizon_band_boundary():
+    measurements = make_measurements(profile="gate", alive=16)
+    thresholds = bal.load_thresholds(profile="gate")
+    # The treasury bands need their 30 minute convergence window: a 10 minute
+    # horizon cannot exercise them, so they skip with a reason, not fail.
+    measurements["meta"]["duration_s"] = 600
+    short = bal.evaluate_run(measurements, thresholds, "gate", 700)
+    rows = {row["id"]: row for row in short["checks"]}
+    for check_id in ("treasury.band", "treasury.sink_grew", "treasury.not_monotonic"):
+        row = rows[check_id]
+        assert row["status"] == "skip", row
+        assert row["out_of_horizon"] is True, row
+        assert row["blocking"] is False, row
+        assert "1800s" in row["detail"] and "600s" in row["detail"], row
+
+    # Inside the 4h gate horizon the same bands are scored normally.
+    measurements["meta"]["duration_s"] = 14400
+    long = bal.evaluate_run(measurements, thresholds, "gate", 700)
+    rows = {row["id"]: row for row in long["checks"]}
+    for check_id in ("treasury.band", "treasury.sink_grew", "treasury.not_monotonic"):
+        assert rows[check_id]["status"] == "pass", rows[check_id]
+        assert "out_of_horizon" not in rows[check_id], rows[check_id]
+    print("HORIZON_BAND_BOUNDARY_OK")
+
+
+def test_horizon_coverage_boundary():
+    # Mirrors the 6h bank-interest band (#1489): at 4h it is out of horizon
+    # and its coverage row must not fail; at 12h the same band is scored.
+    measurements = make_measurements(profile="gate", alive=16)
+    thresholds = bal.load_thresholds(profile="gate")
+    saved = dict(bal.CHECK_MIN_ELAPSED_S)
+    try:
+        for check in bal.CHECKS:
+            if check[1] == "economy":
+                bal.CHECK_MIN_ELAPSED_S[check[0]] = 21600.0
+        measurements["meta"]["duration_s"] = 14400
+        short = bal.evaluate_profile(
+            [{"seed": 700, "measurements": measurements}], thresholds, "gate"
+        )
+        assert "coverage.economy" not in _failing(short), short["summary"]
+        row = next(r for r in short["coverage"]["scenarios"] if r["name"] == "economy")
+        assert row["status"] == "out_of_horizon", row
+        assert row["min_elapsed_s"] == 21600.0, row
+
+        measurements["meta"]["duration_s"] = 43200
+        long = bal.evaluate_profile(
+            [{"seed": 700, "measurements": measurements}], thresholds, "gate"
+        )
+        row = next(r for r in long["coverage"]["scenarios"] if r["name"] == "economy")
+        assert row["status"] == "scored", row
+        assert row["evaluated"] >= 1, row
+        assert not row["out_of_horizon"], row
+    finally:
+        bal.CHECK_MIN_ELAPSED_S.clear()
+        bal.CHECK_MIN_ELAPSED_S.update(saved)
+    print("HORIZON_COVERAGE_BOUNDARY_OK")
+
+
+def test_in_horizon_skip_still_blocks_coverage():
+    # An empty 4h gate is inside the treasury horizon, so its skips are not
+    # excused: the economy coverage row still fails.
+    empty = {
+        "meta": {"profile": "gate", "seed": 700, "duration_s": 14400},
+        "samples": [],
+        "derived": {},
+    }
+    report = bal.evaluate_run(empty, bal.load_thresholds(profile="gate"), "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["treasury.band"]["status"] == "skip", rows["treasury.band"]
+    assert not rows["treasury.band"].get("out_of_horizon"), rows["treasury.band"]
+    row = next(r for r in report["coverage"]["scenarios"] if r["name"] == "economy")
+    assert row["status"] == "skipped", row
+    assert "coverage.economy" in _failing(report), report["summary"]
+    print("IN_HORIZON_SKIP_BLOCKS_COVERAGE_OK")
 
 
 def test_acquisition_telemetry_survives_trim_and_derive():
@@ -1020,6 +1098,9 @@ def test_stability_thresholds_are_resolvable_and_flip_verdicts():
     assert stability["min_population_ratio"] == 0.8
 
     measurements = make_measurements(profile="stability", alive=16)
+    # The slope bands declare the stability profile's 24h horizon (#1492);
+    # a shorter run reports them as out_of_horizon instead of failing.
+    measurements["meta"]["duration_s"] = bal.PROFILES["stability"]["duration_s"]
     measurements["derived"]["stability"].update(
         economic_slope=-0.0005,
         level_slope=-0.0005,
@@ -1068,6 +1149,16 @@ def test_stability_thresholds_are_resolvable_and_flip_verdicts():
 def test_determinism_repeats():
     measurements = make_measurements(profile="gate", alive=16)
     thresholds = bal.load_thresholds(profile="gate")
+    # Without a repeat there is nothing to compare: the check is an explicit
+    # skip, not a blocking verdict (#1492).
+    single = bal.evaluate_profile(
+        [{"seed": 700, "measurements": measurements}], thresholds, "gate"
+    )
+    det = [c for c in single["checks"] if c["id"] == "determinism.same_seed.700"]
+    assert len(det) == 1 and det[0]["status"] == "skip", det
+    assert det[0]["blocking"] is False, det
+    assert "repeats" in det[0]["detail"], det
+
     same = bal.evaluate_profile(
         [
             {"seed": 700, "measurements": measurements},
@@ -1078,6 +1169,7 @@ def test_determinism_repeats():
     )
     det = [c for c in same["checks"] if c["id"] == "determinism.same_seed.700"]
     assert len(det) == 1 and det[0]["status"] == "pass", det
+    assert det[0]["blocking"] is True, det
 
     other = copy.deepcopy(measurements)
     other["derived"]["determinism"]["fingerprint"] = "different"
@@ -1522,6 +1614,9 @@ def main():
     test_evaluate_fail_paths()
     test_empty_run_cannot_pass_gate()
     test_gate_coverage_guard()
+    test_horizon_band_boundary()
+    test_horizon_coverage_boundary()
+    test_in_horizon_skip_still_blocks_coverage()
     test_acquisition_telemetry_survives_trim_and_derive()
     test_death_log_survives_trim_and_attributes_deaths()
     test_death_log_is_bounded_deduplicated_and_restart_safe()
