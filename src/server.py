@@ -65,9 +65,11 @@ FREIGHT_FILE = join(DATA_DIR, "freight.json")
 # Arena ratings keep one too: a ladder is durable, while scores.json evicts
 # entries on a TTL and a rating must outlive the session that earned it.
 ARENA_FILE = join(DATA_DIR, "arena.json")
-# The tournament record belongs to the ML side: the server reads it for the
-# read-only bracket view and never writes it.
+# The arena season record: the server drives it from rated matches and
+# publishes the read-only view. The file format belongs to
+# ml.modes.tournament, which owns migration and the newer-version guard.
 TOURNAMENT_FILE = join(DATA_DIR, "arena_tournaments.json")
+SEASON = None
 # Escrowed listings, bids and bounties outlive a score flush, so they get
 # versioned files like the vault does.
 MARKET_FILE = join(DATA_DIR, "market.json")
@@ -15832,6 +15834,7 @@ def _arena_rate_match(match, winner_team):
     )
     del ARENA_HISTORY[:-ARENA_HISTORY_MAX]
     mark_arena_dirty()
+    _record_season_match(sides[1], sides[2], winner_team)
     return deltas
 
 
@@ -15881,8 +15884,50 @@ def arena_rank(name, rows=None):
 _TOURNAMENT_CACHE = (None, None, None)
 
 
+def start_season(path=None):
+    """Open the season record once, when the server process starts."""
+    global SEASON
+    if SEASON is None:
+        SEASON = arena_tournament.SeasonRecord(path=path or TOURNAMENT_FILE)
+    return SEASON
+
+
+def save_season():
+    """Flush a season save that failed earlier. True when nothing is left."""
+    return True if SEASON is None else SEASON.flush()
+
+
+def _record_season_match(team1, team2, winner_team):
+    """Fold one rated match into the server-owned season record.
+
+    A broken season file must not take a match down: the ladder already
+    moved, so the failure is logged and the next match retries.
+    """
+    if SEASON is None:
+        return
+    try:
+        summary = SEASON.record(team1, team2, winner_team)
+    except Exception as e:  # noqa: BLE001 - one record, not the match
+        print(f"[arena] season record failed: {type(e).__name__}: {e}", flush=True)
+        return
+    if not summary["saved"]:
+        print("[arena] season record not saved; retrying on the next match", flush=True)
+    if summary["closed"]:
+        closed = summary["closed"]
+        print(
+            f"[arena] season {closed['season']} closed after "
+            f"{closed['matches']} matches",
+            flush=True,
+        )
+
+
 def tournament_snapshot(path=None):
-    """Read-only bracket and standings view of the tournament record."""
+    """Read-only bracket and standings view of the tournament record.
+
+    It reads the file, not the live SeasonRecord: the dashboard handler runs
+    on its own thread, and a view built from the record while a match was
+    rotating it could iterate a changing table.
+    """
     global _TOURNAMENT_CACHE
     path = path or TOURNAMENT_FILE
     try:
@@ -19319,6 +19364,7 @@ async def main():
     random.seed(int(float(WORLD_SEED)))
     # Atomic writes do not create parents, and an override dir may be new.
     os.makedirs(DATA_DIR, exist_ok=True)
+    start_season()
     log_file = os.environ.get("TEXTMMO_LOG_FILE")
     if log_file:
         _logf = open(log_file, "a", buffering=1)
@@ -19417,6 +19463,7 @@ async def main():
         save_commissions()
         save_intel()
         save_arena()
+        save_season()
         save_freight()
         print("Scores saved. Bye.", flush=True)
 

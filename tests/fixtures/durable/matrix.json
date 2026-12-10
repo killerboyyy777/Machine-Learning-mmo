@@ -465,6 +465,7 @@
       "state": {
         "history": [],
         "league": {
+          "bouts": 0,
           "clamps": 0,
           "past_seasons": [],
           "ratings": {},
@@ -482,6 +483,7 @@
       "state": {
         "history": [],
         "league": {
+          "bouts": 0,
           "clamps": 0,
           "past_seasons": [],
           "ratings": {},
@@ -499,6 +501,7 @@
       "state": {
         "history": [],
         "league": {
+          "bouts": 0,
           "clamps": 0,
           "past_seasons": [],
           "ratings": {},

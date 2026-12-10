@@ -4,9 +4,10 @@ This is a record layer above the league book and the arena ladder, not a
 second ladder. ml.league.LeagueBook owns ratings, standings, bout recording
 and season rotation; this module owns brackets, match history and the
 versioned tournament file that nests one league record. The server keeps the
-authoritative arena ladder in its own file. It imports no server code and
-holds no module-level mutable state, so a run that asks for a new state
-starts clean after any other run.
+authoritative arena ladder in its own file and drives the season record from
+its rated matches through SeasonRecord. It imports no server code and holds
+no module-level mutable state, so a run that asks for a new state starts
+clean after any other run.
 
 Pairings use a private seeded Random. The world RNG stream is untouched, so
 scheduling a tournament cannot shift combat or spawn rolls.
@@ -300,6 +301,100 @@ def run_tournament(
     return tournament, rotate_season(state, matches_per_season)
 
 
+def _unique_names(names):
+    """Non-empty names with case-insensitive duplicates dropped, in order."""
+    seen = set()
+    unique = []
+    for raw in names or []:
+        name = str(raw).strip()
+        key = name.lower()
+        if name and key not in seen:
+            seen.add(key)
+            unique.append(name)
+    return unique
+
+
+class SeasonRecord:
+    """One season file driven by finished matches.
+
+    The server builds one at startup and hands it every rated match, so the
+    season path runs by default instead of waiting for an offline script.
+    Each match becomes one league bout per cross-team pair, a season closes
+    at ``matches_per_season`` with a seeded bracket over the standings, and
+    ratings carry into the next season. The file is the existing versioned
+    tournament record: this class adds no new save format, reads no arena
+    ladder and touches no checkpoint.
+
+    A probe builds one on a scratch path and drives the same path without a
+    server. Writes are atomic and a failed write keeps the record dirty for
+    the next flush; a newer file on disk is never overwritten.
+    """
+
+    def __init__(self, path=None, matches_per_season=None, bracket_size=None):
+        self.path = path or STATE_FILE
+        self.matches_per_season = max(
+            1, _count(matches_per_season or DEFAULT_SEASON_MATCHES)
+        )
+        self.bracket_size = max(2, _count(bracket_size or DEFAULT_BRACKET_SIZE, 1024))
+        self.state = load_state(self.path)
+        self.dirty = False
+
+    def record(self, team1, team2, winner=0):
+        """Fold one finished match in. Returns a summary of what changed.
+
+        ``winner`` is 1, 2 or 0 for a draw, the server's arena result. A bout
+        is one cross-team pair, so a 2v2 match records four. Recording a
+        match can close the season, which runs the bracket and rotates.
+        """
+        one, two = _unique_names(team1), _unique_names(team2)
+        keys = {name.lower() for name in one}
+        score = 0.5 if winner == 0 else 1.0 if winner == 1 else 0.0
+        bouts = 0
+        for left in one:
+            for right in two:
+                if right.lower() in keys:
+                    continue
+                record_match(self.state, left, right, score)
+                bouts += 1
+        closed = self._close_if_due() if bouts else None
+        saved = self.save() if bouts else True
+        return {
+            "bouts": bouts,
+            "season": self.state["league"]["season"],
+            "closed": closed,
+            "saved": saved,
+        }
+
+    def _close_if_due(self):
+        """Run the season final and rotate when the limit is reached."""
+        if self.state["league"]["season_matches"] < self.matches_per_season:
+            return None
+        names = [row["name"] for row in standings(self.state)]
+        if len(names) >= 2:
+            _, closed = run_tournament(
+                self.state,
+                names,
+                seed=self.state["league"]["season"],
+                bracket_size=self.bracket_size,
+                matches_per_season=self.matches_per_season,
+            )
+            return closed
+        return rotate_season(self.state, self.matches_per_season)
+
+    def save(self):
+        """Write the record atomically. False means the file was left alone."""
+        self.dirty = not save_state(self.state, self.path)
+        return not self.dirty
+
+    def flush(self):
+        """Retry one failed save. True when nothing is left unsaved."""
+        return self.save() if self.dirty else True
+
+    def view(self):
+        """The published read-only block, same shape as the server's."""
+        return view(self.state)
+
+
 def _standing_row(row):
     """One display row from a stored standing, or None when it is unusable."""
     if not isinstance(row, dict):
@@ -417,9 +512,13 @@ def view(state):
         "clamps": league["clamps"],
         "standings": standings[:VIEW_STANDINGS],
         "standings_size": len(standings),
+        "rating_total": round(
+            sum(row["rating"] for row in league["ratings"].values()), 2
+        ),
         "past_seasons": seasons,
         "past_season_count": len(league["past_seasons"]),
         "brackets": brackets,
         "bracket_count": len(tournaments),
         "match_count": len(history) if isinstance(history, list) else 0,
+        "bout_count": league["bouts"],
     }

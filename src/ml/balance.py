@@ -789,6 +789,13 @@ CHECKS = (
         True,
     ),
     ("arena.determinism", "arena", "arena.determinism", "is", True, True),
+    # The server-owned season (#66): real matches must land in the record,
+    # and a scratch rotation must close, bracket and freeze a season.
+    ("arena.season_recorded", "arena", "arena.season_recorded", "is", True, True),
+    ("arena.season_conserved", "arena", "arena.season_conserved", "is", True, True),
+    ("arena.season_rotated", "arena", "arena.season_rotated", "is", True, True),
+    ("arena.season_bracketed", "arena", "arena.season_bracketed", "is", True, True),
+    ("arena.season_immutable", "arena", "arena.season_immutable", "is", True, True),
     (
         "liveness.min_agents",
         "liveness",
@@ -860,6 +867,10 @@ OBSERVATIONS = (
     ("determinism", "determinism.fingerprint"),
     ("arena", "arena.ladder_size"),
     ("arena", "arena.steps"),
+    ("arena", "arena.season_played"),
+    ("arena", "arena.season_bouts"),
+    ("arena", "arena.seasons_closed"),
+    ("arena", "arena.season_durable"),
 )
 
 REQUIRED_MEASUREMENT_FIELDS = ("meta", "samples", "derived")
@@ -1169,6 +1180,7 @@ def derive(samples, ledger=None, telemetry=None):
     guild_probe = telemetry.get("guild_probe") or {}
     arena_stats = telemetry.get("arena") or {}
     arena_probe = telemetry.get("arena_probe") or {}
+    season_probe = arena_probe.get("season") or {}
     # The dashboard exposes cumulative player/companion damage in a
     # "combat" block. Prefer that to a separately probed telemetry file so
     # the share is measured even when the harness probes only snapshots.
@@ -1499,6 +1511,15 @@ def derive(samples, ledger=None, telemetry=None):
             "determinism": arena_probe.get("determinism"),
             "fingerprint": arena_probe.get("fingerprint") or "",
             "fingerprint_second": arena_probe.get("fingerprint_second") or "",
+            "seasons_closed": _num(season_probe.get("seasons")),
+            "season_played": _num(season_probe.get("season")),
+            "season_bouts": _num(season_probe.get("bouts")),
+            "season_recorded": season_probe.get("recorded"),
+            "season_conserved": season_probe.get("conserved"),
+            "season_rotated": season_probe.get("rotated"),
+            "season_bracketed": season_probe.get("bracketed"),
+            "season_immutable": season_probe.get("immutable"),
+            "season_durable": season_probe.get("durable"),
             "ladder_size": _num(arena_stats.get("ladder_size")),
             "queues": arena_stats.get("queues") or {},
             "rating_clamps": _num(arena_stats.get("rating_clamps")),
