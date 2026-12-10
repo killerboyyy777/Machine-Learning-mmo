@@ -76,6 +76,34 @@ def linear_bad_checkpoint_check(folder):
     print("LINEAR_BAD_CHECKPOINT_OK")
 
 
+def linear_format_version_check(folder):
+    path = os.path.join(folder, "format-linear.json")
+    agent = LinearQAgent(OBS_SIZE, N_ACTIONS)
+    agent.training_steps = 5
+    agent.save(path)
+    with open(path, encoding="utf-8") as fh:
+        saved = json.load(fh)
+    assert saved["format_version"] == 1, saved
+
+    # A payload without the key is format 1.
+    legacy = dict(saved)
+    del legacy["format_version"]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(legacy, fh)
+    loaded = LinearQAgent(OBS_SIZE, N_ACTIONS)
+    assert loaded.load(path) and loaded.training_steps == 5
+
+    # A newer or malformed format is refused and leaves the live weights alone.
+    for bad in (2, "x", 0, None, True, 1.5):
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(dict(saved, format_version=bad), fh)
+        fresh = LinearQAgent(OBS_SIZE, N_ACTIONS)
+        before = [row[:] for row in fresh.weights]
+        assert not fresh.load(path), bad
+        assert fresh.weights == before, bad
+    print("LINEAR_FORMAT_VERSION_OK")
+
+
 def torch_check(folder):
     path = os.path.join(folder, "torch.pt")
     agent = TorchDQNAgent()
@@ -864,6 +892,7 @@ def freight_station_delivery_persistence_check(folder):
 with tempfile.TemporaryDirectory() as folder:
     linear_check(folder)
     linear_bad_checkpoint_check(folder)
+    linear_format_version_check(folder)
     torch_check(folder)
     version_root_check(folder)
     torch_transactional_load_check(folder)

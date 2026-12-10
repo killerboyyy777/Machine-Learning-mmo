@@ -6,6 +6,8 @@ round-trip needs torch: it covers the save schema and the RND restore chain
 once, through the checkpoint module's interface.
 """
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -18,6 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "torch_agents"))
 
 import checkpoint  # noqa: E402
 from distributed import DistributedConfig  # noqa: E402
+from ml_env import N_ACTIONS, OBS_SIZE  # noqa: E402
 
 
 def test_device_policy():
@@ -83,10 +86,15 @@ def test_rnd_stats_reconcile_once():
     print("RND_RECONCILE_ONCE_OK")
 
 
+def test_frozen_dims():
+    # The 1.x checkpoint contract (#1493): changing either is a 2.0 change.
+    assert (OBS_SIZE, N_ACTIONS) == (228, 69), (OBS_SIZE, N_ACTIONS)
+    print("FROZEN_DIMS_OK")
+
+
 try:
     import torch  # noqa: E402
     from dqn_agent import TorchDQNAgent  # noqa: E402
-    from ml_env import N_ACTIONS, OBS_SIZE  # noqa: E402
 
     HAVE_TORCH = True
 except ImportError as e:
@@ -108,6 +116,7 @@ if HAVE_TORCH:
         "training_steps",
         "learn_step",
         "best_score",
+        "format_version",
         "obs_size",
         "n_actions",
         "policy_input_size",
@@ -260,6 +269,142 @@ if HAVE_TORCH:
         assert checkpoint.resume(agent, primary + ".x", best + ".x") == (False, False)
         print("RESUME_FALLBACK_OK")
 
+    def _matrix_agent(her=False):
+        agent = TorchDQNAgent(her=her, rnd_lambda=0.1)
+        agent.t_step, agent.learn_step, agent.best_score = 9, 4, 1.5
+        agent._rnd_mean, agent._rnd_var = 0.5, 1.5
+        return agent
+
+    def _matrix_save(tmp, name, payload):
+        path = os.path.join(tmp, name + ".pt")
+        torch.save(payload, path)
+        return path
+
+    def _matrix_accepts(tmp, name, payload, her=False, source=None):
+        path = _matrix_save(tmp, name, payload)
+        agent = _matrix_agent(her)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert checkpoint.load(agent, path) is True, (name, out.getvalue())
+        assert agent.t_step == payload.get("training_steps", 0), (name, agent.t_step)
+        if source is not None:
+            for key, value in source.q.state_dict().items():
+                assert torch.equal(agent.q.state_dict()[key], value), (name, key)
+            assert agent.policy_input_size == source.policy_input_size, name
+        return out.getvalue()
+
+    def _matrix_refuses(tmp, name, payload, her, needles):
+        path = _matrix_save(tmp, name, payload)
+        agent = _matrix_agent(her)
+        before_q = {k: v.clone() for k, v in agent.q.state_dict().items()}
+        before_target = {k: v.clone() for k, v in agent.target.state_dict().items()}
+        before_rnd = {k: v.clone() for k, v in agent.rnd_pred.state_dict().items()}
+        before_rnd_target = {
+            k: v.clone() for k, v in agent.rnd_target.state_dict().items()
+        }
+        before_opt = repr(agent.optimizer.state_dict())
+        before_rnd_opt = repr(agent.rnd_opt.state_dict())
+        before_version = agent.ckpt_version
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert checkpoint.load(agent, path) is False, name
+        message = out.getvalue()
+        for needle in needles:
+            assert needle in message, (name, needle, message)
+        for key, value in before_q.items():
+            assert torch.equal(agent.q.state_dict()[key], value), (name, key)
+        for key, value in before_target.items():
+            assert torch.equal(agent.target.state_dict()[key], value), (name, key)
+        for key, value in before_rnd.items():
+            assert torch.equal(agent.rnd_pred.state_dict()[key], value), (name, key)
+        for key, value in before_rnd_target.items():
+            assert torch.equal(agent.rnd_target.state_dict()[key], value), (
+                name,
+                key,
+            )
+        assert repr(agent.optimizer.state_dict()) == before_opt, name
+        assert repr(agent.rnd_opt.state_dict()) == before_rnd_opt, name
+        assert agent.ckpt_version == before_version, name
+        assert (agent.t_step, agent.learn_step, agent.best_score) == (9, 4, 1.5), name
+        assert (agent._rnd_mean, agent._rnd_var) == (0.5, 1.5), name
+
+    def test_compatibility_matrix(tmp):
+        source = _matrix_agent()
+        source.t_step = 456
+        full = checkpoint._payload(source)
+        assert full["format_version"] == 1
+        _matrix_accepts(tmp, "full", full, source=source)
+
+        legacy = dict(full)
+        del legacy["format_version"]
+        _matrix_accepts(tmp, "legacy", legacy, source=source)
+
+        no_rnd = dict(full)
+        for key in (
+            "rnd_pred_state_dict",
+            "rnd_target_state_dict",
+            "rnd_opt_state_dict",
+            "rnd_mean",
+            "rnd_var",
+        ):
+            no_rnd.pop(key)
+        _matrix_accepts(tmp, "no-rnd", no_rnd, source=source)
+
+        _matrix_accepts(
+            tmp,
+            "td-norm-flipped",
+            dict(full, td_norm=not source.td_norm),
+            source=source,
+        )
+
+        her_source = _matrix_agent(her=True)
+        her_source.t_step = 456
+        her_full = checkpoint._payload(her_source)
+        _matrix_accepts(tmp, "her", her_full, her=True, source=her_source)
+        _matrix_refuses(tmp, "her-into-plain", her_full, False, ["policy_input_size"])
+        _matrix_refuses(tmp, "plain-into-her", full, True, ["her=True"])
+
+        for bad in (2, 0, -1, True, None, 1.5, "x"):
+            _matrix_refuses(
+                tmp,
+                "format-%s" % bad,
+                dict(full, format_version=bad),
+                False,
+                ["format_version"],
+            )
+        _matrix_accepts(
+            tmp, "format-float-ok", dict(full, format_version=1.0), source=source
+        )
+        _matrix_refuses(
+            tmp,
+            "obs-fraction",
+            dict(full, obs_size=OBS_SIZE + 0.9),
+            False,
+            ["obs_size"],
+        )
+        _matrix_refuses(
+            tmp,
+            "actions-fraction",
+            dict(full, n_actions=N_ACTIONS + 0.9),
+            False,
+            ["n_actions"],
+        )
+        _matrix_refuses(
+            tmp,
+            "width-garbage",
+            dict(her_full, policy_input_size="x"),
+            True,
+            ["policy_input_size"],
+        )
+        _matrix_refuses(
+            tmp,
+            "width-fraction",
+            dict(her_full, policy_input_size=her_source.policy_input_size + 0.5),
+            True,
+            ["policy_input_size"],
+        )
+        print("COMPATIBILITY_MATRIX_OK")
+
     def test_failed_load_leaves_agent_untouched(tmp):
         path = os.path.join(tmp, "good.pt")
         checkpoint.save(TorchDQNAgent(), path)
@@ -284,10 +429,12 @@ with tempfile.TemporaryDirectory() as folder:
     test_device_policy_without_torch()
     test_sidecar_window(folder)
     test_rnd_stats_reconcile_once()
+    test_frozen_dims()
     if HAVE_TORCH:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
+        test_compatibility_matrix(folder)
         test_failed_load_leaves_agent_untouched(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
