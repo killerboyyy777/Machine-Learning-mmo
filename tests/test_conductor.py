@@ -458,6 +458,54 @@ assert asyncio.run(_crash_check())
 print("DEATH_CRASH_OK")
 
 
+class _CrashCloseEnv(_CloseEnv):
+    async def step(self, action):
+        await asyncio.sleep(0)
+        raise RuntimeError("synthetic crash")
+
+
+async def _crash_closes_env():
+    r = Registry(os.path.join(tmpdir, "crashclose"), max_agents=5)
+    sup = Supervisor(r)
+    r.register("boom", "linear")
+    env = _CrashCloseEnv()
+    await sup.start_agent("boom", lambda aid: env, lambda obs, aid: 0)
+    for _ in range(50):
+        if env.closed:
+            break
+        await asyncio.sleep(0.05)
+    assert "boom" not in sup._tasks
+    assert env.closed, "crash leaked the env"
+    assert r.get("boom").alive is False
+
+
+asyncio.run(_crash_closes_env())
+print("CRASH_CLOSES_ENV_OK")
+
+
+def _faulty_policy(obs, aid):
+    raise ValueError("synthetic policy fault")
+
+
+async def _policy_fault_closes_env():
+    r = Registry(os.path.join(tmpdir, "faultclose"), max_agents=5)
+    sup = Supervisor(r)
+    r.register("fault", "linear")
+    env = _CloseEnv()
+    await sup.start_agent("fault", lambda aid: env, _faulty_policy)
+    for _ in range(50):
+        if env.closed:
+            break
+        await asyncio.sleep(0.05)
+    assert "fault" not in sup._tasks
+    assert env.closed, "policy fault leaked the env"
+    assert r.get("fault").alive is False
+
+
+asyncio.run(_policy_fault_closes_env())
+print("POLICY_FAULT_CLOSES_ENV_OK")
+
+
 async def _reap_death_check():
     r = Registry(os.path.join(tmpdir, "reapdeath"), max_agents=5)
     mlog = MetricsLogger(os.path.join(tmpdir, "reapdeath.jsonl"))
