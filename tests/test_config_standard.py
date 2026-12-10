@@ -141,6 +141,113 @@ def test_noop_save_keeps_bytes_and_hash():
         print("OVERRIDE_DELETE_AND_RESTORE_OK")
 
 
+def test_migration_is_byte_stable_and_once():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "ml").mkdir()
+        server_path = root / "server_config.json"
+        ml_path = root / "ml" / "ml_config.json"
+        server_path.write_text(
+            '{\n  "_comment": "v0",\n\n  "economy": {\n    "TAX_RATE": 0.10\n  }\n}\n',
+            encoding="utf-8",
+        )
+        ml_path.write_text(
+            '{\n  "reward_shaping": {"SOCIAL_PER_ALLY": 0.05}\n}\n', encoding="utf-8"
+        )
+        original_server = server_path.read_bytes()
+        original_ml = ml_path.read_bytes()
+
+        state, message = config_write.migrate_file(str(server_path), "server")
+        assert state == "migrated", (state, message)
+        assert (root / "server_config.json.v0").read_bytes() == original_server
+        assert b'"TAX_RATE": 0.10' in server_path.read_bytes(), "bytes respelled"
+        migrated = server_path.read_bytes()
+        state, message = config_write.migrate_file(str(server_path), "server")
+        assert state == "current" and server_path.read_bytes() == migrated
+
+        state, message = config_write.migrate_file(str(ml_path), "ml")
+        assert state == "migrated", (state, message)
+        assert (root / "ml" / "ml_config.json.v0").read_bytes() == original_ml
+        migrated_ml = ml_path.read_bytes()
+        state, message = config_write.migrate_file(str(ml_path), "ml")
+        assert state == "current" and ml_path.read_bytes() == migrated_ml
+        assert json.loads(migrated_ml)["version"] == 1
+
+        # The editor round-trips the envelope: a no-op save keeps every byte,
+        # and a real edit leaves the version line alone.
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": 0.1}}
+        )
+        assert ok and note == "no changes" and changed == [], (ok, note, changed)
+        assert server_path.read_bytes() == migrated
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": 0.2}}
+        )
+        assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+        assert json.loads(server_path.read_text())["version"] == 1
+        assert b'"version": 1' in server_path.read_bytes()
+
+        # An explicit "version": 0 is the same v0 shape, rewritten in place:
+        # exactly one version line and a second run that writes nothing.
+        zero_path = root / "zero.json"
+        zero_path.write_text(
+            '{\n  "version": 0,\n  "economy": {"TAX_RATE": 0.1}\n}\n',
+            encoding="utf-8",
+        )
+        state, message = config_write.migrate_file(str(zero_path), "server")
+        assert state == "migrated", (state, message)
+        assert zero_path.read_text().count('"version"') == 1, zero_path.read_text()
+        assert json.loads(zero_path.read_text())["version"] == 1
+        migrated_zero = zero_path.read_bytes()
+        state, message = config_write.migrate_file(str(zero_path), "server")
+        assert state == "current" and zero_path.read_bytes() == migrated_zero
+
+        # Version types the loader refuses are not reported as current.
+        for bad in ("true", "1.0"):
+            bad_path = root / "bad.json"
+            bad_path.write_text('{"version": %s}' % bad, encoding="utf-8")
+            state, message = config_write.migrate_file(str(bad_path), "server")
+            assert state == "error", (bad, state, message)
+    print("MIGRATION_BYTE_STABLE_OK")
+
+
+def test_migrate_config_cli():
+    # The CLI always migrates the checkout's ML config too (it is not
+    # redirectable), so pin that it is already versioned before running.
+    assert json.loads((SRC / "ml" / "ml_config.json").read_text())["version"] == 1
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        server_path = root / "server_config.json"
+        mode_path = root / "modes.json"
+        server_path.write_text(
+            '{\n  "economy": {"TAX_RATE": 0.1}\n}\n', encoding="utf-8"
+        )
+        mode_path.write_text('{"arena": {"kill_points": 7}}', encoding="utf-8")
+        command = [
+            sys.executable,
+            str(SRC / "server.py"),
+            "--migrate-config",
+            "--config",
+            str(server_path),
+            "--mode-config",
+            str(mode_path),
+        ]
+        out = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+        assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+        assert json.loads(server_path.read_text())["version"] == 1
+        assert json.loads(mode_path.read_text())["version"] == 1
+        again = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+        assert again.returncode == 0, (again.returncode, again.stdout, again.stderr)
+        assert "already version 1" in again.stdout, again.stdout
+    print("MIGRATE_CLI_OK")
+
+
+def test_shipped_files_declare_version():
+    for path in (SRC / "server_config.json", SRC / "ml" / "ml_config.json"):
+        assert json.loads(path.read_text())["version"] == 1, path
+    print("SHIPPED_VERSION_OK")
+
+
 def test_loaders_apply_named_knobs():
     import server as srv
     import ml.ml_env as ml_env
@@ -201,5 +308,8 @@ if __name__ == "__main__":
     test_server_does_not_import_ml()
     test_knob_coerce_keeps_type()
     test_noop_save_keeps_bytes_and_hash()
+    test_migration_is_byte_stable_and_once()
+    test_migrate_config_cli()
+    test_shipped_files_declare_version()
     test_loaders_apply_named_knobs()
     print("ALL_CONFIG_STANDARD_OK")
