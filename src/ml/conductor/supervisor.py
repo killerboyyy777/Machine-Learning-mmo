@@ -153,6 +153,7 @@ class AgentTask:
         # instance; a task built on its own lazily gets one (#176 review).
         self._policy_executor = policy_executor
         self._policy_released = False
+        self._env_closed = False
         self._own_executor = None
         self._policy_arity = None  # probed from the fn signature once
         self.task = None
@@ -396,11 +397,11 @@ class AgentTask:
         if self.task and not self.task.done():
             self.task.cancel()
 
-    async def aclose(self):
-        """Stop the task AND close its env. Without the env close, the
-        socket (and its reader task) stays open server-side: the server
-        keeps a live, logged-in ghost that counts as online forever."""
-        self.cancel()
+    async def _close_env(self):
+        """Retire plugin state and close the env, at most once."""
+        if self._env_closed:
+            return
+        self._env_closed = True
         # A shared slot plugin keeps per-env state keyed by env identity. Give
         # it the chance to drop that state before the env goes away, whether
         # or not this env's close() was wrapped by the plugin.
@@ -417,6 +418,13 @@ class AgentTask:
                 await env_close()
             except Exception:
                 pass
+
+    async def aclose(self):
+        """Stop the task AND close its env. Without the env close, the
+        socket (and its reader task) stays open server-side: the server
+        keeps a live, logged-in ghost that counts as online forever."""
+        self.cancel()
+        await self._close_env()
 
 
 class Supervisor:
@@ -749,6 +757,9 @@ class Supervisor:
                 if self._lifecycle.owns(at.agent_id, at):
                     self._lifecycle.pop_task(at.agent_id)
                     self._lifecycle.drop_specs((at.agent_id,))
+                    # A crash or policy fault leaves the task out of _tasks,
+                    # so reap()/stop_all() can never close its env.
+                    await at._close_env()
             self._release_policy(at)
             # The agent isn't running anymore (cancelled, crashed, or
             # reaped): drop it from the mixer too, or dead ids pile up in
