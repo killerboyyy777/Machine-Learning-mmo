@@ -229,6 +229,7 @@ jobs:
       - run: python tests/test_farm_resume.py
       - run: python tests/test_training_loops.py
       - run: python tests/test_audit_fixes.py
+      - run: python tests/test_pbt.py
       # torchrun sets RANK/WORLD_SIZE/LOCAL_RANK; the smoke needs no server.
       - name: Distributed torchrun smoke
         env:
