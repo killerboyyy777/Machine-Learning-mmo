@@ -5891,6 +5891,13 @@ tax_treasury = float(WORLD_SEED)
 tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
 _last_bank_interest_ts = time.time()
+# Lifetime interest accounting since process start (#1489). A sampled bank
+# balance cannot tell interest from a deposit or any other bank credit, so the
+# tick records what it paid and which source funded it.
+_bank_interest_ticks = 0
+_bank_interest_paid = 0
+_bank_interest_paid_treasury = 0
+_bank_interest_paid_mint = 0
 
 # Claim and trust state is separate from intel: a newer version loads empty
 # and blocks saves until an operator moves the file aside.
@@ -7611,16 +7618,23 @@ def _bank_snapshot():
         "rates": list(BANK_INTEREST_RATES),
         "funding": "treasury" if BANK_INTEREST_SOURCE == 0 else "mint",
         "last_tick": _last_bank_interest_ts,
+        "interest_ticks": _bank_interest_ticks,
+        "interest_paid": _bank_interest_paid,
+        "interest_paid_treasury": _bank_interest_paid_treasury,
+        "interest_paid_mint": _bank_interest_paid_mint,
     }
 
 
 async def tick_bank_interest(now=None, force=False):
     """Pay one interest tick from the configured source; return the payments."""
     global _last_bank_interest_ts, tax_treasury
+    global _bank_interest_ticks, _bank_interest_paid
+    global _bank_interest_paid_treasury, _bank_interest_paid_mint
     now = time.time() if now is None else now
     if not force and now - _last_bank_interest_ts < BANK_INTEREST_SECONDS:
         return []
     _last_bank_interest_ts = now
+    _bank_interest_ticks += 1
     payments = []
     funding = "treasury" if BANK_INTEREST_SOURCE == 0 else "mint"
     for key, entry in list(SCORES.items()):
@@ -7638,6 +7652,11 @@ async def tick_bank_interest(now=None, force=False):
         if paid <= 0:
             continue
         entry["gold_bank"] = balance + paid
+        _bank_interest_paid += paid
+        if BANK_INTEREST_SOURCE == 0:
+            _bank_interest_paid_treasury += paid
+        else:
+            _bank_interest_paid_mint += paid
         payments.append(
             {
                 "player": entry.get("display_name", key),

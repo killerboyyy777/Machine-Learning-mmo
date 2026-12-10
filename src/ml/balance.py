@@ -105,6 +105,18 @@ DEFAULT_THRESHOLDS = {
         "band_pct_of_reserve": 10.0,
         "steady_after_s": 1800.0,
     },
+    "bank": {
+        # A 6h tranche means a 12h seed pays at least once; a zero payment is
+        # a loop that never ran, not a quiet world.
+        "min_paid": 1,
+        # The bank credit and the source debit are the same integer gold; one
+        # gold of slack covers a sample taken between the credit and the read.
+        "max_source_drift": 1,
+        # Funding 0 is a transfer and must never mint.
+        "max_mint_on_treasury": 0,
+        # Per account and per tick a payout cannot exceed the cap.
+        "max_cap_excess": 0,
+    },
     "combat": {
         # Civilian rooms are most of the map and the normal hunting ground, so
         # their share of deaths is high by construction; the share check only
@@ -578,6 +590,46 @@ CHECKS = (
         True,
     ),
     (
+        "bank.paid",
+        "economy",
+        "economy.interest_paid",
+        ">=",
+        ("bank", "min_paid"),
+        True,
+    ),
+    (
+        "bank.source_drift",
+        "economy",
+        "bank.source_drift",
+        "<=",
+        ("bank", "max_source_drift"),
+        True,
+    ),
+    (
+        "bank.mint_on_treasury",
+        "economy",
+        "bank.mint_on_treasury",
+        "<=",
+        ("bank", "max_mint_on_treasury"),
+        True,
+    ),
+    (
+        "bank.cap_excess",
+        "economy",
+        "bank.cap_excess",
+        "<=",
+        ("bank", "max_cap_excess"),
+        True,
+    ),
+    (
+        "bank.treasury_negative",
+        "economy",
+        "bank.treasury_negative",
+        "is",
+        False,
+        True,
+    ),
+    (
         "combat.civ_deaths_per_hour",
         "combat",
         "combat.civ_deaths_per_hour",
@@ -836,12 +888,18 @@ CHECKS = (
 # Durations are mechanical, not statistical: the treasury band needs its
 # convergence window, and the stability slopes need the stability profile's
 # 24h series. Bands absent from this table need no minimum. Never raise a
-# minimum to hide a flaky band: fix the band instead. The bank-interest band
-# (#1489) declares its 6h tranche here when it lands.
+# minimum to hide a flaky band: fix the band instead.
 CHECK_MIN_ELAPSED_S = {
     "treasury.band": 1800.0,
     "treasury.sink_grew": 1800.0,
     "treasury.not_monotonic": 1800.0,
+    # The bank pays one tranche every 6h, so a shorter run can observe no
+    # payment at all (#1489). A 12h campaign horizon pays at least once.
+    "bank.paid": 21600.0,
+    "bank.source_drift": 21600.0,
+    "bank.mint_on_treasury": 21600.0,
+    "bank.cap_excess": 21600.0,
+    "bank.treasury_negative": 21600.0,
     "stability.economic_drift": 86400.0,
     "stability.level_decline": 86400.0,
     "stability.score_decline": 86400.0,
@@ -1162,6 +1220,106 @@ def _telemetry(samples):
     }
 
 
+def _bank_measurement(rows):
+    """Interest paid and its conservation identity from the bank samples.
+
+    ``paid`` is the lifetime counter delta, not a bank-balance delta: a
+    deposit, a bid refund or a market payout also raises a bank balance, so
+    only the tick's own counter proves what interest credited. The counters
+    reset on a server restart, so a drop starts a new segment and the run
+    records the restart instead of reporting a negative payment.
+    """
+    block = {
+        "funding": None,
+        "mint_run": False,
+        "ticks": None,
+        "paid": None,
+        "paid_treasury": None,
+        "paid_mint": None,
+        "source_drift": None,
+        "mint_on_treasury": None,
+        "cap_max": None,
+        "accounts_max": None,
+        "cap_excess": None,
+        "total_end": None,
+        "total_max": None,
+        "treasury_min": None,
+        "treasury_decrease": None,
+        "treasury_gap": None,
+        "restarts": 0,
+    }
+    if not rows:
+        return block
+    counters = ("ticks", "paid", "paid_treasury", "paid_mint")
+    base = rows[0]
+    restarts = 0
+    for previous, current in pairwise(rows):
+        if any(
+            previous[key] is not None
+            and current[key] is not None
+            and current[key] < previous[key]
+            for key in counters
+        ):
+            restarts += 1
+            base = current
+    end = rows[-1]
+    fundings = sorted({str(row["funding"]) for row in rows if row["funding"]})
+    funding = fundings[0] if len(fundings) == 1 else ("mixed" if fundings else None)
+
+    def delta(key):
+        start, finish = base.get(key), end.get(key)
+        if start is None or finish is None or finish < start:
+            return None
+        return round(finish - start, 3)
+
+    ticks = delta("ticks")
+    paid = delta("paid")
+    paid_treasury = delta("paid_treasury")
+    paid_mint = delta("paid_mint")
+    caps = [row["cap"] for row in rows if row["cap"] is not None]
+    cap = max(caps) if caps else None
+    accounts_max = max(row["accounts"] for row in rows)
+    source_drift = None
+    if paid is not None and paid_treasury is not None and paid_mint is not None:
+        source_drift = round(paid - paid_treasury - paid_mint, 3)
+    cap_excess = None
+    if paid is not None and ticks is not None and cap is not None and accounts_max:
+        cap_excess = round(paid - cap * ticks * accounts_max, 3)
+    totals = [row["total"] for row in rows if row["total"] is not None]
+    treasuries = [row["treasury"] for row in rows if row["treasury"] is not None]
+    treasury_decrease = None
+    if len(treasuries) >= 2:
+        treasury_decrease = round(
+            sum(max(0.0, before - after) for before, after in pairwise(treasuries)), 3
+        )
+    treasury_gap = None
+    if paid_treasury is not None and treasury_decrease is not None:
+        # Taxes and standing bounties move the treasury between samples too,
+        # so the sampled decrease undercounts the interest debit. The gap is
+        # evidence for the campaign, not a band.
+        treasury_gap = round(paid_treasury - treasury_decrease, 3)
+    block.update(
+        funding=funding,
+        mint_run=funding == "mint",
+        ticks=ticks,
+        paid=paid,
+        paid_treasury=paid_treasury,
+        paid_mint=paid_mint,
+        source_drift=source_drift,
+        mint_on_treasury=paid_mint if funding == "treasury" else None,
+        cap_max=cap,
+        accounts_max=accounts_max,
+        cap_excess=cap_excess,
+        total_end=totals[-1] if totals else None,
+        total_max=max(totals) if totals else None,
+        treasury_min=min(treasuries) if treasuries else None,
+        treasury_decrease=treasury_decrease,
+        treasury_gap=treasury_gap,
+        restarts=restarts,
+    )
+    return block
+
+
 def derive(samples, ledger=None, telemetry=None):
     """Fold raw samples into the metric contract the checks consume.
 
@@ -1200,6 +1358,7 @@ def derive(samples, ledger=None, telemetry=None):
     sunk = []
     tax_pct = None
     trade_counts = []
+    bank_rows = []
     death_tracking = {}
     deaths = 0.0
     last_players = []
@@ -1237,6 +1396,22 @@ def derive(samples, ledger=None, telemetry=None):
         treasury = _first_number((tables.get("treasury"), market.get("treasury")))
         if treasury is not None:
             treasury_series.append({"t": round(t, 1), "value": treasury})
+        bank = state.get("bank")
+        if isinstance(bank, dict) and bank:
+            bank_rows.append(
+                {
+                    "t": round(t, 1),
+                    "total": _num(bank.get("total")),
+                    "accounts": len(state.get("scores") or []),
+                    "cap": _num(bank.get("interest_cap")),
+                    "funding": bank.get("funding"),
+                    "ticks": _num(bank.get("interest_ticks")),
+                    "paid": _num(bank.get("interest_paid")),
+                    "paid_treasury": _num(bank.get("interest_paid_treasury")),
+                    "paid_mint": _num(bank.get("interest_paid_mint")),
+                    "treasury": treasury,
+                }
+            )
         if reserve is None:
             reserve = _num(market.get("reserve"))
         value = _num(market.get("sunk_lifetime"))
@@ -1408,6 +1583,8 @@ def derive(samples, ledger=None, telemetry=None):
     if npc_ai_flee_started is not None and npc_ai_flee_succeeded is not None:
         npc_ai_flee_delta = round(npc_ai_flee_succeeded - npc_ai_flee_started, 3)
 
+    bank = _bank_measurement(bank_rows)
+
     return {
         "treasury": {
             "reserve": reserve,
@@ -1416,9 +1593,11 @@ def derive(samples, ledger=None, telemetry=None):
             "sunk_end": sunk[-1] if sunk else None,
             "tax_effective_pct": tax_pct,
         },
+        "bank": bank,
         "economy": {
             "tax_effective_pct": tax_pct,
             "sunk_lifetime": sunk[-1] if sunk else None,
+            "interest_paid": bank["paid"],
         },
         "combat": {
             "deaths": round(deaths, 3),
@@ -1786,6 +1965,7 @@ def _treasury_points(measurements, thresholds):
 def _metric(measurements, thresholds, name):
     derived = measurements.get("derived") or {}
     treasury = derived.get("treasury") or {}
+    bank = derived.get("bank") or {}
     economy = derived.get("economy") or {}
     combat = derived.get("combat") or {}
     craft = derived.get("craft") or {}
@@ -1806,6 +1986,11 @@ def _metric(measurements, thresholds, name):
         value = conservation.get("gold_drift")
         return abs(value) if value is not None else None
     if name == "treasury.band_pct":
+        if bank.get("mint_run"):
+            # A mint-funded run inflates the bank instead of draining the
+            # treasury, so its treasury distance is not evidence about the
+            # interest sink (#1489).
+            return None
         points, _ = _treasury_points(measurements, thresholds)
         reserve = _num(treasury.get("reserve"))
         if not points or not reserve:
@@ -1910,6 +2095,18 @@ def _metric(measurements, thresholds, name):
         if field in ("gold_delta", "items_delta"):
             return abs(value) if value is not None else None
         return value
+    if name == "economy.interest_paid":
+        return bank.get("paid")
+    if name == "bank.source_drift":
+        value = bank.get("source_drift")
+        return abs(value) if value is not None else None
+    if name == "bank.mint_on_treasury":
+        return bank.get("mint_on_treasury")
+    if name == "bank.cap_excess":
+        return bank.get("cap_excess")
+    if name == "bank.treasury_negative":
+        minimum = bank.get("treasury_min")
+        return None if minimum is None else minimum < 0
     if name == "npc_ai_v2.telemetry_present":
         # Absent block is None (so the scenario is a skipped coverage gap),
         # not False: an empty run must fail coverage.npc_ai_v2, not a
@@ -1987,9 +2184,18 @@ def _check_row(check, measurements, thresholds, horizon_s=None):
 
     if value is None:
         row["status"] = "skip"
-        row["detail"] = (
-            f"no measurement for {metric_name} in this run; see the scenario reason"
-        )
+        bank_block = (measurements.get("derived") or {}).get("bank") or {}
+        if metric_name == "treasury.band_pct" and bank_block.get("mint_run"):
+            row["mint_run"] = True
+            row["detail"] = (
+                "mint funding: interest inflates the bank instead of draining "
+                "the treasury, so this band is not evidence for the run (#1489)"
+            )
+        else:
+            row["detail"] = (
+                f"no measurement for {metric_name} in this run; "
+                "see the scenario reason"
+            )
         return row
     try:
         ok = _passes(value, op, row["limit"])
@@ -2716,6 +2922,7 @@ def fetch_state(http_url, timeout=10.0):
 def _trim_state(state, seen_death_ids=None):
     """Keep only derivation inputs and newly observed death-log rows."""
     market = state.get("market") or {}
+    bank = state.get("bank") or {}
     quests = state.get("quests") or {}
     death_log = []
     for entry in (state.get("death_log") or [])[-400:]:
@@ -2784,6 +2991,22 @@ def _trim_state(state, seen_death_ids=None):
                 }
                 for h in (market.get("history") or [])[-50:]
             ],
+        },
+        # The bank counters are what tells interest apart from a deposit or a
+        # refund; the balances alone cannot.
+        "bank": {
+            "total": bank.get("total"),
+            "players": [
+                {"name": p.get("name"), "bank": p.get("bank")}
+                for p in (bank.get("players") or [])
+            ],
+            "interest_seconds": bank.get("interest_seconds"),
+            "interest_cap": bank.get("interest_cap"),
+            "funding": bank.get("funding"),
+            "interest_ticks": bank.get("interest_ticks"),
+            "interest_paid": bank.get("interest_paid"),
+            "interest_paid_treasury": bank.get("interest_paid_treasury"),
+            "interest_paid_mint": bank.get("interest_paid_mint"),
         },
         "players": [
             {
