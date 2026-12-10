@@ -387,9 +387,11 @@ CURRICULUM_THRESHOLDS = (0, 10, 30, 60)  # min score to enter each stage
 # ---------------------------------------------------------------------------
 # Optional config file: ml_config.json overrides reward shaping constants.
 # ---------------------------------------------------------------------------
-_ML_CONFIG_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "ml_config.json"
-)
+# The server owns where operator config lives (server._config_file): the
+# bundled file in a checkout, the persistent data dir in a frozen bundle, and
+# the dashboard editor writes exactly that path. Reading its answer keeps one
+# owner, so an edit cannot land in a file training never opens (#1539).
+_ML_CONFIG_FILE = srv._ML_CONFIG_FILE
 
 
 def _apply_ml_config():

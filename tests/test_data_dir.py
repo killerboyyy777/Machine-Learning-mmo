@@ -69,17 +69,26 @@ ml_config = os.path.join(srv.DATA_DIR, "ml", "ml_config.json")
 assert srv.CONFIG_FILE == config, srv.CONFIG_FILE
 assert srv._ML_CONFIG_FILE == ml_config, srv._ML_CONFIG_FILE
 assert os.path.isfile(config) and os.path.isfile(ml_config)
+import ml.ml_env as ml_env
+
+assert ml_env._ML_CONFIG_FILE == ml_config, ml_env._ML_CONFIG_FILE
 if os.environ["PROBE_PHASE"] == "edit":
     with open(config, encoding="utf-8") as handle:
         payload = json.load(handle)
     payload.setdefault("limits", {})["MAX_PLAYERS_PER_ROOM"] = 13
     with open(config, "w", encoding="utf-8") as handle:
         json.dump(payload, handle)
+    with open(ml_config, encoding="utf-8") as handle:
+        ml_payload = json.load(handle)
+    ml_payload.setdefault("reward_shaping", {})["SOCIAL_PER_ALLY"] = 0.2
+    with open(ml_config, "w", encoding="utf-8") as handle:
+        json.dump(ml_payload, handle)
     print("FROZEN_EDIT_OK")
 else:
     # A second start keeps the edited value: the extraction dir is gone,
     # the data dir is not.
     assert srv.MAX_PLAYERS_PER_ROOM == 13, srv.MAX_PLAYERS_PER_ROOM
+    assert ml_env.SOCIAL_PER_ALLY == 0.2, ml_env.SOCIAL_PER_ALLY
     print("FROZEN_RELOAD_OK")
 """
 
