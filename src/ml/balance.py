@@ -326,6 +326,7 @@ PROFILES = {
         "duration_s": 86400.0,
         "agents": 20,
         "min_agents": 16,
+        "stability_bands": True,
         "seeds": (700, 701, 702),
         "slots": (
             "linear",
@@ -436,6 +437,7 @@ PROFILES = {
         "duration_s": 86400.0,
         "agents": 20,
         "min_agents": 16,
+        "stability_bands": True,
         "seeds": (700, 701, 702),
         "slots": (
             "linear",
@@ -2288,7 +2290,7 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
     derived = measurements.get("derived") or {}
     coverage = PROFILES[profile].get("coverage", ())
 
-    if profile == "stability":
+    if PROFILES[profile].get("stability_bands"):
         stability = derived.get("stability") or {}
         economic_slope = _num(stability.get("economic_slope"))
         level_slope = _num(stability.get("level_slope"))
@@ -3340,7 +3342,10 @@ async def _campaign(args, campaign):
             {
                 "id": horizon["id"],
                 "profile": profile,
-                "duration_s": spec["duration_s"],
+                # The effective values, so the index agrees with the
+                # measurement files even under --duration/--agents.
+                "duration_s": args.duration or spec["duration_s"],
+                "agents": args.agents or spec["agents"],
                 "seeds": list(spec["seeds"]),
                 "repeats": repeats,
                 "runs": runs,

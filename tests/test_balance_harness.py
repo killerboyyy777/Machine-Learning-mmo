@@ -702,6 +702,34 @@ def test_stability_slope_below_horizon_is_not_a_coverage_failure():
     print("STABILITY_SLOPE_BELOW_HORIZON_OK")
 
 
+def test_stability_24h_scores_the_slope_bands():
+    # The campaign H3 profile must score the same slope bands as stability:
+    # a bad slope there is a false PASS if the block keys on the old name.
+    measurements = make_measurements(profile="stability-24h", alive=16)
+    measurements["meta"]["duration_s"] = bal.PROFILES["stability-24h"]["duration_s"]
+    measurements["derived"]["stability"].update(
+        economic_slope=-0.0005,
+        level_slope=-0.0005,
+        score_slope=-0.0005,
+        population_ratio=0.75,
+    )
+    report = bal.evaluate_run(
+        measurements,
+        bal.load_thresholds(profile="stability-24h"),
+        "stability-24h",
+        700,
+    )
+    failing = _failing(report)
+    for check_id in (
+        "stability.economic_drift",
+        "stability.level_decline",
+        "stability.score_decline",
+        "stability.population_vitality",
+    ):
+        assert check_id in failing, (check_id, failing)
+    print("STABILITY_24H_SLOPES_OK")
+
+
 def test_mixed_horizons_keep_a_long_run_failure():
     # One short and one long stored run: the long seed's failed band decides
     # the median instead of hiding behind the short seed's horizon skip.
@@ -754,6 +782,13 @@ def _campaign_measurements(profile, seed):
     measurements = make_measurements(profile=profile, seed=seed, alive=16)
     measurements["meta"]["duration_s"] = bal.PROFILES[profile]["duration_s"]
     measurements["derived"]["acquisition"]["drop_rate"] = 0.5
+    if profile == "stability-24h":
+        measurements["derived"]["stability"].update(
+            economic_slope=0.001,
+            level_slope=0.001,
+            score_slope=0.001,
+            population_ratio=1.0,
+        )
     return measurements
 
 
@@ -821,6 +856,8 @@ def test_campaign_index():
             assert h0["repeats"] == 2
             assert h0["seeds"] == [700, 701]
             assert [run["seed"] for run in h0["runs"]] == [700, 700, 701, 701]
+            # Repeats share a seed but must never share a measurement file.
+            assert len({run["measurements"] for run in h0["runs"]}) == 4
             for row in index["horizons"]:
                 assert row["verdict"] == "PASS", row
                 assert os.path.isfile(row["report"]), row
@@ -1835,6 +1872,7 @@ def main():
     test_horizon_coverage_boundary()
     test_in_horizon_skip_still_blocks_coverage()
     test_stability_slope_below_horizon_is_not_a_coverage_failure()
+    test_stability_24h_scores_the_slope_bands()
     test_mixed_horizons_keep_a_long_run_failure()
     test_campaign_profiles()
     test_campaign_index()
