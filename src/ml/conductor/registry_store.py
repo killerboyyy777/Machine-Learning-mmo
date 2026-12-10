@@ -39,6 +39,23 @@ class RegistryStore:
     def __init__(self, base_dir):
         self.base_dir = Path(base_dir)
 
+    def _contained_checkpoint(self, checkpoint_path):
+        """Resolve a checkpoint path, or None when it leaves the registry root.
+
+        A lexical relative_to() check accepts "root/../victim", but the
+        filesystem follows ".." and symlinks on use, so containment is decided
+        on the resolved path (#1486).
+        """
+        if not checkpoint_path:
+            return None
+        try:
+            root = self.base_dir.resolve()
+            target = Path(checkpoint_path).resolve()
+            target.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return target
+
     def registry_path(self, path=None):
         return path or str(self.base_dir / "registry.json")
 
@@ -87,8 +104,9 @@ class RegistryStore:
             json.dump(goal or {}, f, indent=2)
         with open(d / "parent_id", "w") as f:
             f.write(parent_id or "")
-        if checkpoint_path and os.path.isfile(checkpoint_path):
-            shutil.copyfile(checkpoint_path, d / "ckpt")
+        ckpt = self._contained_checkpoint(checkpoint_path)
+        if ckpt is not None and ckpt.is_file():
+            shutil.copyfile(ckpt, d / "ckpt")
 
     def load_lineage(self, agent_id):
         """Read back a lineage record, or None when there is none."""
@@ -164,11 +182,8 @@ class RegistryStore:
 
     def remove_checkpoint(self, checkpoint_path):
         """Delete a checkpoint owned by the registry; returns its path."""
-        if not checkpoint_path or not os.path.isfile(checkpoint_path):
+        target = self._contained_checkpoint(checkpoint_path)
+        if target is None or not target.is_file():
             return None
-        try:
-            Path(checkpoint_path).relative_to(self.base_dir)
-        except ValueError:
-            return None
-        os.remove(checkpoint_path)
+        os.remove(target)
         return checkpoint_path
