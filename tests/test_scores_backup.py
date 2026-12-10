@@ -89,6 +89,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert srv.load_scores() == expected["scores"]
         print("RECOVER_OK")
 
+        # A versioned envelope with a null table is torn, not the pre-version
+        # flat format: decoding it as empty would let the next save evict the
+        # readable backup (#1525).
+        with open(db, "w") as f:
+            json.dump({"version": srv.SCORES_VERSION, "scores": None}, f)
+        assert srv.load_scores() == expected["scores"]
+        print("NULL_TABLE_RETRIES_BACKUP_OK")
+
         # A failed final replace must not leave the live path absent (#810):
         # backups are copied, never moved, so the old live file survives.
         with open(db, "w") as f:

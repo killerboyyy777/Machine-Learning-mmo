@@ -2294,7 +2294,10 @@ def _normalize_score_entry(entry):
 
 def _decode_scores(data, source, path):
     entries = data.get("scores")
-    if entries is None:
+    if entries is None and "version" not in data:
+        # Only a pre-version file is a flat table. A versioned envelope with
+        # a null table is torn, and decoding it as empty would let the next
+        # save evict the readable backups (#1525).
         entries = {k: v for k, v in data.items() if k != "version"}
     if not isinstance(entries, dict):
         # A torn primary must not hide a good backup (#1385).
@@ -19389,6 +19392,10 @@ async def main():
             loop.add_signal_handler(sig, stop.set)
         except (NotImplementedError, ValueError, OSError, RuntimeError):
             pass
+    # A process that never bound a listener must not write state: the
+    # snapshot it loaded can be older than the running server's, and the
+    # first save also rotates the backup generations (#1527).
+    served = False
     try:
         if VERBOSE:
             print(
@@ -19412,6 +19419,7 @@ async def main():
             game_server.close()
             await game_server.wait_closed()
             raise
+        served = True
         bg_tasks.extend(
             [
                 asyncio.create_task(_run_resilient("npc_ai", npc_ai_loop)),
@@ -19456,16 +19464,19 @@ async def main():
                 except (asyncio.CancelledError, Exception):
                     pass
     finally:
-        save_scores()
-        save_companions()
-        save_guilds()
-        save_market()
-        save_commissions()
-        save_intel()
-        save_arena()
-        save_season()
-        save_freight()
-        print("Scores saved. Bye.", flush=True)
+        if served:
+            save_scores()
+            save_companions()
+            save_guilds()
+            save_market()
+            save_commissions()
+            save_intel()
+            save_arena()
+            save_season()
+            save_freight()
+            print("Scores saved. Bye.", flush=True)
+        else:
+            print("Never bound a listener; state not saved.", flush=True)
 
 
 def parse_args(argv=None):

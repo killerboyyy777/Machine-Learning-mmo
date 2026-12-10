@@ -5178,6 +5178,31 @@ async def main():
     for _sfx in ("", ".1", ".2"):
         _p = srv.SCORES_FILE + _sfx
         saved_scores[_sfx] = read_bytes(_p) if _os.path.exists(_p) else None
+    # #1527: a process that never bound a listener must not save any state
+    # or rotate the backups it just loaded.
+    _save_names = (
+        "save_scores",
+        "save_companions",
+        "save_guilds",
+        "save_market",
+        "save_commissions",
+        "save_intel",
+        "save_arena",
+        "save_season",
+        "save_freight",
+    )
+    _real_saves = {_name: getattr(srv, _name) for _name in _save_names}
+    _save_calls = []
+
+    def _spy_save(_name):
+        def spy(*args, **kwargs):
+            _save_calls.append(_name)
+            return True
+
+        return spy
+
+    for _name in _save_names:
+        setattr(srv, _name, _spy_save(_name))
     try:
         srv.PORT, srv.GM_PORT, srv.HTTP_PORT = 18771, squat_port, 18772
         try:
@@ -5186,12 +5211,15 @@ async def main():
         except OSError:
             raised = True
         assert raised, "main() must propagate the GM bind failure"
+        assert _save_calls == [], f"failed bind wrote state: {_save_calls}"
         probe = _socket.socket()
         try:
             probe.bind(("127.0.0.1", 18771))  # free again: listener closed
         finally:
             probe.close()
     finally:
+        for _name, _fn in _real_saves.items():
+            setattr(srv, _name, _fn)
         squat.close()
         srv.PORT, srv.GM_PORT, srv.HTTP_PORT = saved_ports
         for _sfx, _data in saved_scores.items():
