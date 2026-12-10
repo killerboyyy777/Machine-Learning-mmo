@@ -582,6 +582,8 @@ def freight_recovery_survives_crash():
         saved_dirty = srv._scores_dirty
         saved_freight_dirty = srv._freight_dirty
         saved_duplicates = srv.FREIGHT_DUPLICATE_IDS
+        saved_freight = srv.FREIGHT
+        saved_counter = srv._freight_counter
         item = _item()
         try:
             srv.SCORES_FILE = scores_path
@@ -599,6 +601,8 @@ def freight_recovery_survives_crash():
                     "stats": {},
                 },
             )
+            with open(path, "rb") as fh:
+                original = fh.read()
             srv.FREIGHT_DUPLICATE_IDS = 0
             assert set(srv.load_freight(path)) == {11}
             sidecars = srv._recovery_sidecars(path)
@@ -610,15 +614,33 @@ def freight_recovery_survives_crash():
             # Crash before the 5s score flush: the source is clean, the sidecar
             # and the on-disk scores (without the payout) are all that remain.
             _crash_before_flush({})
+            # Crash before the clean write too: the source still holds the bad
+            # row, so the replay finishes the cleanup and pays exactly once.
+            with open(path, "wb") as fh:
+                fh.write(original)
             assert srv._replay_recovery_path(path) == 1
             entry = srv.get_score_entry("SecondPoster")
             assert entry["gold_bank"] == 42, entry
             assert entry["item_bank"].count(item) == 1, entry
+            with open(path, encoding="utf-8") as fh:
+                cleaned = json.load(fh)
+            assert [row["id"] for row in cleaned["contracts"]] == [11], cleaned
+
+            # The sidecar is not a snapshot to restore: a row saved after the
+            # recovery must survive the replay.
+            srv.FREIGHT = dict(srv.load_freight(path))
+            srv.FREIGHT[99] = _freight_row(99, "LaterPoster", item)
+            assert srv.save_freight(path) is True
+            assert srv._replay_recovery_path(path) == 1
+            with open(path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            assert 99 in [row["id"] for row in saved["contracts"]], saved
+            assert srv.get_score_entry("SecondPoster")["gold_bank"] == 42
+
+            # Flush, then replay the old sidecar: the persisted claim must make
+            # the replay a no-op.
             assert srv.save_scores() is True
             assert srv._recovery_sidecars(path) == []
-
-            # A crash after the flush but before the sidecar removal: the
-            # persisted claim must make the replay a no-op.
             with open(sidecar, "w", encoding="utf-8") as fh:
                 json.dump(journal, fh)
             srv.SCORES.clear()
@@ -628,6 +650,7 @@ def freight_recovery_survives_crash():
             entry = srv.get_score_entry("SecondPoster")
             assert entry["gold_bank"] == 42, entry
             assert entry["item_bank"].count(item) == 1, entry
+            assert srv.save_scores() is True
             assert srv._recovery_sidecars(path) == []
             print("FREIGHT_RECOVERY_CRASH_OK")
         finally:
@@ -639,6 +662,8 @@ def freight_recovery_survives_crash():
             srv._scores_dirty = saved_dirty
             srv._freight_dirty = saved_freight_dirty
             srv.FREIGHT_DUPLICATE_IDS = saved_duplicates
+            srv.FREIGHT = saved_freight
+            srv._freight_counter = saved_counter
 
 
 def market_recovery_survives_crash():
@@ -698,6 +723,7 @@ def market_recovery_survives_crash():
             assert srv._replay_recovery_path(path) == 1
             assert srv.get_score_entry("CrashSeller")["item_bank"].count(item) == 1
             assert srv.get_score_entry("CrashBuyer")["gold_bank"] == 9
+            assert srv.save_scores() is True
             assert srv._recovery_sidecars(path) == []
             print("MARKET_RECOVERY_CRASH_OK")
         finally:
@@ -708,6 +734,150 @@ def market_recovery_survives_crash():
             srv._RECOVERY_APPLIED.update(saved_applied)
             srv._scores_dirty = saved_dirty
             srv._market_dirty = saved_market_dirty
+
+
+def freight_station_recovery_does_not_pin_journal():
+    """A row with no durable claim must not keep the sidecar forever."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "freight.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved_dirty = srv._scores_dirty
+        saved_freight_dirty = srv._freight_dirty
+        saved_duplicates = srv.FREIGHT_DUPLICATE_IDS
+        item = _item()
+        try:
+            srv.SCORES_FILE = scores_path
+            srv.SCORES.clear()
+            srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            assert srv.save_scores() is True
+            station = _freight_row(
+                0, "Station", item, poster_kind="station", origin="market"
+            )
+            first = _freight_row(11, "FirstPoster", item)
+            second = _freight_row(11, "SecondPoster", item)
+            _write(
+                path,
+                {
+                    "version": srv.FREIGHT_VERSION,
+                    "contracts": [station, first, second],
+                    "stats": {},
+                },
+            )
+            srv.FREIGHT_DUPLICATE_IDS = 0
+            assert set(srv.load_freight(path)) == {11}
+            assert srv.get_score_entry("SecondPoster")["gold_bank"] == 20
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+            print("FREIGHT_STATION_JOURNAL_OK")
+        finally:
+            srv.SCORES_FILE = saved_scores_file
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+            srv._scores_dirty = saved_dirty
+            srv._freight_dirty = saved_freight_dirty
+            srv.FREIGHT_DUPLICATE_IDS = saved_duplicates
+
+
+def market_recovery_without_primary():
+    """A missing primary is writable: recovery must not deadlock on it."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved_dirty = srv._scores_dirty
+        saved_market_dirty = srv._market_dirty
+        saved_pending = srv._MARKET_PENDING_CLEANUP
+        bad_row = {
+            "id": 2,
+            "seller": "NoPrimarySeller",
+            "item": _item(),
+            "price": 0,
+            "ts": 1.0,
+        }
+        try:
+            srv.SCORES_FILE = scores_path
+            srv.SCORES.clear()
+            srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            srv._MARKET_PENDING_CLEANUP = None
+            assert srv.save_scores() is True
+            _write(
+                path + ".1",
+                {"version": srv.MARKET_VERSION, "orders": [bad_row], "bids": []},
+            )
+            assert srv.load_market(path) == ([], [])
+            assert os.path.exists(path), "the clean primary was not written"
+            assert srv._MARKET_PENDING_CLEANUP is None
+            assert srv.get_score_entry("NoPrimarySeller")["item_bank"] == [_item()]
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+            print("MARKET_MISSING_PRIMARY_OK")
+        finally:
+            srv.SCORES_FILE = saved_scores_file
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+            srv._scores_dirty = saved_dirty
+            srv._market_dirty = saved_market_dirty
+            srv._MARKET_PENDING_CLEANUP = saved_pending
+
+
+def commission_recovery_survives_crash():
+    """Commission escrow is durable across a crash between cleanup and flush."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "commissions.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved_dirty = srv._scores_dirty
+        saved_commissions_dirty = srv._commissions_dirty
+        saved_counter = srv._commission_counter
+        bad = {
+            "id": 4,
+            "poster": "CrashPoster",
+            "target": "rat",
+            "required_kills": 1,
+            "reward_gold": 11,
+            "reward_xp": 0,
+            "escrow": 11,
+            "status": "bogus",
+            "created_ts": 1.0,
+        }
+        try:
+            srv.SCORES_FILE = scores_path
+            srv.SCORES.clear()
+            srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            assert srv.save_scores() is True
+            _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [bad]})
+            assert srv.load_commissions(path) == {}
+            assert len(srv._recovery_sidecars(path)) == 1
+
+            _crash_before_flush({})
+            assert srv._replay_recovery_path(path) == 1
+            assert srv.get_score_entry("CrashPoster")["gold_bank"] == 11
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+            print("COMMISSION_RECOVERY_CRASH_OK")
+        finally:
+            srv.SCORES_FILE = saved_scores_file
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+            srv._scores_dirty = saved_dirty
+            srv._commissions_dirty = saved_commissions_dirty
+            srv._commission_counter = saved_counter
 
 
 def save_loops_flush():
@@ -787,5 +957,8 @@ if __name__ == "__main__":
     no_double_refund_after_crash()
     freight_recovery_survives_crash()
     market_recovery_survives_crash()
+    freight_station_recovery_does_not_pin_journal()
+    market_recovery_without_primary()
+    commission_recovery_survives_crash()
     save_loops_flush()
     print("ALL_ESCROW_PERSISTENCE_OK")
