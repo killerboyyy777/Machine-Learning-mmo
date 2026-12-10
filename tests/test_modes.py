@@ -260,4 +260,68 @@ rich.on_kill(rich_ctx, "Alice", "Bob")
 assert rich_ctx.mode_state["arena_score"] == 25.0
 print("ARENA_CONFIG_OK")
 
+# --- the mode API is pinned at v1 and select enforces it (#1487) ---
+from ml.modes import (  # noqa: E402
+    MODE_API_VERSION,
+    REGISTRY,
+    check_version,
+    register,
+    select,
+)
+
+assert MODE_API_VERSION == 1
+assert BaseMode.version == MODE_API_VERSION
+for name in available():
+    cls = get(name)
+    assert check_version(cls) == MODE_API_VERSION, name
+    instantiate(name)  # every registered mode builds against v1
+print("MODE_API_PINNED_OK")
+
+
+class FutureMode1487(BaseMode):
+    name = "future_mode_1487"
+    version = MODE_API_VERSION + 1
+
+
+register(FutureMode1487)
+try:
+    rejects(ValueError, lambda: select("future_mode_1487"), "v2 mode selected")
+    rejects(
+        ValueError,
+        lambda: instantiate("future_mode_1487"),
+        "v2 mode instantiated directly",
+    )
+    try:
+        select("future_mode_1487")
+    except ValueError as exc:
+        assert "v1" in str(exc), exc
+finally:
+    REGISTRY.pop("future_mode_1487", None)
+
+
+class UnversionedMode1487(BaseMode):
+    name = "unversioned_mode_1487"
+
+
+register(UnversionedMode1487)
+try:
+    # One cycle of grace: a class that declares nothing of its own is
+    # admitted as the current version with a warning, never silently.
+    assert "version" not in UnversionedMode1487.__dict__
+    assert check_version(UnversionedMode1487) == MODE_API_VERSION
+    assert select("unversioned_mode_1487").name == "unversioned_mode_1487"
+finally:
+    REGISTRY.pop("unversioned_mode_1487", None)
+
+for bad in (True, 1.5, "1", 0, -1, MODE_API_VERSION + 1):
+    BadVersion1487 = type(
+        "BadVersion1487", (BaseMode,), {"name": "bad_version_1487", "version": bad}
+    )
+    rejects(
+        ValueError,
+        lambda entry=BadVersion1487: check_version(entry),
+        f"mode version {bad!r} accepted",
+    )
+print("MODE_VERSION_GATE_OK")
+
 print("ALL_MODES_OK")
