@@ -888,6 +888,35 @@ async def _maybe_start_check():
 asyncio.run(_maybe_start_check())
 print("MAYBE_START_OK")
 
+
+# --- #1533 per-agent maps are dropped when the agent ends ---
+async def _churn_maps_drop():
+    import tempfile as _tf
+
+    tmp2 = _tf.mkdtemp()
+    cond = Conductor(
+        os.path.join(tmp2, "c"),
+        max_agents=1,
+        runners=[{"plugin": "gather"}],
+    )
+    cond.registry.register("churn1", "linear")
+    assert await cond._maybe_start("churn1") is True
+    assert "churn1" in cond._agent_slots and "churn1" in cond._agent_saves
+    cond.registry.mark_dead("churn1")
+    await cond.supervisor.reap()
+    cond._drop_finished_agents()
+    assert "churn1" not in cond._agent_slots, cond._agent_slots
+    assert "churn1" not in cond._agent_saves, cond._agent_saves
+    cond.registry.register("churn2", "linear")
+    assert await cond._maybe_start("churn2") is True
+    await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    assert not cond._agent_slots, cond._agent_slots
+    assert not cond._agent_saves, cond._agent_saves
+
+
+asyncio.run(_churn_maps_drop())
+print("CHURN_MAPS_DROPPED_OK")
+
 # --- assign_one spreads single arrivals across floors ---
 _mx2 = Mixer(Registry(os.path.join(tmpdir, "mx2"), max_agents=10), ["f1", "f2", "f3"])
 for _aid in ["x", "y", "z", "w"]:

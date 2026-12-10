@@ -369,6 +369,19 @@ class Conductor:
 
         return factory
 
+    def _drop_finished_agents(self):
+        """Forget the per-agent maps once an agent is no longer alive.
+
+        Agent ids are never reused, so a dead id can never start again and
+        its env factory and save hook would otherwise be kept for the life
+        of the process under churn (#1533).
+        """
+        for agent_id in set(self._agent_slots) | set(self._agent_saves):
+            entry = self.registry.get(agent_id)
+            if entry is None or not entry.alive:
+                self._agent_slots.pop(agent_id, None)
+                self._agent_saves.pop(agent_id, None)
+
     async def _apply_moves(self, moves):
         """Restart moved agents on their new floors; return applied moves."""
         applied = []
@@ -518,6 +531,9 @@ class Conductor:
             try:
                 await self.supervisor.stop_all()
             finally:
+                # Nothing runs after stop_all, so the per-agent maps go too.
+                self._agent_slots.clear()
+                self._agent_saves.clear()
                 # A second Ctrl-C can cancel stop_all itself: the record is
                 # written even then.
                 self.registry.save()
@@ -598,6 +614,7 @@ class Conductor:
                     self.metrics.log_agent_spawn(aid, entry.agent_type, entry.branch)
                     self.mixer.assign_one(aid)
             await self.supervisor.reap()
+            self._drop_finished_agents()
 
             if self._watcher is not None:
                 await self._reload_checkpoints()
