@@ -29,6 +29,7 @@ PROBE = r"""
 import json
 import os
 import sys
+import time
 
 import server as srv
 from ml.modes import tournament as tour
@@ -105,6 +106,12 @@ def run_job(job, backup=None):
         leftover = path if index == 0 else "%s.%d" % (path, index)
         if os.path.exists(leftover):
             os.remove(leftover)
+    if name == "intel" and backup is None and version == max(adapter.versions):
+        # Intel rows expire, so a static fixture cannot keep one: stamp now.
+        parsed = json.loads(payload)
+        for row in parsed.get("observations", []):
+            row["ts"] = time.time() - 60.0
+        payload = json.dumps(parsed).encode()
     with open(path, "wb") as handle:
         handle.write(b"{not json" if backup is not None else payload)
     backup_before = None
@@ -208,11 +215,24 @@ def _run(jobs):
         return json.loads(lines[0][len("MATRIX ") :])
 
 
+def _stable(result):
+    state = result["state"]
+    if result["store"] == "intel":
+        # The probe stamps the row relative to now, so the golden cannot
+        # hold the clock.
+        rows, seq = state
+        return [
+            [dict(row, ts="<now>", first_ts="<now>") for row in rows],
+            seq,
+        ]
+    return state
+
+
 def _expectations(results):
     expect = {}
     for key, result in results.items():
         expect[key] = {
-            "state": result["state"],
+            "state": _stable(result),
             "blocked": result["blocked"],
             "extra": result["extra"],
         }
@@ -283,6 +303,9 @@ def test_matrix():
     assert v2["caps"]["max_activation"] == 3.5, v2
     journal = results["breeding_journal/v1"]["state"]
     assert journal["lineage"]["owner_depth"] == {"alice": 1, "bob": 2}, journal
+    intel = results["intel/v1"]["state"]
+    assert intel[0] and intel[0][0]["kind"] == "hostile", intel
+    assert intel[0][0]["guild"] == 7 and intel[0][0]["source"] == "sensor", intel
     assert results["trust/v1"]["extra"]["reported"] == [["alice", 5]]
     assert results["freight/v1"]["extra"]["stats"] == {"delivered": 1, "posted": 2}
     tournament = results["tournament/v1"]["state"]
@@ -303,7 +326,7 @@ def test_matrix():
         expect = json.load(handle)["expect"]
     assert set(expect) == set(results), (sorted(expect), sorted(results))
     for key in sorted(results):
-        assert results[key]["state"] == expect[key]["state"], key
+        assert _stable(results[key]) == expect[key]["state"], key
         assert results[key]["blocked"] == expect[key]["blocked"], key
         assert results[key]["extra"] == expect[key]["extra"], key
     print("DURABLE_MATRIX_OK")
