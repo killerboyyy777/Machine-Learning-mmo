@@ -93,7 +93,14 @@ def save(agent, path=None):
 
     tmp = str(path) + ".tmp"
     torch.save(_payload(agent), tmp)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     print(f"Weights saved to {path} (epsilon={agent._epsilon():.3f})")
 
 
@@ -173,6 +180,11 @@ def _load_rnd(agent, ckpt, path):
     if rnd_pred_ok:
         agent._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
         agent._rnd_var = float(ckpt.get("rnd_var", 1.0))
+    else:
+        # The stats normalize this predictor's error, so a fresh predictor
+        # starts from a fresh distribution too.
+        agent._rnd_mean = 0.0
+        agent._rnd_var = 1.0
 
 
 def _warn_objective_drift(agent, ckpt, path):

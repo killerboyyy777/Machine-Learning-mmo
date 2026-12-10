@@ -154,6 +154,19 @@ if HAVE_TORCH:
         assert torch.equal(fresh.q.q_head.bias.detach(), agent.q.q_head.bias.detach())
         print("SAVE_SCHEMA_OK")
 
+    def test_save_removes_tmp_when_replace_fails(tmp):
+        agent = TorchDQNAgent()
+        target = os.path.join(tmp, "not-a-file")
+        os.makedirs(target)
+        try:
+            checkpoint.save(agent, target)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("save over a directory must fail")
+        assert not os.path.exists(target + ".tmp"), "orphaned .tmp checkpoint"
+        print("SAVE_TMP_CLEANUP_OK")
+
     def _partial(agent, **overrides):
         ckpt = {
             "q_state_dict": agent.q.state_dict(),
@@ -184,6 +197,8 @@ if HAVE_TORCH:
             path,
         )
         agent = TorchDQNAgent(rnd_lambda=0.1)
+        # Non-default stats prove the reset, not just a fresh agent's defaults.
+        agent._rnd_mean, agent._rnd_var = 0.5, 1.5
         kept_pred = {k: v.clone() for k, v in agent.rnd_pred.state_dict().items()}
         assert checkpoint.load(agent, path)
         for key, value in kept_pred.items():
@@ -205,6 +220,7 @@ if HAVE_TORCH:
             path,
         )
         agent = TorchDQNAgent(rnd_lambda=0.1)
+        agent._rnd_mean, agent._rnd_var = 0.5, 1.5
         kept_target = {k: v.clone() for k, v in agent.rnd_target.state_dict().items()}
         kept_pred = {k: v.clone() for k, v in agent.rnd_pred.state_dict().items()}
         assert checkpoint.load(agent, path)
@@ -435,6 +451,7 @@ with tempfile.TemporaryDirectory() as folder:
     if HAVE_TORCH:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)
+        test_save_removes_tmp_when_replace_fails(folder)
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
         test_compatibility_matrix(folder)
