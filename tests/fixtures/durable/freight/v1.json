@@ -1,5 +1,31 @@
 {
-  "contracts": [],
-  "stats": {},
+  "contracts": [
+    {
+      "bonus": 0,
+      "bonus_until": 0.0,
+      "delivered_at": 0.0,
+      "deposit": 1,
+      "destination": "smithy",
+      "expires_at": 2000.0,
+      "fee": 5,
+      "gathered_items": [],
+      "hauler": null,
+      "id": 1,
+      "items": [
+        "sword"
+      ],
+      "lost_at": 0.0,
+      "origin": "market",
+      "posted_at": 1000.0,
+      "poster": "alice",
+      "poster_kind": "player",
+      "refund": 0,
+      "state": "open"
+    }
+  ],
+  "stats": {
+    "delivered": 1,
+    "posted": 2
+  },
   "version": 1
 }

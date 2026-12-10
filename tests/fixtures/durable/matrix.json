@@ -2,6 +2,7 @@
   "expect": {
     "arena/v1": {
       "blocked": false,
+      "extra": {},
       "state": [
         {
           "alice": {
@@ -18,8 +19,18 @@
         0
       ]
     },
+    "arena/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
+      "state": [
+        {},
+        [],
+        0
+      ]
+    },
     "arena/v2": {
       "blocked": true,
+      "extra": {},
       "state": [
         {},
         [],
@@ -28,13 +39,44 @@
     },
     "breeding_journal/v1": {
       "blocked": false,
+      "extra": {},
       "state": {
-        "entries": [],
+        "entries": [
+          {
+            "child": {
+              "name": "Mulet",
+              "species": "mule"
+            },
+            "created_at": 1700000000.0,
+            "id": "tx-100",
+            "order": "scores_first",
+            "sender": "alice",
+            "sender_cost": 10,
+            "state": "done",
+            "target": "bob",
+            "target_cost": 12,
+            "treasury": {
+              "tax_collected_lifetime": 20.0,
+              "tax_sunk_lifetime": 5.0,
+              "tax_treasury": 100.0
+            }
+          }
+        ],
         "lineage": {
-          "breeds": 0,
-          "depth": {},
-          "max_depth": 0,
-          "parents": {},
+          "breeds": 2,
+          "depth": {
+            "1": 1,
+            "2": 1
+          },
+          "max_depth": 2,
+          "owner_depth": {
+            "alice": 1,
+            "bob": 2
+          },
+          "parents": {
+            "alice": 1,
+            "bob": 1
+          },
           "version": 1
         },
         "version": 1
@@ -42,10 +84,32 @@
     },
     "breeding_journal/v2": {
       "blocked": true,
+      "extra": {},
       "state": null
     },
     "claims/v1": {
       "blocked": false,
+      "extra": {},
+      "state": [
+        [
+          {
+            "cost": 2,
+            "id": 3,
+            "kind": "loot",
+            "nonce": 7,
+            "room": "market",
+            "sender": "alice",
+            "subject": null,
+            "ts": 1000.0,
+            "value": "sword"
+          }
+        ],
+        3
+      ]
+    },
+    "claims/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
       "state": [
         [],
         0
@@ -53,6 +117,7 @@
     },
     "claims/v2": {
       "blocked": true,
+      "extra": {},
       "state": [
         [],
         0
@@ -60,14 +125,34 @@
     },
     "commissions/v1": {
       "blocked": false,
+      "extra": {},
+      "state": {
+        "12": {
+          "created_ts": 10.0,
+          "escrow": 30,
+          "id": 12,
+          "poster": "alice",
+          "required_kills": 2,
+          "reward_gold": 30,
+          "reward_xp": 5,
+          "status": "open",
+          "target": "rat"
+        }
+      }
+    },
+    "commissions/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
       "state": {}
     },
     "commissions/v2": {
       "blocked": true,
+      "extra": {},
       "state": {}
     },
     "companions/v1": {
       "blocked": false,
+      "extra": {},
       "state": {
         "alice": {
           "active": 0,
@@ -99,6 +184,7 @@
     },
     "companions/v2": {
       "blocked": false,
+      "extra": {},
       "state": {
         "alice": {
           "active": 0,
@@ -107,8 +193,8 @@
               "acquired_at": 100.0,
               "breed_tx": "",
               "caps": {
-                "max_activation": 2.0,
-                "max_energy": 50.0
+                "max_activation": 3.5,
+                "max_energy": 75.0
               },
               "downed_until": 0.0,
               "hp": 36,
@@ -117,8 +203,8 @@
               "script": "follow",
               "species": "mule",
               "traits": {
-                "carry_beast": 1.0,
-                "gentle_blessing": 1.0,
+                "carry_beast": 0.75,
+                "gentle_blessing": 0.5,
                 "pack_fervor": 1.0
               },
               "xp": 10.5
@@ -133,8 +219,8 @@
               "acquired_at": 50.0,
               "breed_tx": "",
               "caps": {
-                "max_activation": 2.0,
-                "max_energy": 50.0
+                "max_activation": 1.5,
+                "max_energy": 40.0
               },
               "downed_until": 0.0,
               "hp": 26,
@@ -144,8 +230,8 @@
               "species": "wolf",
               "traits": {
                 "carry_beast": 1.0,
-                "gentle_blessing": 1.0,
-                "pack_fervor": 1.0
+                "gentle_blessing": 0.25,
+                "pack_fervor": 0.5
               },
               "xp": 0.0
             }
@@ -154,20 +240,103 @@
         }
       }
     },
+    "companions/v2+backup-v3": {
+      "blocked": true,
+      "extra": {},
+      "state": {}
+    },
     "companions/v3": {
       "blocked": true,
+      "extra": {},
       "state": {}
     },
     "freight/v1": {
       "blocked": false,
+      "extra": {
+        "stats": {
+          "delivered": 1,
+          "posted": 2
+        }
+      },
+      "state": {
+        "1": {
+          "bonus": 0,
+          "bonus_until": 0.0,
+          "delivered_at": 0.0,
+          "deposit": 1,
+          "destination": "smithy",
+          "expires_at": 2000.0,
+          "fee": 5,
+          "gathered_items": [],
+          "hauler": null,
+          "id": 1,
+          "items": [
+            "sword"
+          ],
+          "lost_at": 0.0,
+          "origin": "market",
+          "posted_at": 1000.0,
+          "poster": "alice",
+          "poster_kind": "player",
+          "refund": 0,
+          "state": "open"
+        }
+      }
+    },
+    "freight/v1+backup-v2": {
+      "blocked": true,
+      "extra": {
+        "stats": {}
+      },
       "state": {}
     },
     "freight/v2": {
       "blocked": true,
+      "extra": {
+        "stats": {}
+      },
       "state": {}
     },
     "guilds/v1": {
       "blocked": false,
+      "extra": {},
+      "state": [
+        {
+          "1": {
+            "audit": [],
+            "created_ts": 1000.0,
+            "founder": "alice",
+            "id": 1,
+            "members": {
+              "alice": {
+                "joined_ts": 1000.0,
+                "rank": "leader"
+              },
+              "bob": {
+                "joined_ts": 1100.0,
+                "rank": "member"
+              }
+            },
+            "name": "Iron Vault",
+            "name_key": "iron vault",
+            "permissions": {},
+            "vault_gold": 250,
+            "vault_items": [
+              "sword"
+            ],
+            "withdrawn_today": {
+              "day": "2024-01-01",
+              "gold": 5,
+              "items": 1
+            }
+          }
+        },
+        []
+      ]
+    },
+    "guilds/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
       "state": [
         {},
         []
@@ -175,6 +344,7 @@
     },
     "guilds/v2": {
       "blocked": true,
+      "extra": {},
       "state": [
         {},
         []
@@ -182,6 +352,15 @@
     },
     "intel/v1": {
       "blocked": false,
+      "extra": {},
+      "state": [
+        [],
+        4
+      ]
+    },
+    "intel/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
       "state": [
         [],
         0
@@ -189,6 +368,7 @@
     },
     "intel/v2": {
       "blocked": true,
+      "extra": {},
       "state": [
         [],
         0
@@ -196,6 +376,31 @@
     },
     "market/v1": {
       "blocked": false,
+      "extra": {},
+      "state": [
+        [
+          {
+            "id": 5,
+            "item": "sword",
+            "price": 30,
+            "seller": "alice",
+            "ts": 1000.0
+          }
+        ],
+        [
+          {
+            "buyer": "bob",
+            "id": 6,
+            "item": "sword",
+            "price": 25,
+            "ts": 1000.0
+          }
+        ]
+      ]
+    },
+    "market/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
       "state": [
         [],
         []
@@ -203,6 +408,7 @@
     },
     "market/v2": {
       "blocked": true,
+      "extra": {},
       "state": [
         [],
         []
@@ -210,6 +416,7 @@
     },
     "scores/v0": {
       "blocked": false,
+      "extra": {},
       "state": {
         "bob": {
           "gold": 5
@@ -218,6 +425,7 @@
     },
     "scores/v1": {
       "blocked": false,
+      "extra": {},
       "state": {
         "alice": {
           "gold": 42,
@@ -226,12 +434,19 @@
         }
       }
     },
+    "scores/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
+      "state": {}
+    },
     "scores/v2": {
       "blocked": true,
+      "extra": {},
       "state": {}
     },
     "tournament/v1": {
       "blocked": null,
+      "extra": {},
       "state": {
         "history": [],
         "league": {
@@ -248,6 +463,7 @@
     },
     "tournament/v2": {
       "blocked": null,
+      "extra": {},
       "state": {
         "history": [],
         "league": {
@@ -264,6 +480,7 @@
     },
     "tournament/v3": {
       "blocked": null,
+      "extra": {},
       "state": {
         "history": [],
         "league": {
@@ -280,6 +497,14 @@
     },
     "trust/v1": {
       "blocked": false,
+      "extra": {
+        "reported": [
+          [
+            "alice",
+            5
+          ]
+        ]
+      },
       "state": {
         "alice": {
           "bob": {
@@ -289,8 +514,18 @@
         }
       }
     },
+    "trust/v1+backup-v2": {
+      "blocked": true,
+      "extra": {
+        "reported": []
+      },
+      "state": {}
+    },
     "trust/v2": {
       "blocked": true,
+      "extra": {
+        "reported": []
+      },
       "state": {}
     }
   }

@@ -5553,8 +5553,8 @@ tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
 _last_bank_interest_ts = time.time()
 
-# Claim state is separate from intel: a future version loads empty without
-# blocking saves, the same fallback escrow uses.
+# Claim and trust state is separate from intel: a newer version loads empty
+# and blocks saves until an operator moves the file aside.
 CLAIM_RNG = random.Random(int(float(WORLD_SEED)) + CLAIM_SEED_SALT)
 CLAIM_ROWS, CLAIM_SEQ = load_claims()
 TRUST_ROWS = load_trust()
