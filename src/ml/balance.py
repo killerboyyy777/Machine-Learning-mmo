@@ -116,6 +116,11 @@ DEFAULT_THRESHOLDS = {
         "max_mint_on_treasury": 0,
         # Per account and per tick a payout cannot exceed the cap.
         "max_cap_excess": 0,
+        # One-sided identity: interest from the treasury never exceeds the
+        # un-sunk treasury income minus the net treasury change. Other
+        # treasury outflows only widen the margin; one gold absorbs counter
+        # rounding. The campaign calibrates it against a live 12h run.
+        "max_treasury_gap": 1,
     },
     "combat": {
         # Civilian rooms are most of the map and the normal hunting ground, so
@@ -630,6 +635,14 @@ CHECKS = (
         True,
     ),
     (
+        "bank.treasury_gap",
+        "economy",
+        "bank.treasury_gap",
+        "<=",
+        ("bank", "max_treasury_gap"),
+        True,
+    ),
+    (
         "combat.civ_deaths_per_hour",
         "combat",
         "combat.civ_deaths_per_hour",
@@ -893,13 +906,15 @@ CHECK_MIN_ELAPSED_S = {
     "treasury.band": 1800.0,
     "treasury.sink_grew": 1800.0,
     "treasury.not_monotonic": 1800.0,
-    # The bank pays one tranche every 6h, so a shorter run can observe no
-    # payment at all (#1489). A 12h campaign horizon pays at least once.
-    "bank.paid": 21600.0,
-    "bank.source_drift": 21600.0,
-    "bank.mint_on_treasury": 21600.0,
-    "bank.cap_excess": 21600.0,
-    "bank.treasury_negative": 21600.0,
+    # The bank pays one tranche every 6h on a wall-clock loop, so a 6h run can
+    # end just before its first payment. Only a 12h window is guaranteed to
+    # contain one (#1489).
+    "bank.paid": 43200.0,
+    "bank.source_drift": 43200.0,
+    "bank.mint_on_treasury": 43200.0,
+    "bank.cap_excess": 43200.0,
+    "bank.treasury_negative": 43200.0,
+    "bank.treasury_gap": 43200.0,
     "stability.economic_drift": 86400.0,
     "stability.level_decline": 86400.0,
     "stability.score_decline": 86400.0,
@@ -1244,9 +1259,11 @@ def _bank_measurement(rows):
         "total_end": None,
         "total_max": None,
         "treasury_min": None,
-        "treasury_decrease": None,
+        "treasury_banked": None,
+        "treasury_delta": None,
         "treasury_gap": None,
         "restarts": 0,
+        "segment_s": None,
     }
     if not rows:
         return block
@@ -1287,17 +1304,30 @@ def _bank_measurement(rows):
         cap_excess = round(paid - cap * ticks * accounts_max, 3)
     totals = [row["total"] for row in rows if row["total"] is not None]
     treasuries = [row["treasury"] for row in rows if row["treasury"] is not None]
-    treasury_decrease = None
-    if len(treasuries) >= 2:
-        treasury_decrease = round(
-            sum(max(0.0, before - after) for before, after in pairwise(treasuries)), 3
-        )
+
+    def span(key):
+        start, finish = base.get(key), end.get(key)
+        if start is None or finish is None:
+            return None
+        return round(finish - start, 3)
+
+    # Interest is a treasury debit and the only one the reserve counters can
+    # account for: treasury = start + (collected - sunk) - interest - other
+    # outflows. Taxes and the reserve sink cancel exactly, so the residual
+    # below is interest plus any other outflow, and can never be smaller than
+    # the interest paid.
+    treasury_banked = None
+    collected, sunk = span("collected"), span("sunk")
+    if collected is not None and sunk is not None:
+        treasury_banked = round(collected - sunk, 3)
+    treasury_delta = span("treasury")
     treasury_gap = None
-    if paid_treasury is not None and treasury_decrease is not None:
-        # Taxes and standing bounties move the treasury between samples too,
-        # so the sampled decrease undercounts the interest debit. The gap is
-        # evidence for the campaign, not a band.
-        treasury_gap = round(paid_treasury - treasury_decrease, 3)
+    if (
+        paid_treasury is not None
+        and treasury_banked is not None
+        and treasury_delta is not None
+    ):
+        treasury_gap = round(paid_treasury - (treasury_banked - treasury_delta), 3)
     block.update(
         funding=funding,
         mint_run=funding == "mint",
@@ -1313,9 +1343,11 @@ def _bank_measurement(rows):
         total_end=totals[-1] if totals else None,
         total_max=max(totals) if totals else None,
         treasury_min=min(treasuries) if treasuries else None,
-        treasury_decrease=treasury_decrease,
+        treasury_banked=treasury_banked,
+        treasury_delta=treasury_delta,
         treasury_gap=treasury_gap,
         restarts=restarts,
+        segment_s=round(end["t"] - base["t"], 1),
     )
     return block
 
@@ -1409,7 +1441,14 @@ def derive(samples, ledger=None, telemetry=None):
                     "paid": _num(bank.get("interest_paid")),
                     "paid_treasury": _num(bank.get("interest_paid_treasury")),
                     "paid_mint": _num(bank.get("interest_paid_mint")),
-                    "treasury": treasury,
+                    # Same payload as the bank counters: /api/state carries the
+                    # treasury and both reserve counters, so the conservation
+                    # identity never pairs a state read with an older GM read.
+                    "treasury": _first_number(
+                        (market.get("treasury"), tables.get("treasury"))
+                    ),
+                    "collected": _num(market.get("collected_lifetime")),
+                    "sunk": _num(market.get("sunk_lifetime")),
                 }
             )
         if reserve is None:
@@ -1735,6 +1774,10 @@ def derive(samples, ledger=None, telemetry=None):
 # measurements as evidence; they are never fed to the hash.
 WALL_CLOCK_TABLE_PATHS = (
     ("bank", "last_tick"),
+    ("bank", "interest_ticks"),
+    ("bank", "interest_paid"),
+    ("bank", "interest_paid_treasury"),
+    ("bank", "interest_paid_mint"),
     ("npc_ai", "since"),
     ("intel", "since"),
     ("intel", "ages"),
@@ -2107,6 +2150,8 @@ def _metric(measurements, thresholds, name):
     if name == "bank.treasury_negative":
         minimum = bank.get("treasury_min")
         return None if minimum is None else minimum < 0
+    if name == "bank.treasury_gap":
+        return bank.get("treasury_gap")
     if name == "npc_ai_v2.telemetry_present":
         # Absent block is None (so the scenario is a skipped coverage gap),
         # not False: an empty run must fail coverage.npc_ai_v2, not a
@@ -2206,6 +2251,13 @@ def _check_row(check, measurements, thresholds, horizon_s=None):
     row["status"] = "pass" if ok else "fail"
     if not ok:
         row["detail"] = f"{metric_name}={value!r} violates {op} {row['limit']!r}"
+        if metric_name == "economy.interest_paid":
+            bank_block = (measurements.get("derived") or {}).get("bank") or {}
+            row["detail"] += (
+                f" (ticks={bank_block.get('ticks')!r}, "
+                f"paid_treasury={bank_block.get('paid_treasury')!r}, "
+                f"paid_mint={bank_block.get('paid_mint')!r})"
+            )
     return row
 
 
@@ -2620,6 +2672,26 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
                 f"this horizon is {horizon_s:.0f}s",
             )
 
+    # A counter restart starts a new bank measurement segment, so a band that
+    # needs 12h of continuous run time cannot be scored on a shorter tail: it
+    # becomes an out-of-horizon skip instead of a false zero-payment failure.
+    bank = derived.get("bank") or {}
+    segment_s = _num(bank.get("segment_s"))
+    if bank.get("restarts") and segment_s is not None:
+        for row in checks:
+            if row["id"].startswith("bank.") and _horizon_out(row["id"], segment_s):
+                need = CHECK_MIN_ELAPSED_S[row["id"]]
+                row.update(
+                    status="skip",
+                    blocking=False,
+                    provisional=False,
+                    out_of_horizon=True,
+                    min_elapsed_s=need,
+                    horizon_s=segment_s,
+                    detail=f"band needs {need:.0f}s of continuous run time; "
+                    f"the last counter restart leaves {segment_s:.0f}s",
+                )
+
     # Scenario rows are built after the stability bands exist: a slope that
     # was just excused as out of horizon must not leave its scenario looking
     # unevaluated and fail coverage (#1492).
@@ -2970,6 +3042,7 @@ def _trim_state(state, seen_death_ids=None):
         "arena_probe": state.get("arena_probe") or {},
         "market": {
             "treasury": market.get("treasury"),
+            "collected_lifetime": market.get("collected_lifetime"),
             "reserve": market.get("reserve"),
             "sunk_lifetime": market.get("sunk_lifetime"),
             "tax_effective_pct": market.get("tax_effective_pct"),

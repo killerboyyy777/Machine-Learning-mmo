@@ -39,8 +39,11 @@ def _derived():
             "total_end": 5000,
             "total_max": 5000,
             "treasury_min": 400.0,
-            "treasury_decrease": 400,
+            "treasury_banked": 400,
+            "treasury_delta": 0,
+            "treasury_gap": 0,
             "restarts": 0,
+            "segment_s": 43200,
         },
         "combat": {
             "deaths_per_hour": 1.0,
