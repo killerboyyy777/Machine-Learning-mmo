@@ -151,9 +151,11 @@ class LinearQAgent:
             except (OverflowError, ValueError):
                 return False
 
-        format_version = data.get("format_version") if isinstance(data, dict) else None
-        if format_version is None:
-            format_version = CHECKPOINT_FORMAT_VERSION
+        format_version = (
+            data["format_version"]
+            if isinstance(data, dict) and "format_version" in data
+            else CHECKPOINT_FORMAT_VERSION
+        )
         if (
             isinstance(format_version, bool)
             or not isinstance(format_version, int)

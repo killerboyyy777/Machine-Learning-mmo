@@ -151,9 +151,22 @@ def checkpoint_refusal(checkpoint, her=False):
             f"checkpoint has no {POLICY_INPUT_KEY} metadata; it was saved "
             f"without goal-conditioned input and cannot be resumed with her=True"
         )
-    if int(saved) != policy_input_size(True):
+    try:
+        width = int(saved)
+    except (TypeError, ValueError, OverflowError):
+        width = None
+    if isinstance(saved, bool) or (
+        isinstance(saved, float) and width is not None and saved != width
+    ):
+        width = None
+    if width is None:
         return (
-            f"checkpoint {POLICY_INPUT_KEY}={int(saved)} but this run needs "
+            f"checkpoint {POLICY_INPUT_KEY}={saved!r} is not a whole number; "
+            f"this run needs {policy_input_size(True)} with her=True"
+        )
+    if width != policy_input_size(True):
+        return (
+            f"checkpoint {POLICY_INPUT_KEY}={width} but this run needs "
             f"{policy_input_size(True)} with her=True"
         )
     return None

@@ -12,6 +12,7 @@ distributed.py imports this module on machines without torch.
 
 import copy
 import json
+import math
 import os
 from pathlib import Path
 
@@ -225,17 +226,20 @@ def _dim_int(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        return int(value)
+        number = float(value)
     except (OverflowError, ValueError):
         return None
+    if not math.isfinite(number) or number != int(number):
+        return None
+    return int(number)
 
 
 def _refusal(agent, ckpt):
     """The first named reason this checkpoint cannot resume the agent.
 
-    The reason starts with the contract field it broke: format_version,
-    obs_size, n_actions, policy_input_size or her. A payload without a
-    format_version is format 1.
+    Every reason names the field it is about (format_version, obs_size,
+    n_actions, policy_input_size or her), so a log line identifies the
+    contract that was broken. A payload without a format_version is format 1.
     """
     from gcrl import checkpoint_refusal
     from ml_env import N_ACTIONS, OBS_SIZE

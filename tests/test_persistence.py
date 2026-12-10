@@ -94,7 +94,7 @@ def linear_format_version_check(folder):
     assert loaded.load(path) and loaded.training_steps == 5
 
     # A newer or malformed format is refused and leaves the live weights alone.
-    for bad in (2, "x", 0):
+    for bad in (2, "x", 0, None, True, 1.5):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(dict(saved, format_version=bad), fh)
         fresh = LinearQAgent(OBS_SIZE, N_ACTIONS)
