@@ -334,8 +334,11 @@ assert 'addEventListener("click"' not in rd.group(1), "roomClose listener stacks
 assert ".onclick" in rd.group(1) or "onclick=" in html, "roomClose has no single bind"
 print("DRAWER_LISTENER_OK")
 
-# 6. m-priceHist charts an ascending copy; the table stays newest-first.
-assert "history.slice().reverse()" in html, "price chart not ascending"
+# 6. m-priceHist charts time order, independent of the table's display sort.
+assert "history.slice().reverse()" not in html, "price chart follows table sort"
+assert re.search(
+    r"\(m\.history \|\| \[\]\)\.slice\(\)\.sort", html
+), "price chart not chronological"
 print("PRICE_ASC_OK")
 
 # 7. resizeCharts reuses per-chart creation height (st-chart is 110).

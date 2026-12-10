@@ -224,6 +224,11 @@ function runAll(snap, label) {
   }
 }
 runAll(live, "live");
+// The GM stream section names the port from the snapshot (#1519).
+if (!els["g-gm-port"] || els["g-gm-port"]._text !== "8767") {
+  failed++; console.error("FAIL gm port readout: " +
+    JSON.stringify(els["g-gm-port"] && els["g-gm-port"]._text));
+}
 runAll({}, "empty");
 runAll(live, "live2");
 PERF.htmlWrites = 0; sandbox.uPlot.updated = 0; PERF.sized = 0; PERF.mapRepaints = 0;
@@ -317,6 +322,24 @@ if (!els["questCatalog"]._html.includes("turn-in:")) { failed++; console.error("
 for (const [id, want] of [["ovPlayersVal", "2"], ["ovScoreVal", "10.5"], ["m-priceHistVal", "9"]]) {
   if (els[id]._text !== want) { failed++; console.error(`FAIL readout ${id}=${els[id]._text} want ${want}`); }
 }
+// Price history charts time order, not the table's display sort (#1520):
+// sorting the table by price must not reorder the chart's points.
+vm.runInContext('sortState["tradeHistory"] = {col: 5, dir: -1}', sandbox);
+vm.runInContext("renderMarket", sandbox)({
+  treasury: 0, orders: [], bids: [],
+  history: [
+    { time: "10:00:03", ts: 300, price: 1, buyer: "B", seller: "S", item: "c" },
+    { time: "10:00:01", ts: 100, price: 3, buyer: "B", seller: "S", item: "a" },
+    { time: "10:00:02", ts: 200, price: 2, buyer: "B", seller: "S", item: "b" },
+  ],
+});
+const priceU = vm.runInContext("charts['m-priceHist']", sandbox);
+if (priceU._times.join(",") !== "10:00:01,10:00:02,10:00:03" ||
+    priceU.data[1].join(",") !== "3,2,1") {
+  failed++; console.error("FAIL price chart follows table sort: " +
+    priceU._times.join(",") + " / " + priceU.data[1].join(","));
+}
+vm.runInContext('delete sortState["tradeHistory"]', sandbox);
 // Steam panel renders ladder + stats from live data.
 if (!els["st-ladderHead"]._html.includes("for sale starting at")) {
   failed++; console.error("FAIL steam ladder head");
@@ -503,11 +526,19 @@ if (!runRowsHtml.includes(">finished<") || !runRowsHtml.includes(">running<")) {
 if (els["runsTotal"]._text !== "4" || els["runsRunning"]._text !== "1") {
   failed++; console.error(`FAIL runs counters ${els["runsTotal"]._text}/${els["runsRunning"]._text}`);
 }
-// setHTML, so innerHTML: the directory name comes from the payload and is
-// never an absolute path.
-if (!els["runsCount"]._html.includes("in runs")) {
-  failed++; console.error("FAIL runs count missing dir name: " + els["runsCount"]._html);
+// textContent: the directory name comes from the payload, is never an
+// absolute path, and may contain markup that must render literally (#1523).
+if (!els["runsCount"]._text.includes("in runs") || els["runsCount"]._html !== "") {
+  failed++; console.error("FAIL runs count not textContent: " + els["runsCount"]._text);
 }
+sandbox.MARKUP_RUNS = JSON.parse(JSON.stringify(RUNS_FIXTURE));
+sandbox.MARKUP_RUNS.root_name = "<b>runs</b>";
+vm.runInContext("runsData = MARKUP_RUNS; renderRuns({})", sandbox);
+if (!els["runsCount"]._text.includes("<b>runs</b>") ||
+    els["runsCount"]._html !== "") {
+  failed++; console.error("FAIL runs root markup not literal: " + els["runsCount"]._text);
+}
+vm.runInContext("runsData = " + JSON.stringify(RUNS_FIXTURE) + "; renderRuns({})", sandbox);
 // Per-kind columns (#65 send-back): a fixed score/steps/score_hr list left
 // every botfarm and soak metric blank. Column set = identity + union of kinds.
 const runColsLabels = vm.runInContext("runCols.map(c => c.label)", sandbox);
@@ -592,7 +623,7 @@ const grid = cmpU.data[0];
 if (grid.length !== 5 || grid[3] !== 1700003600) {
   failed++; console.error("FAIL comparison x grid is not the union of run timestamps: " + JSON.stringify(grid));
 }
-cmpHook({ cursor: { idx: 1 }, data: cmpU.data, _current: cmpU._current });
+cmpHook({ cursor: { idx: 1 }, data: cmpU.data, _current: cmpU._current, _labels: cmpU._labels });
 if (!els["runCmpVal"]._text.includes("20260101-120000: 6") ||
     !els["runCmpVal"]._text.includes("@")) {
   failed++; console.error("FAIL comparison hover names the run at that instant: " + els["runCmpVal"]._text);
@@ -600,7 +631,7 @@ if (!els["runCmpVal"]._text.includes("20260101-120000: 6") ||
 if (els["runCmpVal"]._text.includes("20260101-130000")) {
   failed++; console.error("FAIL comparison hover invented a value for a run with no sample there: " + els["runCmpVal"]._text);
 }
-cmpHook({ cursor: { idx: 3 }, data: cmpU.data, _current: cmpU._current });
+cmpHook({ cursor: { idx: 3 }, data: cmpU.data, _current: cmpU._current, _labels: cmpU._labels });
 if (!els["runCmpVal"]._text.includes("20260101-130000: 2")) {
   failed++; console.error("FAIL comparison hover misses the other run at its own instant: " + els["runCmpVal"]._text);
 }
@@ -608,6 +639,21 @@ cmpHook({ cursor: { idx: null }, data: cmpU.data, _current: cmpU._current });
 if (els["runCmpVal"]._text !== cmpU._current) {
   failed++; console.error("FAIL comparison hover restore");
 }
+// Same series count, different runs: uPlot is reused, but the hover must
+// name the runs whose values it shows (#1518).
+vm.runInContext(
+  'runsData.series["20260101-140000"] = [{_ts: 1700007200, score: 3}];' +
+  'runsSel = ["20260101-120000", "20260101-140000"]; renderRuns({})', sandbox);
+if (vm.runInContext("charts['runCmp']", sandbox) !== cmpU) {
+  failed++; console.error("FAIL comparison chart rebuilt for a same-count swap");
+}
+cmpU.cursor = { idx: 3 };
+cmpHook(cmpU);
+if (!els["runCmpVal"]._text.includes("20260101-140000: 3") ||
+    els["runCmpVal"]._text.includes("20260101-130000")) {
+  failed++; console.error("FAIL comparison hover kept the old run names: " + els["runCmpVal"]._text);
+}
+vm.runInContext('delete runsData.series["20260101-140000"]', sandbox);
 // Dropping a run changes the series count, which uPlot treats as creation-time
 // config: the chart has to rebuild, not setData onto a 2-line config.
 const destroyedBefore = sandbox.uPlot.destroyed;
@@ -918,6 +964,51 @@ async function arenaFollowRewatchCase() {
   vm.runInContext("arenaFollowStop()", sandbox);
 }
 
+async function arenaFollowStaleCase() {
+  // A response from a match no longer followed must neither render nor stop
+  // the current loop (#1522).
+  const pending = [];
+  sandbox.fetch = url => new Promise(resolve => pending.push({url, resolve}));
+  const reply = payload => ({ ok: true, status: 200, json: async () => payload });
+  const viewing = id => ({
+    match_id: id, state: "live", round: 1, scores: { team1: 1, team2: 0 },
+    teams: { team1: [{ name: id + "1", hp: 10, rating: 5 }], team2: [] },
+    events: [],
+  });
+  vm.runInContext('arenaFollowStart("A")', sandbox);
+  const timerA = vm.runInContext("arenaFollowTimer", sandbox);
+  vm.runInContext('arenaFollowStart("B")', sandbox);
+  const timerB = vm.runInContext("arenaFollowTimer", sandbox);
+  if (timerA === timerB || intervalTimers.has(timerA)) {
+    failed++; console.error("ARENA_FOLLOW_STALE_FAIL: start did not replace the loop");
+  }
+  pending[0].resolve(reply(viewing("A")));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (els["arenaFollow"]._html.includes("A1") ||
+      els["arenaFollowStatus"]._text.includes("#A")) {
+    failed++; console.error("ARENA_FOLLOW_STALE_FAIL: late success from A rendered");
+  }
+  pending[1].resolve(reply(viewing("B")));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (!els["arenaFollow"]._html.includes("B1")) {
+    failed++; console.error("ARENA_FOLLOW_STALE_FAIL: B never rendered");
+  }
+  vm.runInContext('arenaFollowStart("C")', sandbox);
+  vm.runInContext('arenaFollowStart("D")', sandbox);
+  const timerD = vm.runInContext("arenaFollowTimer", sandbox);
+  pending[2].resolve({ ok: false, status: 404, json: async () => ({}) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (vm.runInContext("arenaFollowTimer", sandbox) !== timerD ||
+      !intervalTimers.has(timerD)) {
+    failed++; console.error("ARENA_FOLLOW_STALE_FAIL: late 404 stopped the current follow");
+  } else {
+    console.log("ARENA_FOLLOW_STALE_OK");
+  }
+  vm.runInContext("arenaFollowStop()", sandbox);
+  pending[3].resolve(reply(viewing("D")));
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
 function tabCase() {
   // Dispatch the keydown on a real tab stub: the handler walks the tabEls it
   // captured at load time, calls next.click() and next.focus(), and the click
@@ -968,9 +1059,11 @@ function activityStreamRestartCase() {
   const sources = [];
   sandbox.EventSource = function (url) {
     this.url = url;
+    this.readyState = 1;
     this.close = () => { this.closed = true; };
     sources.push(this);
   };
+  sandbox.EventSource.CLOSED = 2;
   vm.runInContext("actMaxSeq = 9; actData = []; actSource = null; actStream()", sandbox);
   const src = sources[sources.length - 1];
   if (!src || src.url !== "/api/activity/stream?since=9") {
@@ -995,10 +1088,30 @@ function activityStreamRestartCase() {
   if (vm.runInContext("actData.length", sandbox) !== 2) {
     failed++; console.error("FAIL activity duplicate no longer deduped");
   }
+  // A 503 fails the EventSource for good (readyState CLOSED): the dead object
+  // must be released so the next poll opens a fresh stream (#1521).
+  if (typeof src.onerror !== "function") {
+    failed++; console.error("FAIL activity stream has no error handler");
+  } else {
+    src.readyState = 0;  // CONNECTING: a dropped stream retries by itself
+    src.onerror();
+    if (vm.runInContext("actSource", sandbox) !== src) {
+      failed++; console.error("FAIL activity stream dropped while reconnecting");
+    }
+    src.readyState = sandbox.EventSource.CLOSED;
+    src.onerror();
+    if (vm.runInContext("actSource", sandbox) !== null || !src.closed) {
+      failed++; console.error("FAIL dead activity stream not released");
+    }
+    vm.runInContext("actStream()", sandbox);
+    if (sources.length !== 2 || vm.runInContext("actSource", sandbox) !== sources[1]) {
+      failed++; console.error("FAIL activity stream did not reconnect");
+    }
+  }
   console.log("ACTIVITY_SSE_RESTART_OK");
 }
 
-configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(tabCase).then(activityStreamRestartCase).then(() => {
+configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(tabCase).then(activityStreamRestartCase).then(() => {
   if (failed) {
     console.error("PROVE_FAIL (" + failed + ")");
     process.exitCode = 1;
