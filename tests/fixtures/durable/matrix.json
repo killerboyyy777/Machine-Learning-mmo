@@ -354,7 +354,22 @@
       "blocked": false,
       "extra": {},
       "state": [
-        [],
+        [
+          {
+            "confidence": 80,
+            "first_ts": "<now>",
+            "guild": 7,
+            "kind": "hostile",
+            "observer": "alice",
+            "repeats": 2,
+            "room": "market",
+            "seq": 4,
+            "source": "sensor",
+            "subject": "rat",
+            "ts": "<now>",
+            "value": "alive"
+          }
+        ],
         4
       ]
     },
