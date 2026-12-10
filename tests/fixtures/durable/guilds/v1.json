@@ -1,0 +1,39 @@
+{
+  "guilds": {
+    "1": {
+      "audit": [],
+      "created_ts": 1000.0,
+      "founder": "alice",
+      "members": {
+        "alice": {
+          "joined_ts": 1000.0,
+          "rank": "leader"
+        },
+        "bob": {
+          "joined_ts": 1100.0,
+          "rank": "member"
+        }
+      },
+      "name": "Iron Vault",
+      "permissions": {},
+      "vault_gold": 250,
+      "vault_items": [
+        "sword"
+      ],
+      "withdrawn_today": {
+        "day": "2024-01-01",
+        "gold": 5,
+        "items": 1
+      }
+    }
+  },
+  "tombstones": [],
+  "transfer_incoming": {},
+  "transfer_stats": {
+    "completed": 2,
+    "expired": 1,
+    "gold_transferred": 40
+  },
+  "transfers": {},
+  "version": 1
+}

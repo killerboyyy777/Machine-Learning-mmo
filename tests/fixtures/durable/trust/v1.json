@@ -1,0 +1,17 @@
+{
+  "receivers": {
+    "Alice": {
+      "Bob": {
+        "honest": 3,
+        "total": 4
+      }
+    }
+  },
+  "reported": [
+    [
+      "alice",
+      5
+    ]
+  ],
+  "version": 1
+}

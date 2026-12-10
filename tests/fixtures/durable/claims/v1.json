@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "cost": 2,
+      "id": 3,
+      "kind": "loot",
+      "nonce": 7,
+      "room": "market",
+      "sender": "alice",
+      "subject": null,
+      "ts": 1000.0,
+      "value": "sword"
+    }
+  ],
+  "seq": 3,
+  "version": 1
+}

@@ -1,0 +1,20 @@
+{
+  "observations": [
+    {
+      "confidence": 80,
+      "first_ts": 0,
+      "guild": 7,
+      "kind": "hostile",
+      "observer": "alice",
+      "repeats": 2,
+      "room": "market",
+      "seq": 4,
+      "source": "sensor",
+      "subject": "rat",
+      "ts": 0,
+      "value": "alive"
+    }
+  ],
+  "seq": 4,
+  "version": 1
+}

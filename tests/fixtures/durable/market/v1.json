@@ -1,0 +1,21 @@
+{
+  "bids": [
+    {
+      "buyer": "bob",
+      "id": 6,
+      "item": "sword",
+      "price": 25,
+      "ts": 1000.0
+    }
+  ],
+  "orders": [
+    {
+      "id": 5,
+      "item": "sword",
+      "price": 30,
+      "seller": "alice",
+      "ts": 1000.0
+    }
+  ],
+  "version": 1
+}

@@ -1,0 +1,48 @@
+{
+  "players": {
+    "Alice": {
+      "active": 0,
+      "companions": [
+        {
+          "acquired_at": 100.0,
+          "caps": {
+            "max_activation": 3.5,
+            "max_energy": 75.0
+          },
+          "level": 2,
+          "script": "follow",
+          "species": "mule",
+          "traits": {
+            "carry_beast": 0.75,
+            "gentle_blessing": 0.5,
+            "pack_fervor": 1.0
+          },
+          "xp": 10.5
+        }
+      ],
+      "updated_at": 100.0
+    },
+    "Bob": {
+      "active": 0,
+      "companions": [
+        {
+          "acquired_at": 50.0,
+          "caps": {
+            "max_activation": 1.5,
+            "max_energy": 40.0
+          },
+          "level": 1,
+          "species": "wolf",
+          "traits": {
+            "carry_beast": 1.0,
+            "gentle_blessing": 0.25,
+            "pack_fervor": 0.5
+          },
+          "xp": 0.0
+        }
+      ],
+      "updated_at": 200.0
+    }
+  },
+  "version": 3
+}

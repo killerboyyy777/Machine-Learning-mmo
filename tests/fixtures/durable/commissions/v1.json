@@ -1,0 +1,16 @@
+{
+  "commissions": [
+    {
+      "created_ts": 10.0,
+      "escrow": 30,
+      "id": 12,
+      "poster": "alice",
+      "required_kills": 2,
+      "reward_gold": 30,
+      "reward_xp": 5,
+      "status": "open",
+      "target": "rat"
+    }
+  ],
+  "version": 1
+}
