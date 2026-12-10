@@ -117,6 +117,7 @@ def test_incomplete_rows_skipped():
         "not-a-dict",
         {"event": "agent_step_ms", "schema_version": 1, "value_ms": "fast"},
         {"event": "agent_step_ms", "schema_version": 1, "value_ms": True},
+        {"event": ["agent_step_ms"], "schema_version": 1, "value_ms": 1.0},
     ]
     report = summarize([good] + bad_rows)
     step = report["metrics"]["agent_step_ms"]
@@ -298,6 +299,10 @@ class _RestartRegistry:
 
 
 def test_survives_restart():
+    def file_rows(path):
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
     async def run():
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "telemetry.jsonl")
@@ -313,8 +318,9 @@ def test_survives_restart():
             assert started is True
             assert sup._tasks["restart-1"].telemetry is collector
             await asyncio.sleep(0.05)
+            # The file is the record; the in-memory buffer is capped.
             before = [
-                row for row in collector.samples if row.get("agent_id") == "restart-1"
+                row for row in file_rows(path) if row.get("agent_id") == "restart-1"
             ]
             assert before, collector.samples
             assert {row["event"] for row in before} >= {
@@ -327,16 +333,15 @@ def test_survives_restart():
             assert sup._specs["restart-1"][8] is collector
             await asyncio.sleep(0.05)
             after = [
-                row for row in collector.samples if row.get("agent_id") == "restart-1"
+                row for row in file_rows(path) if row.get("agent_id") == "restart-1"
             ]
             assert len(after) > len(before), (len(before), len(after))
             assert {row["event"] for row in after[len(before) :]} >= {
                 "env_reset_ms",
                 "agent_step_ms",
             }
-            with open(path, encoding="utf-8") as fh:
-                rows = [json.loads(line) for line in fh if line.strip()]
-            assert rows == after
+            # The bounded buffer is the file's prefix, in order.
+            assert file_rows(path)[: len(collector.samples)] == collector.samples
 
             # No telemetry arg means no telemetry, before and after restart.
             plain = Supervisor(_RestartRegistry())
@@ -365,6 +370,10 @@ def test_long_run_memory_is_bounded():
     with tempfile.TemporaryDirectory() as d:
         raw = os.path.join(d, "telemetry.jsonl")
         out = os.path.join(d, "report.json")
+        # A row from an earlier run in the same directory must not leak into
+        # this run's report.
+        with open(raw, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": "agent_step_ms", "value_ms": 999.0}) + "\n")
         collector = Telemetry(True, raw)
         total = SAMPLE_BUFFER + 250
         for index in range(total):

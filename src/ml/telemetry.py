@@ -51,7 +51,7 @@ def summarize(samples, enabled=True):
         if not isinstance(sample, dict):
             continue
         name = sample.get("event")
-        if name not in collected:
+        if not isinstance(name, str) or name not in collected:
             continue
         value = sample.get("value_ms")
         if _finite_number(value):
@@ -122,6 +122,17 @@ class Telemetry:
         self.enabled = bool(enabled)
         self.path = path
         self.samples = []
+        if self.enabled and path is not None:
+            # The JSONL is this run's record. Start it fresh so a directory
+            # shared with an earlier run cannot leak old rows into the report.
+            try:
+                folder = os.path.dirname(os.path.abspath(path))
+                if folder:
+                    os.makedirs(folder, exist_ok=True)
+                with open(path, "w", encoding="utf-8"):
+                    pass
+            except OSError:
+                pass
 
     def record(self, metric, value_ms, agent_id=None, episode=None, step=None):
         if not self.enabled:
@@ -154,7 +165,8 @@ class Telemetry:
         """Return the JSONL path; every row is already on disk.
 
         Rewriting the file from memory is what made a long run hold every
-        sample, so the only work left is making sure the file exists.
+        sample. The buffer is written only when the file holds nothing, so
+        an append that failed cannot erase the record either.
         """
         if self.path is None:
             return None
@@ -162,9 +174,10 @@ class Telemetry:
             folder = os.path.dirname(os.path.abspath(self.path))
             if folder:
                 os.makedirs(folder, exist_ok=True)
-            if not os.path.exists(self.path):
-                with open(self.path, "w", encoding="utf-8"):
-                    pass
+            if not os.path.exists(self.path) or os.path.getsize(self.path) == 0:
+                with open(self.path, "w", encoding="utf-8") as handle:
+                    for row in self.samples:
+                        handle.write(json.dumps(row, sort_keys=True) + "\n")
         except OSError:
             pass
         return os.path.abspath(self.path)
