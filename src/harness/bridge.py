@@ -1,12 +1,19 @@
 """Game bridge for the MCP harness: one character over the WebSocket protocol."""
 
 import asyncio
+import contextlib
 import json
+import sys
 import time
 
 import websockets
 
-PROTOCOL_VERSION = 2
+# server.py is the single source of the wire version (#1495). Its import runs
+# the config pass, which prints, and stdout here is the MCP stdio channel, so
+# that output is redirected to stderr.
+with contextlib.redirect_stdout(sys.stderr):
+    from server import PROTOCOL_VERSION  # noqa: E402
+
 QUIET_SECONDS = 0.12
 RESULT_EVENT_LIMIT = 50
 RESULT_EVENT_CHARS = 16000
@@ -118,12 +125,17 @@ class GameBridge:
                         self._token = frame["auth_token"]
                         self.issued_token = self._token
                     version = frame.get("protocol_version")
-                    if version != PROTOCOL_VERSION:
-                        raise LoginError(
-                            f"server speaks protocol {version}, harness needs {PROTOCOL_VERSION}"
+                    mismatch = frame.get("version_mismatch")
+                    if mismatch:
+                        # A mismatch warns, it never refuses (#1495); the
+                        # server keeps the session open for every client.
+                        print(f"harness: {mismatch}", file=sys.stderr)
+                    elif version is not None and version != PROTOCOL_VERSION:
+                        print(
+                            f"harness: server speaks protocol {version}, "
+                            f"this client speaks {PROTOCOL_VERSION}",
+                            file=sys.stderr,
                         )
-                    if frame.get("version_mismatch"):
-                        raise LoginError(str(frame["version_mismatch"]))
                 if self.cache["room"] is not None and self.cache["stats"] is not None:
                     return
             raise BridgeError("login did not return room and stats before the timeout")
