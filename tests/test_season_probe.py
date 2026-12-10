@@ -116,6 +116,12 @@ def test_rotation_during_probe():
     report = probe.compare_seasons(BEFORE, missing, 4, NAMES)
     assert report["recorded"] is False, report
 
+    # A rotation with no published bracket cannot be accounted for.
+    unaccounted = dict(after, brackets=[])
+    report = probe.compare_seasons(BEFORE, unaccounted, 4, NAMES)
+    assert report["recorded"] is False, report
+    assert any("account" in problem for problem in report["problems"]), report
+
     # A capped long-lived record stops growing the season and bracket lists.
     capped = dict(BEFORE, past_season_count=20, bracket_count=probe.t.MAX_TOURNAMENTS)
     at_cap = dict(

@@ -196,17 +196,17 @@ def rotation_evidence(limit=8, population=None, rounds=4):
         summaries = league["past_seasons"]
         if not summaries:
             problems.append("a closed season left no summary")
-        conserved = _conserved(league)
-        if not conserved:
-            problems.append("the rotation minted or lost rating")
         frozen = json.dumps(summaries[0], sort_keys=True) if summaries else None
         # Keep playing until another rotation: a later close must not rewrite
         # the first summary it appended.
         for index in range(rounds):
             record.record(population[4:6], population[6:8], 1 if index % 2 else 2)
+        final = record.state["league"]
+        conserved = _conserved(final)
+        if not conserved:
+            problems.append("the rotation minted or lost rating")
         immutable = bool(summaries) and (
-            json.dumps(record.state["league"]["past_seasons"][0], sort_keys=True)
-            == frozen
+            json.dumps(final["past_seasons"][0], sort_keys=True) == frozen
         )
         if not immutable:
             problems.append("a closed season changed after a later rotation")
@@ -219,7 +219,7 @@ def rotation_evidence(limit=8, population=None, rounds=4):
             "immutable": immutable,
             "conserved": conserved,
             "durable": durable,
-            "seasons": max(0, league["season"] - 1),
+            "seasons": max(0, final["season"] - 1),
             "problems": problems,
         }
 
