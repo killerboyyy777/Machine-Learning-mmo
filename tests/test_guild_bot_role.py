@@ -241,12 +241,30 @@ env._state["guild_name"] = "Lonely Company"
 env._state["guild_rank"] = "leader"
 env._state["guild_members"] = 1
 env._state["gold"] = GUILD_RESERVE_GOLD
-policy._busy_at = 0
-policy._idle_guild = "Lonely Company"
-policy._invite_at = GuildFounderPlugin.IDLE_STEPS + 1
+gst = policy._guild_for(env)
+gst["busy_at"] = 0
+gst["idle_guild"] = "Lonely Company"
+gst["invite_at"] = GuildFounderPlugin.IDLE_STEPS + 1
 env._step_count = GuildFounderPlugin.IDLE_STEPS + 1
 assert selected(policy, env) == "guild_disband"
 print("IDLE_DISBAND_OK")
+
+# --- two founders on one shared slot keep separate idle clocks (#1532) ---
+policy = GuildFounderPlugin()
+busy = fresh_env("BusyBot")
+idle = fresh_env("IdleBot")
+for env, guild in ((busy, "Busy Co"), (idle, "Idle Co")):
+    env._state["guild_name"] = guild
+    env._state["guild_rank"] = "leader"
+    env._state["guild_members"] = 1
+for step in range(GuildFounderPlugin.IDLE_STEPS + 1):
+    busy._step_count = step
+    busy._state["guild_members"] = 2  # its guild always has a peer
+    policy._idle_too_long(busy)
+    idle._step_count = step
+    policy._idle_too_long(idle)
+assert policy._idle_too_long(idle), "the idle guild lost its clock to the busy one"
+print("SHARED_SLOT_IDLE_OK")
 
 
 # --- inviting and withdrawing need officer rank or better ---
@@ -348,7 +366,7 @@ env._state["exits"] = ["artisan_row"]
 env._state["guild_name"] = "Poll Co"
 env._state["guild_rank"] = "leader"
 env._state["guild_members"] = 2
-policy._invite_at = 10**6
+policy._guild_for(env)["invite_at"] = 10**6
 env._step_count = 1
 assert selected(policy, env) == "guild_deposit"
 env._step_count = 1 + GuildFounderPlugin.INFO_EVERY

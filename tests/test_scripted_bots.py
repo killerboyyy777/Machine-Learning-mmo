@@ -127,6 +127,34 @@ env._step_count += 1
 assert selected(pol, env) != "move_enter"
 print("STUCK_BREAK_OK")
 
+
+# --- one agent's stuck history must not drive another on a shared slot (#1532) ---
+def stuck_env(name):
+    env = fresh_env()
+    env.name = name
+    env._state["npc_names"] = [QUEST_GIVER_NAME]
+    env._state["quest_delver_active"] = True
+    env._state["quest_delver_ready"] = False
+    env._state["exits"] = ["enter", "north"]
+    env._step_count = 0
+    return env
+
+
+shared = DungeonClearerPolicy()
+a, b = stuck_env("AgentA"), stuck_env("AgentB")
+for i in range(14):
+    a._step_count += 1
+    b._step_count += 1
+    b._state["gold"] = i  # B's world keeps changing, so B is never stuck
+    assert selected(shared, a) == "move_enter"
+    assert selected(shared, b) == "move_enter"
+a._step_count += 1
+assert selected(shared, a) != "move_enter", "A's own streak never fired"
+b._step_count += 1
+b._state["gold"] = 99
+assert selected(shared, b) == "move_enter", "A's ban was served to B"
+print("STUCK_SHARED_SLOT_OK")
+
 # --- escalate resolving to index 0 must not collapse to look: 0 is a
 # real move (falsy-index bug, #358) ---
 assert ACTIONS[0].startswith("move_"), ACTIONS[0]
