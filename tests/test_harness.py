@@ -321,29 +321,36 @@ def test_bridge_protocol_version_is_shared():
 
 async def test_bridge_protocol_mismatch_warns():
     """#1504: a protocol mismatch warns; it never refuses the login."""
-    welcomes = [
-        {"type": "welcome", "protocol_version": bridge_module.PROTOCOL_VERSION + 1},
-        {
-            "type": "welcome",
-            "protocol_version": bridge_module.PROTOCOL_VERSION + 1,
-            "version_mismatch": "Server speaks protocol 3; you sent 2.",
-        },
+    cases = [
+        # An old server may omit the version: no warning.
+        ({"type": "welcome"}, None),
+        (
+            {"type": "welcome", "protocol_version": bridge_module.PROTOCOL_VERSION + 1},
+            "this client speaks",
+        ),
+        (
+            {
+                "type": "welcome",
+                "protocol_version": bridge_module.PROTOCOL_VERSION + 1,
+                "version_mismatch": "Server speaks protocol 3; you sent 2.",
+            },
+            "you sent 2",
+        ),
     ]
+    frames = [frame for frame, _ in cases]
 
     async def handler(ws):
-        pending = list(welcomes)
         async for raw in ws:
             msg = json.loads(raw)
-            if msg.get("cmd") != "login" or not pending:
-                continue
-            await ws.send(json.dumps(pending.pop(0)))
-            await ws.send(json.dumps(room_view("town_square")))
-            await ws.send(json.dumps(stats_view()))
+            if msg.get("cmd") == "login" and frames:
+                await ws.send(json.dumps(frames.pop(0)))
+                await ws.send(json.dumps(room_view("town_square")))
+                await ws.send(json.dumps(stats_view()))
 
     server = await websockets.serve(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     try:
-        for expected in ("server speaks protocol", "Server speaks protocol 3"):
+        for _, expected in cases:
             bridge = GameBridge(
                 f"ws://127.0.0.1:{port}", "HarnessTest", connect_timeout=1.0
             )
@@ -352,7 +359,10 @@ async def test_bridge_protocol_mismatch_warns():
                 with contextlib.redirect_stderr(err):
                     await asyncio.wait_for(bridge.connect(), 5)
                 assert bridge.cache["room"]["id"] == "town_square", bridge.cache
-                assert expected.lower() in err.getvalue().lower(), err.getvalue()
+                if expected is None:
+                    assert err.getvalue() == "", err.getvalue()
+                else:
+                    assert expected in err.getvalue(), err.getvalue()
             finally:
                 await bridge.close()
     finally:
