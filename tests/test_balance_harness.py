@@ -726,6 +726,142 @@ def test_mixed_horizons_keep_a_long_run_failure():
     print("MIXED_HORIZON_KEEPS_FAILURE_OK")
 
 
+# --- 1.0 campaign profiles and index ---------------------------------------
+
+
+def _campaign_args(tmp):
+    return SimpleNamespace(
+        url="ws://127.0.0.1:8765",
+        http_url="http://127.0.0.1:8766",
+        gm_url="ws://127.0.0.1:8767",
+        sample_every=30.0,
+        arrivals=5.0,
+        lifetime=15,
+        reward_mode="score",
+        max_steps=500,
+        step_timeout=30.0,
+        run_dir=tmp,
+        out_dir=tmp,
+        out=None,
+        commit="abc1234",
+        thresholds=None,
+        agents=None,
+        duration=None,
+    )
+
+
+def _campaign_measurements(profile, seed):
+    measurements = make_measurements(profile=profile, seed=seed, alive=16)
+    measurements["meta"]["duration_s"] = bal.PROFILES[profile]["duration_s"]
+    measurements["derived"]["acquisition"]["drop_rate"] = 0.5
+    return measurements
+
+
+def test_campaign_profiles():
+    assert bal.PROFILES["determinism-1h"]["duration_s"] == 3600.0
+    assert bal.PROFILES["determinism-1h"]["seeds"] == (700, 701)
+    assert bal.PROFILES["determinism-1h"]["coverage"] == ("determinism",)
+    assert bal.PROFILES["gate-12h"]["duration_s"] == 43200.0
+    assert bal.PROFILES["gate-12h"]["seeds"] == (700, 701, 702, 703, 704)
+    assert bal.PROFILES["gate-12h"]["coverage"] == bal.PROFILES["gate"]["coverage"]
+    assert bal.PROFILES["stability-24h"]["duration_s"] == 86400.0
+    assert bal.PROFILES["stability-24h"]["coverage"] == bal.PROFILES["gate"]["coverage"]
+    assert bal.PROFILES["stability-24h"]["threshold_overrides"]["stability"]
+    assert bal.PROFILES["endurance-72h"]["duration_s"] == 259200.0
+    assert bal.PROFILES["endurance-72h"]["seeds"] == (700,)
+    assert set(bal.PROFILES["endurance-72h"]["coverage"]) == {
+        "economy",
+        "combat",
+        "liveness",
+    }
+    for name, spec in bal.PROFILES.items():
+        assert set(spec["coverage"]) <= set(spec["scenarios"]), name
+    core = bal.CAMPAIGNS["core"]
+    assert [horizon["id"] for horizon in core] == ["H0", "H1", "H2", "H3", "H4"]
+    assert core[0]["repeats"] == 2
+    assert {horizon["profile"] for horizon in core} == {
+        "determinism-1h",
+        "gate",
+        "gate-12h",
+        "stability-24h",
+        "endurance-72h",
+    }
+    print("CAMPAIGN_PROFILES_OK")
+
+
+def test_campaign_index():
+    calls = []
+
+    async def fake_collect(args, profile, seed):
+        calls.append((profile, seed))
+        return _campaign_measurements(profile, seed)
+
+    original = bal.collect
+    bal.collect = fake_collect
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            code = asyncio.run(bal._campaign(_campaign_args(tmp), "core"))
+            assert code == 0
+            with open(os.path.join(tmp, "campaign-core.json"), encoding="utf-8") as fh:
+                index = json.load(fh)
+            assert index["schema"] == bal.CAMPAIGN_SCHEMA
+            assert index["campaign"] == "core"
+            assert index["commit"] == "abc1234"
+            assert index["config_hash"]
+            assert index["verdict"] == "PASS"
+            assert index["stopped_at"] is None
+            assert [row["id"] for row in index["horizons"]] == [
+                "H0",
+                "H1",
+                "H2",
+                "H3",
+                "H4",
+            ]
+            h0 = index["horizons"][0]
+            assert h0["repeats"] == 2
+            assert h0["seeds"] == [700, 701]
+            assert [run["seed"] for run in h0["runs"]] == [700, 700, 701, 701]
+            for row in index["horizons"]:
+                assert row["verdict"] == "PASS", row
+                assert os.path.isfile(row["report"]), row
+                for run in row["runs"]:
+                    assert os.path.isfile(run["measurements"]), run
+            # 4 determinism runs, then 3 + 5 + 3 + 1 gate-family runs.
+            assert len(calls) == 16, calls
+    finally:
+        bal.collect = original
+    print("CAMPAIGN_INDEX_OK")
+
+
+def test_campaign_stops_after_a_failing_horizon():
+    async def fake_collect(args, profile, seed):
+        measurements = _campaign_measurements(profile, seed)
+        if profile == "gate":
+            measurements["derived"]["combat"]["civ_death_share_pct"] = 99.0
+        return measurements
+
+    original = bal.collect
+    bal.collect = fake_collect
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            code = asyncio.run(bal._campaign(_campaign_args(tmp), "core"))
+            assert code == 1
+            with open(os.path.join(tmp, "campaign-core.json"), encoding="utf-8") as fh:
+                index = json.load(fh)
+            assert index["verdict"] == "FAIL"
+            assert index["stopped_at"] == "H1"
+            assert [row["status"] for row in index["horizons"]] == [
+                "pass",
+                "fail",
+                "not_run",
+                "not_run",
+                "not_run",
+            ]
+    finally:
+        bal.collect = original
+    print("CAMPAIGN_STOPS_ON_FAILURE_OK")
+
+
 def test_acquisition_telemetry_survives_trim_and_derive():
     # A counter added to /api/state must reach derive() through _trim_state;
     # the trim is the silent-drop site this test pins down.
@@ -1207,7 +1343,20 @@ def test_determinism_repeats():
     det = [c for c in single["checks"] if c["id"] == "determinism.same_seed.700"]
     assert len(det) == 1 and det[0]["status"] == "skip", det
     assert det[0]["blocking"] is False, det
+    assert det[0]["out_of_horizon"] is True, det
     assert "repeats" in det[0]["detail"], det
+    short = bal.evaluate_profile(
+        [
+            {
+                "seed": 700,
+                "measurements": make_measurements(profile="determinism-1h", alive=16),
+            }
+        ],
+        bal.load_thresholds(profile="determinism-1h"),
+        "determinism-1h",
+    )
+    row = next(r for r in short["coverage"]["scenarios"] if r["name"] == "determinism")
+    assert row["status"] == "out_of_horizon", row
 
     same = bal.evaluate_profile(
         [
@@ -1220,6 +1369,24 @@ def test_determinism_repeats():
     det = [c for c in same["checks"] if c["id"] == "determinism.same_seed.700"]
     assert len(det) == 1 and det[0]["status"] == "pass", det
     assert det[0]["blocking"] is True, det
+    repeated = bal.evaluate_profile(
+        [
+            {
+                "seed": 700,
+                "measurements": make_measurements(profile="determinism-1h", alive=16),
+            },
+            {
+                "seed": 700,
+                "measurements": make_measurements(profile="determinism-1h", alive=16),
+            },
+        ],
+        bal.load_thresholds(profile="determinism-1h"),
+        "determinism-1h",
+    )
+    row = next(
+        r for r in repeated["coverage"]["scenarios"] if r["name"] == "determinism"
+    )
+    assert row["status"] == "scored", row
 
     other = copy.deepcopy(measurements)
     other["derived"]["determinism"]["fingerprint"] = "different"
@@ -1669,6 +1836,9 @@ def main():
     test_in_horizon_skip_still_blocks_coverage()
     test_stability_slope_below_horizon_is_not_a_coverage_failure()
     test_mixed_horizons_keep_a_long_run_failure()
+    test_campaign_profiles()
+    test_campaign_index()
+    test_campaign_stops_after_a_failing_horizon()
     test_acquisition_telemetry_survives_trim_and_derive()
     test_death_log_survives_trim_and_attributes_deaths()
     test_death_log_is_bounded_deduplicated_and_restart_safe()
