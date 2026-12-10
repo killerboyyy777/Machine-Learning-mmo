@@ -1851,6 +1851,513 @@ def test_oversized_numbers_are_bad_samples():
     print("BALANCE_OVERSIZED_OK")
 
 
+# --- bank interest (#1489) --------------------------------------------------
+
+
+def bank_sample(
+    t,
+    total,
+    treasury,
+    funding,
+    ticks,
+    paid,
+    paid_treasury,
+    paid_mint,
+    cap=500,
+    accounts=1,
+    seconds=21600,
+    collected=0.0,
+    sunk=0.0,
+):
+    """One sample carrying the bank block the server publishes."""
+    return {
+        "t": t,
+        "alive": 8,
+        "episodes": int(t // 100),
+        "state": {
+            "bank": {
+                "total": total,
+                "players": [{"name": "alpha", "bank": total}],
+                "interest_seconds": seconds,
+                "interest_cap": cap,
+                "funding": funding,
+                "interest_ticks": ticks,
+                "interest_paid": paid,
+                "interest_paid_treasury": paid_treasury,
+                "interest_paid_mint": paid_mint,
+            },
+            "market": {
+                "treasury": treasury,
+                "collected_lifetime": collected,
+                "sunk_lifetime": sunk,
+                "reserve": 500.0,
+                "tax_effective_pct": 20.0,
+                "trade_count": 0,
+                "orders": [],
+                "bids": [],
+                "history": [],
+            },
+            "scores": [
+                {"name": f"account{i}", "level": 1, "score": 0.0}
+                for i in range(accounts)
+            ],
+            "players": [],
+            "quests": {"completions": {}},
+        },
+        "tables": {"treasury": treasury, "treasury_lifetime": collected},
+    }
+
+
+def bank_measurements(rows, duration=43200):
+    samples = [
+        bank_sample(**row) if isinstance(row, dict) else bank_sample(*row)
+        for row in rows
+    ]
+    return {
+        "meta": {
+            "profile": "gate-12h",
+            "seed": 700,
+            "agents": 20,
+            "duration_s": duration,
+        },
+        "samples": samples,
+        "derived": bal.derive(samples, LEDGER, TELEMETRY),
+    }
+
+
+def _rows(report):
+    return {row["id"]: row for row in report["checks"]}
+
+
+BANK_BAND_IDS = (
+    "bank.paid",
+    "bank.source_drift",
+    "bank.mint_on_treasury",
+    "bank.cap_excess",
+    "bank.treasury_negative",
+    "bank.treasury_gap",
+)
+
+
+def test_bank_state_survives_trim():
+    state = {
+        "bank": {
+            "total": 1234,
+            "players": [{"name": "alpha", "purse": 10, "bank": 1234}],
+            "interest_seconds": 21600,
+            "interest_cap": 500,
+            "funding": "treasury",
+            "interest_ticks": 2,
+            "interest_paid": 250,
+            "interest_paid_treasury": 250,
+            "interest_paid_mint": 0,
+            "last_tick": 123.0,
+        },
+        "market": {},
+    }
+    trimmed = bal._trim_state(state)
+    assert trimmed["bank"]["total"] == 1234, trimmed["bank"]
+    assert trimmed["bank"]["players"] == [{"name": "alpha", "bank": 1234}]
+    assert trimmed["bank"]["interest_seconds"] == 21600
+    assert trimmed["bank"]["interest_cap"] == 500
+    assert trimmed["bank"]["funding"] == "treasury"
+    assert trimmed["bank"]["interest_paid"] == 250
+    # last_tick is a wall-clock gauge with no derivation use.
+    assert "last_tick" not in trimmed["bank"], trimmed["bank"]
+    print("BANK_TRIM_OK")
+
+
+def test_bank_interest_scores_at_twelve_hours():
+    measurements = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=500.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+                collected=0.0,
+            ),
+            dict(
+                t=1800.0,
+                total=1200,
+                treasury=500.0,
+                funding="treasury",
+                ticks=1,
+                paid=100,
+                paid_treasury=100,
+                paid_mint=0,
+                collected=100.0,
+            ),
+            # 250 paid out, treasury fell 20, so 230 of un-sunk income was
+            # banked over the run.
+            dict(
+                t=43200.0,
+                total=1400,
+                treasury=480.0,
+                funding="treasury",
+                ticks=2,
+                paid=250,
+                paid_treasury=250,
+                paid_mint=0,
+                collected=230.0,
+            ),
+        ]
+    )
+    bank = measurements["derived"]["bank"]
+    assert bank["paid"] == 250, bank
+    assert bank["paid_treasury"] == 250, bank
+    assert bank["paid_mint"] == 0, bank
+    assert bank["ticks"] == 2, bank
+    assert bank["source_drift"] == 0, bank
+    assert bank["mint_on_treasury"] == 0, bank
+    assert bank["treasury_min"] == 480.0, bank
+    assert bank["treasury_banked"] == 230.0, bank
+    assert bank["treasury_delta"] == -20.0, bank
+    assert bank["treasury_gap"] == 0.0, bank
+    assert measurements["derived"]["economy"]["interest_paid"] == 250
+    report = bal.evaluate_run(
+        measurements, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    rows = _rows(report)
+    for check_id in BANK_BAND_IDS:
+        assert rows[check_id]["status"] == "pass", rows[check_id]
+    print("BANK_INTEREST_TWELVE_HOUR_OK")
+
+
+def test_bank_interest_bands_fail_on_broken_payment():
+    # No tranche ever paid: the loop is unexercised, not merely quiet.
+    unpaid = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+            (43200.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+        ]
+    )
+    report = bal.evaluate_run(
+        unpaid, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.paid"]["status"] == "fail", _rows(report)["bank.paid"]
+
+    # The bank credit disagrees with the source debit.
+    drift = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+            (43200.0, 1100, 480.0, "treasury", 1, 100, 50, 0),
+        ]
+    )
+    report = bal.evaluate_run(
+        drift, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.source_drift"]["status"] == "fail"
+
+    # Funding treasury must never mint.
+    minted = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+            (43200.0, 1100, 500.0, "treasury", 1, 100, 0, 100),
+        ]
+    )
+    report = bal.evaluate_run(
+        minted, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.mint_on_treasury"]["status"] == "fail"
+
+    # A payout the cap cannot explain (one account, one tick, 600 > 500).
+    runaway = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+            (43200.0, 1600, 200.0, "treasury", 1, 600, 600, 0),
+        ]
+    )
+    report = bal.evaluate_run(
+        runaway, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.cap_excess"]["status"] == "fail"
+
+    # A treasury sample below zero fails the floor.
+    negative = bank_measurements(
+        [
+            (0.0, 1000, 10.0, "treasury", 0, 0, 0, 0),
+            (43200.0, 1100, -5.0, "treasury", 1, 100, 100, 0),
+        ]
+    )
+    report = bal.evaluate_run(
+        negative, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_negative"]["status"] == "fail"
+    print("BANK_INTEREST_BROKEN_PAYMENT_OK")
+
+
+def test_bank_treasury_identity():
+    # The treasury debit is fully explained by un-sunk income minus the net
+    # treasury change: 250 collected, 100 sunk, treasury 500 -> 550.
+    taxed = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=500.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+                collected=0.0,
+                sunk=0.0,
+            ),
+            dict(
+                t=43200.0,
+                total=1100,
+                treasury=550.0,
+                funding="treasury",
+                ticks=1,
+                paid=100,
+                paid_treasury=100,
+                paid_mint=0,
+                collected=250.0,
+                sunk=100.0,
+            ),
+        ]
+    )
+    bank = taxed["derived"]["bank"]
+    assert bank["treasury_banked"] == 150.0, bank
+    assert bank["treasury_delta"] == 50.0, bank
+    assert bank["treasury_gap"] == 0.0, bank
+    report = bal.evaluate_run(
+        taxed, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_gap"]["status"] == "pass", _rows(report)[
+        "bank.treasury_gap"
+    ]
+
+    # Interest credited but never debited: treasury and reserve unchanged.
+    missing = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=500.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+            ),
+            dict(
+                t=43200.0,
+                total=1100,
+                treasury=500.0,
+                funding="treasury",
+                ticks=1,
+                paid=100,
+                paid_treasury=100,
+                paid_mint=0,
+            ),
+        ]
+    )
+    report = bal.evaluate_run(
+        missing, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_gap"]["status"] == "fail", _rows(report)[
+        "bank.treasury_gap"
+    ]
+
+    # Counter rounding within the one-gold margin still passes.
+    rounded = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=500.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+            ),
+            dict(
+                t=43200.0,
+                total=1100,
+                treasury=400.5,
+                funding="treasury",
+                ticks=1,
+                paid=100,
+                paid_treasury=100,
+                paid_mint=0,
+            ),
+        ]
+    )
+    report = bal.evaluate_run(
+        rounded, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_gap"]["status"] == "pass", _rows(report)[
+        "bank.treasury_gap"
+    ]
+    print("BANK_TREASURY_IDENTITY_OK")
+
+
+def test_bank_interest_mint_run_is_labelled():
+    measurements = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "mint", 0, 0, 0, 0),
+            (43200.0, 1200, 500.0, "mint", 1, 200, 0, 200),
+        ]
+    )
+    bank = measurements["derived"]["bank"]
+    assert bank["mint_run"] is True, bank
+    assert bank["funding"] == "mint", bank
+    assert bank["source_drift"] == 0, bank
+    report = bal.evaluate_run(
+        measurements, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    rows = _rows(report)
+    # The minted payout is not charged against the treasury.
+    assert rows["bank.mint_on_treasury"]["status"] == "skip", rows[
+        "bank.mint_on_treasury"
+    ]
+    assert rows["treasury.band"]["status"] == "skip", rows["treasury.band"]
+    assert rows["treasury.band"]["mint_run"] is True, rows["treasury.band"]
+    print("BANK_INTEREST_MINT_LABEL_OK")
+
+
+def test_bank_interest_horizon_and_restart():
+    # The 6h tranche interval is not a horizon: a 6h run can end just before
+    # its first payment, so every bank band skips until 12h.
+    six_hours = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+            (21600.0, 1400, 480.0, "treasury", 2, 250, 250, 0),
+        ],
+        duration=21600,
+    )
+    report = bal.evaluate_run(
+        six_hours, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    rows = _rows(report)
+    for check_id in BANK_BAND_IDS:
+        assert rows[check_id]["status"] == "skip", rows[check_id]
+        assert rows[check_id]["out_of_horizon"] is True, rows[check_id]
+        assert rows[check_id]["blocking"] is False, rows[check_id]
+
+    # At 12h a zero payment is a real failure, not a horizon skip.
+    twelve_hours = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+            (43200.0, 1000, 500.0, "treasury", 0, 0, 0, 0),
+        ]
+    )
+    report = bal.evaluate_run(
+        twelve_hours, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.paid"]["status"] == "fail", _rows(report)["bank.paid"]
+
+    # A counter drop is a server restart: measure the post-restart segment and
+    # record the restart instead of reporting a negative payment.
+    restart = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 3, 300, 300, 0),
+            (1800.0, 1500, 400.0, "treasury", 6, 500, 500, 0),
+            (3600.0, 1200, 450.0, "treasury", 1, 100, 100, 0),
+            (43200.0, 1600, 380.0, "treasury", 2, 250, 250, 0),
+        ]
+    )
+    bank = restart["derived"]["bank"]
+    assert bank["restarts"] == 1, bank
+    assert bank["paid"] == 150, bank
+    assert bank["paid_treasury"] == 150, bank
+    assert bank["segment_s"] == 39600.0, bank
+
+    # A restart before the first interest tick leaves the bank counters at
+    # zero; the reserve counters still drop, so the reloaded treasury is not
+    # read as income against a stale base.
+    early_restart = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=400.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+                collected=300.0,
+            ),
+            dict(
+                t=1800.0,
+                total=1000,
+                treasury=420.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+                collected=5.0,
+            ),
+            dict(
+                t=45000.0,
+                total=1100,
+                treasury=320.0,
+                funding="treasury",
+                ticks=1,
+                paid=100,
+                paid_treasury=100,
+                paid_mint=0,
+                collected=20.0,
+            ),
+        ],
+        duration=45000,
+    )
+    assert early_restart["derived"]["bank"]["restarts"] == 1, early_restart["derived"][
+        "bank"
+    ]
+    report = bal.evaluate_run(
+        early_restart, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_gap"]["status"] == "pass", _rows(report)[
+        "bank.treasury_gap"
+    ]
+
+    # A restart near the end leaves less than 12h of continuous evidence: the
+    # bands skip instead of failing on the short tail.
+    late_restart = bank_measurements(
+        [
+            (0.0, 1000, 500.0, "treasury", 5, 500, 500, 0),
+            (42500.0, 1500, 400.0, "treasury", 6, 600, 600, 0),
+            (43200.0, 1500, 400.0, "treasury", 0, 0, 0, 0),
+        ]
+    )
+    report = bal.evaluate_run(
+        late_restart, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    rows = _rows(report)
+    for check_id in BANK_BAND_IDS:
+        assert rows[check_id]["status"] == "skip", rows[check_id]
+        assert rows[check_id]["out_of_horizon"] is True, rows[check_id]
+    print("BANK_INTEREST_HORIZON_RESTART_OK")
+
+
+def test_bank_wall_clock_gauges_leave_the_fingerprint():
+    tables = {
+        "bank": {
+            "last_tick": 123.0,
+            "interest_ticks": 2,
+            "interest_paid": 300,
+            "interest_paid_treasury": 300,
+            "interest_paid_mint": 0,
+            "total": 1000,
+        }
+    }
+    view, gauges = bal._split_wall_clock(tables)
+    assert view == {"bank": {"total": 1000}}, view
+    assert gauges["bank.interest_paid"] == 300, gauges
+    assert gauges["bank.interest_ticks"] == 2, gauges
+    print("BANK_WALL_CLOCK_FINGERPRINT_OK")
+
+
 def main():
     test_conservation_identity()
     test_derive_metrics()
@@ -1871,6 +2378,13 @@ def main():
     test_horizon_band_boundary()
     test_horizon_coverage_boundary()
     test_in_horizon_skip_still_blocks_coverage()
+    test_bank_state_survives_trim()
+    test_bank_interest_scores_at_twelve_hours()
+    test_bank_interest_bands_fail_on_broken_payment()
+    test_bank_treasury_identity()
+    test_bank_interest_mint_run_is_labelled()
+    test_bank_interest_horizon_and_restart()
+    test_bank_wall_clock_gauges_leave_the_fingerprint()
     test_stability_slope_below_horizon_is_not_a_coverage_failure()
     test_stability_24h_scores_the_slope_bands()
     test_mixed_horizons_keep_a_long_run_failure()

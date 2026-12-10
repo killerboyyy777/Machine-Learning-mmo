@@ -355,6 +355,7 @@
       <div class="stat"><div class="v" id="bank-total">-</div><div class="l">banked gold</div></div>
       <div class="stat"><div class="v" id="bank-interval">-</div><div class="l">interest interval</div></div>
       <div class="stat"><div class="v" id="bank-funding">-</div><div class="l">interest source</div></div>
+      <div class="stat"><div class="v" id="bank-paid">-</div><div class="l">interest paid</div></div>
     </div>
     <table><thead><tr><th>player</th><th>purse</th><th>bank</th></tr></thead>
            <tbody id="bankRows"></tbody></table>
@@ -1686,6 +1687,7 @@ function renderBank(b) {
   $("bank-total").textContent = b.total ?? 0;
   $("bank-interval").textContent = b.interest_seconds ?? "-";
   $("bank-funding").textContent = b.funding ?? "-";
+  $("bank-paid").textContent = b.interest_paid ?? "-";
   setHTML("bankRows", (b.players || []).map(p => `
     <tr><td>${esc(p.name)}</td><td>${esc(p.purse)}</td><td>${esc(p.bank)}</td></tr>`).join("") ||
     `<tr><td colspan="3"><span class="empty">No online players.</span></td></tr>`);

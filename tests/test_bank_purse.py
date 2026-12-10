@@ -149,6 +149,57 @@ def test_interest_mint_is_opt_in():
             setattr(srv, key, value)
 
 
+def test_interest_counters_in_snapshot():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "SCORES",
+        "_bank_interest_ticks",
+        "_bank_interest_paid",
+        "_bank_interest_paid_treasury",
+        "_bank_interest_paid_mint",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    try:
+        srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+        srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+        srv.BANK_INTEREST_CAP = 500
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 1000.0
+        srv.SCORES = {}
+        srv._bank_interest_ticks = 0
+        srv._bank_interest_paid = 0
+        srv._bank_interest_paid_treasury = 0
+        srv._bank_interest_paid_mint = 0
+        srv.get_score_entry("BankCounters")["gold_bank"] = 10000
+
+        asyncio.run(srv.tick_bank_interest(now=4000.0, force=True))
+        snap = srv._bank_snapshot()
+        assert snap["interest_ticks"] == 1, snap
+        assert snap["interest_paid"] == 200, snap
+        assert snap["interest_paid_treasury"] == 200, snap
+        assert snap["interest_paid_mint"] == 0, snap
+        assert srv.tax_treasury == 800.0, srv.tax_treasury
+
+        srv.BANK_INTEREST_SOURCE = 1
+        treasury = srv.tax_treasury
+        asyncio.run(srv.tick_bank_interest(now=4001.0, force=True))
+        snap = srv._bank_snapshot()
+        assert snap["interest_ticks"] == 2, snap
+        assert snap["interest_paid"] == 402, snap
+        assert snap["interest_paid_treasury"] == 200, snap
+        assert snap["interest_paid_mint"] == 202, snap
+        assert srv.tax_treasury == treasury, srv.tax_treasury
+        print("BANK_INTEREST_COUNTERS_OK")
+    finally:
+        for key, value in saved.items():
+            setattr(srv, key, value)
+
+
 def test_death_hits_purse_only():
     pl = mkplayer("BankDeath", 96002, room="deep_forest")
     entry = srv.get_score_entry(pl.name)
@@ -369,6 +420,7 @@ if __name__ == "__main__":
     test_deposit_withdraw_and_stats()
     test_interest_tranches_and_treasury_floor()
     test_interest_mint_is_opt_in()
+    test_interest_counters_in_snapshot()
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()
     test_bank_persistence_old_and_current()
