@@ -19,6 +19,9 @@ Usage::
     # Release gate (4h x 20 agents x seeds 700/701/702)
     python src/ml/balance.py run --profile gate
 
+    # 1.0 campaign: the core horizon set, indexed into one file
+    python src/ml/balance.py campaign --set core --commit "$(git rev-parse --short HEAD)"
+
     # Re-score stored measurements, comparing against the v0.10.0 baseline
     python src/ml/balance.py evaluate --measurements balance/measurements-gate-700.json \
         --baseline balance/baseline-08f7453.json
@@ -80,6 +83,7 @@ if _ROOT not in sys.path:
 REPORT_SCHEMA = "balance_report/v1"
 BASELINE_SCHEMA = "balance_baseline/v1"
 SCALE_EVIDENCE_SCHEMA = "ml_distributed_scale_evidence/v1"
+CAMPAIGN_SCHEMA = "balance_campaign/v1"
 
 # The reference capture from issue #537 section 1. Later runs compare
 # against the stored file, never against a freshly run scenario.
@@ -212,6 +216,9 @@ SCENARIOS = {
     "determinism": {
         "title": "Same seed -> identical fingerprints",
         "issue": "#537",
+        # One run cannot compare fingerprints; evaluate_profile adds the check
+        # once a seed has two runs, so a single-run report has no band to score.
+        "cross_run": "same-seed comparison needs two runs; evaluate_profile scores it",
     },
     "acquisition": {
         "title": "Drop rate, craft cost, shop price vs time-to-earn",
@@ -319,6 +326,7 @@ PROFILES = {
         "duration_s": 86400.0,
         "agents": 20,
         "min_agents": 16,
+        "stability_bands": True,
         "seeds": (700, 701, 702),
         "slots": (
             "linear",
@@ -353,6 +361,151 @@ PROFILES = {
             },
         },
     },
+    # 1.0 campaign horizons (#1492). Each profile is one horizon; the
+    # campaign subcommand runs the named set and indexes their reports.
+    "determinism-1h": {
+        "description": "H0 determinism: 1h, 20 agents, seeds 700/701; the "
+        "campaign runs two repeats per seed",
+        "duration_s": 3600.0,
+        "agents": 20,
+        "min_agents": 16,
+        "seeds": (700, 701),
+        "slots": (
+            "linear",
+            "hunter",
+            "gather",
+            "dungeon",
+            "market",
+            "commissioner",
+            "crafter",
+            "quester",
+            "party_leader",
+        ),
+        "scenarios": ("determinism",),
+        "coverage": ("determinism",),
+        "threshold_overrides": {},
+    },
+    "gate-12h": {
+        "description": "H2 extended gate: full matrix, 12h, seeds 700-704",
+        "duration_s": 43200.0,
+        "agents": 20,
+        "min_agents": 16,
+        "seeds": (700, 701, 702, 703, 704),
+        "slots": (
+            "linear",
+            "hunter",
+            "gather",
+            "dungeon",
+            "market",
+            "commissioner",
+            "crafter",
+            "quester",
+            "party_leader",
+        ),
+        # Same matrix as gate. A band that declares a 6h or 24h minimum is
+        # scored here and reported out of horizon by the 4h gate.
+        "scenarios": (
+            "economy",
+            "combat",
+            "craft",
+            "acquisition",
+            "progression",
+            "party",
+            "market",
+            "determinism",
+            "liveness",
+            "guilds",
+            "arena",
+            "npc_ai_v2",
+        ),
+        "coverage": (
+            "economy",
+            "combat",
+            "craft",
+            "acquisition",
+            "guilds",
+            "arena",
+            "market",
+            "liveness",
+            "npc_ai_v2",
+        ),
+        "threshold_overrides": {},
+    },
+    "stability-24h": {
+        "description": "H3 stability: full matrix plus stability slopes, "
+        "24h, seeds 700/701/702",
+        "duration_s": 86400.0,
+        "agents": 20,
+        "min_agents": 16,
+        "stability_bands": True,
+        "seeds": (700, 701, 702),
+        "slots": (
+            "linear",
+            "hunter",
+            "gather",
+            "dungeon",
+            "market",
+            "commissioner",
+            "crafter",
+            "quester",
+            "party_leader",
+        ),
+        "scenarios": (
+            "economy",
+            "combat",
+            "craft",
+            "acquisition",
+            "progression",
+            "party",
+            "market",
+            "determinism",
+            "liveness",
+            "guilds",
+            "arena",
+            "npc_ai_v2",
+        ),
+        "coverage": (
+            "economy",
+            "combat",
+            "craft",
+            "acquisition",
+            "guilds",
+            "arena",
+            "market",
+            "liveness",
+            "npc_ai_v2",
+        ),
+        "threshold_overrides": {
+            "stability": {
+                "economic_slope_max": 1e-4,
+                "level_slope_max": 1e-4,
+                "score_slope_max": 1e-4,
+                "min_population_ratio": 0.8,
+            },
+        },
+    },
+    "endurance-72h": {
+        "description": "H4 endurance: 72h, 20 agents, seed 700; liveness, "
+        "conservation, economy and combat",
+        "duration_s": 259200.0,
+        "agents": 20,
+        "min_agents": 16,
+        "seeds": (700,),
+        "slots": (
+            "linear",
+            "hunter",
+            "gather",
+            "dungeon",
+            "market",
+            "commissioner",
+            "crafter",
+            "quester",
+            "party_leader",
+        ),
+        "scenarios": ("economy", "combat", "liveness"),
+        "coverage": ("economy", "combat", "liveness"),
+        "threshold_overrides": {},
+    },
     "baseline": {
         "description": "Reference capture: 1h, 20 agents, seed 700 (issue #537 section 1)",
         "duration_s": 3600.0,
@@ -371,6 +524,19 @@ PROFILES = {
         "coverage": ("economy", "combat", "craft", "market", "liveness"),
         "threshold_overrides": {},
     },
+}
+
+# Named horizon sets for the campaign subcommand (#1492). Order is the run
+# order; a failing horizon stops the set, so a 72h endurance run never follows
+# a failed 4h gate.
+CAMPAIGNS = {
+    "core": (
+        {"id": "H0", "profile": "determinism-1h", "repeats": 2},
+        {"id": "H1", "profile": "gate"},
+        {"id": "H2", "profile": "gate-12h"},
+        {"id": "H3", "profile": "stability-24h"},
+        {"id": "H4", "profile": "endurance-72h"},
+    ),
 }
 
 # (id, scenario, metric, op, threshold path, blocking)
@@ -1892,6 +2058,9 @@ def _coverage_rows(profile, checks, horizon_s):
         elif own and len(out) == len(own):
             status = "out_of_horizon"
             reason = out[0].get("detail", "")
+        elif not own and SCENARIOS.get(name, {}).get("cross_run"):
+            status = "out_of_horizon"
+            reason = SCENARIOS[name]["cross_run"]
         else:
             status = "skipped"
             reason = (
@@ -2068,6 +2237,13 @@ def _scenario_rows(profile, checks, derived):
                 evaluated=0,
                 checks=len(own),
             )
+        elif not own and spec.get("cross_run"):
+            row.update(
+                status="out_of_horizon",
+                reason=spec["cross_run"],
+                evaluated=0,
+                checks=0,
+            )
         elif evaluated:
             row.update(
                 status="ran", reason="", evaluated=len(evaluated), checks=len(own)
@@ -2114,7 +2290,7 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
     derived = measurements.get("derived") or {}
     coverage = PROFILES[profile].get("coverage", ())
 
-    if profile == "stability":
+    if PROFILES[profile].get("stability_bands"):
         stability = derived.get("stability") or {}
         economic_slope = _num(stability.get("economic_slope"))
         level_slope = _num(stability.get("level_slope"))
@@ -2331,22 +2507,27 @@ def _determinism_checks(measurements_by_run, runs):
                 f"{len(unique)} distinct fingerprint(s) across "
                 f"{len(fingerprints)} runs"
             )
-        checks.append(
-            {
-                "id": f"determinism.same_seed.{seed}",
-                "scenario": "determinism",
-                "metric": "determinism.same_seed_match",
-                "op": "is",
-                "value": status == "pass",
-                "limit": True,
-                # A single run cannot prove determinism: without a repeat the
-                # check is an explicit skip, not a blocking verdict (#1492).
-                "blocking": len(fingerprints) >= 2,
-                "provisional": True,
-                "status": status,
-                "detail": detail,
-            }
-        )
+        row = {
+            "id": f"determinism.same_seed.{seed}",
+            "scenario": "determinism",
+            "metric": "determinism.same_seed_match",
+            "op": "is",
+            "value": status == "pass",
+            "limit": True,
+            # A single run cannot prove determinism: without a repeat the
+            # check is an explicit skip, not a blocking verdict (#1492).
+            "blocking": len(fingerprints) >= 2,
+            "provisional": True,
+            "status": status,
+            "detail": detail,
+        }
+        if len(fingerprints) < 2:
+            row.update(
+                out_of_horizon=True,
+                min_repeats=2,
+                repeats=len(fingerprints),
+            )
+        checks.append(row)
     return checks
 
 
@@ -2797,6 +2978,24 @@ def _slots(profile, args):
     return slots
 
 
+def _run_provenance(commit=None):
+    """Commit and config hash for a run or campaign index, best effort.
+
+    A campaign without provenance is not evidence, so the index records both
+    fields even when they come back empty; the caller's commit wins over git.
+    """
+    try:
+        from ml.versioning import checkpoint_version
+
+        version = checkpoint_version(0, 0)
+    except Exception:  # noqa: BLE001 - provenance must never break a run
+        version = {}
+    return {
+        "commit": commit or version.get("git_sha") or "",
+        "config_hash": version.get("config_hash") or "",
+    }
+
+
 async def collect(args, profile, seed):
     """Run one profile/seed against a live server and return measurements."""
     from ml.conductor import Conductor
@@ -2864,6 +3063,7 @@ async def collect(args, profile, seed):
         print(f"[balance] final sample failed: {exc}", flush=True)
 
     status = cond.status()
+    provenance = _run_provenance(args.commit)
     measurements = {
         "meta": {
             "profile": profile,
@@ -2878,7 +3078,8 @@ async def collect(args, profile, seed):
             "dashboard": args.http_url,
             "gm_url": args.gm_url,
             "seed_money_env": os.environ.get("TEXTMMO_GM_SEED"),
-            "commit": args.commit,
+            "commit": provenance["commit"],
+            "config_hash": provenance["config_hash"],
             "python": sys.version.split()[0],
         },
         "samples": samples,
@@ -3093,6 +3294,94 @@ async def _run(args, profile, seeds):
     return 0 if report["summary"]["verdict"] == "PASS" else 1
 
 
+async def _campaign(args, campaign):
+    """Run one named horizon set and write a single campaign index.
+
+    Each horizon keeps its measurement files and its own balance report, so a
+    verdict can be re-scored later. A failing horizon stops the set: a 72h
+    endurance run must not follow a failed 4h gate.
+    """
+    horizons = []
+    stopped_at = None
+    for horizon in CAMPAIGNS[campaign]:
+        if stopped_at:
+            horizons.append(
+                {
+                    "id": horizon["id"],
+                    "profile": horizon["profile"],
+                    "status": "not_run",
+                }
+            )
+            continue
+        profile = horizon["profile"]
+        spec = PROFILES[profile]
+        repeats = horizon.get("repeats", 1)
+        thresholds = load_thresholds(args.thresholds, profile)
+        entries = []
+        runs = []
+        seen = {}
+        for seed in spec["seeds"]:
+            for _repeat in range(repeats):
+                measurements = await collect(args, profile, seed)
+                occurrence = seen.get(seed, 0)
+                seen[seed] = occurrence + 1
+                suffix = "" if occurrence == 0 else f"-r{occurrence}"
+                path = os.path.join(
+                    args.out_dir, f"measurements-{profile}-{seed}{suffix}.json"
+                )
+                _write_json(path, measurements)
+                entries.append({"seed": seed, "measurements": measurements})
+                runs.append({"seed": seed, "repeat": occurrence, "measurements": path})
+        report = evaluate_profile(entries, thresholds, profile)
+        report_path = os.path.join(
+            args.out_dir, f"campaign-{campaign}-{horizon['id']}-{profile}.json"
+        )
+        _write_json(report_path, report)
+        summary = report["summary"]
+        horizons.append(
+            {
+                "id": horizon["id"],
+                "profile": profile,
+                # The effective values, so the index agrees with the
+                # measurement files even under --duration/--agents.
+                "duration_s": args.duration or spec["duration_s"],
+                "agents": args.agents or spec["agents"],
+                "seeds": list(spec["seeds"]),
+                "repeats": repeats,
+                "runs": runs,
+                "report": report_path,
+                "verdict": summary["verdict"],
+                "blocking_fail": summary["blocking_fail"],
+                "status": "pass" if summary["verdict"] == "PASS" else "fail",
+            }
+        )
+        print(
+            f"[balance] campaign {campaign} {horizon['id']} {profile}: "
+            f"{summary['verdict']} (blocking_fail={summary['blocking_fail']})",
+            flush=True,
+        )
+        if summary["verdict"] != "PASS":
+            stopped_at = horizon["id"]
+
+    provenance = _run_provenance(args.commit)
+    index = {
+        "schema": CAMPAIGN_SCHEMA,
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "campaign": campaign,
+        "commit": provenance["commit"],
+        "config_hash": provenance["config_hash"],
+        "verdict": (
+            "FAIL" if any(row.get("status") == "fail" for row in horizons) else "PASS"
+        ),
+        "stopped_at": stopped_at,
+        "horizons": horizons,
+    }
+    path = args.out or os.path.join(args.out_dir, f"campaign-{campaign}.json")
+    _write_json(path, index)
+    print(f"[balance] campaign index: {path}")
+    return 0 if index["verdict"] == "PASS" else 1
+
+
 async def _capture_baseline(args):
     thresholds = load_thresholds(args.thresholds, "baseline")
     measurements = await collect(args, "baseline", args.seed)
@@ -3138,6 +3427,14 @@ def cmd_run(args):
         return 2
 
 
+def cmd_campaign(args):
+    try:
+        return asyncio.run(_campaign(args, args.set))
+    except HarnessError as exc:
+        print(f"[balance] harness error: {exc}", file=sys.stderr)
+        return 2
+
+
 def cmd_baseline(args):
     try:
         return asyncio.run(_capture_baseline(args))
@@ -3146,11 +3443,28 @@ def cmd_baseline(args):
         return 2
 
 
-def _add_run_args(parser, profile):
-    defaults = PROFILES[profile]
+def _add_connection_args(parser):
     parser.add_argument("--url", default="ws://127.0.0.1:8765")
     parser.add_argument("--http-url", default="http://127.0.0.1:8766")
     parser.add_argument("--gm-url", default="ws://127.0.0.1:8767")
+    parser.add_argument("--sample-every", type=float, default=30.0)
+    parser.add_argument("--arrivals", type=float, default=5.0)
+    parser.add_argument("--lifetime", type=int, default=15)
+    parser.add_argument(
+        "--reward-mode", default="score", choices=("score", "xp", "econ")
+    )
+    parser.add_argument("--max-steps", type=int, default=500)
+    parser.add_argument("--step-timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--run-dir",
+        default=os.path.join("soak_run", "balance"),
+        help="conductor state dir (gitignored)",
+    )
+
+
+def _add_run_args(parser, profile):
+    defaults = PROFILES[profile]
+    _add_connection_args(parser)
     parser.add_argument(
         "--duration",
         type=float,
@@ -3163,14 +3477,6 @@ def _add_run_args(parser, profile):
         default=None,
         help=f"concurrent agents (default {defaults['agents']})",
     )
-    parser.add_argument("--sample-every", type=float, default=30.0)
-    parser.add_argument("--arrivals", type=float, default=5.0)
-    parser.add_argument("--lifetime", type=int, default=15)
-    parser.add_argument(
-        "--reward-mode", default="score", choices=("score", "xp", "econ")
-    )
-    parser.add_argument("--max-steps", type=int, default=500)
-    parser.add_argument("--step-timeout", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=defaults["seeds"][0])
     parser.add_argument(
         "--seeds", default=None, help="comma-separated seeds (default from the profile)"
@@ -3195,11 +3501,6 @@ def _add_run_args(parser, profile):
     parser.add_argument(
         "--commit", default=None, help="commit under test (recorded in meta)"
     )
-    parser.add_argument(
-        "--run-dir",
-        default=os.path.join("soak_run", "balance"),
-        help="conductor state dir (gitignored)",
-    )
     parser.add_argument("--out-dir", default="balance")
     parser.add_argument("--save-measurements", action="store_true")
 
@@ -3222,13 +3523,42 @@ def parse_args(argv=None):
 
     run = sub.add_parser("run", help="run a profile against a live server")
     run.add_argument(
-        "--profile", default="smoke", choices=("smoke", "gate", "stability")
+        "--profile",
+        default="smoke",
+        choices=tuple(name for name in PROFILES if name != "baseline"),
     )
     _add_run_args(run, "smoke")
     run.add_argument(
         "--out",
         default=None,
         help="report path (default <out-dir>/balance_report.json)",
+    )
+
+    campaign = sub.add_parser(
+        "campaign", help="run a named horizon set and index its reports"
+    )
+    campaign.add_argument("--set", default="core", choices=tuple(CAMPAIGNS))
+    _add_connection_args(campaign)
+    campaign.add_argument(
+        "--agents", type=int, default=None, help="override every horizon"
+    )
+    campaign.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="override every horizon (diagnostics only)",
+    )
+    campaign.add_argument(
+        "--thresholds",
+        default=None,
+        help="JSON object deep-merged over the provisional defaults",
+    )
+    campaign.add_argument(
+        "--commit", default=None, help="commit under test (recorded in the index)"
+    )
+    campaign.add_argument("--out-dir", default="balance")
+    campaign.add_argument(
+        "--out", default=None, help="index path (default <out-dir>/campaign-<set>.json)"
     )
 
     baseline = sub.add_parser("baseline", help="capture a reference baseline")
@@ -3284,6 +3614,8 @@ def main(argv=None):
         return cmd_scale_evidence(args)
     if args.command == "run":
         return cmd_run(args)
+    if args.command == "campaign":
+        return cmd_campaign(args)
     if args.command == "baseline":
         return cmd_baseline(args)
     raise SystemExit(f"unknown command {args.command!r}")
