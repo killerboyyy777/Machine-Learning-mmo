@@ -551,3 +551,83 @@ def format_value(spec, value):
     if spec["type"] == "float":
         return _float_text(value)
     return str(int(value))
+
+
+# ---------------------------------------------------------------------------
+# The 1.0 file envelope. Both operator files carry a top-level "version": 1.
+# A file without it is the pre-1.0 (v0) shape and is read as v0 in memory; a
+# version this build does not know is refused rather than half-read.
+# ---------------------------------------------------------------------------
+
+CONFIG_VERSION = 1
+META_KEYS = ("_comment", "version")
+
+
+class ConfigError(ValueError):
+    """A config file that must stop startup instead of falling back."""
+
+
+def check_version(file_id, data):
+    """The envelope version of one parsed file: 0 when absent, 1 today."""
+    version = data.get("version", 0)
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ConfigError(
+            f"{FILES[file_id]['label']}: version must be an integer, "
+            f"got {version!r}"
+        )
+    if version < 0 or version > CONFIG_VERSION:
+        raise ConfigError(
+            f"{FILES[file_id]['label']}: version {version} is not supported "
+            f"by this build (it reads version {CONFIG_VERSION})"
+        )
+    return version
+
+
+def entries(file_id, data):
+    """Yield (Knob, value) for every operator entry, enforcing the contract.
+
+    The 1.0 contract: only known sections and keys, correctly nested, with
+    values inside the knob's bounds. Anything else raises ConfigError naming
+    the file, section, key and value, because a silent fallback to the
+    default is how a typo runs for months. A missing "version" is the v0
+    shape and stays readable.
+    """
+    label = FILES[file_id]["label"]
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"{label}: top-level value must be an object, " f"got {type(data).__name__}"
+        )
+    check_version(file_id, data)
+    for section, body in data.items():
+        if section in META_KEYS:
+            continue
+        if not isinstance(body, dict):
+            raise ConfigError(
+                f"{label}: section {section!r} must be an object, got {body!r}"
+            )
+        for key, raw in body.items():
+            if key == "_comment":
+                continue
+            entry = knob(file_id, section, key)
+            if entry is None:
+                misplaced = knob_by_name(file_id, key)
+                if misplaced is not None:
+                    raise ConfigError(
+                        f"{label}: {key} = {raw!r} is under {section!r}; "
+                        f"it belongs to {misplaced.section!r}"
+                    )
+                raise ConfigError(
+                    f"{label}: unknown key {section}.{key} = {raw!r} "
+                    f"(check spelling/nesting)"
+                )
+            if entry.spec["type"] == "list":
+                if isinstance(raw, tuple):
+                    raw = list(raw)
+                if not isinstance(raw, list):
+                    raise ConfigError(
+                        f"{label}: {section}.{key} = {raw!r} must be a JSON list"
+                    )
+            value, error = entry.validate(raw)
+            if error is not None:
+                raise ConfigError(f"{label}: {section}.{key} = {raw!r}: {error}")
+            yield entry, value

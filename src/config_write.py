@@ -24,7 +24,7 @@ import os
 import re
 import tempfile
 
-from config_schema import format_value, knob
+from config_schema import CONFIG_VERSION, FILES, format_value, knob
 
 # One scalar per line: "KEY": value, with the value running to the line end.
 # Anchored on the full line so a key whose name is a prefix of another
@@ -323,3 +323,89 @@ def write_edits(path, file_id, edits):
             pass
         return False, f"could not write {os.path.basename(path)} ({exc})", []
     return True, f"{len(changed)} value(s) written", changed
+
+
+def _versioned_text(text):
+    """The v0 file text with one version entry inserted, every other byte kept.
+
+    A versioned file is line-oriented like the shipped ones, so the entry goes
+    right after the opening brace using the file's own indentation. A compact
+    object with no standalone brace falls back to a canonical dump with the
+    version first.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() != "{":
+            continue
+        indent = "  "
+        for candidate in lines[index + 1 :]:
+            match = _SECTION_RE.match(candidate) or _ENTRY_RE.match(candidate)
+            if match:
+                indent = _indent_of(candidate)
+                break
+        rest = [row for row in lines[index + 1 :] if row.strip() not in ("", "}")]
+        entry = indent + '"version": %d' % CONFIG_VERSION
+        if rest:
+            entry += ","
+        lines.insert(index + 1, entry)
+        newline = "\r\n" if "\r\n" in text else "\n"
+        updated = newline.join(lines)
+        if text.endswith(("\n", "\r")):
+            updated += newline
+        return updated
+    data = json.loads(text)
+    ordered = {"version": CONFIG_VERSION}
+    ordered.update(data)
+    return json.dumps(ordered, indent=2) + "\n"
+
+
+def migrate_file(path, file_id):
+    """Write the 1.0 version envelope into one config file.
+
+    Returns (state, message) with state "migrated", "current" or "error".
+    The original bytes are kept once as ``<path>.v0``; a second run on the
+    versioned file writes nothing. The caller owns the decision to exit.
+    """
+    label = FILES[file_id]["label"] if file_id in FILES else os.path.basename(path)
+    original = _read(path)
+    if not original.strip():
+        return "error", f"{label}: missing or empty"
+    try:
+        data = json.loads(original)
+    except ValueError as exc:
+        return "error", f"{label}: not valid JSON ({exc})"
+    if not isinstance(data, dict):
+        return "error", f"{label}: top-level value must be an object"
+    have = data.get("version", 0)
+    if have == CONFIG_VERSION:
+        return "current", f"{label}: already version {CONFIG_VERSION}"
+    if isinstance(have, bool) or not isinstance(have, int) or have != 0:
+        return "error", f"{label}: version {have!r} is not migratable"
+
+    try:
+        updated = _versioned_text(original)
+        json.loads(updated)
+    except ValueError as exc:
+        return "error", f"{label}: migration would write invalid JSON ({exc})"
+
+    backup = path + ".v0"
+    if not os.path.exists(backup):
+        try:
+            with open(backup, "w", encoding="utf-8", newline="") as out:
+                out.write(original)
+        except OSError as exc:
+            return "error", f"{label}: could not write {backup} ({exc})"
+
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
+            out.write(updated)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return "error", f"{label}: could not write ({exc})"
+    return "migrated", f"{label}: added version {CONFIG_VERSION} (backup {backup})"

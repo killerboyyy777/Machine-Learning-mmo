@@ -13,6 +13,7 @@ import os
 import random
 import sys
 import tempfile
+from pathlib import Path
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -117,11 +118,35 @@ print("SELECTOR_CONFIG_OK")
 
 with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
     path = os.path.join(tmp, "modes.json")
+    # v0 bare object: still read, with a warning for this cycle.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"ARENA": {"kill_points": 12}, "not_a_dict": 4}, handle)
     loaded = load_config(path)
     assert loaded == {"arena": {"kill_points": 12}}, loaded
     assert select("arena", loaded).kill_points == 12.0
+
+    # The 1.0 envelope.
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "modes": {"arena": {"kill_points": 3}}}, handle)
+    assert load_config(path) == {"arena": {"kill_points": 3}}
+
+    # A future version is refused, not half-read.
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 2, "modes": {}}, handle)
+    rejects(ValueError, lambda: load_config(path), "future mode config read")
+
+    # Migration writes the envelope once, byte-stably, and is a no-op after.
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"arena": {"kill_points": 12}}, handle)
+    state, message = modes.migrate_config(path)
+    assert state == "migrated", (state, message)
+    first = Path(path).read_bytes()
+    assert load_config(path) == {"arena": {"kill_points": 12}}
+    state, message = modes.migrate_config(path)
+    assert state == "current", (state, message)
+    assert Path(path).read_bytes() == first
+    assert Path(path + ".v0").exists()
+
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("{bad json")
     assert load_config(path) == {}

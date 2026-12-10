@@ -4807,7 +4807,8 @@ async def main():
     unplayer(pending_prefarm)
     print("CHARM_PENDING_PREFARM_OK")
 
-    # bool coercion: string "false" must not enable boolean gates (#192.3)
+    # the legacy token alias is retired (#1491): the file key is unknown now,
+    # and TEXTMMO_REQUIRE_TOKEN is the only switch.
     import json as _json
     import os as _os
 
@@ -4818,14 +4819,13 @@ async def main():
     try:
         write_text(cfg_path, _json.dumps({"flags": {"AUTH_TOKEN_REQUIRED": "false"}}))
         srv.CONFIG_FILE = cfg_path
-        srv._apply_config()
-        assert srv.AUTH_TOKEN_REQUIRED is False, srv.AUTH_TOKEN_REQUIRED
-        write_text(cfg_path, _json.dumps({"flags": {"AUTH_TOKEN_REQUIRED": "yes"}}))
-        srv._apply_config()
-        assert srv.AUTH_TOKEN_REQUIRED is True, srv.AUTH_TOKEN_REQUIRED
-        write_text(cfg_path, _json.dumps({"flags": {"AUTH_TOKEN_REQUIRED": "0"}}))
-        srv._apply_config()
-        assert srv.AUTH_TOKEN_REQUIRED is False, srv.AUTH_TOKEN_REQUIRED
+        try:
+            srv._apply_config()
+        except srv.config_schema.ConfigError as exc:
+            assert "AUTH_TOKEN_REQUIRED" in str(exc), exc
+        else:
+            raise AssertionError("legacy token alias accepted from the file")
+        assert srv.AUTH_TOKEN_REQUIRED is real_val, srv.AUTH_TOKEN_REQUIRED
     finally:
         srv.CONFIG_FILE = real_cfg
         srv.AUTH_TOKEN_REQUIRED = real_val
@@ -4833,10 +4833,7 @@ async def main():
             _os.remove(cfg_path)
     print("BOOL_CONFIG_OK")
 
-    # unknown keys warn instead of vanishing (#241)
-    import contextlib as _ctx
-    import io as _io
-
+    # unknown keys are fatal under the 1.0 contract (#1491)
     cfg_path2 = _os.path.join(
         _os.path.dirname(srv.CONFIG_FILE), "test_unknown_cfg_tmp.json"
     )
@@ -4844,10 +4841,12 @@ async def main():
     try:
         write_text(cfg_path2, _json.dumps({"scoring": {"DUNGEON_MAX_FLOORs": 60}}))
         srv.CONFIG_FILE = cfg_path2
-        buf = _io.StringIO()
-        with _ctx.redirect_stdout(buf):
+        try:
             srv._apply_config()
-        assert "DUNGEON_MAX_FLOORs" in buf.getvalue(), buf.getvalue()
+        except srv.config_schema.ConfigError as exc:
+            assert "DUNGEON_MAX_FLOORs" in str(exc), exc
+        else:
+            raise AssertionError("unknown key accepted")
     finally:
         srv.CONFIG_FILE = real_cfg3
         if _os.path.exists(cfg_path2):

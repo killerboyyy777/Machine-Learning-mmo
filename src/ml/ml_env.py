@@ -392,43 +392,36 @@ _ML_CONFIG_FILE = os.path.join(
 
 
 def _apply_ml_config():
+    """Apply ml_config.json under the same strict 1.0 contract as the server.
+
+    A malformed file, unknown key, misplaced key or out-of-range value raises
+    config_schema.ConfigError; a missing "version" is the v0 shape and stays
+    readable.
+    """
     if not os.path.isfile(_ML_CONFIG_FILE):
         return
     try:
         with open(_ML_CONFIG_FILE) as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return
-    if not isinstance(cfg, dict):
-        return
+    except (json.JSONDecodeError, OSError) as e:
+        raise config_schema.ConfigError(f"ml_config.json: could not load ({e})") from e
     g = globals()
-    for section_name, section in cfg.items():
-        if not isinstance(section, dict):
-            continue
-        for key, val in section.items():
-            entry = config_schema.knob("ml", section_name, key)
-            if entry is None:
-                continue
-            if entry.spec["type"] == "list" and not isinstance(val, (list, tuple)):
-                # A form submits bracketed strings, but a JSON list key must
-                # be a JSON list: list("[0, 10, 30, 60]") is characters.
-                error = "expected a JSON list"
-                value = None
-            else:
-                value, error = entry.validate(
-                    list(val) if isinstance(val, tuple) else val
-                )
-            if error is not None:
-                print(
-                    f"Warning: ml_config.json: skipping "
-                    f"{section_name}.{key}={val!r} ({error}); "
-                    f"keeping default {g[key]!r}"
-                )
-                continue
-            g[key] = entry.coerce(value, g[key])
+    # Materialize first: a file that fails halfway must not leave the
+    # process with half of its overrides applied.
+    for entry, value in list(config_schema.entries("ml", cfg)):
+        if entry.name not in g:
+            raise config_schema.ConfigError(
+                f"ml_config.json: {entry.name} is in the schema but not an "
+                f"ml_env global"
+            )
+        g[entry.name] = entry.coerce(value, g[entry.name])
 
 
-_apply_ml_config()
+try:
+    _apply_ml_config()
+except config_schema.ConfigError as exc:
+    print(f"Could not start training: {exc}")
+    raise SystemExit(2) from None
 
 
 def market_tax(price):

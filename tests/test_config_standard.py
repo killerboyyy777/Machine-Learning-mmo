@@ -141,6 +141,60 @@ def test_noop_save_keeps_bytes_and_hash():
         print("OVERRIDE_DELETE_AND_RESTORE_OK")
 
 
+def test_migration_is_byte_stable_and_once():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "ml").mkdir()
+        server_path = root / "server_config.json"
+        ml_path = root / "ml" / "ml_config.json"
+        server_path.write_text(
+            '{\n  "_comment": "v0",\n\n  "economy": {\n    "TAX_RATE": 0.10\n  }\n}\n',
+            encoding="utf-8",
+        )
+        ml_path.write_text(
+            '{\n  "reward_shaping": {"SOCIAL_PER_ALLY": 0.05}\n}\n', encoding="utf-8"
+        )
+        original_server = server_path.read_bytes()
+        original_ml = ml_path.read_bytes()
+
+        state, message = config_write.migrate_file(str(server_path), "server")
+        assert state == "migrated", (state, message)
+        assert (root / "server_config.json.v0").read_bytes() == original_server
+        assert b'"TAX_RATE": 0.10' in server_path.read_bytes(), "bytes respelled"
+        migrated = server_path.read_bytes()
+        state, message = config_write.migrate_file(str(server_path), "server")
+        assert state == "current" and server_path.read_bytes() == migrated
+
+        state, message = config_write.migrate_file(str(ml_path), "ml")
+        assert state == "migrated", (state, message)
+        assert (root / "ml" / "ml_config.json.v0").read_bytes() == original_ml
+        migrated_ml = ml_path.read_bytes()
+        state, message = config_write.migrate_file(str(ml_path), "ml")
+        assert state == "current" and ml_path.read_bytes() == migrated_ml
+        assert json.loads(migrated_ml)["version"] == 1
+
+        # The editor round-trips the envelope: a no-op save keeps every byte,
+        # and a real edit leaves the version line alone.
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": 0.1}}
+        )
+        assert ok and note == "no changes" and changed == [], (ok, note, changed)
+        assert server_path.read_bytes() == migrated
+        ok, note, changed = config_write.write_edits(
+            str(server_path), "server", {"economy": {"TAX_RATE": 0.2}}
+        )
+        assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+        assert json.loads(server_path.read_text())["version"] == 1
+        assert b'"version": 1' in server_path.read_bytes()
+    print("MIGRATION_BYTE_STABLE_OK")
+
+
+def test_shipped_files_declare_version():
+    for path in (SRC / "server_config.json", SRC / "ml" / "ml_config.json"):
+        assert json.loads(path.read_text())["version"] == 1, path
+    print("SHIPPED_VERSION_OK")
+
+
 def test_loaders_apply_named_knobs():
     import server as srv
     import ml.ml_env as ml_env
@@ -201,5 +255,7 @@ if __name__ == "__main__":
     test_server_does_not_import_ml()
     test_knob_coerce_keeps_type()
     test_noop_save_keeps_bytes_and_hash()
+    test_migration_is_byte_stable_and_once()
+    test_shipped_files_declare_version()
     test_loaders_apply_named_knobs()
     print("ALL_CONFIG_STANDARD_OK")

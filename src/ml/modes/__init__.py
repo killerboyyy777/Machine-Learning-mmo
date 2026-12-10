@@ -23,6 +23,7 @@ never able to break the server into a restart loop either.
 """
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -242,11 +243,30 @@ def config_for(name):
     return get(name).config_schema()
 
 
-def load_config(path):
-    """Read {mode: {knob: value}} from a JSON file, or {} when unusable.
+MODE_CONFIG_VERSION = 1
 
-    A mode config is keyed by mode name so settings for one mode cannot reach
-    another that happens to declare the same knob.
+
+def _mode_config_version(path, data):
+    version = data.get("version", 0)
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(
+            f"mode config {path}: version must be an integer, got {version!r}"
+        )
+    if version < 0 or version > MODE_CONFIG_VERSION:
+        raise ValueError(
+            f"mode config {path}: version {version} is not supported by this "
+            f"build (it reads version {MODE_CONFIG_VERSION})"
+        )
+    return version
+
+
+def load_config(path):
+    """Read the mode config from a JSON file, or {} when unusable.
+
+    1.0 shape: ``{"version": 1, "modes": {mode: {knob: value}}}``. A bare
+    ``{mode: {knob: value}}`` object is the v0 shape and is read with one
+    warning for this cycle. A version this build does not know raises
+    ValueError instead of being half-read.
     """
     if not path:
         return {}
@@ -259,11 +279,73 @@ def load_config(path):
     if not isinstance(data, dict):
         print(f"Warning: mode config {path} must be a JSON object, ignoring.")
         return {}
+    if "version" in data or "modes" in data:
+        _mode_config_version(path, data)
+        if "version" not in data:
+            print(f"Warning: mode config {path} has no version; reading it as v0")
+        data = data.get("modes", {})
+        if not isinstance(data, dict):
+            raise ValueError(f"mode config {path}: modes must be an object")
+    else:
+        print(
+            f"Warning: mode config {path} uses the v0 shape; "
+            f"run --migrate-config to write the version {MODE_CONFIG_VERSION} "
+            f"envelope"
+        )
     return {
         str(key).strip().lower(): dict(value)
         for key, value in data.items()
         if isinstance(value, dict)
     }
+
+
+def migrate_config(path):
+    """Write the version envelope into one mode config file.
+
+    Returns (state, message) with state "migrated", "current" or "error".
+    The original bytes are kept once as ``<path>.v0``; a second run on the
+    versioned file writes nothing.
+    """
+    if not path:
+        return "error", "no mode config file given"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            original = handle.read()
+    except OSError as exc:
+        return "error", f"mode config {path}: could not read ({exc})"
+    try:
+        data = json.loads(original)
+    except ValueError as exc:
+        return "error", f"mode config {path}: not valid JSON ({exc})"
+    if not isinstance(data, dict):
+        return "error", f"mode config {path}: top-level value must be an object"
+    have = data.get("version", 0)
+    if have == MODE_CONFIG_VERSION:
+        if "modes" in data:
+            return "current", f"mode config {path}: already version {have}"
+        return "error", f"mode config {path}: version {have} without modes"
+    if isinstance(have, bool) or not isinstance(have, int) or have != 0:
+        return "error", f"mode config {path}: version {have!r} is not migratable"
+
+    payload = {"version": MODE_CONFIG_VERSION, "modes": data}
+    updated = json.dumps(payload, indent=2) + "\n"
+    backup = path + ".v0"
+    if not os.path.exists(backup):
+        try:
+            with open(backup, "w", encoding="utf-8", newline="") as out:
+                out.write(original)
+        except OSError as exc:
+            return "error", f"mode config {path}: could not write backup ({exc})"
+    tmp = os.path.abspath(path) + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as out:
+            out.write(updated)
+        os.replace(tmp, path)
+    except OSError as exc:
+        return "error", f"mode config {path}: could not write ({exc})"
+    return "migrated", (
+        f"mode config {path}: added version {MODE_CONFIG_VERSION} " f"(backup {backup})"
+    )
 
 
 def select(name=None, config=None):

@@ -1,10 +1,13 @@
-"""server_config.json obeys config_schema bounds (#981).
+"""server_config.json obeys the strict 1.0 config contract (#981, #1491).
 
 Run from the repo root:  python tests/test_config_bounds.py
+
+A file without a version is the v0 shape and stays readable in memory. A
+file with an unknown key, wrong nesting, a bad type, an out-of-range value
+or an unsupported version stops startup with the full location instead of
+keeping the default.
 """
 
-import contextlib
-import io
 import json
 import os
 import sys
@@ -12,6 +15,7 @@ import tempfile
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
+import config_schema  # noqa: E402
 import server as srv  # noqa: E402
 
 KEYS = (
@@ -24,43 +28,47 @@ KEYS = (
     "AUTH_TOKEN_REQUIRED",
 )
 _saved = {key: getattr(srv, key) for key in KEYS}
+
+
+def _write(path, payload):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+
+
+def _rejects(path, payload, *fragments):
+    _write(path, payload)
+    try:
+        srv._apply_config()
+    except config_schema.ConfigError as exc:
+        text = str(exc)
+        for fragment in fragments:
+            assert fragment in text, (fragment, text)
+        return text
+    raise AssertionError(f"accepted {payload!r}")
+
+
 try:
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "server_config.json")
         srv.CONFIG_FILE = path
 
-        # Out-of-range values keep the code default and warn.
-        with open(path, "w") as f:
-            json.dump(
-                {
-                    "limits": {"MAX_PLAYERS_PER_ROOM": 0},
-                    "scoring": {"SCORE_ENTRY_MAX": -5},
-                    "economy": {"TAX_RATE": 0.25, "GROUND_ITEM_CAP": 40},
-                },
-                f,
-            )
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            srv._apply_config()
-        assert srv.MAX_PLAYERS_PER_ROOM == _saved["MAX_PLAYERS_PER_ROOM"]
-        assert srv.SCORE_ENTRY_MAX == _saved["SCORE_ENTRY_MAX"]
+        # A v0 file (no version) is the pre-1.0 shape and loads as before.
+        _write(path, {"economy": {"TAX_RATE": 0.25, "GROUND_ITEM_CAP": 40}})
+        srv._apply_config()
         assert srv.TAX_RATE == 0.25 and srv.GROUND_ITEM_CAP == 40
-        assert "MAX_PLAYERS_PER_ROOM=0" in out.getvalue(), out.getvalue()
-        assert "SCORE_ENTRY_MAX=-5" in out.getvalue(), out.getvalue()
-        print("CONFIG_OUT_OF_RANGE_SKIPPED_OK")
+        print("CONFIG_V0_IN_MEMORY_OK")
 
-        # Valid values still apply, including every schema key's own bounds.
-        with open(path, "w") as f:
-            json.dump(
-                {
-                    "limits": {"MAX_PLAYERS_PER_ROOM": 8},
-                    "scoring": {"SCORE_ENTRY_MAX": 500, "DEATH_ITEM_DROP_PCT": 25},
-                    "economy": {"GROUND_ITEM_CAP": 12},
-                },
-                f,
-            )
-        with contextlib.redirect_stdout(io.StringIO()):
-            srv._apply_config()
+        # The 1.0 envelope with valid values applies them.
+        _write(
+            path,
+            {
+                "version": 1,
+                "limits": {"MAX_PLAYERS_PER_ROOM": 8},
+                "scoring": {"SCORE_ENTRY_MAX": 500, "DEATH_ITEM_DROP_PCT": 25},
+                "economy": {"GROUND_ITEM_CAP": 12},
+            },
+        )
+        srv._apply_config()
         assert srv.MAX_PLAYERS_PER_ROOM == 8
         assert srv.SCORE_ENTRY_MAX == 500 and srv.GROUND_ITEM_CAP == 12
         assert srv.DEATH_ITEM_DROP_PCT == 25 and isinstance(
@@ -68,33 +76,69 @@ try:
         ), "a float-typed percentage must not change an int global's type"
         print("CONFIG_VALID_VALUES_APPLIED_OK")
 
-        # Non-schema globals stay unknown even when they name a real global:
-        # a file path or a flag outside the editor must not be redirected.
-        with open(path, "w") as f:
-            json.dump(
-                {
-                    "flags": {
-                        "CONFIG_FILE": "/tmp/evil.json",
-                        "SOME_REAL_GLOBAL": 1,
-                    }
-                },
-                f,
-            )
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            srv._apply_config()
-        assert srv.CONFIG_FILE == path
-        assert "CONFIG_FILE" in out.getvalue() and "unknown key" in out.getvalue()
-        print("CONFIG_NON_SCHEMA_BLOCKED_OK")
+        # A version this build does not know is refused, not half-read.
+        _rejects(path, {"version": 2}, "version 2", "not supported")
+        _rejects(path, {"version": "1"}, "version must be an integer")
+        print("CONFIG_VERSION_REFUSED_OK")
 
-        # The legacy boolean gate keeps its explicit string coercion.
-        for raw, want in (("false", False), ("yes", True), ("0", False)):
-            with open(path, "w") as f:
-                json.dump({"flags": {"AUTH_TOKEN_REQUIRED": raw}}, f)
-            with contextlib.redirect_stdout(io.StringIO()):
-                srv._apply_config()
-            assert srv.AUTH_TOKEN_REQUIRED is want, (raw, srv.AUTH_TOKEN_REQUIRED)
-        print("CONFIG_BOOL_COMPAT_OK")
+        # Unknown keys fail with file, section, key and value.
+        _rejects(
+            path,
+            {"scoring": {"DUNGEON_MAX_FLOORs": 60}},
+            "server_config.json",
+            "scoring.DUNGEON_MAX_FLOORs",
+            "60",
+        )
+        # A real global outside the schema cannot be redirected.
+        _rejects(path, {"flags": {"CONFIG_FILE": "/tmp/evil.json"}}, "CONFIG_FILE")
+        assert srv.CONFIG_FILE == path
+        print("CONFIG_UNKNOWN_KEY_FATAL_OK")
+
+        # Wrong nesting names where the key belongs.
+        _rejects(
+            path,
+            {"scoring": {"TAX_RATE": 0.2}},
+            "TAX_RATE",
+            "scoring",
+            "economy",
+        )
+        # Out-of-range values and bad types fail the same way.
+        _rejects(
+            path,
+            {"limits": {"MAX_PLAYERS_PER_ROOM": 0}},
+            "MAX_PLAYERS_PER_ROOM",
+            "0",
+            "outside",
+        )
+        _rejects(path, {"economy": {"TAX_RATE": "abc"}}, "TAX_RATE", "abc")
+        # A section that is not an object is a nesting error, not a skip.
+        _rejects(path, {"economy": 5}, "'economy'", "must be an object")
+        _rejects(path, [], "top-level value must be an object")
+        print("CONFIG_BAD_SHAPE_FATAL_OK")
+
+        # The legacy token alias is retired: TEXTMMO_REQUIRE_TOKEN is the
+        # only switch, so the file key is an unknown key now.
+        assert not hasattr(srv, "CONFIG_BOOL_KEYS")
+        _rejects(
+            path,
+            {"flags": {"AUTH_TOKEN_REQUIRED": "false"}},
+            "AUTH_TOKEN_REQUIRED",
+        )
+        assert srv.AUTH_TOKEN_REQUIRED == _saved["AUTH_TOKEN_REQUIRED"]
+        print("CONFIG_TOKEN_ALIAS_RETIRED_OK")
+
+        # A failed load leaves no partial override behind.
+        _write(
+            path,
+            {"economy": {"TAX_RATE": 0.33}, "scoring": {"NOPE": 1}},
+        )
+        before_bad = srv.TAX_RATE
+        try:
+            srv._apply_config()
+        except config_schema.ConfigError:
+            pass
+        assert srv.TAX_RATE == before_bad, "half of a bad file applied"
+        print("CONFIG_NO_PARTIAL_APPLY_OK")
 finally:
     for key, value in _saved.items():
         setattr(srv, key, value)
