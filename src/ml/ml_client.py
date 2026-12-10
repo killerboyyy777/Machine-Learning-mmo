@@ -33,13 +33,21 @@ import random
 try:
     from .ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
     from .runlog import seed_everything, start_run
-    from .versioning import checkpoint_version, version_notes
+    from .versioning import (
+        CHECKPOINT_FORMAT_VERSION,
+        checkpoint_version,
+        version_notes,
+    )
 except ImportError:
     # Running as a script (python src/ml/ml_client.py) or imported as a
     # top-level module (tests/test_persistence.py): no parent package.
     from ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
     from runlog import seed_everything, start_run
-    from versioning import checkpoint_version, version_notes
+    from versioning import (
+        CHECKPOINT_FORMAT_VERSION,
+        checkpoint_version,
+        version_notes,
+    )
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
@@ -114,6 +122,7 @@ class LinearQAgent:
                     "weights": self.weights,
                     "bias": self.bias,
                     "training_steps": self.training_steps,
+                    "format_version": CHECKPOINT_FORMAT_VERSION,
                     "obs_size": self.obs_size,
                     "n_actions": self.n_actions,
                     "version": checkpoint_version(
@@ -141,6 +150,20 @@ class LinearQAgent:
                 return math.isfinite(float(value))
             except (OverflowError, ValueError):
                 return False
+
+        format_version = data.get("format_version") if isinstance(data, dict) else None
+        if format_version is None:
+            format_version = CHECKPOINT_FORMAT_VERSION
+        if (
+            isinstance(format_version, bool)
+            or not isinstance(format_version, int)
+            or not 1 <= format_version <= CHECKPOINT_FORMAT_VERSION
+        ):
+            print(
+                f"Warning: {path} has format_version {format_version!r}; this "
+                f"build reads {CHECKPOINT_FORMAT_VERSION}, starting fresh."
+            )
+            return False
 
         weights = data.get("weights") if isinstance(data, dict) else None
         bias = data.get("bias") if isinstance(data, dict) else None

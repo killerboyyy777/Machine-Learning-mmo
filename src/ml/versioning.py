@@ -15,6 +15,11 @@ import os
 import subprocess
 import time
 
+# The checkpoint schema version, separate from the provenance dict. Payloads
+# without it are format 1. The 1.x line reads 1 and refuses anything newer;
+# a schema change is a 2.0 change (#1493).
+CHECKPOINT_FORMAT_VERSION = 1
+
 try:
     from .root_paths import asset_root
 except ImportError:  # flat import from trainers

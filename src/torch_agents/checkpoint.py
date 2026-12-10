@@ -54,7 +54,7 @@ def resolve_device(override=None, config=None):
 def _payload(agent):
     from ml_env import N_ACTIONS, OBS_SIZE
     from root_paths import asset_root
-    from versioning import checkpoint_version
+    from versioning import CHECKPOINT_FORMAT_VERSION, checkpoint_version
 
     return {
         "q_state_dict": agent.q.state_dict(),
@@ -69,6 +69,7 @@ def _payload(agent):
         "training_steps": agent.t_step,
         "learn_step": agent.learn_step,
         "best_score": agent.best_score,
+        "format_version": CHECKPOINT_FORMAT_VERSION,
         "obs_size": OBS_SIZE,
         "n_actions": N_ACTIONS,
         "policy_input_size": agent.policy_input_size,
@@ -220,6 +221,50 @@ def _warn_objective_drift(agent, ckpt, path):
         )
 
 
+def _dim_int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _refusal(agent, ckpt):
+    """The first named reason this checkpoint cannot resume the agent.
+
+    The reason starts with the contract field it broke: format_version,
+    obs_size, n_actions, policy_input_size or her. A payload without a
+    format_version is format 1.
+    """
+    from gcrl import checkpoint_refusal
+    from ml_env import N_ACTIONS, OBS_SIZE
+    from versioning import CHECKPOINT_FORMAT_VERSION
+
+    saved_format = ckpt.get("format_version", CHECKPOINT_FORMAT_VERSION)
+    if _dim_int(saved_format) != CHECKPOINT_FORMAT_VERSION:
+        return (
+            f"format_version={saved_format!r} but this build reads "
+            f"{CHECKPOINT_FORMAT_VERSION}"
+        )
+    saved_obs = ckpt.get("obs_size")
+    if saved_obs is not None and _dim_int(saved_obs) != OBS_SIZE:
+        return f"obs_size={saved_obs!r} but this build has {OBS_SIZE}"
+    saved_actions = ckpt.get("n_actions")
+    if saved_actions is not None and _dim_int(saved_actions) != N_ACTIONS:
+        return f"n_actions={saved_actions!r} but this build has {N_ACTIONS}"
+    refusal = checkpoint_refusal(ckpt, agent.her)
+    if refusal:
+        return refusal
+    saved_width = _dim_int(ckpt.get("policy_input_size"))
+    if not agent.her and saved_width is not None and saved_width > OBS_SIZE:
+        return (
+            f"policy_input_size={saved_width} was saved for goal-conditioned "
+            f"input, this run has her=False and width {OBS_SIZE}"
+        )
+    return None
+
+
 def load(agent, path=None):
     """Resume the agent from a checkpoint.
 
@@ -234,22 +279,13 @@ def load(agent, path=None):
         print(f"No weights file at {path}, starting fresh.")
         return False
     import torch
-    from gcrl import checkpoint_refusal
     from ml_env import N_ACTIONS, OBS_SIZE
     from versioning import version_notes
 
     snapshot = _snapshot(agent)
     try:
         ckpt = torch.load(path, map_location=agent.device, weights_only=True)
-        refusal = checkpoint_refusal(ckpt, agent.her)
-        saved_width = ckpt.get("policy_input_size")
-        if not refusal and not agent.her and saved_width is not None:
-            if int(saved_width) > OBS_SIZE:
-                refusal = (
-                    f"checkpoint was saved with goal-conditioned "
-                    f"policy_input_size={int(saved_width)}, this run has "
-                    f"her=False and input width {OBS_SIZE}"
-                )
+        refusal = _refusal(agent, ckpt)
         if refusal:
             print(f"Refusing checkpoint {path}: {refusal}; starting fresh.")
             return False

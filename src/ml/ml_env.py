@@ -1013,6 +1013,8 @@ ACTIONS = [f"move_{d}" for d in DIRECTIONS] + [
     "bank_withdraw",
 ]
 N_ACTIONS = len(ACTIONS)
+# Frozen for the 1.x line (#1493): the action list may only grow in a 2.0
+# release, because a checkpoint's head shape is bound to this count.
 
 # Curriculum unlock sets (action names gated below their stage).
 STAGE1_UNLOCK = {"move_enter", "move_down", "quest2_accept", "quest2_turn_in"}
@@ -1180,6 +1182,8 @@ def flatten_obs(obs):
 
 
 OBS_SIZE = sum(field.width for field in OBS_FIELDS)
+# Frozen for the 1.x line (#1493): adding a field, even an optional one,
+# changes the policy input and is a 2.0 checkpoint-format change.
 
 
 def declared_obs(obs):
