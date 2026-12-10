@@ -2270,6 +2270,57 @@ def test_bank_interest_horizon_and_restart():
     assert bank["paid_treasury"] == 150, bank
     assert bank["segment_s"] == 39600.0, bank
 
+    # A restart before the first interest tick leaves the bank counters at
+    # zero; the reserve counters still drop, so the reloaded treasury is not
+    # read as income against a stale base.
+    early_restart = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=400.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+                collected=300.0,
+            ),
+            dict(
+                t=1800.0,
+                total=1000,
+                treasury=420.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+                collected=5.0,
+            ),
+            dict(
+                t=45000.0,
+                total=1100,
+                treasury=320.0,
+                funding="treasury",
+                ticks=1,
+                paid=100,
+                paid_treasury=100,
+                paid_mint=0,
+                collected=20.0,
+            ),
+        ],
+        duration=45000,
+    )
+    assert early_restart["derived"]["bank"]["restarts"] == 1, early_restart["derived"][
+        "bank"
+    ]
+    report = bal.evaluate_run(
+        early_restart, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_gap"]["status"] == "pass", _rows(report)[
+        "bank.treasury_gap"
+    ]
+
     # A restart near the end leaves less than 12h of continuous evidence: the
     # bands skip instead of failing on the short tail.
     late_restart = bank_measurements(

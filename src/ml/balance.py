@@ -1267,7 +1267,10 @@ def _bank_measurement(rows):
     }
     if not rows:
         return block
-    counters = ("ticks", "paid", "paid_treasury", "paid_mint")
+    # Every one of these resets on a server restart. The reserve counters are
+    # included so a restart before the first interest tick is still seen: the
+    # reloaded treasury must not read as income against a stale base.
+    resettable = ("ticks", "paid", "paid_treasury", "paid_mint", "collected", "sunk")
     base = rows[0]
     restarts = 0
     for previous, current in pairwise(rows):
@@ -1275,7 +1278,7 @@ def _bank_measurement(rows):
             previous[key] is not None
             and current[key] is not None
             and current[key] < previous[key]
-            for key in counters
+            for key in resettable
         ):
             restarts += 1
             base = current
