@@ -676,6 +676,56 @@ def test_in_horizon_skip_still_blocks_coverage():
     print("IN_HORIZON_SKIP_BLOCKS_COVERAGE_OK")
 
 
+def test_stability_slope_below_horizon_is_not_a_coverage_failure():
+    # The slope row is appended after the scenario rows are normally built;
+    # excusing it must also excuse its scenario or coverage still fails.
+    measurements = make_measurements(profile="stability", alive=16)
+    measurements["meta"]["duration_s"] = 14400
+    for index, sample in enumerate(measurements["samples"]):
+        sample["state"]["scores"] = [
+            {"name": "alpha", "level": 1, "score": 100.0 - index}
+        ]
+    measurements["derived"] = bal.derive(
+        measurements["samples"], LEDGER, bal._telemetry(measurements["samples"])
+    )
+    report = bal.evaluate_run(
+        measurements, bal.load_thresholds(profile="stability"), "stability", 700
+    )
+    rows = {row["id"]: row for row in report["checks"]}
+    slope = rows["stability.score_decline"]
+    assert slope["status"] == "skip", slope
+    assert slope["out_of_horizon"] is True, slope
+    assert slope["blocking"] is False, slope
+    assert "coverage.progression" not in _failing(report), report["summary"]
+    row = next(r for r in report["coverage"]["scenarios"] if r["name"] == "progression")
+    assert row["status"] == "out_of_horizon", row
+    print("STABILITY_SLOPE_BELOW_HORIZON_OK")
+
+
+def test_mixed_horizons_keep_a_long_run_failure():
+    # One short and one long stored run: the long seed's failed band decides
+    # the median instead of hiding behind the short seed's horizon skip.
+    short = make_measurements(profile="gate", alive=16)
+    short["meta"]["duration_s"] = 600
+    long = make_measurements(profile="gate", alive=16)
+    long["meta"]["duration_s"] = 14400
+    long["derived"]["treasury"]["reserve"] = 1000.0
+    report = bal.evaluate_profile(
+        [
+            {"seed": 700, "measurements": short},
+            {"seed": 701, "measurements": long},
+        ],
+        bal.load_thresholds(profile="gate"),
+        "gate",
+    )
+    rows = {row["id"]: row for row in report["checks"]}
+    median = rows["treasury.band.median"]
+    assert median["status"] == "fail", median
+    assert median["blocking"] is True, median
+    assert report["summary"]["verdict"] == "FAIL", report["summary"]
+    print("MIXED_HORIZON_KEEPS_FAILURE_OK")
+
+
 def test_acquisition_telemetry_survives_trim_and_derive():
     # A counter added to /api/state must reach derive() through _trim_state;
     # the trim is the silent-drop site this test pins down.
@@ -1617,6 +1667,8 @@ def main():
     test_horizon_band_boundary()
     test_horizon_coverage_boundary()
     test_in_horizon_skip_still_blocks_coverage()
+    test_stability_slope_below_horizon_is_not_a_coverage_failure()
+    test_mixed_horizons_keep_a_long_run_failure()
     test_acquisition_telemetry_survives_trim_and_derive()
     test_death_log_survives_trim_and_attributes_deaths()
     test_death_log_is_bounded_deduplicated_and_restart_safe()

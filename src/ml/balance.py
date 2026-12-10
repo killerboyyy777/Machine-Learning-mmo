@@ -2001,15 +2001,20 @@ def _worst_seed_row(check, seed_rows, seeds):
 
 def _aggregate_rows(runs, thresholds, profile, horizon_s):
     """One median-of-seeds row per thresholded metric, plus the guard rows."""
-    seed_rows = {}
-    for run in runs:
-        for row in run["checks"]:
-            seed_rows.setdefault(row["id"], []).append({**row, "seed": run["seed"]})
-    seeds = ", ".join(dict.fromkeys(str(run["seed"]) for run in runs))
+    all_seeds = ", ".join(dict.fromkeys(str(run["seed"]) for run in runs))
     scenarios = PROFILES[profile]["scenarios"]
     rows = []
     for check in CHECKS:
-        own = seed_rows.get(check[0], [])
+        # Aggregate a band only over the runs whose horizon reaches it: a
+        # short seed must not veto a long one, and a long seed's failure must
+        # not hide behind a short seed's out-of-horizon skip.
+        own = [
+            {**row, "seed": run["seed"]}
+            for run in runs
+            for row in run["checks"]
+            if row["id"] == check[0] and _min_elapsed_s(check) <= run["horizon_s"]
+        ]
+        seeds = ", ".join(dict.fromkeys(str(row["seed"]) for row in own))
         # A median of unscoped checks would still block the profile verdict.
         if check[1] not in scenarios:
             rows.append(
@@ -2019,7 +2024,11 @@ def _aggregate_rows(runs, thresholds, profile, horizon_s):
                 }
             )
             continue
-        if _min_elapsed_s(check) > horizon_s:
+        if (
+            runs
+            and not own
+            and all(_min_elapsed_s(check) > run["horizon_s"] for run in runs)
+        ):
             rows.append(
                 {
                     **_out_of_horizon_row(check, thresholds, horizon_s, ".median"),
@@ -2027,9 +2036,9 @@ def _aggregate_rows(runs, thresholds, profile, horizon_s):
                 }
             )
             continue
-        rows.append(_median_row(check, own, thresholds, seeds))
+        rows.append(_median_row(check, own, thresholds, seeds or all_seeds))
         if check[0] in WORST_SEED_GUARD_IDS:
-            rows.append(_worst_seed_row(check, own, seeds))
+            rows.append(_worst_seed_row(check, own, seeds or all_seeds))
     return rows
 
 
@@ -2103,7 +2112,6 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
         else:
             checks.append(_out_of_profile_row(check, profile, thresholds))
     derived = measurements.get("derived") or {}
-    scenarios = _scenario_rows(profile, checks, derived)
     coverage = PROFILES[profile].get("coverage", ())
 
     if profile == "stability":
@@ -2208,6 +2216,11 @@ def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
                 detail=f"band needs {need:.0f}s of run time; "
                 f"this horizon is {horizon_s:.0f}s",
             )
+
+    # Scenario rows are built after the stability bands exist: a slope that
+    # was just excused as out of horizon must not leave its scenario looking
+    # unevaluated and fail coverage (#1492).
+    scenarios = _scenario_rows(profile, checks, derived)
 
     # A coverage scenario with no evaluable check is a failed gate:
     # otherwise an empty run would pass with every check skipped. Scenarios
@@ -2936,8 +2949,14 @@ def cmd_matrix(args):
             f"  scenarios={', '.join(spec['scenarios'])}"
         )
     print("\nbands (minimum run duration before a band is scored):")
+    listed = set()
     for check in CHECKS:
+        listed.add(check[0])
         print(f"  {check[0]:<38} {check[1]:<14} {_min_elapsed_s(check):.0f}s")
+    # The stability rows are appended by evaluate_run, not listed in CHECKS.
+    for check_id, need in CHECK_MIN_ELAPSED_S.items():
+        if check_id not in listed:
+            print(f"  {check_id:<38} {'stability':<14} {need:.0f}s")
     print(
         f"\nbaseline: {DEFAULT_BASELINE} (reference commit {DEFAULT_REFERENCE_COMMIT})"
     )
