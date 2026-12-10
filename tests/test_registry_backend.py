@@ -335,11 +335,12 @@ def test_set_agent_type_is_a_transition(tmp):
 
 def test_backends_share_persistence_policy(tmp):
     """Both backends write the same snapshot, lineage and checkpoint copy."""
-    ckpt = os.path.join(tmp, "shared.pt")
-    with open(ckpt, "w") as f:
-        f.write("weights")
     snapshots, goals, parents, copies = [], [], [], []
     for backend in _both_backends(tmp):
+        ckpt = os.path.join(backend.base_dir, "shared.pt")
+        os.makedirs(backend.base_dir, exist_ok=True)
+        with open(ckpt, "w") as f:
+            f.write("weights")
         backend.register(
             "a",
             "linear",
@@ -359,6 +360,9 @@ def test_backends_share_persistence_policy(tmp):
             parents.append(f.read())
         with open(os.path.join(lineage, "ckpt")) as f:
             copies.append(f.read())
+    for snapshot in snapshots:
+        for agent in snapshot["agents"]:
+            agent["checkpoint"] = "<ckpt>"
     assert snapshots[0] == snapshots[1], snapshots
     assert goals == [{"w_score": 1.0}, {"w_score": 1.0}], goals
     assert parents == ["root", "root"], parents
@@ -747,6 +751,40 @@ def test_redis_raw_rows_skip_malformed_checkpoints(tmp):
     assert str(ckpt) in backend.reset_state("cell")
 
 
+def test_checkpoint_traversal_stays_inside(tmp):
+    """A crafted checkpoint must not copy or delete outside the root (#1486)."""
+    for case in ("traversal", "symlink", "legit"):
+        for backend in _both_backends(os.path.join(tmp, case)):
+            root = Path(backend.base_dir)
+            root.mkdir(parents=True, exist_ok=True)
+            outside = root.parent / "victim.txt"
+            outside.write_text("keep", encoding="utf-8")
+            if case == "traversal":
+                # Lexically under the root, resolved outside it.
+                checkpoint = str(root / "lineages" / ".." / ".." / outside.name)
+            elif case == "symlink":
+                checkpoint = str(root / "link.txt")
+                try:
+                    os.symlink(outside, checkpoint)
+                except (OSError, NotImplementedError):
+                    continue
+            else:
+                checkpoint = str(root / "inside.pt")
+                Path(checkpoint).write_text("weights", encoding="utf-8")
+            backend.register("agent", "linear", checkpoint=checkpoint, parent_id="root")
+            assert backend.save_lineage("agent") is True
+            copied = backend.lineage_dir("agent") / "ckpt"
+            if case == "legit":
+                assert copied.read_text(encoding="utf-8") == "weights"
+                assert checkpoint in backend.reset_state("cell")
+                assert not os.path.exists(checkpoint)
+            else:
+                assert not copied.exists(), copied
+                assert checkpoint not in backend.reset_state("cell")
+                assert outside.read_text(encoding="utf-8") == "keep"
+    print("CHECKPOINT_TRAVERSAL_OK")
+
+
 def test_file_backend_skips_non_finite_rows(tmp):
     """Inf and NaN fields are skipped before save can write invalid JSON (#1274)."""
     path = os.path.join(tmp, "registry.json")
@@ -1008,6 +1046,7 @@ if __name__ == "__main__":
     test_file_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
     test_redis_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
     test_redis_raw_rows_skip_malformed_checkpoints(tempfile.mkdtemp())
+    test_checkpoint_traversal_stays_inside(tempfile.mkdtemp())
     test_file_backend_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_hash_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_capacity_ignores_string_alive(tempfile.mkdtemp())
