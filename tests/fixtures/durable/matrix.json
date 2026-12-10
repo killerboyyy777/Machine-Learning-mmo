@@ -1,0 +1,297 @@
+{
+  "expect": {
+    "arena/v1": {
+      "blocked": false,
+      "state": [
+        {
+          "alice": {
+            "draws": 0,
+            "losses": 0,
+            "matches": 0,
+            "name": "Alice",
+            "peak": 1200.0,
+            "rating": 1200.0,
+            "wins": 0
+          }
+        },
+        [],
+        0
+      ]
+    },
+    "arena/v2": {
+      "blocked": true,
+      "state": [
+        {},
+        [],
+        0
+      ]
+    },
+    "breeding_journal/v1": {
+      "blocked": false,
+      "state": {
+        "entries": [],
+        "lineage": {
+          "breeds": 0,
+          "depth": {},
+          "max_depth": 0,
+          "parents": {},
+          "version": 1
+        },
+        "version": 1
+      }
+    },
+    "breeding_journal/v2": {
+      "blocked": true,
+      "state": null
+    },
+    "claims/v1": {
+      "blocked": false,
+      "state": [
+        [],
+        0
+      ]
+    },
+    "claims/v2": {
+      "blocked": true,
+      "state": [
+        [],
+        0
+      ]
+    },
+    "commissions/v1": {
+      "blocked": false,
+      "state": {}
+    },
+    "commissions/v2": {
+      "blocked": true,
+      "state": {}
+    },
+    "companions/v1": {
+      "blocked": false,
+      "state": {
+        "alice": {
+          "active": 0,
+          "companions": [
+            {
+              "acquired_at": 100.0,
+              "breed_tx": "",
+              "caps": {
+                "max_activation": 2.0,
+                "max_energy": 50.0
+              },
+              "downed_until": 0.0,
+              "hp": 36,
+              "level": 2,
+              "name": "Pack Mule",
+              "script": "",
+              "species": "mule",
+              "traits": {
+                "carry_beast": 1.0,
+                "gentle_blessing": 1.0,
+                "pack_fervor": 1.0
+              },
+              "xp": 10.5
+            }
+          ],
+          "updated_at": 100.0
+        }
+      }
+    },
+    "companions/v2": {
+      "blocked": false,
+      "state": {
+        "alice": {
+          "active": 0,
+          "companions": [
+            {
+              "acquired_at": 100.0,
+              "breed_tx": "",
+              "caps": {
+                "max_activation": 2.0,
+                "max_energy": 50.0
+              },
+              "downed_until": 0.0,
+              "hp": 36,
+              "level": 2,
+              "name": "Pack Mule",
+              "script": "follow",
+              "species": "mule",
+              "traits": {
+                "carry_beast": 1.0,
+                "gentle_blessing": 1.0,
+                "pack_fervor": 1.0
+              },
+              "xp": 10.5
+            }
+          ],
+          "updated_at": 100.0
+        },
+        "bob": {
+          "active": 0,
+          "companions": [
+            {
+              "acquired_at": 50.0,
+              "breed_tx": "",
+              "caps": {
+                "max_activation": 2.0,
+                "max_energy": 50.0
+              },
+              "downed_until": 0.0,
+              "hp": 26,
+              "level": 1,
+              "name": "Wolf",
+              "script": "",
+              "species": "wolf",
+              "traits": {
+                "carry_beast": 1.0,
+                "gentle_blessing": 1.0,
+                "pack_fervor": 1.0
+              },
+              "xp": 0.0
+            }
+          ],
+          "updated_at": 200.0
+        }
+      }
+    },
+    "companions/v3": {
+      "blocked": true,
+      "state": {}
+    },
+    "freight/v1": {
+      "blocked": false,
+      "state": {}
+    },
+    "freight/v2": {
+      "blocked": true,
+      "state": {}
+    },
+    "guilds/v1": {
+      "blocked": false,
+      "state": [
+        {},
+        []
+      ]
+    },
+    "guilds/v2": {
+      "blocked": true,
+      "state": [
+        {},
+        []
+      ]
+    },
+    "intel/v1": {
+      "blocked": false,
+      "state": [
+        [],
+        0
+      ]
+    },
+    "intel/v2": {
+      "blocked": true,
+      "state": [
+        [],
+        0
+      ]
+    },
+    "market/v1": {
+      "blocked": false,
+      "state": [
+        [],
+        []
+      ]
+    },
+    "market/v2": {
+      "blocked": true,
+      "state": [
+        [],
+        []
+      ]
+    },
+    "scores/v0": {
+      "blocked": false,
+      "state": {
+        "bob": {
+          "gold": 5
+        }
+      }
+    },
+    "scores/v1": {
+      "blocked": false,
+      "state": {
+        "alice": {
+          "gold": 42,
+          "level": 2,
+          "xp": 7.0
+        }
+      }
+    },
+    "scores/v2": {
+      "blocked": true,
+      "state": {}
+    },
+    "tournament/v1": {
+      "blocked": null,
+      "state": {
+        "history": [],
+        "league": {
+          "clamps": 0,
+          "past_seasons": [],
+          "ratings": {},
+          "season": 1,
+          "season_matches": 0
+        },
+        "next_tournament": 1,
+        "tournaments": [],
+        "version": 2
+      }
+    },
+    "tournament/v2": {
+      "blocked": null,
+      "state": {
+        "history": [],
+        "league": {
+          "clamps": 0,
+          "past_seasons": [],
+          "ratings": {},
+          "season": 1,
+          "season_matches": 0
+        },
+        "next_tournament": 1,
+        "tournaments": [],
+        "version": 2
+      }
+    },
+    "tournament/v3": {
+      "blocked": null,
+      "state": {
+        "history": [],
+        "league": {
+          "clamps": 0,
+          "past_seasons": [],
+          "ratings": {},
+          "season": 1,
+          "season_matches": 0
+        },
+        "next_tournament": 1,
+        "tournaments": [],
+        "version": 2
+      }
+    },
+    "trust/v1": {
+      "blocked": false,
+      "state": {
+        "alice": {
+          "bob": {
+            "honest": 3,
+            "total": 4
+          }
+        }
+      }
+    },
+    "trust/v2": {
+      "blocked": true,
+      "state": {}
+    }
+  }
+}

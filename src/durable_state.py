@@ -200,6 +200,9 @@ class Store:
     def __init__(self, durable, adapter):
         self.durable = durable
         self.adapter = adapter
+        # Stores without a legacy blocked global still refuse saves after a
+        # newer-version file was seen.
+        self._own_blocked = False
 
     @property
     def name(self):
@@ -209,20 +212,19 @@ class Store:
         return path or self.adapter.path()
 
     def _blocked(self, default_path):
-        ref = self.adapter.blocked
-        if ref is None:
-            return False
         if self.adapter.blocked_save_scope == "default" and not default_path:
             return False
-        return ref.get()
+        return self._blocked_flag()
 
     def _blocked_flag(self):
         ref = self.adapter.blocked
-        return bool(ref is not None and ref.get())
+        return bool(self._own_blocked if ref is None else ref.get())
 
     def _set_blocked(self, value):
         ref = self.adapter.blocked
-        if ref is not None:
+        if ref is None:
+            self._own_blocked = value
+        else:
             ref.set(value)
 
     def _pending(self):

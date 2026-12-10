@@ -5118,7 +5118,6 @@ _CLAIMS_STORE = DURABLE.register(
         empty=lambda: ([], 0),
         versions=(CLAIM_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
     )
 )
 
@@ -5203,7 +5202,6 @@ _TRUST_STORE = DURABLE.register(
         empty=dict,
         versions=(TRUST_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
     )
 )
 
@@ -5355,7 +5353,6 @@ _MARKET_STORE = DURABLE.register(
         empty=lambda: ([], []),
         versions=(MARKET_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
         dirty=durable_state.Ref(lambda: _market_dirty, _set_market_dirty),
         pending=durable_state.Ref(lambda: _MARKET_PENDING_CLEANUP, _set_market_pending),
         block_on_pending_failure=False,
@@ -5486,7 +5483,6 @@ _COMMISSIONS_STORE = DURABLE.register(
         empty=dict,
         versions=(COMMISSIONS_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
         dirty=durable_state.Ref(lambda: _commissions_dirty, _set_commissions_dirty),
         pending=durable_state.Ref(
             lambda: _COMMISSIONS_PENDING_CLEANUP, _set_commissions_pending
