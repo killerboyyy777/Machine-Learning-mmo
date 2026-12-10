@@ -6,6 +6,7 @@ Run from the repo root:  python tests/test_market_commission_loader_defects.py
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -119,6 +120,70 @@ def test_over_cap_bounty(tmp):
     print("COMMISSION_OVER_CAP_REJECTED_OK")
 
 
+CONFIG_ORDER_PROBE = r"""
+import builtins
+import json
+import os
+
+real_open = builtins.open
+override = os.environ["PROBE_CONFIG"]
+
+
+def patched(file, *args, **kwargs):
+    if os.path.basename(str(file)) == "server_config.json":
+        file = override
+    return real_open(file, *args, **kwargs)
+
+
+builtins.open = patched
+import server as srv
+
+print("PROBE " + json.dumps({
+    "max_kills": srv.COMMISSION_MAX_KILLS,
+    "loaded": sorted(srv._commissions),
+    "bank": srv.SCORES.get("poster", {}).get("gold_bank", 0),
+}))
+"""
+
+
+def test_commissions_load_after_config(tmp):
+    # A fresh interpreter, because the order is import-time: the operator's
+    # raised cap must be in effect before persisted bounties are validated.
+    data = os.path.join(tmp, "data")
+    os.makedirs(data)
+    with open(os.path.join(ROOT, "server_config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    config.setdefault("commissions", {})["COMMISSION_MAX_KILLS"] = 200
+    config_path = os.path.join(tmp, "server_config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(config, f)
+    row = _commission(21, required_kills=150, poster="Poster")
+    with open(os.path.join(data, "commissions.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {"version": srv.COMMISSIONS_VERSION, "commissions": [row]},
+            f,
+        )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    env["TEXTMMO_DATA_DIR"] = data
+    env["PROBE_CONFIG"] = config_path
+    proc = subprocess.run(
+        [sys.executable, "-c", CONFIG_ORDER_PROBE],
+        cwd=tmp,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+    assert len(lines) == 1, proc.stdout
+    info = json.loads(lines[0][len("PROBE ") :])
+    assert info["max_kills"] == 200, info
+    assert info["loaded"] == [21], info
+    assert info["bank"] == 0, info
+    print("COMMISSION_CONFIG_BEFORE_LOAD_OK")
+
+
 def test_future_market_rows(tmp):
     path = os.path.join(tmp, "market.json")
     now = time.time()
@@ -173,6 +238,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             test_zero_kill_bounty(tmp)
             test_over_cap_bounty(tmp)
+            test_commissions_load_after_config(tmp)
             test_future_market_rows(tmp)
     finally:
         _restore()

@@ -5880,7 +5880,11 @@ async def commissions_save_loop():
     await DURABLE.save_loop("commissions", COMMISSIONS_SAVE_SECONDS)
 
 
-_commissions = load_commissions()
+# Commissions load after the config pass at the module bottom: the loader
+# validates persisted bounties against COMMISSION_MAX_*, and the defaults
+# would reject rows the operator's server_config.json allows (#1526).
+_commissions = {}
+
 # A bad seed used to raise at import and take the whole server down, so it
 # falls back to 0 like every other numeric env var (#1413).
 WORLD_SEED = _finite_number(os.environ.get("TEXTMMO_GM_SEED", 0) or 0)
@@ -12892,6 +12896,12 @@ async def _freight_accept(player, msg):
         )
         return
     deposit = int(rec["deposit"])
+    if rec.get("poster_kind") == "station":
+        # A station row that still holds units is ground stock and never
+        # survives a restart (#1400), so a deposit taken here would be
+        # destroyed with it (#1528).
+        deposit = 0
+        rec["deposit"] = 0
     if player.gold < deposit:
         await send(
             player,
@@ -12910,8 +12920,13 @@ async def _freight_accept(player, msg):
             "type": "message",
             "text": (
                 f"Freight #{rec['id']} accepted: {len(rec['items'])} unit(s) to "
-                f"{rec['destination']}. Deposit {deposit} gold held; deliver to "
-                f"earn {rec['fee']}."
+                f"{rec['destination']}. "
+                + (
+                    "No deposit for station freight"
+                    if deposit == 0
+                    else f"Deposit {deposit} gold held"
+                )
+                + f"; deliver to earn {rec['fee']}."
             ),
         },
     )
@@ -13921,6 +13936,7 @@ except ImportError:
 # (including the QUEST_* block above) exists by now, so no config section
 # misses (#251). Then sync the catalog copies from the tuned values.
 _apply_config_or_exit()
+_commissions = load_commissions()
 _sync_extra_spawns()
 _refresh_quests()
 
@@ -16231,7 +16247,7 @@ async def _arena_restore(player, rec):
     player.hp = min(player.max_hp, max(1, rec.get("entry_hp") or player.max_hp))
     remove_member(player)
     room = rec.get("entry_room")
-    player.room = room if mode_room_ok(room) else START_ROOM
+    player.room = _room_with_space(room if mode_room_ok(room) else START_ROOM)
     add_member(player)
     await send(player, room_view(player.room))
     await send(player, stats_view(player))
