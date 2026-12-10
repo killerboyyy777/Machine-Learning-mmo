@@ -771,7 +771,9 @@ class TorchDQNAgent:
         # The best file is written between primary saves; after a crash its
         # peak is ahead of the primary's best_score, so seed from both or a
         # later worse score overwrites it (#1512).
-        self.best_score = max(self.best_score, checkpoint.read_best_score(BEST_WEIGHTS))
+        self.best_score = max(
+            self.best_score, checkpoint.read_best_score(BEST_WEIGHTS, self)
+        )
 
         env = TextMMOEnv(self.name, url=self.url, spawn_room=self.spawn_room)
         try:

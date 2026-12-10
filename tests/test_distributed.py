@@ -1057,6 +1057,51 @@ if HAVE_TORCH:
                 )
         print("SKIPPED_LEARN_CADENCE_OK")
 
+    class _SharingPG(FakeProcessGroup):
+        """Shares rank 0's resume counters without a process group."""
+
+        def __init__(self, rank, world, hub):
+            super().__init__(rank, world)
+            self.hub = hub
+
+        def broadcast_state(self, agent):
+            super().broadcast_state(agent)
+            if self.rank == 0:
+                self.hub["t_step"] = agent.t_step
+                self.hub["learn_step"] = agent.learn_step
+            else:
+                agent.t_step = self.hub["t_step"]
+                agent.learn_step = self.hub["learn_step"]
+
+    def test_asymmetric_resume_seeds_one_step_budget():
+        # A rank that cannot read the checkpoint still runs rank 0's budget:
+        # otherwise the resumed rank stops first and leaves the collective.
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            seed = TorchFarm(_torch_args(weights, best))
+            seed.agent.t_step = 50
+            seed.steps = 50
+            asyncio.run(seed.checkpoint(force=True))
+            hub = {}
+            farms = []
+            for rank in (0, 1):
+                path = weights if rank == 0 else os.path.join(tmp, "missing.pt")
+                context = DistributedContext(
+                    DistributedConfig(True, rank, 2), _SharingPG(rank, 2, hub)
+                )
+                farms.append(
+                    TorchFarm(
+                        _torch_args(path, os.path.join(tmp, f"b{rank}.pt")),
+                        dist_context=context,
+                    )
+                )
+            assert [farm.steps for farm in farms] == [50, 50], [
+                farm.steps for farm in farms
+            ]
+        print("ASYMMETRIC_RESUME_BUDGET_OK")
+
     def test_small_step_budgets_stop_instead_of_running_forever():
         for total in (1, 2, 3):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1553,6 +1598,7 @@ def main():
         test_initial_model_broadcast_from_rank_zero()
         test_broadcast_carries_resume_counters()
         test_skipped_learn_keeps_refresh_cadence_aligned()
+        test_asymmetric_resume_seeds_one_step_budget()
         test_small_step_budgets_stop_instead_of_running_forever()
         test_small_distributed_steps_rejected_by_cli()
         test_non_primary_best_score_is_saved_by_rank_zero()
