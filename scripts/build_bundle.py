@@ -125,7 +125,8 @@ def package(exe, target, version):
         "Small text MMO standalone server\n\n"
         "Run the executable in this folder, then open http://localhost:8766/.\n"
         "Game clients connect to ws://localhost:8765.\n"
-        "Mutable state goes in the data folder beside the executable.\n"
+        "Mutable state and dashboard config edits go in the data folder "
+        "beside the executable.\n"
         "Set TEXTMMO_DATA_DIR before starting to choose another folder.\n",
         encoding="ascii",
     )
