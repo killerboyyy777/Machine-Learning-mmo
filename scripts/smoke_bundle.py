@@ -92,6 +92,21 @@ def http_get(port, path):
         return response.status, response.read()
 
 
+def config_edit(port, file_id, edits):
+    body = json.dumps({"file": file_id, "edits": edits}).encode("utf-8")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/config",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Origin": f"http://127.0.0.1:{port}",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return response.status, json.loads(response.read())
+
+
 def game_handshake(port):
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     request = (
@@ -197,6 +212,15 @@ def run(bundle):
                     raise RuntimeError(f"no data dir beside executable: {data_dir}")
                 if (work / "scores.json").exists():
                     raise RuntimeError("state leaked into the launch directory")
+                status, result = config_edit(
+                    HTTP_PORT, "server", {"limits.MAX_PLAYERS_PER_ROOM": 13}
+                )
+                if status != 200 or not result.get("ok"):
+                    raise RuntimeError(f"config save refused: {status} {result}")
+                config = data_dir / "server_config.json"
+                saved = json.loads(config.read_text(encoding="utf-8"))
+                if saved.get("limits", {}).get("MAX_PLAYERS_PER_ROOM") != 13:
+                    raise RuntimeError(f"config save did not persist: {config}")
             except BaseException:
                 print(log.read_text(encoding="utf-8", errors="replace"))
                 raise

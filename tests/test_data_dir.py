@@ -53,6 +53,36 @@ print("PROBE " + json.dumps({
 }))
 """
 
+FROZEN_PROBE = r"""
+import json
+import os
+import sys
+
+data = os.environ["PROBE_DATA"]
+os.makedirs(data, exist_ok=True)
+sys.frozen = True
+import server as srv
+
+assert srv.DATA_DIR == os.path.abspath(data), (srv.DATA_DIR, data)
+config = os.path.join(srv.DATA_DIR, "server_config.json")
+ml_config = os.path.join(srv.DATA_DIR, "ml", "ml_config.json")
+assert srv.CONFIG_FILE == config, srv.CONFIG_FILE
+assert srv._ML_CONFIG_FILE == ml_config, srv._ML_CONFIG_FILE
+assert os.path.isfile(config) and os.path.isfile(ml_config)
+if os.environ["PROBE_PHASE"] == "edit":
+    with open(config, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    payload.setdefault("limits", {})["MAX_PLAYERS_PER_ROOM"] = 13
+    with open(config, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    print("FROZEN_EDIT_OK")
+else:
+    # A second start keeps the edited value: the extraction dir is gone,
+    # the data dir is not.
+    assert srv.MAX_PLAYERS_PER_ROOM == 13, srv.MAX_PLAYERS_PER_ROOM
+    print("FROZEN_RELOAD_OK")
+"""
+
 
 def _probe(cwd, data_dir=None):
     env = dict(os.environ)
@@ -107,6 +137,29 @@ def test_override_moves_state_not_inputs():
         for name, path in info["mutable"].items():
             assert not os.path.exists(os.path.join(cwd, os.path.basename(path))), name
     print("OVERRIDE_DIR_OK")
+
+
+def test_frozen_config_lives_in_data_dir():
+    with tempfile.TemporaryDirectory() as data:
+        env = dict(os.environ)
+        env.pop("TEXTMMO_DATA_DIR", None)
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        env["PROBE_DATA"] = data
+        for phase, expected in (
+            ("edit", "FROZEN_EDIT_OK"),
+            ("reload", "FROZEN_RELOAD_OK"),
+        ):
+            env["PROBE_PHASE"] = phase
+            proc = subprocess.run(
+                [sys.executable, "-c", FROZEN_PROBE],
+                cwd=data,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert expected in proc.stdout, proc.stdout
+    print("FROZEN_CONFIG_OK")
 
 
 def test_console_launcher_uses_caller_cwd():
@@ -178,6 +231,7 @@ def test_serve_flags_survive_subcommand():
 if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
+    test_frozen_config_lives_in_data_dir()
     test_console_launcher_uses_caller_cwd()
     test_serve_flags_survive_subcommand()
     print("DATA_DIR_OK")

@@ -657,7 +657,31 @@ LEVEL_ATK_PER_LEVEL = 1
 # Optional config file: server_config.json overrides any of the above
 # constants.  Delete a key (or the whole file) to fall back to the default.
 # ---------------------------------------------------------------------------
-CONFIG_FILE = join(dirname(abspath(__file__)), "server_config.json")
+_FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def _config_file(relative):
+    """The config path this process reads and the editor writes.
+
+    A frozen bundle re-extracts into a new directory on every start, so its
+    bundled config is a template, not a destination: edits go to the
+    persistent data dir beside the executable (the runtime hook sets it),
+    seeded from the template on first run.
+    """
+    bundled = join(dirname(abspath(__file__)), relative)
+    if not _FROZEN:
+        return bundled
+    persistent = join(DATA_DIR, relative)
+    if not os.path.exists(persistent) and os.path.isfile(bundled):
+        os.makedirs(dirname(persistent), exist_ok=True)
+        tmp = persistent + ".tmp"
+        with open(bundled, "rb") as source, open(tmp, "wb") as target:
+            target.write(source.read())
+        os.replace(tmp, persistent)
+    return persistent
+
+
+CONFIG_FILE = _config_file("server_config.json")
 
 
 def _apply_config():
@@ -17584,7 +17608,7 @@ def _runs_payload(query, root=None):
 # GET returns the editable schema + current values, POST writes a batch of
 # edits. Writes are refused off-box (see the loopback gate in do_POST).
 # ---------------------------------------------------------------------------
-_ML_CONFIG_FILE = join(dirname(abspath(__file__)), "ml", "ml_config.json")
+_ML_CONFIG_FILE = _config_file(join("ml", "ml_config.json"))
 _CONFIG_BODY_MAX = 64 * 1024
 _CONFIG_VALUES_MAX = 200
 _CONFIG_TEXT_MAX = 200
