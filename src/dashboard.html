@@ -1508,10 +1508,11 @@ function compareChart(id, labels, seriesList, xsList, axisMode) {
         const x = xs[idx];
         const at = mode === "time" ? fmtTs(x) : (mode === "steps" ? x : (mode === "sample" ? x : null));
         const parts = [];
+        const names = uu._labels || [];
         for (let i = 1; i < (uu.data || []).length; i++) {
           const v = (uu.data[i] || [])[idx];
           if (v == null) continue;
-          parts.push(`${labels[i - 1]}: ${v}` + (at != null ? " @ " + at : ""));
+          parts.push(`${names[i - 1]}: ${v}` + (at != null ? " @ " + at : ""));
         }
         rl.textContent = parts.length ? parts.join("   ") : "-";
       }]},
@@ -1521,6 +1522,9 @@ function compareChart(id, labels, seriesList, xsList, axisMode) {
     u.setData(data);
   }
   u._axisMode = mode;
+  // The hover hook reads this, not the labels captured at creation: the
+  // instance is reused when only the selected runs change (#1518).
+  u._labels = labels;
   u._nSeries = seriesList.length;
   u._dataKey = dataKey;
   u._w = w;
@@ -1615,8 +1619,17 @@ function actStream() {
   if (typeof EventSource === "undefined") return;
   try {
     if (actSource) actSource.close();
-    actSource = new EventSource("/api/activity/stream?since=" + actMaxSeq);
-    actSource.onmessage = ev => {
+    const src = (actSource = new EventSource(
+      "/api/activity/stream?since=" + actMaxSeq));
+    src.onerror = () => {
+      // A 503 (subscriber pool full) fails the connection for good:
+      // EventSource only auto-reconnects a dropped one. Release the dead
+      // object so the next poll builds a fresh stream (#1521).
+      if (src !== actSource || src.readyState !== EventSource.CLOSED) return;
+      src.close();
+      actSource = null;
+    };
+    src.onmessage = ev => {
       let a;
       try { a = JSON.parse(ev.data); } catch (e) { return; }
       if (!a) return;
@@ -1631,6 +1644,13 @@ function actStream() {
       renderActivityView();
     };
   } catch (e) { /* streaming unavailable: snapshot poll still fills */ }
+}
+
+// GM-tab port readout: the stream section names the port before any socket
+// exists, so it comes from the snapshot like the rest of the header.
+function renderGmPort(s) {
+  const el = $("g-gm-port");
+  if (el) el.textContent = (s.server || {}).gm_port || 8767;
 }
 
 // GM-tab treasury binding: the GM readout + cost labels refresh on every
@@ -1673,10 +1693,12 @@ function renderMarket(m) {
         <td><b>${h.price}</b></td><td>${h.tax}</td><td>${h.payout}</td></tr>`).join(""));
   $("noTrades").style.display = history.length ? "none" : "";
   // Price-per-sale chart as a uPlot area (new in 2/4: v1 shows the
-  // table only; the series already rides in the snapshot). The table is
-  // newest-first; the chart takes an ascending (reversed) copy so time
-  // runs left-to-right.
-  const asc = history.slice().reverse();
+  // table only; the series already rides in the snapshot). The caption
+  // promises oldest to newest, so the chart orders by time itself
+  // instead of following the table's display sort (#1520). Rows with no
+  // timestamp keep their recorded order.
+  const asc = (m.history || []).slice().sort(
+    (a, b) => (a.ts ?? 0) - (b.ts ?? 0));
   const prices = asc.map(h => h.price);
   const ptimes = asc.map(h => h.time || fmtTs(h.ts));
   trendChart("m-priceHist", prices, "amber", ptimes);
@@ -2566,13 +2588,13 @@ function renderRuns(s) {
   const runs = (runsData && runsData.runs) || [];
   const fields = (runsData && runsData.fields) || [];
   const running = runs.filter(r => r.status === "running").length;
-  setHTML("runsCount", runsError
+  $("runsCount").textContent = runsError
     ? `run log: ${runsError}`
     // textContent, not innerHTML, so no escaping here. The payload carries only
   // the directory name: this renders over HTTP to anyone who can reach the
   // dashboard, and an absolute path is a machine detail it has no use for.
   : `${runs.length} run${runs.length === 1 ? "" : "s"} indexed` +
-      (runsData && runsData.root_name ? ` in ${runsData.root_name}` : ""));
+      (runsData && runsData.root_name ? ` in ${runsData.root_name}` : "");
   $("runsTotal").textContent = runs.length;
   $("runsRunning").textContent = running;
   $("runsSelCount").textContent = runsSel.length;
@@ -2844,6 +2866,7 @@ const TAB_SECTIONS = {
   runs: [["runs", s => renderRuns(s)]],
   gm: [
     ["gm catalog", s => populateDatalists(s.catalog || {})],
+    ["gm port", s => renderGmPort(s)],
     ["treasury", s => renderTreasury(s.market || {})],
   ],
 };
@@ -2852,6 +2875,9 @@ const TAB_SECTIONS = {
 // from the read-only endpoint because a fight changes faster than a 2s poll
 // of the whole world.
 let arenaFollowTimer = null;
+// Bumped by every start/stop: a response from a match no longer followed
+// must not render into the panel or stop the current loop (#1522).
+let arenaFollowGen = 0;
 
 function renderArena(a) {
   a = a || {};
@@ -2913,9 +2939,11 @@ function renderArenaTournaments(t) {
   }).join(""));
 }
 
-async function arenaFollowTick(id) {
+async function arenaFollowTick(id, gen) {
+  if (gen !== arenaFollowGen) return;
   try {
     const res = await fetch(`/api/arena/${encodeURIComponent(id)}`);
+    if (gen !== arenaFollowGen) return;
     if (res.status === 404) {
       // A finished match never comes back: stop the loop that outlived it.
       arenaFollowStop();
@@ -2928,12 +2956,14 @@ async function arenaFollowTick(id) {
       return;
     }
     const v = await res.json();
+    if (gen !== arenaFollowGen) return;
     const teams = v.teams || {team1: [], team2: []};
     const line = t => (t || []).map(p => `${p.name} ${p.hp}hp (${p.rating})`).join(", ");
     $("arenaFollowStatus").textContent = `match #${v.match_id} · ${v.state} · round ${v.round} · ${v.scores.team1}-${v.scores.team2}`;
     const events = (v.events || []).slice().reverse().map(e => esc(e)).join("<br>");
     setHTML("arenaFollow", `<div class="dim">${esc(line(teams.team1))} vs ${esc(line(teams.team2))}</div><div class="dim" style="margin-top:6px">${events}</div>`);
   } catch (e) {
+    if (gen !== arenaFollowGen) return;
     // Network hiccup or a 5xx: keep the timer, the next tick may land.
     $("arenaFollowStatus").textContent = `match #${id} unreachable; retrying`;
   }
@@ -2944,11 +2974,13 @@ function arenaFollowStart(id) {
   const key = String(id || "").replace(/^a_/, "").trim();
   if (!key) return;
   $("arenaFollowId").value = key;
-  arenaFollowTick(key);
-  arenaFollowTimer = setInterval(() => arenaFollowTick(key), 2000);
+  const gen = arenaFollowGen;
+  arenaFollowTick(key, gen);
+  arenaFollowTimer = setInterval(() => arenaFollowTick(key, gen), 2000);
 }
 
 function arenaFollowStop() {
+  arenaFollowGen++;
   if (arenaFollowTimer) clearInterval(arenaFollowTimer);
   arenaFollowTimer = null;
 }
