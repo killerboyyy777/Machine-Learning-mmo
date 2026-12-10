@@ -212,6 +212,9 @@ def test_migration_is_byte_stable_and_once():
 
 
 def test_migrate_config_cli():
+    # The CLI always migrates the checkout's ML config too (it is not
+    # redirectable), so pin that it is already versioned before running.
+    assert json.loads((SRC / "ml" / "ml_config.json").read_text())["version"] == 1
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         server_path = root / "server_config.json"
