@@ -392,6 +392,44 @@ async def main():
         assert "tournaments" in arena_snap, sorted(arena_snap)
         print("TOURNAMENT_VIEW_OK")
 
+        # --- The server drives the season record from rated matches ------
+        from ml.modes import tournament as season_tour
+
+        with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
+            saved_season = srv.SEASON
+            try:
+                srv.SEASON = season_tour.SeasonRecord(
+                    path=os.path.join(tmp, "arena_tournaments.json"),
+                    matches_per_season=3,
+                )
+                before = srv.SEASON.view()
+                await srv._arena_finish(mk_match(1, ["SeasonA", "SeasonB"]), 1, "S.")
+                after = srv.SEASON.view()
+                assert after["bout_count"] == before["bout_count"] + 1, after
+                assert after["standings_size"] == before["standings_size"] + 2, after
+                assert after["rating_total"] == before["rating_total"] + 2000.0, after
+                assert after["season"] == 1, after
+                for index in range(2):
+                    await srv._arena_finish(
+                        mk_match(1, [f"SeasonC{index}", f"SeasonD{index}"]),
+                        1,
+                        "S.",
+                    )
+                rotated = srv.SEASON.view()
+                assert rotated["season"] == 2, rotated
+                assert rotated["past_season_count"] == 1, rotated
+                assert rotated["bracket_count"] == 1, rotated
+                assert rotated["brackets"][0]["champion"], rotated["brackets"]
+                file_view = srv.tournament_snapshot(srv.SEASON.path)
+                # The file carries no season limit, so the server view uses
+                # the module default; the record view knows its own.
+                assert file_view == dict(
+                    srv.SEASON.view(), season_limit=season_tour.DEFAULT_SEASON_MATCHES
+                ), (file_view, srv.SEASON.view())
+            finally:
+                srv.SEASON = saved_season
+        print("SERVER_SEASON_OK")
+
         # --- A forfeit keeps its roster slot and still cancels out --------
         srv.ARENA_RATINGS.pop("ratelooker", None)
         for name in ("ForfeitWin", "ForfeitQuit"):

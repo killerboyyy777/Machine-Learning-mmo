@@ -23,6 +23,7 @@ import time
 import uuid
 
 from harness.bridge import GameBridge
+from ml.season_probe import probe_season, season_block
 
 START_ROOM = "town_square"
 SNAPSHOT_WAIT_S = 1.2
@@ -253,6 +254,7 @@ async def _run_one_match(factory, url, http_url, names, fetch_state, report):
             report["steps"] += 1
         snapshot = await asyncio.to_thread(fetch_state, http_url)
         before_rows = _player_rows(snapshot)
+        entry["season_before"] = season_block(snapshot)
         gold_before = {b.name: _gold(b) for b in bridges}
         items_before = {b.name: _items(b) for b in bridges}
 
@@ -328,6 +330,11 @@ async def _run_one_match(factory, url, http_url, names, fetch_state, report):
         entry["scores"] = row.get("scores")
         entry["deltas"] = dict(row.get("deltas") or {})
         entry["fingerprint"] = match_fingerprint(row)
+        teams = row.get("teams") or {}
+        one = list(teams.get("team1") or [])
+        two = list(teams.get("team2") or [])
+        entry["bouts"] = len(one) * len(two)
+        entry["names"] = sorted(set(one) | set(two))
         return entry
     finally:
         for bridge in bridges:
@@ -375,6 +382,7 @@ async def run_arena_probe(
         "determinism": None,
         "fingerprint": None,
         "fingerprint_second": None,
+        "season": None,
         "problems": [],
         "skipped": False,
         "skip_reason": None,
@@ -454,4 +462,10 @@ async def run_arena_probe(
         report["wild_deaths_delta"] += entry["wild_deaths_delta"]
 
     report["state"] = await _snapshot(http_url, fetch_state)
+    report["season"] = probe_season(
+        first.get("season_before") or {},
+        season_block(report["state"]),
+        (first.get("bouts") or 0) + (second_entry.get("bouts") or 0),
+        sorted(set(first.get("names") or []) | set(second_entry.get("names") or [])),
+    )
     return report

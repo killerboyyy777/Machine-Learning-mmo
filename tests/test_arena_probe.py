@@ -86,6 +86,18 @@ class FakeServer:
         self.gold = {}
         self.deaths = {}
         self.ratings = {}
+        self.season_break = None
+        self.season = {
+            "season": 1,
+            "season_matches": 0,
+            "season_limit": 24,
+            "past_season_count": 0,
+            "bracket_count": 0,
+            "standings_size": 0,
+            "rating_total": 0.0,
+            "clamps": 0,
+            "bout_count": 0,
+        }
 
     # --- plumbing ------------------------------------------------------
     def bridge(self, url, name, token=None):
@@ -242,6 +254,13 @@ class FakeServer:
             self.rooms[name] = probe.START_ROOM
             self.sync(name)
         self.match = None
+        self.season["season_matches"] += 4
+        self.season["standings_size"] += 4
+        self.season["rating_total"] += 4000.0
+        if self.season_break == "rating":
+            self.season["rating_total"] += 1.0
+        if self.season_break != "stale":
+            self.season["bout_count"] += 4
 
     def state(self, http_url=None):
         names = sorted(set(self.rooms) | set(self.gold))
@@ -269,6 +288,7 @@ class FakeServer:
                 "min_matches": 5,
                 "recent": [dict(row) for row in self.history[-10:]],
                 "rating_clamps": 0,
+                "tournaments": dict(self.season),
             },
         }
 
@@ -361,6 +381,11 @@ def test_honest_server():
     assert report["fingerprint"] == report["fingerprint_second"]
     assert report["steps"] > 0
     assert not report["problems"], report["problems"]
+    season = report["season"]
+    assert season["recorded"] is True, season
+    assert season["conserved"] is True, season
+    assert season["rotated"] is True, season
+    assert season["bracketed"] is True, season
     assert server.queue == [] and server.match is None
 
     measurements = _measurements(report)
@@ -444,6 +469,29 @@ def test_absent_verb_skips_with_reason():
     print("ARENA_SKIP_OK")
 
 
+def test_leaky_season_fails_the_checks():
+    leaky = FakeServer()
+    leaky.season_break = "rating"
+    report = _run(leaky)
+    assert report["season"]["conserved"] is False, report["season"]
+    measurements = _measurements(report)
+    assert (
+        bal._metric(measurements, bal.DEFAULT_THRESHOLDS, "arena.season_conserved")
+        is False
+    )
+
+    stale = FakeServer()
+    stale.season_break = "stale"
+    report = _run(stale)
+    assert report["season"]["recorded"] is False, report["season"]
+    measurements = _measurements(report)
+    assert (
+        bal._metric(measurements, bal.DEFAULT_THRESHOLDS, "arena.season_recorded")
+        is False
+    )
+    print("ARENA_SEASON_FAILS_OK")
+
+
 def main():
     test_identities()
     test_default_identities_are_unique()
@@ -453,6 +501,7 @@ def main():
     test_rating_drift_fails_determinism()
     test_draw_does_not_count_as_a_match()
     test_absent_verb_skips_with_reason()
+    test_leaky_season_fails_the_checks()
     print("ALL_ARENA_PROBE_OK")
 
 

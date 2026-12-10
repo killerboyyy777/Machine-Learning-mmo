@@ -441,6 +441,9 @@ with tempfile.TemporaryDirectory(prefix="arena-view-") as tmp:
     assert shown["season_limit"] == 24
     assert shown["standings_size"] == len(t.standings(viewer))
     assert shown["standings"] == t.standings(viewer)[: t.VIEW_STANDINGS]
+    assert shown["rating_total"] == round(
+        sum(row["rating"] for row in viewer["league"]["ratings"].values()), 2
+    ), "the view changed a rating total"
     assert round(sum(row["rating"] for row in shown["standings"]), 2) == round(
         sum(row["rating"] for row in viewer["league"]["ratings"].values()), 2
     ), "the view changed a rating total"
@@ -471,6 +474,9 @@ with tempfile.TemporaryDirectory(prefix="arena-view-") as tmp:
     wide_view = t.view(wide)
     assert wide_view["standings_size"] == 30
     assert len(wide_view["standings"]) == t.VIEW_STANDINGS
+    assert wide_view["rating_total"] == round(
+        sum(1000 + index for index in range(30)), 2
+    )
     assert wide_view["brackets"] == [] and wide_view["bracket_count"] == 0
 
     junk = t.view(
@@ -517,5 +523,50 @@ with tempfile.TemporaryDirectory(prefix="arena-view-") as tmp:
     )
     assert len(capped["brackets"][0]["entrants"]) == 1024
 print("VIEW_READ_ONLY_OK")
+
+# --- The server-owned season records, closes and stays frozen -------------
+with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
+    path = os.path.join(tmp, "arena_tournaments.json")
+    record = t.SeasonRecord(path=path, matches_per_season=8)
+    assert record.state["league"]["season"] == 1
+    assert record.view()["rating_total"] == 0.0
+    assert record.view()["season_limit"] == 8
+    assert not os.path.exists(path), "constructing the record must not write"
+
+    first = record.record(["A", "B"], ["C", "D"], 1)
+    assert first["bouts"] == 4 and first["saved"] is True and first["closed"] is None
+    assert record.state["league"]["season_matches"] == 4
+    assert record.view()["rating_total"] == 4000.0
+
+    second = record.record(["A", "B"], ["C", "D"], 0)
+    assert second["bouts"] == 4, "a draw still records every cross pair"
+    assert second["closed"] is not None and second["closed"]["season"] == 1
+    assert record.state["league"]["season"] == 2
+    assert record.state["league"]["season_matches"] == 0
+    assert record.view()["past_season_count"] == 1
+    assert record.view()["bracket_count"] == 1
+    assert record.view()["brackets"][0]["champion"]
+
+    assert record.record(["A"], ["a"], 1)["bouts"] == 0, "one row cannot play itself"
+    assert record.record(["A"], ["E"], 1)["bouts"] == 1
+    assert record.state["league"]["season_matches"] == 1
+
+    frozen = json.dumps(record.state["league"]["past_seasons"][-1], sort_keys=True)
+    for _ in range(3):
+        record.record(["A"], ["E"], 1)
+    assert (
+        json.dumps(record.state["league"]["past_seasons"][-1], sort_keys=True) == frozen
+    ), "a closed season changed after more matches"
+    assert t.load_state(path) == record.state, "the server path did not persist"
+    assert record.dirty is False and record.flush() is True
+
+    good_path = record.path
+    record.path = os.path.join(tmp, "missing", "arena_tournaments.json")
+    failed = record.record(["A"], ["Z"], 1)
+    assert failed["saved"] is False and record.dirty is True
+    assert record.flush() is False, "a failed write must keep retrying"
+    record.path = good_path
+    assert record.flush() is True
+print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

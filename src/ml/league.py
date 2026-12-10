@@ -151,6 +151,7 @@ def _normalize_record(data):
     record = {
         "season": max(1, _count(data.get("season"))),
         "season_matches": _count(data.get("season_matches")),
+        "bouts": _count(data.get("bouts")),
         "ratings": {},
         "past_seasons": [],
         "clamps": _count(data.get("clamps")),
@@ -183,8 +184,8 @@ class LeagueBook:
     Rows use the arena ladder schema (name, rating, peak, wins, losses,
     draws, matches), so a server snapshot can seed a book and a book can be
     read as a ladder with no translation layer. The record is plain JSON:
-    season, season_matches, ratings, past_seasons and clamps. A book never
-    writes the server's arena file; the server stays authoritative there.
+    season, season_matches, bouts, ratings, past_seasons and clamps. A book
+    never writes the server's arena file; the server stays authoritative there.
     """
 
     def __init__(self, record=None):
@@ -257,6 +258,7 @@ class LeagueBook:
             else:
                 row["draws"] += 1
         self._record["season_matches"] += 1
+        self._record["bouts"] += 1
         return applied_a, applied_b
 
     def standings(self):
