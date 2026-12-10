@@ -100,9 +100,17 @@ class ScriptedPolicy(AgentPlugin):
 
     def __init__(self, **config):
         super().__init__(**config)
-        self._stuck_sig = None
-        self._stuck_n = 0
-        self._stuck_ban = {}
+        # One instance serves every agent on a conductor slot, so the
+        # breaker keeps its history per agent, like ArenaPlugin (#1532).
+        self._stuck_state = {}
+
+    def _agent_key(self, env):
+        return getattr(env, "name", None) or id(env)
+
+    def _stuck_for(self, env):
+        return self._stuck_state.setdefault(
+            self._agent_key(env), {"sig": None, "n": 0, "ban": {}}
+        )
 
     def _valid(self, env):
         return env.valid_action_mask()
@@ -398,23 +406,24 @@ class ScriptedPolicy(AgentPlugin):
         Returns True once the count reaches STUCK_LIMIT (also records the
         ban); safe-idle actions (look/rest) never count -- they are the
         hold behavior, not the loop."""
+        st = self._stuck_for(env)
         if ACTIONS[action] in self.STUCK_IDLE:
-            self._stuck_sig = None
-            self._stuck_n = 0
+            st["sig"] = None
+            st["n"] = 0
             return False
         sig = (action, self._stuck_state_sig(env))
-        if sig == self._stuck_sig:
-            self._stuck_n += 1
+        if sig == st["sig"]:
+            st["n"] += 1
         else:
-            self._stuck_sig = sig
-            self._stuck_n = 1
-        if self._stuck_n >= self.STUCK_LIMIT:
+            st["sig"] = sig
+            st["n"] = 1
+        if st["n"] >= self.STUCK_LIMIT:
             step = getattr(env, "_step_count", 0)
-            if len(self._stuck_ban) > 1000:
-                self._stuck_ban.clear()
-            self._stuck_ban[action] = step + self.STUCK_BAN_STEPS
-            self._stuck_sig = None
-            self._stuck_n = 0
+            if len(st["ban"]) > 1000:
+                st["ban"].clear()
+            st["ban"][action] = step + self.STUCK_BAN_STEPS
+            st["sig"] = None
+            st["n"] = 0
             return True
         return False
 
@@ -447,12 +456,13 @@ class ScriptedPolicy(AgentPlugin):
     def select(self, env):
         mask = self._valid(env)
         step = getattr(env, "_step_count", 0)
-        for expired in [a for a, until in self._stuck_ban.items() if step >= until]:
-            del self._stuck_ban[expired]
+        ban = self._stuck_for(env)["ban"]
+        for expired in [a for a, until in ban.items() if step >= until]:
+            del ban[expired]
         for action in self.plan(env, mask):
             if action is None:
                 continue
-            if self._stuck_ban.get(action, 0) > step:
+            if ban.get(action, 0) > step:
                 continue
             if not self._check_stuck(env, action):
                 return action
@@ -728,23 +738,35 @@ class GuildFounderPlugin(ScriptedPolicy):
     INFO_EVERY = 40
     INVITE_EVERY = 30
 
+    def __init__(self, **config):
+        super().__init__(**config)
+        # Shared slot instance: each founder keeps its own clocks (#1532).
+        self._guild_state = {}
+
+    def _guild_for(self, env):
+        return self._guild_state.setdefault(
+            self._agent_key(env),
+            {"idle_guild": None, "busy_at": None, "info_at": None, "invite_at": None},
+        )
+
     def _idle_too_long(self, env):
         """True once a one-member guild has sat alone for IDLE_STEPS."""
         members = int(env._state.get("guild_members", 0) or 0)
         now = getattr(env, "_step_count", 0)
         name = env._state.get("guild_name") or ""
-        if name != getattr(self, "_idle_guild", None):
+        st = self._guild_for(env)
+        if name != st["idle_guild"]:
             # A different guild is a different clock: inheriting the old one
             # would disband a guild the instant it was founded.
-            self._idle_guild = name
-            self._busy_at = now
+            st["idle_guild"] = name
+            st["busy_at"] = now
         if members >= 2:
-            self._busy_at = now
+            st["busy_at"] = now
             return False
-        if getattr(self, "_busy_at", None) is None:
-            self._busy_at = now
+        if st["busy_at"] is None:
+            st["busy_at"] = now
             return False
-        return now - self._busy_at >= self.IDLE_STEPS
+        return now - st["busy_at"] >= self.IDLE_STEPS
 
     def plan(self, env, mask):
         s = env._state
@@ -753,6 +775,7 @@ class GuildFounderPlugin(ScriptedPolicy):
         yield self._first_valid(env, ("flee",), mask)
 
         now = getattr(env, "_step_count", 0)
+        st = self._guild_for(env)
         guild = s.get("guild_name") or ""
         if not guild and s.get("guild_invite"):
             # Joining is not hall-gated, so accept before walking anywhere.
@@ -778,22 +801,27 @@ class GuildFounderPlugin(ScriptedPolicy):
         else:
             rank = s.get("guild_rank") or ""
             members = int(s.get("guild_members", 0) or 0)
-            if getattr(self, "_info_at", None) is None:
-                self._info_at = now
-            elif now - self._info_at >= self.INFO_EVERY:
+            if st["info_at"] is None:
+                st["info_at"] = now
+            elif now - st["info_at"] >= self.INFO_EVERY:
                 # Poll the server instead of trusting a copy that a silent
                 # disband or a peer's withdrawal has already invalidated.
-                self._info_at = now
+                st["info_at"] = now
                 yield self._first_valid(env, ("guild_info",), mask)
             if (
                 rank in ("leader", "officer")
                 and members < 2
                 # The server refuses a repeat invite for five minutes, so a
                 # per-step invite would spend the whole window being refused.
-                and now - getattr(self, "_invite_at", -self.INVITE_EVERY)
+                and now
+                - (
+                    st["invite_at"]
+                    if st["invite_at"] is not None
+                    else -self.INVITE_EVERY
+                )
                 >= self.INVITE_EVERY
             ):
-                self._invite_at = now
+                st["invite_at"] = now
                 yield self._first_valid(env, ("guild_invite",), mask)
             if int(s.get("gold", 0) or 0) > GUILD_RESERVE_GOLD:
                 yield self._first_valid(env, ("guild_deposit",), mask)
