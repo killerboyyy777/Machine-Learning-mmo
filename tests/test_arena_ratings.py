@@ -420,7 +420,12 @@ async def main():
                 assert rotated["past_season_count"] == 1, rotated
                 assert rotated["bracket_count"] == 1, rotated
                 assert rotated["brackets"][0]["champion"], rotated["brackets"]
-                assert srv.tournament_snapshot(srv.SEASON.path) == srv.SEASON.view()
+                file_view = srv.tournament_snapshot(srv.SEASON.path)
+                # The file carries no season limit, so the server view uses
+                # the module default; the record view knows its own.
+                assert file_view == dict(
+                    srv.SEASON.view(), season_limit=season_tour.DEFAULT_SEASON_MATCHES
+                ), (file_view, srv.SEASON.view())
             finally:
                 srv.SEASON = saved_season
         print("SERVER_SEASON_OK")

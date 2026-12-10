@@ -20,7 +20,7 @@ import math
 import os
 import tempfile
 
-from ml.league import DEFAULT_RATING
+from ml.league import DEFAULT_RATING, MAX_PAST_SEASONS
 from ml.modes import tournament as t
 
 
@@ -43,6 +43,28 @@ def _number(value):
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _bracket_bouts(after, rotations):
+    """Bouts stored in the brackets the given rotations added, or None.
+
+    A rotation plays the season final, so those bouts land in the book too
+    and the live delta has to expect them. None means the published bracket
+    list cannot account for every rotation (capped or truncated).
+    """
+    if rotations <= 0:
+        return 0
+    rows = after.get("brackets")
+    rows = rows if isinstance(rows, list) else []
+    if rotations > len(rows):
+        return None
+    total = 0
+    for row in rows[-rotations:]:
+        rounds = row.get("rounds") if isinstance(row, dict) else None
+        for rnd in rounds if isinstance(rounds, list) else []:
+            matches = rnd.get("matches") if isinstance(rnd, dict) else None
+            total += len(matches) if isinstance(matches, list) else 0
+    return total
 
 
 def compare_seasons(before, after, bouts, names=()):
@@ -73,24 +95,35 @@ def compare_seasons(before, after, bouts, names=()):
     before_rated = _count(before.get("standings_size"))
     after_rated = _count(after.get("standings_size"))
 
-    recorded = bouts > 0 and after_bouts - before_bouts == bouts
-    if bouts <= 0:
-        problems.append("no league bouts were played")
-    elif not recorded:
-        problems.append(
-            f"season record moved {after_bouts - before_bouts} bouts, expected {bouts}"
-        )
-
     season_delta = after_season - before_season
     if season_delta < 0:
         problems.append(f"season went backwards: {before_season} -> {after_season}")
-    if after_closed - before_closed != season_delta:
+    # Both lists are capped, so a long-lived record stops growing them.
+    closed_room = max(0, MAX_PAST_SEASONS - before_closed)
+    if after_closed - before_closed != min(season_delta, closed_room):
         problems.append(
             f"{after_closed - before_closed} closed seasons for {season_delta} rotations"
         )
-    if after_brackets - before_brackets < season_delta:
+    bracket_room = max(0, t.MAX_TOURNAMENTS - before_brackets)
+    if after_brackets - before_brackets != min(season_delta, bracket_room):
         problems.append(
             f"{after_brackets - before_brackets} brackets for {season_delta} rotations"
+        )
+
+    bracket_bouts = _bracket_bouts(after, season_delta)
+    recorded = (
+        bouts > 0
+        and bracket_bouts is not None
+        and after_bouts - before_bouts == bouts + bracket_bouts
+    )
+    if bouts <= 0:
+        problems.append("no league bouts were played")
+    elif bracket_bouts is None:
+        problems.append("the published brackets do not account for every rotation")
+    elif not recorded:
+        problems.append(
+            f"season record moved {after_bouts - before_bouts} bouts, "
+            f"expected {bouts} plus {bracket_bouts} bracket bouts"
         )
 
     expected_rated = len(
@@ -166,14 +199,17 @@ def rotation_evidence(limit=8, population=None, rounds=4):
         conserved = _conserved(league)
         if not conserved:
             problems.append("the rotation minted or lost rating")
-        frozen = json.dumps(summaries[-1], sort_keys=True) if summaries else None
-        record.record(population[4:6], population[6:8], 1)
+        frozen = json.dumps(summaries[0], sort_keys=True) if summaries else None
+        # Keep playing until another rotation: a later close must not rewrite
+        # the first summary it appended.
+        for index in range(rounds):
+            record.record(population[4:6], population[6:8], 1 if index % 2 else 2)
         immutable = bool(summaries) and (
-            json.dumps(record.state["league"]["past_seasons"][-1], sort_keys=True)
+            json.dumps(record.state["league"]["past_seasons"][0], sort_keys=True)
             == frozen
         )
         if not immutable:
-            problems.append("a closed season changed after more matches")
+            problems.append("a closed season changed after a later rotation")
         durable = t.load_state(path) == record.state
         if not durable:
             problems.append("the season file did not round-trip")
@@ -205,5 +241,6 @@ def probe_season(before, after, bouts, names=()):
         "bracketed": rotation.get("bracketed"),
         "immutable": rotation.get("immutable"),
         "durable": rotation.get("durable"),
+        "seasons": rotation.get("seasons"),
         "problems": list(live["problems"]) + list(rotation["problems"]),
     }

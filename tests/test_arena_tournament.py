@@ -530,6 +530,7 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
     record = t.SeasonRecord(path=path, matches_per_season=8)
     assert record.state["league"]["season"] == 1
     assert record.view()["rating_total"] == 0.0
+    assert record.view()["season_limit"] == 8
     assert not os.path.exists(path), "constructing the record must not write"
 
     first = record.record(["A", "B"], ["C", "D"], 1)

@@ -37,6 +37,14 @@ AFTER = dict(
     rating_total=16000.0,
 )
 NAMES = ["A", "B", "C", "D"]
+BRACKET = {
+    "id": 3,
+    "season": 3,
+    "rounds": [
+        {"round": 1, "matches": [{"a": "A", "b": "B"}, {"a": "C", "b": "D"}]},
+        {"round": 2, "matches": [{"a": "A", "b": "C"}]},
+    ],
+}
 
 
 def test_block_reader():
@@ -88,6 +96,42 @@ def test_rollback_and_missing_bracket_fail():
     print("SEASON_ROLLBACK_OK")
 
 
+def test_rotation_during_probe():
+    # A close during the probe adds the season final's bouts to the book, so
+    # the expected delta is the arena pairs plus the published bracket.
+    after = dict(
+        AFTER,
+        season=4,
+        past_season_count=3,
+        bracket_count=3,
+        bout_count=AFTER["bout_count"] + 3,
+        brackets=[BRACKET],
+    )
+    report = probe.compare_seasons(BEFORE, after, 4, NAMES)
+    assert report["recorded"] is True, report
+    assert not report["problems"], report["problems"]
+
+    # A server that kept the bracket but lost the arena pairs is not a pass.
+    missing = dict(after, bout_count=BEFORE["bout_count"] + 3)
+    report = probe.compare_seasons(BEFORE, missing, 4, NAMES)
+    assert report["recorded"] is False, report
+
+    # A capped long-lived record stops growing the season and bracket lists.
+    capped = dict(BEFORE, past_season_count=20, bracket_count=probe.t.MAX_TOURNAMENTS)
+    at_cap = dict(
+        after,
+        past_season_count=20,
+        bracket_count=probe.t.MAX_TOURNAMENTS,
+        rating_total=16000.0,
+        standings_size=16,
+        bout_count=47,
+    )
+    report = probe.compare_seasons(capped, at_cap, 4, NAMES)
+    assert report["recorded"] is True, report
+    assert not report["problems"], report["problems"]
+    print("SEASON_ROTATION_DELTA_OK")
+
+
 def test_missing_block_fails():
     report = probe.compare_seasons({}, AFTER, 4, NAMES)
     assert report["checked"] is False and report["recorded"] is False, report
@@ -125,6 +169,7 @@ def test_probe_aggregates():
     ):
         assert report[field] is True, (field, report)
     assert report["bouts"] == 4 and report["season"] == 3, report
+    assert report["seasons"] >= 1, report
     assert not report["problems"], report["problems"]
     print("SEASON_AGGREGATE_OK")
 
@@ -135,6 +180,7 @@ def main():
     test_stale_record_fails()
     test_leaked_rating_fails()
     test_rollback_and_missing_bracket_fail()
+    test_rotation_during_probe()
     test_missing_block_fails()
     test_rotation_evidence()
     test_probe_aggregates()

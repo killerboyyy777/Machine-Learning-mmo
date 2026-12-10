@@ -327,7 +327,7 @@ class SeasonRecord:
 
     A probe builds one on a scratch path and drives the same path without a
     server. Writes are atomic and a failed write keeps the record dirty for
-    the next flush; a newer file on disk is never overwritten.
+    the next flush; a newer-version file on disk is never overwritten.
     """
 
     def __init__(self, path=None, matches_per_season=None, bracket_size=None):
@@ -357,7 +357,7 @@ class SeasonRecord:
                 record_match(self.state, left, right, score)
                 bouts += 1
         closed = self._close_if_due() if bouts else None
-        saved = self.save() if bouts else True
+        saved = self.save() if bouts else self.flush()
         return {
             "bouts": bouts,
             "season": self.state["league"]["season"],
@@ -392,7 +392,7 @@ class SeasonRecord:
 
     def view(self):
         """The published read-only block, same shape as the server's."""
-        return view(self.state)
+        return view(self.state, season_limit=self.matches_per_season)
 
 
 def _standing_row(row):
@@ -463,7 +463,7 @@ def _bracket_view(row):
     }
 
 
-def view(state):
+def view(state, season_limit=DEFAULT_SEASON_MATCHES):
     """Read-only bracket and standings view for the server snapshot.
 
     The server calls this with whatever load_state read and publishes the
@@ -508,7 +508,7 @@ def view(state):
         "version": STATE_VERSION,
         "season": league["season"],
         "season_matches": league["season_matches"],
-        "season_limit": DEFAULT_SEASON_MATCHES,
+        "season_limit": season_limit,
         "clamps": league["clamps"],
         "standings": standings[:VIEW_STANDINGS],
         "standings_size": len(standings),
