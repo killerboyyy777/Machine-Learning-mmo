@@ -7,6 +7,8 @@
 
 A small, hackable text MMORPG engine. It needs Python 3.12 or newer; CI covers 3.12 and 3.14. Rooms, NPCs, items, loot, respawns, parties, a player market, instanced dungeons, and 1v1 and 2v2 arena matches all run over WebSocket with plain JSON messages. Because the protocol is just JSON, a human, a bot, and an LLM agent look identical to the server on the game port; GM control is a separate loopback-only surface.
 
+The WebSocket JSON protocol is version 2, and it stays 2 for the 1.x line: a v3 would be a 2.0 change unless a security fix forces one. A client that sends a different `protocol_version` at login is not refused. The welcome event reports the mismatch in `version_mismatch` and the session continues, so older clients keep working.
+
 On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions), linear and DQN agents with curiosity, scripted baselines, a 50-agent conductor, and deterministic evaluation.
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
