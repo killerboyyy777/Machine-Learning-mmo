@@ -179,6 +179,24 @@ for iid in list(srv._ground_items(station["destination"])):
     srv._remove_ground(station["destination"], iid)
 srv.players.pop("Hauler", None)
 
+# --- a carried station contract takes no deposit, so a restart cannot eat it --
+# Station rows that still hold units are ground stock and are never saved
+# (#1400): a deposit taken at accept would die with the row (#1528).
+_reset()
+srv._add_ground(ORIGIN, ITEM)
+srv.tick_station_freight(time.time())
+station = _only_contract()
+hauler = _player("Hauler", station["origin"], 100, [], pid=902)
+srv.players["Hauler"] = hauler
+_run(hauler, action="accept", id=station["id"])
+assert station["state"] == "carried", station["state"]
+assert station["deposit"] == 0, station["deposit"]
+assert hauler.gold == 100, hauler.gold
+saved = srv._freight_payload()
+assert all(row["id"] != station["id"] for row in saved["contracts"]), saved
+srv.players.pop("Hauler", None)
+print("STATION_NO_DEPOSIT_OK")
+
 # --- refusal paths -----------------------------------------------------------
 
 _reset()

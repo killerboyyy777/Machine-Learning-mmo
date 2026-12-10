@@ -5134,6 +5134,19 @@ async def main():
         unplayer(f)
     unplayer(leaver)
     srv.dungeons.pop(reloc_dungeon.id, None)
+
+    # ...and so does an arena restore (#1530)
+    arena_fillers = [
+        mkplayer(f"ArenaFill{i}", 51300 + i, room=srv.START_ROOM)
+        for i in range(srv.MAX_PLAYERS_PER_ROOM)
+    ]
+    restored = mkplayer("ArenaRestored", 51399, room="market")
+    await srv._arena_restore(restored, {"entry_room": srv.START_ROOM, "entry_hp": 10})
+    assert restored.room != srv.START_ROOM, restored.room
+    assert len(srv.players_in_room(srv.START_ROOM)) == srv.MAX_PLAYERS_PER_ROOM
+    for f in arena_fillers:
+        unplayer(f)
+    unplayer(restored)
     print("FORCED_RELOCATE_CAP_OK")
 
     # version mismatch warns, matching versions stay quiet (#243)
