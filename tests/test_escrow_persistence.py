@@ -154,6 +154,11 @@ def market_version_and_backup():
         }
         _write(path, {"version": 999, "orders": [row], "bids": []})
         assert srv.load_market(path) == ([], [])
+        # A newer file is never overwritten, and the block lasts until a
+        # restart after an operator moves it aside.
+        assert srv.save_market(path) is False
+        assert _read(path)["version"] == 999
+        srv._MARKET_STORE._own_blocked = False
         assert srv.save_market(path) is True
         assert _read(path)["version"] == srv.MARKET_VERSION
 
@@ -376,6 +381,9 @@ def commission_invalid_and_version():
 
             _write(path, {"version": 999, "commissions": [row]})
             assert srv.load_commissions(path) == {}
+            assert srv.save_commissions(path) is False
+            assert _read(path)["version"] == 999
+            srv._COMMISSIONS_STORE._own_blocked = False
             assert srv.save_commissions(path) is True
             assert _read(path)["version"] == srv.COMMISSIONS_VERSION
             print("COMMISSION_INVALID_VERSION_OK")

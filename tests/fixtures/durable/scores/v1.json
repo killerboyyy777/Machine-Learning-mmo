@@ -1,0 +1,10 @@
+{
+  "scores": {
+    "Alice": {
+      "gold": 42,
+      "level": 2,
+      "xp": 7
+    }
+  },
+  "version": 1
+}

@@ -148,6 +148,29 @@ def load_state(path=None):
 def save_state(state, path=None):
     """Write the state atomically. False means the old file is still intact."""
     path = path or STATE_FILE
+    try:
+        with open(path, encoding="utf-8") as handle:
+            existing = json.load(handle)
+    except (
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        RecursionError,
+    ):
+        existing = None
+    if isinstance(existing, dict):
+        version = existing.get("version")
+        if (
+            isinstance(version, int)
+            and not isinstance(version, bool)
+            and version > STATE_VERSION
+        ):
+            print(
+                f"Warning: tournament state {path} version {version} is newer; "
+                "not overwriting"
+            )
+            return False
     payload = dict(state)
     payload["version"] = STATE_VERSION
     tmp = path + ".tmp"
