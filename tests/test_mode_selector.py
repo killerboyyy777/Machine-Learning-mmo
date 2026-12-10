@@ -114,6 +114,22 @@ try:
     select("no_such_mode")
 except ValueError as e:
     assert "available" in str(e) and "arena" in str(e), str(e)
+
+
+class FutureSelectorMode1487(BaseMode):
+    name = "future_selector_mode_1487"
+    version = 2
+
+
+modes.register(FutureSelectorMode1487)
+try:
+    rejects(
+        ValueError,
+        lambda: select("future_selector_mode_1487"),
+        "v2 mode accepted by the selector",
+    )
+finally:
+    modes.REGISTRY.pop("future_selector_mode_1487", None)
 print("SELECTOR_CONFIG_OK")
 
 with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:

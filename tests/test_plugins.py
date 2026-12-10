@@ -969,6 +969,7 @@ def _api_version_1487():
     from ml.plugins import (
         PLUGIN_API_VERSION,
         AgentPlugin,
+        check_api_version,
         load_plugins,
         manifest_problems,
     )
@@ -978,6 +979,12 @@ def _api_version_1487():
     discover()
     for name in sorted(REGISTRY):
         assert REGISTRY[name].api_version == PLUGIN_API_VERSION, name
+        try:
+            instantiate(name)  # every shipped plugin builds against v1
+        except ImportError:
+            # Torch stays a lazy import; only its plugin may need an extra
+            # dependency to build, and the offline job does not install it.
+            assert name == "torch", (name, "only torch may need an extra dep")
 
     class FuturePlugin1487(AgentPlugin):
         name = "future1487"
@@ -990,16 +997,30 @@ def _api_version_1487():
     problems = manifest_problems(FuturePlugin1487)
     assert any("api_version" in p and "v1" in p for p in problems), problems
 
-    class UnversionedPlugin1487(AgentPlugin):
-        name = "unversioned1487"
+    class InheritedPlugin1487(AgentPlugin):
+        name = "inherited1487"
         agent_type = "custom"
-        api_version = None
 
         def act(self, obs, agent_id, mask=None):
             return 0
 
-    # One cycle of grace: no version is admitted as v1 with a warning.
-    assert manifest_problems(UnversionedPlugin1487) == []
+    # Only a version declared on the class counts: the inherited default is
+    # the pre-versioning grace, admitted with a warning for this cycle.
+    assert "api_version" not in InheritedPlugin1487.__dict__
+    assert manifest_problems(InheritedPlugin1487) == []
+
+    for bad in (True, 1.5, "1", 0, -1, PLUGIN_API_VERSION + 1):
+        BadVersion1487 = type(
+            "BadVersion1487",
+            (AgentPlugin,),
+            {"name": "bad_version_1487", "api_version": bad},
+        )
+        try:
+            check_api_version(BadVersion1487)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"plugin api_version {bad!r} accepted")
 
     # Admission refuses a v2 drop-in through load_plugins, not just the helper.
     source = (

@@ -253,8 +253,14 @@ def get(name):
 
 
 def instantiate(name, **config):
-    """Build a mode instance from name + config kwargs."""
-    return get(name)(**config)
+    """Build a mode instance from name + config kwargs.
+
+    The version gate runs here too, silently, so a direct caller cannot build
+    a mode whose hooks this build does not implement.
+    """
+    mode_cls = get(name)
+    check_version(mode_cls, warn=False)
+    return mode_cls(**config)
 
 
 def config_for(name):
@@ -382,29 +388,33 @@ def migrate_config(path):
     )
 
 
-def check_version(mode_cls):
+def check_version(mode_cls, warn=True):
     """Validate one mode class against MODE_API_VERSION, return its version.
 
-    A class that declares no version is admitted as v1 with a warning for
-    this cycle. A different major is refused: the hooks it expects are not
-    this build's hooks.
+    Only a version declared on the class itself counts: a subclass that
+    inherits the base default is an extension written before the field
+    existed, and it is admitted as the current version with a warning for
+    this cycle instead of silently becoming a future major with the next
+    bump. A different declared major is refused: the hooks it expects are
+    not this build's hooks.
     """
     name = getattr(mode_cls, "name", "?")
-    version = getattr(mode_cls, "version", None)
-    if version is None:
-        print(
-            f"Warning: mode {name!r} declares no version; "
-            f"admitting as v{MODE_API_VERSION} for this cycle"
-        )
+    declared = mode_cls.__dict__.get("version")
+    if declared is None:
+        if warn:
+            print(
+                f"Warning: mode {name!r} declares no version of its own; "
+                f"admitting as v{MODE_API_VERSION} for this cycle"
+            )
         return MODE_API_VERSION
-    if isinstance(version, bool) or not isinstance(version, int):
-        raise ValueError(f"mode {name!r} version {version!r} must be an integer")
-    if version != MODE_API_VERSION:
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        raise ValueError(f"mode {name!r} version {declared!r} must be an integer")
+    if declared != MODE_API_VERSION:
         raise ValueError(
-            f"mode {name!r} declares API version {version}; "
+            f"mode {name!r} declares API version {declared}; "
             f"this build supports v{MODE_API_VERSION}"
         )
-    return version
+    return declared
 
 
 def select(name=None, config=None):
