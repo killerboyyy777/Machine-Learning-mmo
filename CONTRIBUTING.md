@@ -31,7 +31,7 @@ No code required.
 - **Checkpoints carry provenance.** The git SHA, config hash, canonical `world.json` hash, and observation and action dimensions are embedded on save (see `checkpoint_version()`). The world hash is separate so checkpoints saved before it existed keep their old config hash and are treated as world-compatible. Mention the hashes when you compare runs.
 - **Conductor runs** need a live server: `python src/ml/conductor/soak.py --agents N --duration S`. Keep the `--min-agents` gates honest; a failed gate is a failure. The tool resumes prior state by default. Select wipes with `--reset none|lineage|cell|all` and `--resume/--no-resume`.
 - **PBT is opt-in in the soak.** `python src/ml/conductor/soak.py --pbt` enrolls agents, feeds one fitness per episode, and emits exploit/reload events in metrics and structured logs. The default CLI and the nightly soak stay PBT-free so liveness and replay remain comparable. `Conductor(pbt={})` still enables `PBTManager` directly for custom experiments.
-- **Mind the perf budget.** The server is single-process asyncio. If your PR adds per-command or per-tick work, note its cost. Watch the nightly soak and the 30-agent farm for regressions.
+- **Mind the perf budget.** The server is single-process asyncio. If your PR adds per-command or per-tick work, note its cost. Watch the nightly soak (`.github/workflows/soak.yml`, 50 agents by default) and the compose farm (`TORCH_AGENTS`, 2 by default) for regressions.
 
 ## Observability
 

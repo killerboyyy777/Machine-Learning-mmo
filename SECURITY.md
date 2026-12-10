@@ -8,7 +8,7 @@ There is no supported-version matrix and no coordinated-disclosure window. Only 
 
 Real defects break a boundary the design assumes:
 
-- A way past the dashboard write gates at `/api/config`, `/api/train/start`, and `/api/train/stop`. Those routes refuse non-loopback peers, refuse a non-loopback `Origin`, and require `application/json`.
+- A way past the dashboard write gates at `/api/config`, `/api/train/start`, `/api/train/stop`, `/api/agents/start`, and `/api/agents/stop`. Those routes refuse non-loopback peers, refuse a non-loopback `Origin`, and require `application/json`.
 - A way to reach GM control on port 8767 from a non-loopback peer. The GM handler closes every non-loopback connection regardless of the bind address.
 - A way to make the server leak resources behind `TEXTMMO_MAX_CONNECTIONS`. That is a hard cap on concurrent players, not a rate limit, and it has no per-IP or handshake throttle.
 
