@@ -4817,7 +4817,7 @@ async def main():
     )
     real_cfg, real_val = srv.CONFIG_FILE, srv.AUTH_TOKEN_REQUIRED
     try:
-        write_text(cfg_path, _json.dumps({"flags": {"AUTH_TOKEN_REQUIRED": "false"}}))
+        write_text(cfg_path, _json.dumps({"economy": {"AUTH_TOKEN_REQUIRED": "false"}}))
         srv.CONFIG_FILE = cfg_path
         try:
             srv._apply_config()
@@ -4825,6 +4825,13 @@ async def main():
             assert "AUTH_TOKEN_REQUIRED" in str(exc), exc
         else:
             raise AssertionError("legacy token alias accepted from the file")
+        write_text(cfg_path, _json.dumps({"flags": {"AUTH_TOKEN_REQUIRED": "yes"}}))
+        try:
+            srv._apply_config()
+        except srv.config_schema.ConfigError as exc:
+            assert "flags" in str(exc), exc
+        else:
+            raise AssertionError("legacy flags section accepted from the file")
         assert srv.AUTH_TOKEN_REQUIRED is real_val, srv.AUTH_TOKEN_REQUIRED
     finally:
         srv.CONFIG_FILE = real_cfg

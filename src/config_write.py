@@ -325,15 +325,52 @@ def write_edits(path, file_id, edits):
     return True, f"{len(changed)} value(s) written", changed
 
 
-def _versioned_text(text):
-    """The v0 file text with one version entry inserted, every other byte kept.
+def _rejoin(text, lines):
+    newline = "\r\n" if "\r\n" in text else "\n"
+    updated = newline.join(lines)
+    if text.endswith(("\n", "\r")):
+        updated += newline
+    return updated
 
-    A versioned file is line-oriented like the shipped ones, so the entry goes
-    right after the opening brace using the file's own indentation. A compact
-    object with no standalone brace falls back to a canonical dump with the
-    version first.
+
+def _root_entry(lines, name):
+    """(line index, regex match) for a root-level entry, or None.
+
+    Tracks brace depth so a section entry that happens to be called `name`
+    is not mistaken for the envelope field.
     """
+    depth = 0
+    for index, line in enumerate(lines):
+        match = _ENTRY_RE.match(line)
+        if match and match.group(2) == name and depth == 1:
+            return index, match
+        depth += line.count("{") - line.count("}")
+    return None
+
+
+def _versioned_text(text):
+    """The v0 file text with its version entry set to 1, other bytes kept.
+
+    An explicit "version": 0 line is rewritten in place, so migrating twice is
+    still a no-op. Otherwise the entry goes right after the opening brace using
+    the file's own indentation. A compact object with no standalone brace falls
+    back to a canonical dump with the version first.
+    """
+    data = json.loads(text)
     lines = text.splitlines()
+    found = _root_entry(lines, "version")
+    if found is not None:
+        index, match = found
+        lines[index] = (
+            lines[index][: match.start(4)]
+            + str(CONFIG_VERSION)
+            + lines[index][match.end(4) :]
+        )
+        return _rejoin(text, lines)
+    if "version" in data:
+        ordered = {"version": CONFIG_VERSION}
+        ordered.update((k, v) for k, v in data.items() if k != "version")
+        return json.dumps(ordered, indent=2) + "\n"
     for index, line in enumerate(lines):
         if line.strip() != "{":
             continue
@@ -348,12 +385,7 @@ def _versioned_text(text):
         if rest:
             entry += ","
         lines.insert(index + 1, entry)
-        newline = "\r\n" if "\r\n" in text else "\n"
-        updated = newline.join(lines)
-        if text.endswith(("\n", "\r")):
-            updated += newline
-        return updated
-    data = json.loads(text)
+        return _rejoin(text, lines)
     ordered = {"version": CONFIG_VERSION}
     ordered.update(data)
     return json.dumps(ordered, indent=2) + "\n"
@@ -377,9 +409,11 @@ def migrate_file(path, file_id):
     if not isinstance(data, dict):
         return "error", f"{label}: top-level value must be an object"
     have = data.get("version", 0)
+    if isinstance(have, bool) or not isinstance(have, int):
+        return "error", f"{label}: version {have!r} is not migratable"
     if have == CONFIG_VERSION:
         return "current", f"{label}: already version {CONFIG_VERSION}"
-    if isinstance(have, bool) or not isinstance(have, int) or have != 0:
+    if have != 0:
         return "error", f"{label}: version {have!r} is not migratable"
 
     try:

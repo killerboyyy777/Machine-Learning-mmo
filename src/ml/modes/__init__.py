@@ -246,8 +246,7 @@ def config_for(name):
 MODE_CONFIG_VERSION = 1
 
 
-def _mode_config_version(path, data):
-    version = data.get("version", 0)
+def _mode_config_version(path, version):
     if isinstance(version, bool) or not isinstance(version, int):
         raise ValueError(
             f"mode config {path}: version must be an integer, got {version!r}"
@@ -258,6 +257,23 @@ def _mode_config_version(path, data):
             f"build (it reads version {MODE_CONFIG_VERSION})"
         )
     return version
+
+
+def _split_mode_config(path, data):
+    """(version, modes) for one parsed mode config.
+
+    The envelope is recognized by its "modes" key or a version at or above 1.
+    Anything else is the v0 bare shape, where an explicit "version": 0 is
+    dropped rather than read as a mode named "version". Load and migration
+    share this, so they cannot disagree about what a file means.
+    """
+    version = _mode_config_version(path, data.get("version", 0))
+    if "modes" in data or version >= 1:
+        modes = data.get("modes", {})
+        if not isinstance(modes, dict):
+            raise ValueError(f"mode config {path}: modes must be an object")
+        return version, modes
+    return version, {key: value for key, value in data.items() if key != "version"}
 
 
 def load_config(path):
@@ -279,14 +295,8 @@ def load_config(path):
     if not isinstance(data, dict):
         print(f"Warning: mode config {path} must be a JSON object, ignoring.")
         return {}
-    if "version" in data or "modes" in data:
-        _mode_config_version(path, data)
-        if "version" not in data:
-            print(f"Warning: mode config {path} has no version; reading it as v0")
-        data = data.get("modes", {})
-        if not isinstance(data, dict):
-            raise ValueError(f"mode config {path}: modes must be an object")
-    else:
+    version, data = _split_mode_config(path, data)
+    if version == 0:
         print(
             f"Warning: mode config {path} uses the v0 shape; "
             f"run --migrate-config to write the version {MODE_CONFIG_VERSION} "
@@ -309,7 +319,7 @@ def migrate_config(path):
     if not path:
         return "error", "no mode config file given"
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8", newline="") as handle:
             original = handle.read()
     except OSError as exc:
         return "error", f"mode config {path}: could not read ({exc})"
@@ -319,15 +329,14 @@ def migrate_config(path):
         return "error", f"mode config {path}: not valid JSON ({exc})"
     if not isinstance(data, dict):
         return "error", f"mode config {path}: top-level value must be an object"
-    have = data.get("version", 0)
-    if have == MODE_CONFIG_VERSION:
-        if "modes" in data:
-            return "current", f"mode config {path}: already version {have}"
-        return "error", f"mode config {path}: version {have} without modes"
-    if isinstance(have, bool) or not isinstance(have, int) or have != 0:
-        return "error", f"mode config {path}: version {have!r} is not migratable"
+    try:
+        version, modes = _split_mode_config(path, data)
+    except ValueError as exc:
+        return "error", str(exc)
+    if version == MODE_CONFIG_VERSION:
+        return "current", f"mode config {path}: already version {version}"
 
-    payload = {"version": MODE_CONFIG_VERSION, "modes": data}
+    payload = {"version": MODE_CONFIG_VERSION, "modes": modes}
     updated = json.dumps(payload, indent=2) + "\n"
     backup = path + ".v0"
     if not os.path.exists(backup):
@@ -342,6 +351,10 @@ def migrate_config(path):
             out.write(updated)
         os.replace(tmp, path)
     except OSError as exc:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return "error", f"mode config {path}: could not write ({exc})"
     return "migrated", (
         f"mode config {path}: added version {MODE_CONFIG_VERSION} " f"(backup {backup})"

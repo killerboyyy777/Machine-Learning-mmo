@@ -186,7 +186,57 @@ def test_migration_is_byte_stable_and_once():
         assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
         assert json.loads(server_path.read_text())["version"] == 1
         assert b'"version": 1' in server_path.read_bytes()
+
+        # An explicit "version": 0 is the same v0 shape, rewritten in place:
+        # exactly one version line and a second run that writes nothing.
+        zero_path = root / "zero.json"
+        zero_path.write_text(
+            '{\n  "version": 0,\n  "economy": {"TAX_RATE": 0.1}\n}\n',
+            encoding="utf-8",
+        )
+        state, message = config_write.migrate_file(str(zero_path), "server")
+        assert state == "migrated", (state, message)
+        assert zero_path.read_text().count('"version"') == 1, zero_path.read_text()
+        assert json.loads(zero_path.read_text())["version"] == 1
+        migrated_zero = zero_path.read_bytes()
+        state, message = config_write.migrate_file(str(zero_path), "server")
+        assert state == "current" and zero_path.read_bytes() == migrated_zero
+
+        # Version types the loader refuses are not reported as current.
+        for bad in ("true", "1.0"):
+            bad_path = root / "bad.json"
+            bad_path.write_text('{"version": %s}' % bad, encoding="utf-8")
+            state, message = config_write.migrate_file(str(bad_path), "server")
+            assert state == "error", (bad, state, message)
     print("MIGRATION_BYTE_STABLE_OK")
+
+
+def test_migrate_config_cli():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        server_path = root / "server_config.json"
+        mode_path = root / "modes.json"
+        server_path.write_text(
+            '{\n  "economy": {"TAX_RATE": 0.1}\n}\n', encoding="utf-8"
+        )
+        mode_path.write_text('{"arena": {"kill_points": 7}}', encoding="utf-8")
+        command = [
+            sys.executable,
+            str(SRC / "server.py"),
+            "--migrate-config",
+            "--config",
+            str(server_path),
+            "--mode-config",
+            str(mode_path),
+        ]
+        out = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+        assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+        assert json.loads(server_path.read_text())["version"] == 1
+        assert json.loads(mode_path.read_text())["version"] == 1
+        again = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
+        assert again.returncode == 0, (again.returncode, again.stdout, again.stderr)
+        assert "already version 1" in again.stdout, again.stdout
+    print("MIGRATE_CLI_OK")
 
 
 def test_shipped_files_declare_version():
@@ -256,6 +306,7 @@ if __name__ == "__main__":
     test_knob_coerce_keeps_type()
     test_noop_save_keeps_bytes_and_hash()
     test_migration_is_byte_stable_and_once()
+    test_migrate_config_cli()
     test_shipped_files_declare_version()
     test_loaders_apply_named_knobs()
     print("ALL_CONFIG_STANDARD_OK")

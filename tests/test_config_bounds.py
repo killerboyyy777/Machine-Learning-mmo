@@ -90,7 +90,7 @@ try:
             "60",
         )
         # A real global outside the schema cannot be redirected.
-        _rejects(path, {"flags": {"CONFIG_FILE": "/tmp/evil.json"}}, "CONFIG_FILE")
+        _rejects(path, {"flags": {"CONFIG_FILE": "/tmp/evil.json"}}, "flags")
         assert srv.CONFIG_FILE == path
         print("CONFIG_UNKNOWN_KEY_FATAL_OK")
 
@@ -113,6 +113,10 @@ try:
         _rejects(path, {"economy": {"TAX_RATE": "abc"}}, "TAX_RATE", "abc")
         # A section that is not an object is a nesting error, not a skip.
         _rejects(path, {"economy": 5}, "'economy'", "must be an object")
+        # An unknown section is refused even when it is empty or comment-only.
+        _rejects(path, {"bogus": {}}, "unknown section", "bogus")
+        _rejects(path, {"bogus": {"_comment": "hi"}}, "unknown section", "bogus")
+        _rejects(path, {"reward_shaping": {}}, "unknown section", "other config")
         _rejects(path, [], "top-level value must be an object")
         print("CONFIG_BAD_SHAPE_FATAL_OK")
 
@@ -121,9 +125,10 @@ try:
         assert not hasattr(srv, "CONFIG_BOOL_KEYS")
         _rejects(
             path,
-            {"flags": {"AUTH_TOKEN_REQUIRED": "false"}},
+            {"economy": {"AUTH_TOKEN_REQUIRED": "false"}},
             "AUTH_TOKEN_REQUIRED",
         )
+        _rejects(path, {"flags": {"AUTH_TOKEN_REQUIRED": "false"}}, "flags")
         assert srv.AUTH_TOKEN_REQUIRED == _saved["AUTH_TOKEN_REQUIRED"]
         print("CONFIG_TOKEN_ALIAS_RETIRED_OK")
 

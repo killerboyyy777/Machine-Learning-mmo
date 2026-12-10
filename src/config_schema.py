@@ -598,9 +598,22 @@ def entries(file_id, data):
             f"{label}: top-level value must be an object, " f"got {type(data).__name__}"
         )
     check_version(file_id, data)
+    known_sections = {
+        entry.section for entry in KNOBS.values() if entry.file_id == file_id
+    }
+    other_sections = {
+        entry.section for entry in KNOBS.values() if entry.file_id != file_id
+    }
     for section, body in data.items():
         if section in META_KEYS:
             continue
+        if section not in known_sections:
+            hint = (
+                " (it belongs to the other config file)"
+                if section in other_sections
+                else " (check spelling/nesting)"
+            )
+            raise ConfigError(f"{label}: unknown section {section!r}{hint}")
         if not isinstance(body, dict):
             raise ConfigError(
                 f"{label}: section {section!r} must be an object, got {body!r}"
