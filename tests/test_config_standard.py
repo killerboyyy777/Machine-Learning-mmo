@@ -202,6 +202,16 @@ def test_migration_is_byte_stable_and_once():
         state, message = config_write.migrate_file(str(zero_path), "server")
         assert state == "current" and zero_path.read_bytes() == migrated_zero
 
+        # A sibling root entry sharing the version line is not dropped (#1529).
+        shared_path = root / "shared.json"
+        shared_path.write_text(
+            '{\n  "version": 0, "metrics_note": true\n}\n', encoding="utf-8"
+        )
+        state, message = config_write.migrate_file(str(shared_path), "server")
+        assert state == "migrated", (state, message)
+        migrated_shared = json.loads(shared_path.read_text())
+        assert migrated_shared == {"version": 1, "metrics_note": True}, migrated_shared
+
         # Version types the loader refuses are not reported as current.
         for bad in ("true", "1.0"):
             bad_path = root / "bad.json"

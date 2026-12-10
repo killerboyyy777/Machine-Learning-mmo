@@ -361,12 +361,20 @@ def _versioned_text(text):
     found = _root_entry(lines, "version")
     if found is not None:
         index, match = found
-        lines[index] = (
-            lines[index][: match.start(4)]
-            + str(CONFIG_VERSION)
-            + lines[index][match.end(4) :]
-        )
-        return _rejoin(text, lines)
+        # Another root entry may share the line: replace only the version
+        # value, or rewriting the whole value group drops it (#1529).
+        tail = lines[index][match.start(4) :]
+        try:
+            _value, end = json.JSONDecoder().raw_decode(tail)
+        except ValueError:
+            end = None
+        if end is not None:
+            lines[index] = (
+                lines[index][: match.start(4)]
+                + str(CONFIG_VERSION)
+                + lines[index][match.start(4) + end :]
+            )
+            return _rejoin(text, lines)
     if "version" in data:
         ordered = {"version": CONFIG_VERSION}
         ordered.update((k, v) for k, v in data.items() if k != "version")
