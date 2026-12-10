@@ -14,6 +14,9 @@ from datetime import datetime, timezone
 
 SCHEMA_VERSION = 1
 METRIC_NAMES = ("agent_step_ms", "env_reset_ms", "ws_rtt_ms")
+# Rows kept in memory. The JSONL file is the complete record, so a long
+# soak must not hold every sample it ever wrote (#1534).
+SAMPLE_BUFFER = 1000
 
 
 def _utc_now():
@@ -43,15 +46,19 @@ def _finite_number(value):
 
 
 def summarize(samples, enabled=True):
+    collected = {name: [] for name in METRIC_NAMES}
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        name = sample.get("event")
+        if name not in collected:
+            continue
+        value = sample.get("value_ms")
+        if _finite_number(value):
+            collected[name].append(float(value))
     metrics = {}
     for name in METRIC_NAMES:
-        values = sorted(
-            sample["value_ms"]
-            for sample in samples
-            if isinstance(sample, dict)
-            and sample.get("event") == name
-            and _finite_number(sample.get("value_ms"))
-        )
+        values = sorted(collected[name])
         if not values:
             continue
         count = len(values)
@@ -82,8 +89,34 @@ def _write_json(path, obj):
     return os.path.abspath(path)
 
 
+def _read_samples(path):
+    """Yield every row a telemetry JSONL file holds, skipping torn lines.
+
+    A generator: the report keeps the values it summarizes, not the dicts.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    yield row
+    except OSError:
+        pass
+
+
 class Telemetry:
-    """Collect raw timing samples and emit a shareable aggregate report."""
+    """Write timing samples to JSONL and emit a shareable aggregate report.
+
+    Each row goes to the file as it arrives, and memory keeps only a
+    bounded prefix of them. The report reads the file back, so it still
+    covers the whole run.
+    """
 
     def __init__(self, enabled, path=None):
         self.enabled = bool(enabled)
@@ -109,7 +142,8 @@ class Telemetry:
                 row["episode"] = episode
             if step is not None:
                 row["step"] = step
-            self.samples.append(row)
+            if len(self.samples) < SAMPLE_BUFFER:
+                self.samples.append(row)
             if self.path is not None:
                 with open(self.path, "a", encoding="utf-8") as handle:
                     handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -117,18 +151,21 @@ class Telemetry:
             pass
 
     def write_jsonl(self):
+        """Return the JSONL path; every row is already on disk.
+
+        Rewriting the file from memory is what made a long run hold every
+        sample, so the only work left is making sure the file exists.
+        """
         if self.path is None:
             return None
         try:
             folder = os.path.dirname(os.path.abspath(self.path))
             if folder:
                 os.makedirs(folder, exist_ok=True)
-            tmp = os.path.abspath(self.path) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                for row in self.samples:
-                    handle.write(json.dumps(row, sort_keys=True) + "\n")
-            os.replace(tmp, self.path)
-        except Exception:
+            if not os.path.exists(self.path):
+                with open(self.path, "w", encoding="utf-8"):
+                    pass
+        except OSError:
             pass
         return os.path.abspath(self.path)
 
@@ -136,7 +173,8 @@ class Telemetry:
         return self.write_jsonl()
 
     def write_report(self, path):
-        return _write_json(path, summarize(self.samples, enabled=self.enabled))
+        samples = _read_samples(self.path) if self.path is not None else self.samples
+        return _write_json(path, summarize(samples, enabled=self.enabled))
 
 
 async def record_ws_rtt(telemetry, ws, agent_id=None):
@@ -154,21 +192,7 @@ def main(argv=None):
     parser.add_argument("--input", required=True, help="raw telemetry.jsonl samples")
     parser.add_argument("--out", required=True, help="aggregate telemetry.json path")
     args = parser.parse_args(argv)
-    samples = []
-    try:
-        with open(args.input, encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict):
-                    samples.append(row)
-    except OSError:
-        pass
+    samples = _read_samples(args.input)
     print(_write_json(args.out, summarize(samples)))
     return 0
 
