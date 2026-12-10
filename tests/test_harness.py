@@ -541,6 +541,21 @@ async def test_mcp_stdio_batch_and_resource_errors():
     empty = await server._handle([])
     assert empty["error"]["code"] == -32600, empty
 
+    # A malformed Request without an id is answered with id null; only a
+    # valid notification is silent (#1514).
+    for bad in (
+        {"jsonrpc": "1.0", "method": "ping"},
+        {"jsonrpc": "2.0", "method": 1, "params": "bar"},
+        {"jsonrpc": "2.0"},
+    ):
+        reply = await server._handle(bad)
+        assert reply == {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "invalid request"},
+        }, (bad, reply)
+    assert await server._handle({"jsonrpc": "2.0", "method": "ping"}) is None
+
     for params, code in (({"uri": "game://missing"}, -32002), ({}, -32602)):
         try:
             server._resources_read(params)

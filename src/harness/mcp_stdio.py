@@ -419,11 +419,14 @@ class McpServer:
             return _error(None, -32600, "invalid request")
         request_id = request.get("id")
         has_id = "id" in request
+        # A message that cannot be parsed as a Request object gets the
+        # Invalid Request error even without an id, with id null; only a
+        # valid notification stays unanswered.
         if request.get("jsonrpc") != "2.0":
-            return _error(request_id, -32600, "invalid request") if has_id else None
+            return _error(request_id, -32600, "invalid request")
         method = request.get("method")
         if not isinstance(method, str):
-            return _error(request_id, -32600, "invalid request") if has_id else None
+            return _error(request_id, -32600, "invalid request")
         if not has_id:
             return None
 

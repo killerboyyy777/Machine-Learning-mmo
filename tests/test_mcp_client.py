@@ -304,7 +304,14 @@ async def main():
     async def rpc(message):
         proc.stdin.write((json.dumps(message) + "\n").encode())
         await proc.stdin.drain()
-        if "id" not in message:
+        # Only a valid notification is silent; a malformed Request without an
+        # id is answered with an error carrying id null (#1514).
+        notification = (
+            "id" not in message
+            and message.get("jsonrpc") == "2.0"
+            and isinstance(message.get("method"), str)
+        )
+        if notification:
             return None
         line = await asyncio.wait_for(proc.stdout.readline(), 10)
         return json.loads(line)
@@ -531,7 +538,10 @@ async def main():
     assert wrong_version["id"] == 20, f"wrong version id: {wrong_version}"
     print("JSONRPC_VERSION_WRONG: OK - rejected with -32600")
 
-    await rpc({"jsonrpc": "1.0", "method": "ping"})
+    invalid_notification = await rpc({"jsonrpc": "1.0", "method": "ping"})
+    assert invalid_notification["error"]["code"] == -32600, invalid_notification
+    assert invalid_notification["id"] is None, invalid_notification
+    print("JSONRPC_INVALID_NOTIFICATION: OK - answered with null id")
     valid_version = await rpc({"jsonrpc": "2.0", "id": 21, "method": "ping"})
     assert valid_version.get("result") == {}, f"valid version: {valid_version}"
     print("JSONRPC_VERSION_VALID: OK - accepted")
