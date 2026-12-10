@@ -311,6 +311,66 @@ async def test_bridge_keeps_issued_token():
     print("HARNESS_BRIDGE_ISSUED_TOKEN_OK")
 
 
+def test_bridge_protocol_version_is_shared():
+    """#1504: the bridge reads the server's wire version, not its own copy."""
+    import server as srv
+
+    assert bridge_module.PROTOCOL_VERSION == srv.PROTOCOL_VERSION
+    print("HARNESS_BRIDGE_PROTOCOL_SHARED_OK")
+
+
+async def test_bridge_protocol_mismatch_warns():
+    """#1504: a protocol mismatch warns; it never refuses the login."""
+    cases = [
+        # An old server may omit the version: no warning.
+        ({"type": "welcome"}, None),
+        (
+            {"type": "welcome", "protocol_version": bridge_module.PROTOCOL_VERSION + 1},
+            "this client speaks",
+        ),
+        (
+            {
+                "type": "welcome",
+                "protocol_version": bridge_module.PROTOCOL_VERSION + 1,
+                "version_mismatch": "Server speaks protocol 3; you sent 2.",
+            },
+            "you sent 2",
+        ),
+    ]
+    frames = [frame for frame, _ in cases]
+
+    async def handler(ws):
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("cmd") == "login" and frames:
+                await ws.send(json.dumps(frames.pop(0)))
+                await ws.send(json.dumps(room_view("town_square")))
+                await ws.send(json.dumps(stats_view()))
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        for _, expected in cases:
+            bridge = GameBridge(
+                f"ws://127.0.0.1:{port}", "HarnessTest", connect_timeout=1.0
+            )
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    await asyncio.wait_for(bridge.connect(), 5)
+                assert bridge.cache["room"]["id"] == "town_square", bridge.cache
+                if expected is None:
+                    assert err.getvalue() == "", err.getvalue()
+                else:
+                    assert expected in err.getvalue(), err.getvalue()
+            finally:
+                await bridge.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+    print("HARNESS_BRIDGE_MISMATCH_WARNS_OK")
+
+
 async def test_run_reports_issued_token_on_failed_login():
     """#1337: a token issued before a failed handshake must still be shown."""
 
@@ -543,6 +603,8 @@ async def main():
     await test_bridge_login_rejected()
     await test_bridge_reconnect_bounded()
     await test_bridge_keeps_issued_token()
+    test_bridge_protocol_version_is_shared()
+    await test_bridge_protocol_mismatch_warns()
     await test_run_reports_issued_token_on_failed_login()
     await test_bridge_reconnect_waits_for_fresh_state()
     await test_mcp_stdio_reads_utf8()
