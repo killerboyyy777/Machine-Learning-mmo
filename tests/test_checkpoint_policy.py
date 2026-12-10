@@ -262,7 +262,9 @@ if HAVE_TORCH:
         checkpoint.save(current, primary)
         agent = TorchDQNAgent()
         assert checkpoint.resume(agent, primary, best) == (True, False)
-        assert agent.best_score == 3.0
+        # The primary's weights win, but the best file's peak is kept: after
+        # a crash between the two saves it can be newer than the primary.
+        assert agent.best_score == 12.5
 
         # A missing pair loads nothing and writes nothing.
         agent = TorchDQNAgent()

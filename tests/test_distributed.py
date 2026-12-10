@@ -945,6 +945,163 @@ if HAVE_TORCH:
                         worker.join(timeout=5)
         print("INITIAL_BROADCAST_OK")
 
+    class _OneProcessDist(_FakeDist):
+        """Two-rank broadcast in one process: rank 0's payload is the input
+        the next rank sees."""
+
+        def __init__(self):
+            super().__init__()
+            self.payload = None
+
+        def broadcast_object_list(self, objects, src=0):
+            if objects[0] is None:
+                objects[0] = self.payload
+            else:
+                self.payload = objects[0]
+
+    class _State:
+        def __init__(self, value):
+            self.value = value
+
+        def state_dict(self):
+            return {"value": self.value}
+
+        def load_state_dict(self, state):
+            self.value = state["value"]
+
+    class _CounterAgent:
+        """Just the fields broadcast_state reads and writes."""
+
+        def __init__(self):
+            self.q = _State("q")
+            self.target = _State("target")
+            self.optimizer = _State("optimizer")
+            self.rnd_pred = _State("rnd_pred")
+            self.rnd_opt = _State("rnd_opt")
+            self.rnd_target = _State("rnd_target")
+            self._rnd_mean = 0.0
+            self._rnd_var = 1.0
+            self.best_score = -float("inf")
+            self.t_step = 0
+            self.learn_step = 0
+
+    def test_broadcast_carries_resume_counters():
+        # t_step and learn_step decide the step budget and the target
+        # cadence, so a rank that missed the checkpoint must adopt rank 0's
+        # values instead of keeping its zeros (#1513).
+        from unittest.mock import patch
+
+        primary = _CounterAgent()
+        primary.t_step, primary.learn_step, primary.best_score = 41, 7, 12.5
+        follower = _CounterAgent()
+        fake_dist = _OneProcessDist()
+        fake_torch = _FakeTorch(fake_dist)
+        with patch.dict(
+            sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}
+        ):
+            primary_group = TorchProcessGroup(DistributedConfig(True, 0, 2))
+            follower_group = TorchProcessGroup(DistributedConfig(True, 1, 2))
+            primary_group.broadcast_state(primary)
+            follower_group.broadcast_state(follower)
+            primary_group.close()
+            follower_group.close()
+        assert (primary.t_step, primary.learn_step) == (41, 7)
+        assert (follower.t_step, follower.learn_step) == (41, 7)
+        assert follower.best_score == 12.5
+        print("BROADCAST_COUNTERS_OK")
+
+    def test_skipped_learn_keeps_refresh_cadence_aligned():
+        # A rank that skipped a learn used to stay one behind forever, so the
+        # ranks refreshed their target networks on different absolute steps
+        # and computed TD targets from different target nets (#1513).
+        import torch
+
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            farms = []
+            for rank in (0, 1):
+                context = DistributedContext(
+                    DistributedConfig(True, rank, 2), FakeProcessGroup(rank, 2)
+                )
+                args = _torch_args(
+                    os.path.join(tmp, f"w{rank}.pt"),
+                    os.path.join(tmp, f"b{rank}.pt"),
+                )
+                farms.append(TorchFarm(args, dist_context=context))
+            for farm in farms:
+                farm.sync.steps = 98
+                farm.sync.collectives = 98
+            # The rank that lost a learn lags its peer by one local step.
+            farms[0].agent.learn_step = 97
+            farms[1].agent.learn_step = 98
+            for farm in farms:
+                farm.agent.target.load_state_dict(farm.agent.q.state_dict())
+                with torch.no_grad():
+                    farm.agent.q.q_head.bias.add_(1.0)
+
+            for farm in farms:
+                farm.sync.reserve()
+                farm._distributed_sync(farm.agent.q)
+            for farm in farms:
+                assert farm.agent.learn_step == 99, farm.agent.learn_step
+                assert not torch.equal(
+                    farm.agent.target.q_head.bias, farm.agent.q.q_head.bias
+                )
+            for farm in farms:
+                farm.sync.reserve()
+                farm._distributed_sync(farm.agent.q)
+            for farm in farms:
+                assert farm.agent.learn_step == 100, farm.agent.learn_step
+                assert torch.equal(
+                    farm.agent.target.q_head.bias, farm.agent.q.q_head.bias
+                )
+        print("SKIPPED_LEARN_CADENCE_OK")
+
+    class _SharingPG(FakeProcessGroup):
+        """Shares rank 0's resume counters without a process group."""
+
+        def __init__(self, rank, world, hub):
+            super().__init__(rank, world)
+            self.hub = hub
+
+        def broadcast_state(self, agent):
+            super().broadcast_state(agent)
+            if self.rank == 0:
+                self.hub["t_step"] = agent.t_step
+                self.hub["learn_step"] = agent.learn_step
+            else:
+                agent.t_step = self.hub["t_step"]
+                agent.learn_step = self.hub["learn_step"]
+
+    def test_asymmetric_resume_seeds_one_step_budget():
+        # A rank that cannot read the checkpoint still runs rank 0's budget:
+        # otherwise the resumed rank stops first and leaves the collective.
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            seed = TorchFarm(_torch_args(weights, best))
+            seed.agent.t_step = 50
+            seed.steps = 50
+            asyncio.run(seed.checkpoint(force=True))
+            hub = {}
+            farms = []
+            for rank in (0, 1):
+                path = weights if rank == 0 else os.path.join(tmp, "missing.pt")
+                context = DistributedContext(
+                    DistributedConfig(True, rank, 2), _SharingPG(rank, 2, hub)
+                )
+                farms.append(
+                    TorchFarm(
+                        _torch_args(path, os.path.join(tmp, f"b{rank}.pt")),
+                        dist_context=context,
+                    )
+                )
+            assert [farm.steps for farm in farms] == [50, 50], [
+                farm.steps for farm in farms
+            ]
+        print("ASYMMETRIC_RESUME_BUDGET_OK")
+
     def test_small_step_budgets_stop_instead_of_running_forever():
         for total in (1, 2, 3):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1439,6 +1596,9 @@ def main():
         test_duck_typed_farm_without_dist_updates_best()
         test_two_rank_zero_gradient_applies_same_update()
         test_initial_model_broadcast_from_rank_zero()
+        test_broadcast_carries_resume_counters()
+        test_skipped_learn_keeps_refresh_cadence_aligned()
+        test_asymmetric_resume_seeds_one_step_budget()
         test_small_step_budgets_stop_instead_of_running_forever()
         test_small_distributed_steps_rejected_by_cli()
         test_non_primary_best_score_is_saved_by_rank_zero()

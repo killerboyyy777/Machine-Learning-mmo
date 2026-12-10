@@ -91,6 +91,11 @@ from gcrl import (
 from runlog import seed_everything, start_run
 from torch import nn, optim
 
+# The single-agent loop's peak snapshot, written beside its weights.
+BEST_WEIGHTS = str(Path(__file__).with_name("ml_best.json"))
+# How often the target network catches up with the online one.
+TARGET_REFRESH_STEPS = 100
+
 
 def _fmt_loss(v) -> str:
     """Format a loss component that is None while the replay buffer warms up."""
@@ -439,6 +444,29 @@ class TorchDQNAgent:
             self.gradient_sync(self.q, zero=True)
             self.optimizer.step()
 
+    def refresh_target(self) -> None:
+        """Copy the online network into the target."""
+        self.target.load_state_dict(self.q.state_dict())
+
+    def _refresh_target_if_due(self) -> None:
+        if self.learn_step % TARGET_REFRESH_STEPS == 0:
+            self.refresh_target()
+
+    def adopt_learn_step(self, step: int) -> None:
+        """Follow a shared learning-step count and refresh at the cadence.
+
+        Distributed ranks call this with the collective count instead of
+        counting their own learns: a skipped learn must not move one rank's
+        target refresh.
+        """
+        self.learn_step = step
+        self._refresh_target_if_due()
+
+    def advance_learn_step(self) -> None:
+        """Count one local learning step (single-process runs)."""
+        self.learn_step += 1
+        self._refresh_target_if_due()
+
     def learn(self) -> dict[str, float | None]:
         """One learning step: sample a minibatch from replay and perform
         a TD update with auxiliary gold/loot/market/quest prediction heads.
@@ -691,9 +719,8 @@ class TorchDQNAgent:
         )
         rnd_loss = self.update_rnd(obs_states) if self._rnd_weight() > 0 else 0.0
 
-        self.learn_step += 1
-        if self.learn_step % 100 == 0:
-            self.target.load_state_dict(self.q.state_dict())
+        if self.gradient_sync is None:
+            self.advance_learn_step()
 
         return {
             "td": float(td_loss.detach()),
@@ -741,6 +768,12 @@ class TorchDQNAgent:
         # offset to report this run's own steps rather than the character's
         # lifetime count (#65).
         base_steps = self.t_step
+        # The best file is written between primary saves; after a crash its
+        # peak is ahead of the primary's best_score, so seed from both or a
+        # later worse score overwrites it (#1512).
+        self.best_score = max(
+            self.best_score, checkpoint.read_best_score(BEST_WEIGHTS, self)
+        )
 
         env = TextMMOEnv(self.name, url=self.url, spawn_room=self.spawn_room)
         try:
@@ -874,7 +907,7 @@ class TorchDQNAgent:
                     self.save_weights()
                     if obs["score_raw"] > self.best_score:
                         self.best_score = obs["score_raw"]
-                        self.save_weights(str(Path(__file__).with_name("ml_best.json")))
+                        self.save_weights(BEST_WEIGHTS)
                         print(
                             f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
                         )

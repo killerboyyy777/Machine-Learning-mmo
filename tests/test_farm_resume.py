@@ -150,8 +150,36 @@ if HAVE_TORCH:
             assert resumed.last_save_step == -1, resumed.last_save_step
             print("TORCHFARM_LIFETIME_FLOOR_OK")
 
+    def test_torchfarm_resume_keeps_best_peak():
+        # A crash between the best save and the next primary save leaves the
+        # primary's best_score behind the best file. Resume must adopt the
+        # peak, or a later worse score overwrites the best weights (#1512).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            peak = TorchFarm(_torch_args(w, b))
+            peak.agent.best_score = 500.0
+            peak.last_best_score = 500.0
+            asyncio.run(peak.checkpoint(force=True))
+            with open(w, "rb") as src, open(b, "wb") as dst:
+                dst.write(src.read())
+            lagging = TorchFarm(_torch_args(w, b))
+            lagging.agent.best_score = 400.0
+            lagging.last_best_score = 400.0
+            asyncio.run(lagging.checkpoint(force=True))
+
+            resumed = TorchFarm(_torch_args(w, b))
+            assert resumed.agent.best_score == 500.0, resumed.agent.best_score
+            assert resumed.last_best_score == 500.0, resumed.last_best_score
+            resumed._apply_best(450.0)
+            assert resumed.last_best_score == 500.0, resumed.last_best_score
+            # The best file itself must still hold the peak.
+            assert TorchFarm(_torch_args(w, b)).agent.best_score == 500.0
+            print("TORCHFARM_BEST_PEAK_OK")
+
     test_torchfarm_resume()
     test_torchfarm_ignores_sidecar_without_weights()
     test_torchfarm_model_lifetime_is_a_floor()
+    test_torchfarm_resume_keeps_best_peak()
 
 print("ALL_FARM_RESUME_OK")

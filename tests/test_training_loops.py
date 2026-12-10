@@ -527,4 +527,53 @@ if HAVE_TORCH:
     assert _irun.finished and "CancelledError" in _irun.finished[0][1]["error"]
     print("TRAIN_INTERRUPT_OK")
 
+    # --- #1512: the single-agent loop seeds its peak from the best file, so a
+    # crash between saves cannot make a later worse score overwrite it.
+    import checkpoint as _ckpt
+
+    class _ScoringEnv:
+        def valid_action_mask(self):
+            return [True] * N_ACTIONS
+
+        async def step(self, action):
+            return (
+                {"score_raw": 450.0, "gold_raw": 0.0, "inv_names": []},
+                0.0,
+                False,
+                {},
+            )
+
+        async def close(self):
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        best = os.path.join(tmp, "ml_best.json")
+        peak = TorchDQNAgent(replay_size=8, batch_size=4)
+        peak.best_score = 500.0
+        peak.save_weights(best)
+        agent = TorchDQNAgent(replay_size=8, batch_size=4)
+        agent.best_score = 400.0
+        agent.act = lambda feats, eps, mask: 0
+        env = _ScoringEnv()
+
+        async def _scoring_reset(env):
+            return {"score_raw": 0.0, "gold_raw": 0.0, "inv_names": []}
+
+        agent.reset_env = _scoring_reset
+        _real_save = agent.save_weights
+
+        def _redirected(path=None):
+            return _real_save(path or os.path.join(tmp, "w.json"))
+
+        agent.save_weights = _redirected
+        with (
+            _patch.object(_dqn_mod, "BEST_WEIGHTS", best),
+            _patch.object(_dqn_mod, "TextMMOEnv", lambda *a, **k: env),
+            _patch.object(_dqn_mod, "flatten_obs", lambda obs: [0.0] * OBS_SIZE),
+        ):
+            _asyncio.run(agent.train(total_steps=1, save_every=1))
+        assert agent.best_score == 500.0, agent.best_score
+        assert _ckpt.read_best_score(best) == 500.0
+    print("TRAIN_BEST_PEAK_OK")
+
 print("ALL_TRAINING_LOOPS_OK")

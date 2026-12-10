@@ -324,13 +324,42 @@ def load(agent, path=None):
     return True
 
 
+def read_best_score(path, agent=None):
+    """The peak a checkpoint records, or -inf when it cannot be read.
+
+    The best file is written on every new peak while the primary waits for
+    its next save, so a crash in between leaves the primary's best_score
+    behind the best file. Resume seeds the running peak from both, and a
+    later worse score must not overwrite the true peak (#1512).
+
+    With an agent, a best file that refuses this policy shape is ignored:
+    a leftover from another run must not pin the peak forever.
+    """
+    if not path or not os.path.exists(path):
+        return float("-inf")
+    import torch
+
+    try:
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        if agent is not None and _refusal(agent, ckpt):
+            return float("-inf")
+        value = ckpt.get("best_score")
+        return float(value) if value is not None else float("-inf")
+    except Exception:
+        # Same untrusted bytes as load(): a truncated or foreign file only
+        # means there is no peak to adopt.
+        return float("-inf")
+
+
 def resume(agent, weights, best_weights=None):
     """Load the farm's weights, falling back to the best file.
 
     Returns (loaded, from_best). The best file is only a fallback, so a
-    fresh primary is never masked by an older peak.
+    fresh primary is never masked by an older peak. Its recorded peak still
+    counts when the primary loads: the primary may predate the best save.
     """
     if load(agent, weights):
+        agent.best_score = max(agent.best_score, read_best_score(best_weights, agent))
         return True, False
     if best_weights and os.path.exists(best_weights) and load(agent, best_weights):
         return True, True
