@@ -149,6 +149,9 @@ class Adapter:
     on_open_start: object = None
     on_opened: object = None
     on_blocked_save: object = None
+    # Runs after a successful save, e.g. to drop a recovery sidecar whose
+    # claim the saved payload now holds.
+    on_saved: object = None
     # Return True when an already-reported bad version should stay quiet.
     quiet_bad_version: object = None
 
@@ -372,6 +375,8 @@ class Store:
             self.clear_dirty()
         if adapter.recovered is not None:
             adapter.recovered.set(False)
+        if adapter.on_saved is not None:
+            adapter.on_saved()
         return True
 
     async def save_loop(self, interval, before_save=None):

@@ -266,6 +266,20 @@ def test_atomic_write_failure():
     print("ATOMIC_WRITE_FAILURE_OK")
 
 
+def test_on_saved_hook():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        saved = []
+        demo.adapter.on_saved = lambda: saved.append(1)
+        store = ds.Durable().register(demo.adapter)
+        assert store.save() is True
+        assert saved == [1]
+        demo.adapter.write = lambda *args, **kwargs: False
+        assert store.save() is False
+        assert saved == [1]
+    print("ON_SAVED_OK")
+
+
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
@@ -278,4 +292,5 @@ if __name__ == "__main__":
     test_settlement_at_open()
     test_settlement_defers_when_clean_write_fails()
     test_atomic_write_failure()
+    test_on_saved_hook()
     print("ALL_DURABLE_STATE_OK")

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -29,6 +30,39 @@ def _write(path, obj):
 
 def _item():
     return next(iter(srv.ITEM_DEFS))
+
+
+def _freight_row(cid, poster, item, **over):
+    now = time.time()
+    row = {
+        "id": cid,
+        "poster": poster,
+        "poster_kind": "player",
+        "hauler": None,
+        "origin": "market",
+        "destination": "smithy",
+        "items": [item],
+        "fee": 20,
+        "deposit": 5,
+        "bonus": 0,
+        "bonus_until": 0.0,
+        "posted_at": now,
+        "expires_at": now + srv.FREIGHT_TTL_SECONDS,
+        "state": "open",
+        "refund": 0,
+        "delivered_at": 0.0,
+        "lost_at": 0.0,
+        "gathered_items": [],
+    }
+    row.update(over)
+    return row
+
+
+def _crash_before_flush(scores_snapshot):
+    """Lose the in-memory payout and its journal bookkeeping, as a crash would."""
+    srv.SCORES.clear()
+    srv.SCORES.update(scores_snapshot)
+    srv._RECOVERY_APPLIED.clear()
 
 
 def market_round_trip():
@@ -537,6 +571,145 @@ def no_double_refund_after_crash():
             srv._commissions_dirty = saved_commission_dirty
 
 
+def freight_recovery_survives_crash():
+    """A crash after cleanup but before the score flush must not lose payout."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "freight.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved_dirty = srv._scores_dirty
+        saved_freight_dirty = srv._freight_dirty
+        saved_duplicates = srv.FREIGHT_DUPLICATE_IDS
+        item = _item()
+        try:
+            srv.SCORES_FILE = scores_path
+            srv.SCORES.clear()
+            srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            assert srv.save_scores() is True
+            first = _freight_row(11, "FirstPoster", item)
+            second = _freight_row(11, "SecondPoster", item, fee=40, deposit=10, bonus=2)
+            _write(
+                path,
+                {
+                    "version": srv.FREIGHT_VERSION,
+                    "contracts": [first, second],
+                    "stats": {},
+                },
+            )
+            srv.FREIGHT_DUPLICATE_IDS = 0
+            assert set(srv.load_freight(path)) == {11}
+            sidecars = srv._recovery_sidecars(path)
+            assert len(sidecars) == 1, sidecars
+            sidecar = sidecars[0]
+            with open(sidecar, encoding="utf-8") as fh:
+                journal = json.load(fh)
+
+            # Crash before the 5s score flush: the source is clean, the sidecar
+            # and the on-disk scores (without the payout) are all that remain.
+            _crash_before_flush({})
+            assert srv._replay_recovery_path(path) == 1
+            entry = srv.get_score_entry("SecondPoster")
+            assert entry["gold_bank"] == 42, entry
+            assert entry["item_bank"].count(item) == 1, entry
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+
+            # A crash after the flush but before the sidecar removal: the
+            # persisted claim must make the replay a no-op.
+            with open(sidecar, "w", encoding="utf-8") as fh:
+                json.dump(journal, fh)
+            srv.SCORES.clear()
+            srv.SCORES.update(srv.load_scores())
+            srv._RECOVERY_APPLIED.clear()
+            assert srv._replay_recovery_path(path) == 1
+            entry = srv.get_score_entry("SecondPoster")
+            assert entry["gold_bank"] == 42, entry
+            assert entry["item_bank"].count(item) == 1, entry
+            assert srv._recovery_sidecars(path) == []
+            print("FREIGHT_RECOVERY_CRASH_OK")
+        finally:
+            srv.SCORES_FILE = saved_scores_file
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+            srv._scores_dirty = saved_dirty
+            srv._freight_dirty = saved_freight_dirty
+            srv.FREIGHT_DUPLICATE_IDS = saved_duplicates
+
+
+def market_recovery_survives_crash():
+    """Market escrow is durable across a crash between cleanup and flush."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved_dirty = srv._scores_dirty
+        saved_market_dirty = srv._market_dirty
+        item = _item()
+        bad_ask = {
+            "id": 2,
+            "seller": "CrashSeller",
+            "item": item,
+            "price": 0,
+            "ts": 1.0,
+        }
+        bad_bid = {
+            "id": 3,
+            "buyer": "CrashBuyer",
+            "item": item,
+            "price": 9,
+            "ts": "bad timestamp",
+        }
+        try:
+            srv.SCORES_FILE = scores_path
+            srv.SCORES.clear()
+            srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            assert srv.save_scores() is True
+            _write(
+                path,
+                {"version": srv.MARKET_VERSION, "orders": [bad_ask], "bids": [bad_bid]},
+            )
+            assert srv.load_market(path) == ([], [])
+            sidecars = srv._recovery_sidecars(path)
+            assert len(sidecars) == 1, sidecars
+            sidecar = sidecars[0]
+            with open(sidecar, encoding="utf-8") as fh:
+                journal = json.load(fh)
+
+            _crash_before_flush({})
+            assert srv._replay_recovery_path(path) == 1
+            assert srv.get_score_entry("CrashSeller")["item_bank"].count(item) == 1
+            assert srv.get_score_entry("CrashBuyer")["gold_bank"] == 9
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+
+            with open(sidecar, "w", encoding="utf-8") as fh:
+                json.dump(journal, fh)
+            srv.SCORES.clear()
+            srv.SCORES.update(srv.load_scores())
+            srv._RECOVERY_APPLIED.clear()
+            assert srv._replay_recovery_path(path) == 1
+            assert srv.get_score_entry("CrashSeller")["item_bank"].count(item) == 1
+            assert srv.get_score_entry("CrashBuyer")["gold_bank"] == 9
+            assert srv._recovery_sidecars(path) == []
+            print("MARKET_RECOVERY_CRASH_OK")
+        finally:
+            srv.SCORES_FILE = saved_scores_file
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+            srv._scores_dirty = saved_dirty
+            srv._market_dirty = saved_market_dirty
+
+
 def save_loops_flush():
     async def run():
         with tempfile.TemporaryDirectory() as d:
@@ -612,5 +785,7 @@ if __name__ == "__main__":
     commission_cleanup_failure_blocks_save()
     guild_transfer_round_trip()
     no_double_refund_after_crash()
+    freight_recovery_survives_crash()
+    market_recovery_survives_crash()
     save_loops_flush()
     print("ALL_ESCROW_PERSISTENCE_OK")

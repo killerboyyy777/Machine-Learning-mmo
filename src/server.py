@@ -7,6 +7,7 @@ Protocol is plain JSON over WebSocket. See README.md for the full list.
 
 import asyncio
 import copy
+import glob
 import hashlib
 import hmac
 import itertools
@@ -1810,6 +1811,124 @@ def _atomic_json_write(path, payload, generations=1):
     return durable_state.atomic_write(path, payload, generations)
 
 
+# A decoder that rejects rows cleans them from the source file before their
+# escrow is paid into SCORES. A crash in between used to lose the payout: the
+# row was gone and the in-memory credit never reached scores.json (#1485).
+# Each recovery writes a sidecar beside the source first and pays with a claim
+# id recorded in the credited score entries. The sidecar lives until a scores
+# save persists the claim, and a restart replays it; a claim already present
+# in a score entry is never paid twice.
+RECOVERY_SUFFIX = ".recovery"
+RECOVERY_VERSION = 1
+RECOVERY_CLAIMS_KEY = "recovery_claims"
+RECOVERY_CLAIMS_MAX = 32
+# Claim id -> sidecar path for settlements waiting on the next scores save.
+_RECOVERY_APPLIED = {}
+
+
+def _recovery_sidecar(path, claim):
+    return f"{path}{RECOVERY_SUFFIX}.{claim}"
+
+
+def _recovery_sidecars(path):
+    return sorted(glob.glob(glob.escape(path) + RECOVERY_SUFFIX + ".*"))
+
+
+def _recovery_batch(store, rows):
+    blob = json.dumps([store, rows], sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _recovery_claims(store, rows):
+    """One id per row, stable across restarts and distinct for equal rows."""
+    seen = {}
+    claims = []
+    for row in rows:
+        key = json.dumps(row, sort_keys=True, separators=(",", ":"), default=str)
+        count = seen.get(key, 0)
+        seen[key] = count + 1
+        blob = f"{store}:{count}:{key}"
+        claims.append(hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16])
+    return claims
+
+
+def _recovery_begin(entry):
+    payload = dict(entry)
+    payload["version"] = RECOVERY_VERSION
+    payload["seq"] = time.time_ns()
+    sidecar = _recovery_sidecar(entry["path"], entry["claim"])
+    return _atomic_json_write(sidecar, payload, generations=0)
+
+
+def _recovery_clear(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _recovery_after_scores_save():
+    """Drop the sidecars whose claims the saved scores payload now holds."""
+    for claim, sidecar in list(_RECOVERY_APPLIED.items()):
+        _recovery_clear(sidecar)
+        del _RECOVERY_APPLIED[claim]
+
+
+def _recovery_claimed(entry, claim):
+    claims = entry.get(RECOVERY_CLAIMS_KEY)
+    return isinstance(claims, list) and claim in claims
+
+
+def _recovery_record(entry, claim):
+    claims = entry.get(RECOVERY_CLAIMS_KEY)
+    if not isinstance(claims, list):
+        claims = entry[RECOVERY_CLAIMS_KEY] = []
+    if claim not in claims:
+        claims.append(claim)
+        if len(claims) > RECOVERY_CLAIMS_MAX:
+            del claims[0]
+
+
+def _recovery_unclaimed(entries, claim):
+    """False when this claim was already paid into one of the entries."""
+    return not any(_recovery_claimed(entry, claim) for entry in entries)
+
+
+def _journaled_recovery(store, path, payload, rows, settle, write=None):
+    """A recovery whose payout survives a crash between cleanup and flush.
+
+    settle(claims) pays the rows and skips whatever a claim already paid.
+    write cleans the source file; its payload is journaled so a restart can
+    finish that cleanup before the store opens.
+    """
+    claim = _recovery_batch(store, rows)
+    claims = _recovery_claims(store, rows)
+    entry = {
+        "store": store,
+        "path": path,
+        "payload": payload,
+        "rows": rows,
+        "claim": claim,
+        "claims": claims,
+    }
+    sidecar = _recovery_sidecar(path, claim)
+
+    def clean():
+        if not _recovery_begin(entry):
+            return False
+        if write is not None:
+            return write()
+        return _atomic_json_write(path, payload, generations=0)
+
+    def pay():
+        if settle(claims):
+            _RECOVERY_APPLIED[claim] = sidecar
+        elif claim not in _RECOVERY_APPLIED:
+            _recovery_clear(sidecar)
+
+    return durable_state.Recovery(path=path, write=clean, settle=pay)
+
+
 def _finite_number(value):
     """Oversized integers and non-finite doubles are not usable persisted numbers."""
     try:
@@ -1882,6 +2001,7 @@ SCORE_STRING_LIST_FIELDS = (
     "item_bank",
     "craft_discoveries",
     "breeding_tx_ids",
+    RECOVERY_CLAIMS_KEY,
 )
 SCORE_COUNT_MAPPINGS = (
     "crafts_by_recipe",
@@ -2187,6 +2307,7 @@ _SCORES_STORE = DURABLE.register(
         rotation_committed=_scores_backup_rotated,
         on_opened=_reset_scores_warning,
         on_blocked_save=_warn_scores_blocked,
+        on_saved=_recovery_after_scores_save,
     )
 )
 
@@ -3249,10 +3370,10 @@ def _freight_recovery_money(row):
     return money
 
 
-def _recover_freight_row(row):
+def _recover_freight_row(row, claim=None):
     """Bank goods and escrow a rejected row still owes, not what it claims."""
     if not isinstance(row, dict):
-        return
+        return 0
     raw_items = row.get("items")
     items = (
         [
@@ -3275,15 +3396,24 @@ def _recover_freight_row(row):
         origin = row.get("origin")
         if isinstance(origin, str) and origin in ROOMS:
             _freight_drop_package(origin, items, gathered)
-        return
+            return 1
+        return 0
     poster = _freight_identity(row.get("poster"))
     if not poster:
-        return
+        return 0
     state = row.get("state")
     if state not in ("open", "carried", "delivered", "expired", "lost"):
         state = "open"
     money = _freight_recovery_money(row)
     entry = get_score_entry(poster)
+    held = None
+    if state == "carried":
+        hauler = _freight_identity(row.get("hauler"))
+        if hauler and hauler != poster:
+            held = get_score_entry(hauler)
+    entries = [entry] if held is None else [entry, held]
+    if claim is not None and not _recovery_unclaimed(entries, claim):
+        return 0
     if items:
         entry.setdefault("item_bank", []).extend(items)
         for iid in items:
@@ -3301,20 +3431,24 @@ def _recover_freight_row(row):
         owed = min(money["refund"], money["bonus"])
     else:
         owed = min(money["refund"], money["fee"] + money["deposit"] + money["bonus"])
-    if state == "carried":
-        hauler = _freight_identity(row.get("hauler"))
-        if hauler and hauler != poster:
-            held = get_score_entry(hauler)
-            held["gold_bank"] = held.get("gold_bank", 0) + money["deposit"]
+    if held is not None:
+        held["gold_bank"] = held.get("gold_bank", 0) + money["deposit"]
     if owed:
         entry["gold_bank"] = entry.get("gold_bank", 0) + owed
+    if claim is not None:
+        for target in entries:
+            _recovery_record(target, claim)
     mark_scores_dirty()
+    return 1
 
 
-def _settle_freight_rows(rows):
-    for row in rows:
-        _recover_freight_row(row)
+def _settle_freight_rows(rows, claims=None):
+    applied = 0
+    for index, row in enumerate(rows):
+        claim = claims[index] if claims is not None else None
+        applied += _recover_freight_row(row, claim)
     mark_freight_dirty()
+    return applied
 
 
 def _decode_freight(data, source, path):
@@ -3360,12 +3494,19 @@ def _decode_freight(data, source, path):
         rows.extend(_distinct_recovery(duplicates, loaded))
         clean_rows = list(loaded.values())
         clean_stats = dict(FREIGHT_STATS)
-        # The bad rows are gone from disk before any payout, so a crash cannot
-        # pay the same claim twice after a restart.
-        recovery = durable_state.Recovery(
-            path=source,
+        # The rejected rows are journaled before they leave disk and their
+        # payout carries a claim, so a crash cannot lose or repeat it (#1485).
+        recovery = _journaled_recovery(
+            "freight",
+            source,
+            {
+                "version": FREIGHT_VERSION,
+                "contracts": clean_rows,
+                "stats": clean_stats,
+            },
+            rows,
+            lambda claims: _settle_freight_rows(rows, claims),
             write=lambda: _save_freight_rows(source, clean_rows, clean_stats),
-            settle=lambda: _settle_freight_rows(rows),
         )
     _freight_counter = itertools.count(max(loaded) + 1 if loaded else 1)
     return loaded, recovery
@@ -3498,12 +3639,14 @@ def _guild_recovery_owner(record):
     return str(record.get("founder") or "").strip().lower() or None
 
 
-def _recover_duplicate_guild(record):
+def _recover_duplicate_guild(record, claim=None):
     """Bank a colliding guild's vault so its stored property stays reachable."""
     owner = _guild_recovery_owner(record)
     if not owner:
-        return
+        return 0
     entry = get_score_entry(owner)
+    if claim is not None and _recovery_claimed(entry, claim):
+        return 0
     gold = _finite_int(record.get("vault_gold"), minimum=0)
     if gold:
         entry["gold_bank"] = entry.get("gold_bank", 0) + gold
@@ -3512,7 +3655,18 @@ def _recover_duplicate_guild(record):
         entry.setdefault("item_bank", []).extend(
             iid for iid in items if isinstance(iid, str) and iid
         )
+    if claim is not None:
+        _recovery_record(entry, claim)
     mark_scores_dirty()
+    return 1
+
+
+def _settle_guild_rows(rows, claims=None):
+    applied = 0
+    for index, record in enumerate(rows):
+        claim = claims[index] if claims is not None else None
+        applied += _recover_duplicate_guild(record, claim)
+    return applied
 
 
 def _reset_guild_transfers():
@@ -3631,10 +3785,13 @@ def _decode_guilds(data, source, path):
         clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
         # An identical row is the same persisted vault, not a second one.
         rows = _distinct_recovery(duplicates, guilds)
-        recovery = durable_state.Recovery(
-            path=source,
+        recovery = _journaled_recovery(
+            "guilds",
+            source,
+            clean,
+            rows,
+            lambda claims: _settle_guild_rows(rows, claims),
             write=lambda: _atomic_json_write(source, clean, generations=0),
-            settle=lambda: [_recover_duplicate_guild(record) for record in rows],
         )
     return (guilds, tombstones), recovery
 
@@ -5280,14 +5437,17 @@ def _valid_market_row(row, owner_key, seen):
     return True
 
 
-def _refund_market_row(row, owner_key):
+def _refund_market_row(row, owner_key, claim=None):
     """Return escrow from a row that cannot be restored, banking it offline."""
     if not isinstance(row, dict):
-        return
+        return 0
     owner = row.get(owner_key)
     if not isinstance(owner, str) or not owner:
-        return
+        return 0
     entry = get_score_entry(owner)
+    if claim is not None and _recovery_claimed(entry, claim):
+        return 0
+    applied = 0
     if owner_key == "seller":
         iid = row.get("item")
         if isinstance(iid, str) and iid:
@@ -5295,11 +5455,16 @@ def _refund_market_row(row, owner_key):
             if row.get("gathered"):
                 _credit_gathered(owner, iid, 1)
             mark_scores_dirty()
+            applied = 1
     else:
         price = row.get("price")
         if isinstance(price, int) and not isinstance(price, bool) and price > 0:
             entry["gold_bank"] = entry.get("gold_bank", 0) + price
             mark_scores_dirty()
+            applied = 1
+    if applied and claim is not None:
+        _recovery_record(entry, claim)
+    return applied
 
 
 def _save_market_rows(path, orders, bids):
@@ -5309,10 +5474,13 @@ def _save_market_rows(path, orders, bids):
     )
 
 
-def _settle_market_rows(recovery_rows):
-    for row, owner_key in recovery_rows:
-        _refund_market_row(row, owner_key)
+def _settle_market_rows(recovery_rows, claims=None):
+    applied = 0
+    for index, (row, owner_key) in enumerate(recovery_rows):
+        claim = claims[index] if claims is not None else None
+        applied += _refund_market_row(row, owner_key, claim)
     mark_market_dirty()
+    return applied
 
 
 def _decode_market(data, source, path):
@@ -5335,13 +5503,16 @@ def _decode_market(data, source, path):
             target.append(row)
     recovery = None
     if invalid:
-        # Drop the bad rows on disk before banking their escrow: a crash
-        # after a score flush must not pay the same refund twice. A failed
-        # write holds the rows and blocks market saves until it lands.
-        recovery = durable_state.Recovery(
-            path=path,
+        # The rows are journaled before the clean write and their refund
+        # carries a claim, so a crash cannot lose or repeat it (#1485). A
+        # failed write holds the rows and blocks market saves until it lands.
+        recovery = _journaled_recovery(
+            "market",
+            path,
+            {"version": MARKET_VERSION, "orders": orders, "bids": bids},
+            [{"row": row, "owner": owner_key} for row, owner_key in invalid],
+            lambda claims: _settle_market_rows(invalid, claims),
             write=lambda: _save_market_rows(path, orders, bids),
-            settle=lambda: _settle_market_rows(invalid),
         )
     if seen:
         current = next(_id_counter)
@@ -5419,19 +5590,24 @@ def _valid_commission_row(row, cid):
     )
 
 
-def _refund_commission_row(row):
+def _refund_commission_row(row, claim=None):
     """Bank prepaid gold from a bounty row that cannot be restored."""
     if not isinstance(row, dict):
-        return
+        return 0
     poster = row.get("poster")
     escrow = row.get("escrow")
     if not isinstance(poster, str) or not poster:
-        return
+        return 0
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
-        return
+        return 0
     entry = get_score_entry(poster)
+    if claim is not None and _recovery_claimed(entry, claim):
+        return 0
     entry["gold_bank"] = entry.get("gold_bank", 0) + escrow
+    if claim is not None:
+        _recovery_record(entry, claim)
     mark_scores_dirty()
+    return 1
 
 
 def _save_commission_rows(path, rows):
@@ -5440,10 +5616,13 @@ def _save_commission_rows(path, rows):
     )
 
 
-def _settle_commission_rows(recovery_rows):
-    for row in recovery_rows:
-        _refund_commission_row(row)
+def _settle_commission_rows(recovery_rows, claims=None):
+    applied = 0
+    for index, row in enumerate(recovery_rows):
+        claim = claims[index] if claims is not None else None
+        applied += _refund_commission_row(row, claim)
     mark_commissions_dirty()
+    return applied
 
 
 def _reset_commission_counter():
@@ -5472,10 +5651,13 @@ def _decode_commissions(data, source, path):
     recovery = None
     if invalid:
         clean = list(loaded.values())
-        recovery = durable_state.Recovery(
-            path=path,
+        recovery = _journaled_recovery(
+            "commissions",
+            path,
+            {"version": COMMISSIONS_VERSION, "commissions": clean},
+            invalid,
+            lambda claims: _settle_commission_rows(invalid, claims),
             write=lambda: _save_commission_rows(path, clean),
-            settle=lambda: _settle_commission_rows(invalid),
         )
     _commission_counter = itertools.count(max(loaded, default=0) + 1)
     return loaded, recovery
@@ -13568,6 +13750,89 @@ except ImportError:
 _apply_config()
 _sync_extra_spawns()
 _refresh_quests()
+
+
+def _settle_recovery_rows(store, rows, claims):
+    """Replay one journaled settlement; returns how many rows it paid."""
+    if store == "freight":
+        return _settle_freight_rows(rows, claims)
+    if store == "guilds":
+        return _settle_guild_rows(rows, claims)
+    if store == "market":
+        pairs = [
+            (row.get("row"), row.get("owner")) for row in rows if isinstance(row, dict)
+        ]
+        return _settle_market_rows(pairs, claims)
+    if store == "commissions":
+        return _settle_commission_rows(rows, claims)
+    return 0
+
+
+def _read_recovery_sidecar(path, sidecar):
+    try:
+        with open(sidecar, encoding="utf-8") as handle:
+            entry = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(entry, dict) or entry.get("version") != RECOVERY_VERSION:
+        return None
+    if entry.get("path") != path or not isinstance(entry.get("store"), str):
+        return None
+    if not isinstance(entry.get("payload"), dict):
+        return None
+    rows = entry.get("rows")
+    claims = entry.get("claims")
+    if not isinstance(rows, list) or not isinstance(entry.get("claim"), str):
+        return None
+    if (
+        not isinstance(claims, list)
+        or len(claims) != len(rows)
+        or not all(isinstance(claim, str) for claim in claims)
+    ):
+        return None
+    if not isinstance(entry.get("seq"), int):
+        return None
+    return entry
+
+
+def _replay_recovery_entry(path, sidecar, entry):
+    """Finish one recovery a crash interrupted before its payout was flushed."""
+    if not os.path.exists(path):
+        _recovery_clear(sidecar)
+        return 0
+    if not _atomic_json_write(path, entry["payload"], generations=0):
+        return 0
+    claim = entry["claim"]
+    if _settle_recovery_rows(entry["store"], entry["rows"], entry["claims"]):
+        _RECOVERY_APPLIED[claim] = sidecar
+    elif claim not in _RECOVERY_APPLIED:
+        # The payout is already in the loaded scores file.
+        _recovery_clear(sidecar)
+    return 1
+
+
+def _replay_recovery_path(path):
+    entries = []
+    for sidecar in _recovery_sidecars(path):
+        entry = _read_recovery_sidecar(path, sidecar)
+        if entry is not None:
+            entries.append((entry["seq"], sidecar, entry))
+    replayed = 0
+    # Oldest first: a later clean payload was built after the earlier cleanup.
+    for _seq, sidecar, entry in sorted(entries):
+        replayed += _replay_recovery_entry(path, sidecar, entry)
+    return replayed
+
+
+def _replay_recovery_sidecars(paths):
+    replayed = 0
+    for path in paths:
+        for candidate in (path, path + ".1"):
+            replayed += _replay_recovery_path(candidate)
+    return replayed
+
+
+_replay_recovery_sidecars((FREIGHT_FILE, GUILDS_FILE, MARKET_FILE, COMMISSIONS_FILE))
 # The load order is part of the durable-state interface, not an accident of
 # where each section sits: a store whose recovery settles into SCORES opens
 # after every helper it calls exists, and guilds opens before its derived
