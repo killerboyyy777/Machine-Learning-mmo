@@ -1,0 +1,532 @@
+{
+  "recorded_on": "2026-12-10",
+  "recorded_from_commit": "ac9f9de",
+  "seed": 700,
+  "capture": "fresh TEXTMMO_DATA_DIR, TEXTMMO_GM_SEED=700, python src/server.py; client sends login/look/move west/look/stats/inventory, then a second login with protocol_version 999",
+  "protocol_version": 2,
+  "recorded_from": "one fresh seeded server session (Golden logs in, looks, walks to the market)",
+  "client": [
+    {
+      "cmd": "login",
+      "name": "Golden",
+      "protocol_version": 2
+    },
+    {
+      "cmd": "look"
+    },
+    {
+      "cmd": "move",
+      "dir": "west"
+    },
+    {
+      "cmd": "look"
+    },
+    {
+      "cmd": "stats"
+    },
+    {
+      "cmd": "inventory"
+    }
+  ],
+  "events": [
+    {
+      "type": "message",
+      "text": "The town stakes you 10 gold to get started."
+    },
+    {
+      "type": "welcome",
+      "text": "Welcome, Golden (level 1).",
+      "protocol_version": 2,
+      "client_version": 2
+    },
+    {
+      "type": "room",
+      "id": "town_square",
+      "name": "Town Square",
+      "region": "town",
+      "density": 11,
+      "description": "A worn stone square at the heart of town. A notice board creaks in the wind. Benches invite weary travelers to rest (2 gold).",
+      "exits": {
+        "north": "forest_edge",
+        "east": "old_shop",
+        "south": "graveyard",
+        "west": "market"
+      },
+      "npcs": [
+        "Town Guard"
+      ],
+      "items": [],
+      "gold": 0,
+      "players": [
+        "Golden"
+      ],
+      "is_dungeon": false,
+      "dungeon_floor": 0,
+      "party_size": 1,
+      "shelter": false,
+      "wild": false,
+      "gatherables": []
+    },
+    {
+      "type": "stats",
+      "hp": 20,
+      "max_hp": 20,
+      "attack": 3,
+      "gold": 10,
+      "bank": 0,
+      "pack": 0,
+      "pack_max": 24,
+      "equipped": null,
+      "armor": null,
+      "offhand": null,
+      "defense": 0,
+      "score": 0.0,
+      "variety": 1.0,
+      "level": 1,
+      "xp": 0.0,
+      "xp_to_next": 100,
+      "party_size": 1,
+      "inv": [],
+      "gathered_units": {},
+      "market_orders": 0,
+      "market_slots": 3,
+      "quest_guard_active": false,
+      "guard_charm_crafted": false,
+      "quest_delver_active": false,
+      "quest_delver_ready": false,
+      "quest_remedy_active": false,
+      "quest_remedy_ready": false,
+      "quest_tonic_active": false,
+      "quest_tonic_ready": false,
+      "buffs": {},
+      "ammo": [
+        {
+          "id": "arrow",
+          "name": "Arrow",
+          "count": 0
+        },
+        {
+          "id": "iron_arrow",
+          "name": "Iron Arrow",
+          "count": 0
+        },
+        {
+          "id": "steel_arrow",
+          "name": "Steel Arrow",
+          "count": 0
+        },
+        {
+          "id": "fire_arrow",
+          "name": "Fire Arrow",
+          "count": 0
+        },
+        {
+          "id": "blood_arrow",
+          "name": "Blood Arrow",
+          "count": 0
+        }
+      ],
+      "companion": null,
+      "death_preview": {
+        "risk_zone": false,
+        "gold_carried": 10,
+        "gold_dropped": 4,
+        "gold_lost": 1,
+        "items_at_risk": [],
+        "xp_loss_pct": 5.0,
+        "xp_loss": 0.0,
+        "level_after": 1,
+        "flee_odds": null
+      }
+    },
+    {
+      "type": "room",
+      "id": "town_square",
+      "name": "Town Square",
+      "region": "town",
+      "density": 11,
+      "description": "A worn stone square at the heart of town. A notice board creaks in the wind. Benches invite weary travelers to rest (2 gold).",
+      "exits": {
+        "north": "forest_edge",
+        "east": "old_shop",
+        "south": "graveyard",
+        "west": "market"
+      },
+      "npcs": [
+        "Town Guard"
+      ],
+      "items": [],
+      "gold": 0,
+      "players": [
+        "Golden"
+      ],
+      "is_dungeon": false,
+      "dungeon_floor": 0,
+      "party_size": 1,
+      "shelter": false,
+      "wild": false,
+      "gatherables": []
+    },
+    {
+      "type": "score",
+      "gained": 2.0,
+      "total": 2.0,
+      "variety": 1.0,
+      "reason": "discovered Market"
+    },
+    {
+      "type": "xp",
+      "gained": 1.92,
+      "total": 1.92,
+      "level": 1,
+      "xp_to_next": 100,
+      "reason": "discovered Market"
+    },
+    {
+      "type": "room",
+      "id": "market",
+      "name": "Market",
+      "region": "town",
+      "density": 12,
+      "description": "A small market stall run by a wandering merchant. Prices are chalked on a board. A corner bunkhouse rents rest (2 gold).",
+      "exits": {
+        "east": "town_square",
+        "west": "artisan_row",
+        "north": "harbor_lane"
+      },
+      "npcs": [
+        "Wandering Merchant"
+      ],
+      "items": [],
+      "gold": 0,
+      "players": [
+        "Golden"
+      ],
+      "is_dungeon": false,
+      "dungeon_floor": 0,
+      "party_size": 1,
+      "shelter": false,
+      "wild": false,
+      "gatherables": []
+    },
+    {
+      "type": "stats",
+      "hp": 20,
+      "max_hp": 20,
+      "attack": 3,
+      "gold": 10,
+      "bank": 0,
+      "pack": 0,
+      "pack_max": 24,
+      "equipped": null,
+      "armor": null,
+      "offhand": null,
+      "defense": 0,
+      "score": 2.0,
+      "variety": 1.0,
+      "level": 1,
+      "xp": 1.92,
+      "xp_to_next": 100,
+      "party_size": 1,
+      "inv": [],
+      "gathered_units": {},
+      "market_orders": 0,
+      "market_slots": 3,
+      "quest_guard_active": false,
+      "guard_charm_crafted": false,
+      "quest_delver_active": false,
+      "quest_delver_ready": false,
+      "quest_remedy_active": false,
+      "quest_remedy_ready": false,
+      "quest_tonic_active": false,
+      "quest_tonic_ready": false,
+      "buffs": {},
+      "ammo": [
+        {
+          "id": "arrow",
+          "name": "Arrow",
+          "count": 0
+        },
+        {
+          "id": "iron_arrow",
+          "name": "Iron Arrow",
+          "count": 0
+        },
+        {
+          "id": "steel_arrow",
+          "name": "Steel Arrow",
+          "count": 0
+        },
+        {
+          "id": "fire_arrow",
+          "name": "Fire Arrow",
+          "count": 0
+        },
+        {
+          "id": "blood_arrow",
+          "name": "Blood Arrow",
+          "count": 0
+        }
+      ],
+      "companion": null,
+      "death_preview": {
+        "risk_zone": false,
+        "gold_carried": 10,
+        "gold_dropped": 4,
+        "gold_lost": 1,
+        "items_at_risk": [],
+        "xp_loss_pct": 5.0,
+        "xp_loss": 0.1,
+        "level_after": 1,
+        "flee_odds": null
+      }
+    },
+    {
+      "type": "room",
+      "id": "market",
+      "name": "Market",
+      "region": "town",
+      "density": 12,
+      "description": "A small market stall run by a wandering merchant. Prices are chalked on a board. A corner bunkhouse rents rest (2 gold).",
+      "exits": {
+        "east": "town_square",
+        "west": "artisan_row",
+        "north": "harbor_lane"
+      },
+      "npcs": [
+        "Wandering Merchant"
+      ],
+      "items": [],
+      "gold": 0,
+      "players": [
+        "Golden"
+      ],
+      "is_dungeon": false,
+      "dungeon_floor": 0,
+      "party_size": 1,
+      "shelter": false,
+      "wild": false,
+      "gatherables": []
+    },
+    {
+      "type": "message",
+      "text": "[ambient] Wandering Merchant listen slowly hmm."
+    },
+    {
+      "type": "stats",
+      "hp": 20,
+      "max_hp": 20,
+      "attack": 3,
+      "gold": 10,
+      "bank": 0,
+      "pack": 0,
+      "pack_max": 24,
+      "equipped": null,
+      "armor": null,
+      "offhand": null,
+      "defense": 0,
+      "score": 2.0,
+      "variety": 1.0,
+      "level": 1,
+      "xp": 1.92,
+      "xp_to_next": 100,
+      "party_size": 1,
+      "inv": [],
+      "gathered_units": {},
+      "market_orders": 0,
+      "market_slots": 3,
+      "quest_guard_active": false,
+      "guard_charm_crafted": false,
+      "quest_delver_active": false,
+      "quest_delver_ready": false,
+      "quest_remedy_active": false,
+      "quest_remedy_ready": false,
+      "quest_tonic_active": false,
+      "quest_tonic_ready": false,
+      "buffs": {},
+      "ammo": [
+        {
+          "id": "arrow",
+          "name": "Arrow",
+          "count": 0
+        },
+        {
+          "id": "iron_arrow",
+          "name": "Iron Arrow",
+          "count": 0
+        },
+        {
+          "id": "steel_arrow",
+          "name": "Steel Arrow",
+          "count": 0
+        },
+        {
+          "id": "fire_arrow",
+          "name": "Fire Arrow",
+          "count": 0
+        },
+        {
+          "id": "blood_arrow",
+          "name": "Blood Arrow",
+          "count": 0
+        }
+      ],
+      "companion": null,
+      "death_preview": {
+        "risk_zone": false,
+        "gold_carried": 10,
+        "gold_dropped": 4,
+        "gold_lost": 1,
+        "items_at_risk": [],
+        "xp_loss_pct": 5.0,
+        "xp_loss": 0.1,
+        "level_after": 1,
+        "flee_odds": null
+      }
+    },
+    {
+      "type": "inventory",
+      "items": [],
+      "equipped": null,
+      "armor": null,
+      "offhand": null
+    }
+  ],
+  "expect": {
+    "server_version": 2,
+    "final_room": "market",
+    "players": [
+      "Golden"
+    ],
+    "gold": 10,
+    "bank": 0,
+    "level": 1,
+    "hp": 20,
+    "max_hp": 20,
+    "pack_max": 24,
+    "inv": [],
+    "score": 2.0,
+    "room_gold": 0
+  },
+  "mismatch": {
+    "client": {
+      "cmd": "login",
+      "name": "Future",
+      "protocol_version": 999
+    },
+    "events": [
+      {
+        "type": "message",
+        "text": "The town stakes you 10 gold to get started."
+      },
+      {
+        "type": "welcome",
+        "text": "Welcome, Future (level 1).",
+        "protocol_version": 2,
+        "client_version": 999,
+        "version_mismatch": "Server speaks protocol 2; you sent 999. Update your client."
+      },
+      {
+        "type": "room",
+        "id": "town_square",
+        "name": "Town Square",
+        "region": "town",
+        "density": 11,
+        "description": "A worn stone square at the heart of town. A notice board creaks in the wind. Benches invite weary travelers to rest (2 gold).",
+        "exits": {
+          "north": "forest_edge",
+          "east": "old_shop",
+          "south": "graveyard",
+          "west": "market"
+        },
+        "npcs": [
+          "Town Guard"
+        ],
+        "items": [],
+        "gold": 0,
+        "players": [
+          "Future"
+        ],
+        "is_dungeon": false,
+        "dungeon_floor": 0,
+        "party_size": 1,
+        "shelter": false,
+        "wild": false,
+        "gatherables": []
+      },
+      {
+        "type": "stats",
+        "hp": 20,
+        "max_hp": 20,
+        "attack": 3,
+        "gold": 10,
+        "bank": 0,
+        "pack": 0,
+        "pack_max": 24,
+        "equipped": null,
+        "armor": null,
+        "offhand": null,
+        "defense": 0,
+        "score": 0.0,
+        "variety": 1.0,
+        "level": 1,
+        "xp": 0.0,
+        "xp_to_next": 100,
+        "party_size": 1,
+        "inv": [],
+        "gathered_units": {},
+        "market_orders": 0,
+        "market_slots": 3,
+        "quest_guard_active": false,
+        "guard_charm_crafted": false,
+        "quest_delver_active": false,
+        "quest_delver_ready": false,
+        "quest_remedy_active": false,
+        "quest_remedy_ready": false,
+        "quest_tonic_active": false,
+        "quest_tonic_ready": false,
+        "buffs": {},
+        "ammo": [
+          {
+            "id": "arrow",
+            "name": "Arrow",
+            "count": 0
+          },
+          {
+            "id": "iron_arrow",
+            "name": "Iron Arrow",
+            "count": 0
+          },
+          {
+            "id": "steel_arrow",
+            "name": "Steel Arrow",
+            "count": 0
+          },
+          {
+            "id": "fire_arrow",
+            "name": "Fire Arrow",
+            "count": 0
+          },
+          {
+            "id": "blood_arrow",
+            "name": "Blood Arrow",
+            "count": 0
+          }
+        ],
+        "companion": null,
+        "death_preview": {
+          "risk_zone": false,
+          "gold_carried": 10,
+          "gold_dropped": 4,
+          "gold_lost": 1,
+          "items_at_risk": [],
+          "xp_loss_pct": 5.0,
+          "xp_loss": 0.0,
+          "level_after": 1,
+          "flee_odds": null
+        }
+      }
+    ],
+    "note": "a future client version is warned about, then served a room"
+  }
+}

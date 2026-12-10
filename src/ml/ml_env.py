@@ -157,11 +157,12 @@ from ml.telemetry import record_ws_rtt
 
 DEFAULT_URL = "ws://localhost:8765"
 
-# Wire-protocol version this client speaks (mirrors server.PROTOCOL_VERSION).
-# Sent on login; the server echoes its own version in `welcome`. Mismatches
-# only warn (see version_match in step info) -- old version-less clients
-# keep working unchanged.
-PROTOCOL_VERSION = 2
+# The wire-protocol version this client speaks, taken from the server module
+# it already imports for the world vocabulary so the two constants cannot
+# drift. Sent on login; the server echoes its own version in `welcome` and a
+# mismatch only warns (see version_match in step info). Old version-less
+# clients keep working unchanged, and v2 is frozen for the 1.x line (#1495).
+PROTOCOL_VERSION = srv.PROTOCOL_VERSION
 
 # --- Fixed vocab, built once from world.json --------------------------------
 # Room ids come straight from room events, but NPCs/items are reported by

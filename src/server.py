@@ -8015,8 +8015,9 @@ async def cmd_login(player, msg):
     if issued_token:
         welcome["auth_token"] = issued_token
     if client_version is not None and client_version != PROTOCOL_VERSION:
-        # Promised warn-on-mismatch (#72, #243): additive field, old
-        # version-less clients unaffected.
+        # A mismatch warns, it never refuses (#72, #243): the session goes
+        # on, the welcome carries an additive field, and version-less old
+        # clients are unaffected. v2 is frozen for the 1.x line (#1495).
         welcome["version_mismatch"] = (
             f"Server speaks protocol {PROTOCOL_VERSION}; "
             f"you sent {client_version}. Update your client."
