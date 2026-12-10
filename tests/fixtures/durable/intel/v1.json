@@ -1,5 +1,14 @@
 {
-  "observations": [],
-  "seq": 0,
+  "observations": [
+    {
+      "kind": "hostile",
+      "room": "market",
+      "seq": 4,
+      "subject": "rat",
+      "ts": 1000.0,
+      "value": "alive"
+    }
+  ],
+  "seq": 4,
   "version": 1
 }
