@@ -49,8 +49,13 @@ REGISTRY = {}  # plugin name -> AgentPlugin subclass
 
 _BUILTINS = ("linear", "torch_plugin", "scripted")
 
+# The plugin API version this build implements. A plugin declares its own
+# ``api_version``; 1.0 pins both at 1, and admission refuses another major.
+PLUGIN_API_VERSION = 1
+
 __all__ = [
     "KNOWN_AGENT_TYPES",
+    "PLUGIN_API_VERSION",
     "REGISTRY",
     "AgentPlugin",
     "discover",
@@ -78,10 +83,17 @@ def _apply_type(value, kind):
 
 
 class AgentPlugin:
-    """One agent kind. Subclass + :func:`register` to add a new one."""
+    """One agent kind. Subclass + :func:`register` to add a new one.
+
+    ``api_version`` is the plugin API version, not a plugin release number.
+    ``PLUGIN_API_VERSION`` is the version this build implements; 1.0 pins it
+    at 1 and admission refuses a plugin that declares another major. The v1
+    surface is the members below plus the manifest fields admission checks.
+    """
 
     name = "base"
     agent_type = "base"  # registry family (drives per-type status/PBT)
+    api_version = PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):
@@ -287,6 +299,19 @@ def manifest_problems(plugin_cls):
     if kind not in KNOWN_AGENT_TYPES:
         problems.append(
             f"agent_type {kind!r} is not one of {', '.join(KNOWN_AGENT_TYPES)}"
+        )
+    version = getattr(plugin_cls, "api_version", None)
+    if version is None:
+        print(
+            f"Warning: plugin {getattr(plugin_cls, 'name', '?')!r} declares no "
+            f"api_version; admitting as v{PLUGIN_API_VERSION} for this cycle"
+        )
+    elif isinstance(version, bool) or not isinstance(version, int):
+        problems.append(f"api_version {version!r} must be an integer")
+    elif version != PLUGIN_API_VERSION:
+        problems.append(
+            f"api_version {version} is not supported; this build supports "
+            f"v{PLUGIN_API_VERSION}"
         )
     schema = None
     try:

@@ -13,8 +13,13 @@ the top-level names, so no key a mode chose can be written by the engine.
 Wiring lives in server.py: login, respawn, kill award and the NPC tick all
 ask the mode, and every hook is passthrough by default, so the open world
 behaves exactly as it did before a mode overrides one. The ledger is per
-session -- the engine does not persist it across a reconnect yet -- so a
-mode must treat it as turn state, not durable storage.
+session by contract: the engine does not persist it across a reconnect, so
+a mode must treat it as turn state, not durable storage.
+
+The API is versioned. ``MODE_API_VERSION`` is the version this build
+implements, each mode declares its own ``version``, and ``select`` refuses
+a mode that declares another major. The v1 hooks are the ``BaseMode``
+surface; changing one is a v2 change.
 
 The engine contains hook failures: a raising hook is logged with mode, hook
 and character, and the engine carries on as if the hook had returned its
@@ -27,6 +32,11 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+
+# The mode API version this build implements. A mode declares its own
+# ``version``; 1.0 pins both at 1, and a change to a hook signature or
+# return contract is a v2 change.
+MODE_API_VERSION = 1
 
 
 def _freeze(value):
@@ -68,8 +78,10 @@ class ModeContext:
 
     mode_state is this mode's private ledger, keyed by mode name and never
     interpreted by the engine. It belongs to the session, not a save file:
-    a reconnect starts it empty, so treat it as turn state. It is seeded
-    from initial_state() on first use and not re-seeded afterwards.
+    a reconnect starts it empty, so treat it as turn state. That is the 1.0
+    contract, not a missing feature: the engine does not persist it, and a
+    mode must not assume it survives a reconnect. It is seeded from
+    initial_state() on first use and not re-seeded afterwards.
 
     The one reserved key is ``_engine``, an engine-owned sub-dict holding
     ``points``, ``xp`` and ``penalty`` -- the running totals of whatever the
@@ -100,10 +112,19 @@ class BaseMode:
     Every hook defaults to passthrough: an unimplemented mode changes
     nothing, so the engine can call hooks unconditionally and today's
     behavior is the default mode with zero overrides.
+
+    ``version`` is the mode API version, not a mode release number.
+    ``MODE_API_VERSION`` is the version this build implements; 1.0 pins it
+    at 1 and ``select`` refuses a mode that declares a different major. The
+    v1 hooks are exactly the methods below: ``initial_state``,
+    ``spawn_room``, ``on_login``, ``on_respawn``, ``on_tick``,
+    ``score_kill``, ``score_death``, ``on_kill``, ``on_death`` and
+    ``config_schema``. Changing a hook signature or return contract is a
+    v2 change.
     """
 
     name = "base"
-    version = 1
+    version = MODE_API_VERSION
 
     @classmethod
     def config_schema(cls):
@@ -361,6 +382,31 @@ def migrate_config(path):
     )
 
 
+def check_version(mode_cls):
+    """Validate one mode class against MODE_API_VERSION, return its version.
+
+    A class that declares no version is admitted as v1 with a warning for
+    this cycle. A different major is refused: the hooks it expects are not
+    this build's hooks.
+    """
+    name = getattr(mode_cls, "name", "?")
+    version = getattr(mode_cls, "version", None)
+    if version is None:
+        print(
+            f"Warning: mode {name!r} declares no version; "
+            f"admitting as v{MODE_API_VERSION} for this cycle"
+        )
+        return MODE_API_VERSION
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(f"mode {name!r} version {version!r} must be an integer")
+    if version != MODE_API_VERSION:
+        raise ValueError(
+            f"mode {name!r} declares API version {version}; "
+            f"this build supports v{MODE_API_VERSION}"
+        )
+    return version
+
+
 def select(name=None, config=None):
     """Build the named mode, or BaseMode when the operator chose none.
 
@@ -377,6 +423,7 @@ def select(name=None, config=None):
     if chosen not in known:
         raise ValueError(f"unknown mode {name!r} (available: {known})")
     cls = get(chosen)
+    check_version(cls)
     mode_config = (config or {}).get(chosen) or {}
     if not isinstance(mode_config, dict):
         raise ValueError(f"mode config for {chosen!r} must be an object")

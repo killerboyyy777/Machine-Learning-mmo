@@ -16,6 +16,7 @@ from ml.plugins import AgentPlugin, register
 class Hello(AgentPlugin):
     name = "hello"          # selectable with --slot hello
     agent_type = "custom"   # linear, scripted, torch or custom
+    api_version = 1         # the plugin API version (PLUGIN_API_VERSION)
 
     @classmethod
     def config_schema(cls):
@@ -36,8 +37,11 @@ On startup each file is imported once in a child process first. The survivors ar
 
 - The name is a non-empty string of lowercase letters, digits, `-`, or `_`, and is not the reserved `base`. Duplicates are refused at import time.
 - `agent_type` is one of `linear`, `scripted`, `torch`, or `custom`. Per-type status and PBT read that label, so an invented family lands in a bucket nothing else shares.
+- `api_version` is the plugin API version this build implements (`PLUGIN_API_VERSION`, currently 1). A newer major is refused with a message naming the supported version. A plugin that declares no version is admitted as v1 with a warning for this cycle.
 - `config_schema()` returns a dict of `{name: {"type": ...}}` entries.
 - The plugin can be built from its own defaults.
+
+The v1 plugin surface is the members of `AgentPlugin` documented here: `config_schema`, `act`, and the optional `on_episode_end`, `reward`, `learn`, `save` and `load` hooks. Changing one of their signatures or return contracts is a v2 change.
 
 A file that crashes or hangs on import is caught by the child probe and named as rejected. A broken drop-in costs its own slot, not the whole run.
 
