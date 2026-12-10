@@ -288,12 +288,16 @@ async def main():
             }
             print("RECEIVER_TRUST_OK")
 
-            # New state uses a new version with an empty fallback, not a block.
+            # A newer file is never overwritten: it stays on disk, the store
+            # loads empty and reports blocked until an operator moves it.
             with open(db, "w", encoding="utf-8") as handle:
                 json.dump({"version": srv.CLAIM_VERSION + 1, "claims": []}, handle)
             assert srv.load_claims(db) == ([], 0)
-            assert srv.save_claims(db) is True
-            assert read_json(db)["version"] == srv.CLAIM_VERSION
+            assert srv.save_claims(db) is False
+            assert read_json(db)["version"] == srv.CLAIM_VERSION + 1
+            # The block lasts for the process by design; a restart after the
+            # operator removes the newer file is what clears it.
+            srv._CLAIMS_STORE._own_blocked = False
             with open(db + ".1", "w", encoding="utf-8") as handle:
                 json.dump(
                     {"version": srv.CLAIM_VERSION, "seq": 7, "claims": [dict(row)]},
@@ -306,8 +310,9 @@ async def main():
             with open(trust_db, "w", encoding="utf-8") as handle:
                 json.dump({"version": srv.TRUST_VERSION + 1, "receivers": {}}, handle)
             assert srv.load_trust(trust_db) == {}
-            assert srv.save_trust(trust_db) is True
-            assert read_json(trust_db)["version"] == srv.TRUST_VERSION
+            assert srv.save_trust(trust_db) is False
+            assert read_json(trust_db)["version"] == srv.TRUST_VERSION + 1
+            srv._TRUST_STORE._own_blocked = False
 
             # A v0.47.0 or v0.47.1 trust file has no reported ids. It still
             # loads, and an absent list starts with an empty guard.

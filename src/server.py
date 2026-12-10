@@ -40,6 +40,7 @@ from ml.modes import (
     ModeContext,
     isolate,
     load_config as load_mode_config,
+    migrate_config as migrate_mode_config,
     select as select_mode,
 )
 from ml.modes import tournament as arena_tournament
@@ -657,65 +658,47 @@ LEVEL_ATK_PER_LEVEL = 1
 # constants.  Delete a key (or the whole file) to fall back to the default.
 # ---------------------------------------------------------------------------
 CONFIG_FILE = join(dirname(abspath(__file__)), "server_config.json")
-# Legacy boolean gates predate the editor and carry no numeric bounds. They
-# are the only overrides accepted outside config_schema (#981).
-CONFIG_BOOL_KEYS = frozenset({"AUTH_TOKEN_REQUIRED"})
 
 
 def _apply_config():
-    """Load server_config.json and override schema-backed global constants."""
+    """Load server_config.json and override schema-backed global constants.
+
+    The 1.0 contract is strict: a malformed file, an unknown key, a misplaced
+    key or an out-of-range value raises config_schema.ConfigError instead of
+    warning and running on the default. The token gate is TEXTMMO_REQUIRE_TOKEN
+    only; the old AUTH_TOKEN_REQUIRED file key is retired.
+    """
     if not os.path.isfile(CONFIG_FILE):
         return
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             cfg = json.load(f)
     except (json.JSONDecodeError, OSError) as e:
-        print(f"Warning: could not load {CONFIG_FILE}: {e}")
-        return
-    if not isinstance(cfg, dict):
-        print(
-            f"Warning: {os.path.basename(CONFIG_FILE)}: top-level value must be an object, ignoring."
-        )
-        return
+        raise config_schema.ConfigError(
+            f"{os.path.basename(CONFIG_FILE)}: could not load ({e})"
+        ) from e
     g = globals()
-    for section in cfg.values():
-        if not isinstance(section, dict):
-            continue
-        for key, val in section.items():
-            if key in CONFIG_BOOL_KEYS:
-                # bool("false") is True: parse bools explicitly so a string
-                # "false" for e.g. AUTH_TOKEN_REQUIRED doesn't enable the gate.
-                if isinstance(val, str):
-                    g[key] = val.strip().lower() in ("1", "true", "yes", "on")
-                elif isinstance(val, bool):
-                    g[key] = val
-                else:
-                    print(
-                        f"Warning: {os.path.basename(CONFIG_FILE)}: "
-                        f"skipping {key}={val!r}; keeping default {g[key]!r}"
-                    )
-                continue
-            entry = config_schema.knob_by_name("server", key)
-            if entry is None or key not in g:
-                # Typo'd/wrong-nesting keys used to vanish silently (#241):
-                # warn like bad values do so operators notice.
-                print(
-                    f"Warning: {os.path.basename(CONFIG_FILE)}: "
-                    f"unknown key {key!r} ignored (check spelling/nesting)"
-                )
-                continue
-            # The knob's bounds are the loader's bounds too: an arbitrary
-            # global used to accept any coercible value, so a hand-edited
-            # zero room cap could lock out every login (#981).
-            value, error = entry.validate(val)
-            if error is not None:
-                print(
-                    f"Warning: {os.path.basename(CONFIG_FILE)}: "
-                    f"skipping {key}={val!r} ({error}); keeping default {g[key]!r}"
-                )
-                continue
-            g[key] = entry.coerce(value, g[key])
+    # Materialize first: a file that fails halfway must not leave the
+    # process with half of its overrides applied.
+    for entry, value in list(config_schema.entries("server", cfg)):
+        if entry.name not in g:
+            raise config_schema.ConfigError(
+                f"{os.path.basename(CONFIG_FILE)}: {entry.name} is in the "
+                f"schema but not a server global"
+            )
+        # The knob's bounds are the loader's bounds too: an arbitrary
+        # global used to accept any coercible value, so a hand-edited
+        # zero room cap could lock out every login (#981).
+        g[entry.name] = entry.coerce(value, g[entry.name])
     print(f"Config loaded from {os.path.basename(CONFIG_FILE)}")
+
+
+def _apply_config_or_exit():
+    try:
+        _apply_config()
+    except config_schema.ConfigError as exc:
+        print(f"Could not start server: {exc}")
+        raise SystemExit(2) from None
 
 
 # NOTE: _apply_config() is CALLED once at the bottom of the module (after
@@ -5359,7 +5342,6 @@ _CLAIMS_STORE = DURABLE.register(
         empty=lambda: ([], 0),
         versions=(CLAIM_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
     )
 )
 
@@ -5444,7 +5426,6 @@ _TRUST_STORE = DURABLE.register(
         empty=dict,
         versions=(TRUST_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
     )
 )
 
@@ -5614,7 +5595,6 @@ _MARKET_STORE = DURABLE.register(
         empty=lambda: ([], []),
         versions=(MARKET_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
         dirty=durable_state.Ref(lambda: _market_dirty, _set_market_dirty),
         pending=durable_state.Ref(lambda: _MARKET_PENDING_CLEANUP, _set_market_pending),
         block_on_pending_failure=False,
@@ -5758,7 +5738,6 @@ _COMMISSIONS_STORE = DURABLE.register(
         empty=dict,
         versions=(COMMISSIONS_VERSION,),
         shape_falls_back=True,
-        bad_version_blocks=False,
         dirty=durable_state.Ref(lambda: _commissions_dirty, _set_commissions_dirty),
         pending=durable_state.Ref(
             lambda: _COMMISSIONS_PENDING_CLEANUP, _set_commissions_pending
@@ -5812,8 +5791,8 @@ tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
 _last_bank_interest_ts = time.time()
 
-# Claim state is separate from intel: a future version loads empty without
-# blocking saves, the same fallback escrow uses.
+# Claim and trust state is separate from intel: a newer version loads empty
+# and blocks saves until an operator moves the file aside.
 CLAIM_RNG = random.Random(int(float(WORLD_SEED)) + CLAIM_SEED_SALT)
 CLAIM_ROWS, CLAIM_SEQ = load_claims()
 TRUST_ROWS = load_trust()
@@ -13820,7 +13799,7 @@ except ImportError:
 # Single config pass, HERE at module bottom: every overridable global
 # (including the QUEST_* block above) exists by now, so no config section
 # misses (#251). Then sync the catalog copies from the tuned values.
-_apply_config()
+_apply_config_or_exit()
 _sync_extra_spawns()
 _refresh_quests()
 
@@ -19372,8 +19351,16 @@ def parse_args(argv=None):
     ap.add_argument(
         "--mode-config",
         default=None,
-        help="JSON file of {mode: {knob: value}} overrides used by --mode. "
-        "Keys are mode names, so settings cannot cross between modes.",
+        help="JSON file of {version: 1, modes: {mode: {knob: value}}} "
+        "overrides used by --mode. Keys are mode names, so settings cannot "
+        "cross between modes; a bare {mode: {knob: value}} file is read as v0.",
+    )
+    ap.add_argument(
+        "--migrate-config",
+        action="store_true",
+        help="write the 1.0 version envelope into the server and ML config "
+        "files (and the --mode-config file when given), keeping a .v0 "
+        "backup, then exit",
     )
     return ap.parse_args(argv)
 
@@ -19384,13 +19371,34 @@ if __name__ == "__main__":
     HTTP_HOST, HTTP_PORT = _args.http_host, _args.http_port
     GM_PORT = _args.gm_port
     METRICS_ENABLED = _args.metrics
+    if _args.migrate_config:
+        # One-time envelope migration: the raw bytes move, so config_hash
+        # moves once and old checkpoints report "config differs" until they
+        # are retrained or re-saved. The .v0 backup keeps the old file.
+        import config_write
+
+        _status = 0
+        for _path, _file_id in (
+            (_args.config or CONFIG_FILE, "server"),
+            (_ML_CONFIG_FILE, "ml"),
+        ):
+            _state, _message = config_write.migrate_file(_path, _file_id)
+            print(_message)
+            if _state == "error":
+                _status = 1
+        if _args.mode_config:
+            _state, _message = migrate_mode_config(_args.mode_config)
+            print(_message)
+            if _state == "error":
+                _status = 1
+        raise SystemExit(_status)
     if _args.config:
         # Config also loads at import (before flags exist); re-apply here so
         # the flag wins. All tunables are read at runtime, so late override
         # is equivalent to an early one -- plus a catalog sync, since QUESTS
         # holds value copies (#251).
         CONFIG_FILE = _args.config
-        _apply_config()
+        _apply_config_or_exit()
         _sync_extra_spawns()
         _refresh_quests()
     _mode_name = _args.mode or os.environ.get("TEXTMMO_MODE")

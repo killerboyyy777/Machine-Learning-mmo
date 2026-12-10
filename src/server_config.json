@@ -1,4 +1,5 @@
 {
+  "version": 1,
   "_comment": "Server tuning overrides. Delete keys to use defaults. Restart server after changes.",
 
   "limits": {

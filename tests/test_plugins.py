@@ -962,4 +962,89 @@ def _slot_escapes_177():
 _slot_escapes_177()
 _manifest_edges_68()
 _config_converters_1087()
+
+
+def _api_version_1487():
+    """The plugin API is pinned at v1 and admission enforces it (#1487)."""
+    from ml.plugins import (
+        PLUGIN_API_VERSION,
+        AgentPlugin,
+        check_api_version,
+        load_plugins,
+        manifest_problems,
+    )
+
+    assert PLUGIN_API_VERSION == 1
+    assert AgentPlugin.api_version == PLUGIN_API_VERSION
+    discover()
+    for name in sorted(REGISTRY):
+        assert REGISTRY[name].api_version == PLUGIN_API_VERSION, name
+        try:
+            instantiate(name)  # every shipped plugin builds against v1
+        except ImportError:
+            # Torch stays a lazy import; only its plugin may need an extra
+            # dependency to build, and the offline job does not install it.
+            assert name == "torch", (name, "only torch may need an extra dep")
+
+    class FuturePlugin1487(AgentPlugin):
+        name = "future1487"
+        agent_type = "custom"
+        api_version = PLUGIN_API_VERSION + 1
+
+        def act(self, obs, agent_id, mask=None):
+            return 0
+
+    problems = manifest_problems(FuturePlugin1487)
+    assert any("api_version" in p and "v1" in p for p in problems), problems
+
+    class InheritedPlugin1487(AgentPlugin):
+        name = "inherited1487"
+        agent_type = "custom"
+
+        def act(self, obs, agent_id, mask=None):
+            return 0
+
+    # Only a version declared on the class counts: the inherited default is
+    # the pre-versioning grace, admitted with a warning for this cycle.
+    assert "api_version" not in InheritedPlugin1487.__dict__
+    assert manifest_problems(InheritedPlugin1487) == []
+
+    for bad in (True, 1.5, "1", 0, -1, PLUGIN_API_VERSION + 1):
+        BadVersion1487 = type(
+            "BadVersion1487",
+            (AgentPlugin,),
+            {"name": "bad_version_1487", "api_version": bad},
+        )
+        try:
+            check_api_version(BadVersion1487)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"plugin api_version {bad!r} accepted")
+
+    # Admission refuses a v2 drop-in through load_plugins, not just the helper.
+    source = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class Future1487(AgentPlugin):\n"
+        "    name = 'future1487'\n"
+        "    agent_type = 'custom'\n"
+        "    api_version = 2\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "future1487.py"), "w", encoding="utf-8") as fh:
+            fh.write(source)
+        admitted, rejected = load_plugins(tmp)
+        reasons = dict(rejected)
+        assert "future1487" not in admitted, admitted
+        assert "api_version" in reasons["future1487"], reasons
+    REGISTRY.pop("future1487", None)
+    print("PLUGIN_API_VERSION_GATE_OK")
+
+
+_api_version_1487()
 print("ALL_PLUGINS_OK")

@@ -49,8 +49,13 @@ REGISTRY = {}  # plugin name -> AgentPlugin subclass
 
 _BUILTINS = ("linear", "torch_plugin", "scripted")
 
+# The plugin API version this build implements. A plugin declares its own
+# ``api_version``; 1.0 pins both at 1, and admission refuses another major.
+PLUGIN_API_VERSION = 1
+
 __all__ = [
     "KNOWN_AGENT_TYPES",
+    "PLUGIN_API_VERSION",
     "REGISTRY",
     "AgentPlugin",
     "discover",
@@ -78,10 +83,17 @@ def _apply_type(value, kind):
 
 
 class AgentPlugin:
-    """One agent kind. Subclass + :func:`register` to add a new one."""
+    """One agent kind. Subclass + :func:`register` to add a new one.
+
+    ``api_version`` is the plugin API version, not a plugin release number.
+    ``PLUGIN_API_VERSION`` is the version this build implements; 1.0 pins it
+    at 1 and admission refuses a plugin that declares another major. The v1
+    surface is the members below plus the manifest fields admission checks.
+    """
 
     name = "base"
     agent_type = "base"  # registry family (drives per-type status/PBT)
+    api_version = PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):
@@ -277,6 +289,34 @@ def _name_problem(plugin_cls):
     return None
 
 
+def check_api_version(plugin_cls, warn=True):
+    """Validate one plugin class against PLUGIN_API_VERSION.
+
+    Only a version declared on the class itself counts: a subclass that
+    inherits the base default is a plugin written before the field existed,
+    and it is admitted as the current version with a warning for this cycle
+    instead of silently becoming a future major with the next bump. A
+    different declared major is refused.
+    """
+    name = getattr(plugin_cls, "name", "?")
+    declared = plugin_cls.__dict__.get("api_version")
+    if declared is None:
+        if warn:
+            print(
+                f"Warning: plugin {name!r} declares no api_version of its own; "
+                f"admitting as v{PLUGIN_API_VERSION} for this cycle"
+            )
+        return PLUGIN_API_VERSION
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        raise ValueError(f"api_version {declared!r} must be an integer")
+    if declared != PLUGIN_API_VERSION:
+        raise ValueError(
+            f"api_version {declared} is not supported; this build supports "
+            f"v{PLUGIN_API_VERSION}"
+        )
+    return declared
+
+
 def manifest_problems(plugin_cls):
     """Reasons a plugin cannot be admitted; an empty list means it can."""
     problems = []
@@ -288,6 +328,10 @@ def manifest_problems(plugin_cls):
         problems.append(
             f"agent_type {kind!r} is not one of {', '.join(KNOWN_AGENT_TYPES)}"
         )
+    try:
+        check_api_version(plugin_cls)
+    except ValueError as exc:
+        problems.append(str(exc))
     schema = None
     try:
         schema = plugin_cls.config_schema()
@@ -376,8 +420,14 @@ def get(name):
 
 
 def instantiate(name, **config):
-    """Build a plugin instance from name + config kwargs."""
-    return get(name)(**config)
+    """Build a plugin instance from name + config kwargs.
+
+    The API gate runs here too, silently, so a direct caller cannot build a
+    plugin whose manifest this build would refuse.
+    """
+    plugin_cls = get(name)
+    check_api_version(plugin_cls, warn=False)
+    return plugin_cls(**config)
 
 
 # Slot keys (before the env_ prefix is stripped) whose value is text no

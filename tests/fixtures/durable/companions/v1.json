@@ -1,0 +1,17 @@
+{
+  "players": {
+    "Alice": {
+      "active": 0,
+      "companions": [
+        {
+          "acquired_at": 100.0,
+          "level": 2,
+          "species": "mule",
+          "xp": 10.5
+        }
+      ],
+      "updated_at": 100.0
+    }
+  },
+  "version": 1
+}

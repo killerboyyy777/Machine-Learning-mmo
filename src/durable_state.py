@@ -197,12 +197,29 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
     return True
 
 
+def _newer_version(data, versions):
+    """The version of a payload this build cannot write yet, or None."""
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version > max(versions)
+    ):
+        return version
+    return None
+
+
 class Store:
     """One durable file: read, normalize, write, rotate and settle policy."""
 
     def __init__(self, durable, adapter):
         self.durable = durable
         self.adapter = adapter
+        # Stores without a legacy blocked global still refuse saves after a
+        # newer-version file was seen.
+        self._own_blocked = False
 
     @property
     def name(self):
@@ -211,21 +228,24 @@ class Store:
     def _path(self, path):
         return path or self.adapter.path()
 
-    def _blocked(self, default_path):
-        ref = self.adapter.blocked
-        if ref is None:
-            return False
-        if self.adapter.blocked_save_scope == "default" and not default_path:
-            return False
-        return ref.get()
+    def _blocked(self, path):
+        if self.adapter.blocked_save_scope == "default":
+            default = self.adapter.path()
+            if os.path.normcase(os.path.abspath(path)) != os.path.normcase(
+                os.path.abspath(default)
+            ):
+                return False
+        return self._blocked_flag()
 
     def _blocked_flag(self):
         ref = self.adapter.blocked
-        return bool(ref is not None and ref.get())
+        return bool(self._own_blocked if ref is None else ref.get())
 
     def _set_blocked(self, value):
         ref = self.adapter.blocked
-        if ref is not None:
+        if ref is None:
+            self._own_blocked = value
+        else:
             ref.set(value)
 
     def _pending(self):
@@ -245,6 +265,21 @@ class Store:
 
     def is_dirty(self):
         return self.name in self.durable.dirty
+
+    def _newer_on_disk(self, path):
+        """The version at path when this build must never overwrite it."""
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (
+            FileNotFoundError,
+            json.JSONDecodeError,
+            OSError,
+            UnicodeDecodeError,
+            RecursionError,
+        ):
+            return None
+        return _newer_version(data, self.adapter.versions)
 
     def open(self, path=None):
         adapter = self.adapter
@@ -287,7 +322,9 @@ class Store:
                 quiet = (
                     adapter.quiet_bad_version() if adapter.quiet_bad_version else False
                 )
-                if candidate == path and blocks:
+                if blocks and (
+                    candidate == path or _newer_version(data, adapter.versions)
+                ):
                     self._set_blocked(True)
                 if not quiet:
                     version_text = (
@@ -353,13 +390,18 @@ class Store:
 
     def save(self, path=None, payload=None):
         adapter = self.adapter
-        default_path = path is None
         path = self._path(path)
         pending = self._pending()
         if pending is not None:
+            if self._newer_on_disk(pending.path) is not None:
+                print(
+                    f"Warning: {os.path.basename(pending.path)} is newer; "
+                    "not overwriting"
+                )
+                return False
             if not self._settle(pending):
                 return False
-        elif self._blocked(default_path):
+        elif self._blocked(path):
             if adapter.on_blocked_save is not None:
                 adapter.on_blocked_save()
             return False

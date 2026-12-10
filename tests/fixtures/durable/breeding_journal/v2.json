@@ -1,0 +1,41 @@
+{
+  "entries": [
+    {
+      "child": {
+        "name": "Mulet",
+        "species": "mule"
+      },
+      "created_at": 1700000000.0,
+      "id": "tx-100",
+      "order": "scores_first",
+      "sender": "alice",
+      "sender_cost": 10,
+      "state": "done",
+      "target": "bob",
+      "target_cost": 12,
+      "treasury": {
+        "tax_collected_lifetime": 20.0,
+        "tax_sunk_lifetime": 5.0,
+        "tax_treasury": 100.0
+      }
+    }
+  ],
+  "lineage": {
+    "breeds": 2,
+    "depth": {
+      "1": 1,
+      "2": 1
+    },
+    "max_depth": 2,
+    "owner_depth": {
+      "alice": 1,
+      "bob": 2
+    },
+    "parents": {
+      "alice": 1,
+      "bob": 1
+    },
+    "version": 1
+  },
+  "version": 2
+}

@@ -1,4 +1,5 @@
 {
+  "version": 1,
   "_comment": "ML env tuning overrides. Delete keys to use defaults. Restart training after changes.",
 
   "reward_shaping": {
