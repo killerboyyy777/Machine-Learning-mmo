@@ -6,7 +6,9 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -312,11 +314,62 @@ async def test_bridge_keeps_issued_token():
 
 
 def test_bridge_protocol_version_is_shared():
-    """#1504: the bridge reads the server's wire version, not its own copy."""
+    """#1504/#1545: one wire version, in the leaf module the bridge imports."""
+    import protocol
     import server as srv
 
     assert bridge_module.PROTOCOL_VERSION == srv.PROTOCOL_VERSION
+    assert bridge_module.PROTOCOL_VERSION == protocol.PROTOCOL_VERSION
     print("HARNESS_BRIDGE_PROTOCOL_SHARED_OK")
+
+
+def test_bridge_import_has_no_server_side_effects():
+    """#1545: importing the bridge must not import server or touch DATA_DIR."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data = os.path.join(tmp, "data")
+        os.makedirs(data)
+        commissions = os.path.join(data, "commissions.json")
+        with open(commissions, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": 1,
+                    "commissions": [
+                        {
+                            "id": 1,
+                            "poster": "Poster",
+                            "target": "rat",
+                            "required_kills": 0,
+                            "reward_gold": 10,
+                            "reward_xp": 5,
+                            "escrow": 10,
+                            "status": "open",
+                            "created_ts": 1000,
+                        }
+                    ],
+                },
+                f,
+            )
+        with open(commissions, "rb") as f:
+            before = f.read()
+        probe = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(REPO)!r})\n"
+            "import harness.bridge\n"
+            "print(int('server' in sys.modules))\n"
+        )
+        env = dict(os.environ)
+        env["TEXTMMO_DATA_DIR"] = data
+        out = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert out.returncode == 0, out.stdout + out.stderr
+        assert out.stdout.strip().splitlines()[-1] == "0", out.stdout
+        with open(commissions, "rb") as f:
+            assert f.read() == before, "bridge import ran server recovery in DATA_DIR"
+    print("HARNESS_BRIDGE_NO_SERVER_SIDE_EFFECTS_OK")
 
 
 async def test_bridge_protocol_mismatch_warns():
@@ -619,6 +672,7 @@ async def main():
     await test_bridge_reconnect_bounded()
     await test_bridge_keeps_issued_token()
     test_bridge_protocol_version_is_shared()
+    test_bridge_import_has_no_server_side_effects()
     await test_bridge_protocol_mismatch_warns()
     await test_run_reports_issued_token_on_failed_login()
     await test_bridge_reconnect_waits_for_fresh_state()

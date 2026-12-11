@@ -1,18 +1,13 @@
 """Game bridge for the MCP harness: one character over the WebSocket protocol."""
 
 import asyncio
-import contextlib
 import json
 import sys
 import time
 
 import websockets
 
-# server.py is the single source of the wire version (#1495). Its import runs
-# the config pass, which prints, and stdout here is the MCP stdio channel, so
-# that output is redirected to stderr.
-with contextlib.redirect_stdout(sys.stderr):
-    from server import PROTOCOL_VERSION  # noqa: E402
+from protocol import PROTOCOL_VERSION
 
 QUIET_SECONDS = 0.12
 RESULT_EVENT_LIMIT = 50

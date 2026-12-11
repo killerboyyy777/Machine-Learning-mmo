@@ -184,6 +184,49 @@ def test_commissions_load_after_config(tmp):
     print("COMMISSION_CONFIG_BEFORE_LOAD_OK")
 
 
+def test_cli_config_before_commissions_load(tmp):
+    # #1560: a cap raised only through --config must be in effect before the
+    # import-time commissions load, or startup rejects (and refunds) persisted
+    # bounties the operator's overlay allows.
+    data = os.path.join(tmp, "cli_data")
+    os.makedirs(data)
+    with open(os.path.join(ROOT, "server_config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    config.setdefault("commissions", {})["COMMISSION_MAX_KILLS"] = 200
+    config_path = os.path.join(tmp, "cli_config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(config, f)
+    row = _commission(22, required_kills=150, poster="Poster")
+    commissions_path = os.path.join(data, "commissions.json")
+    with open(commissions_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {"version": srv.COMMISSIONS_VERSION, "commissions": [row]},
+            f,
+        )
+    env = dict(os.environ)
+    env["TEXTMMO_DATA_DIR"] = data
+    # --migrate-config exits before any listener, so startup state is all the
+    # run exercises.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            os.path.join(ROOT, "server.py"),
+            "--config",
+            config_path,
+            "--migrate-config",
+        ],
+        cwd=tmp,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    with open(commissions_path, encoding="utf-8") as f:
+        kept = json.load(f)["commissions"]
+    assert [r["id"] for r in kept] == [22], kept
+    print("CLI_CONFIG_BEFORE_COMMISSIONS_LOAD_OK")
+
+
 def test_future_market_rows(tmp):
     path = os.path.join(tmp, "market.json")
     now = time.time()
@@ -239,6 +282,7 @@ def main():
             test_zero_kill_bounty(tmp)
             test_over_cap_bounty(tmp)
             test_commissions_load_after_config(tmp)
+            test_cli_config_before_commissions_load(tmp)
             test_future_market_rows(tmp)
     finally:
         _restore()
