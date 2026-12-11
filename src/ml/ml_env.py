@@ -148,6 +148,7 @@ import websockets
 
 import economy_rules
 import server as srv
+from protocol import PROTOCOL_VERSION
 
 # Absolute, not relative: this module is imported both as ml.ml_env and as a
 # bare ml_env (tests add ml/ to sys.path), and only the repo root is
@@ -156,13 +157,6 @@ from ml.reward_dsl import RewardFormulaError, compile_formula
 from ml.telemetry import record_ws_rtt
 
 DEFAULT_URL = "ws://localhost:8765"
-
-# The wire-protocol version this client speaks, taken from the server module
-# it already imports for the world vocabulary so the two constants cannot
-# drift. Sent on login; the server echoes its own version in `welcome` and a
-# mismatch only warns (see version_match in step info). Old version-less
-# clients keep working unchanged, and v2 is frozen for the 1.x line (#1495).
-PROTOCOL_VERSION = srv.PROTOCOL_VERSION
 
 # --- Fixed vocab, built once from world.json --------------------------------
 # Room ids come straight from room events, but NPCs/items are reported by

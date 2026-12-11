@@ -33,6 +33,7 @@ import websockets
 import config_schema
 import durable_state
 import economy_rules
+from protocol import PROTOCOL_VERSION
 from ml import pet_breeding
 from ml.league import expected_score
 from ml.modes import (
@@ -196,12 +197,6 @@ PORT = 8765
 # for non-compose runs unchanged.
 GM_HOST = os.environ.get("TEXTMMO_GM_HOST", "127.0.0.1")
 GM_PORT = 8767
-
-# Wire-protocol version, echoed in every `welcome` event (#72). Bump on any
-# breaking protocol change. Clients SHOULD send their version on login;
-# mismatches only warn (see ml_env version_match) -- old version-less
-# clients keep working unchanged.
-PROTOCOL_VERSION = 2
 
 HP_REGEN_AMOUNT = 2
 HP_REGEN_SECONDS = 10
@@ -725,6 +720,22 @@ def _apply_config_or_exit():
     except config_schema.ConfigError as exc:
         print(f"Could not start server: {exc}")
         raise SystemExit(2) from None
+
+
+def _argv_config_path(argv):
+    """The --config value from raw argv, before the real parser runs.
+
+    Applied at the module bottom, before any state loader validates persisted
+    rows, so a cap raised only on the command line still covers them (#1560).
+    A throwaway parser matches argparse's own spellings: --config path,
+    --config=path, abbreviations, and the last occurrence winning.
+    """
+    import argparse
+
+    probe = argparse.ArgumentParser(add_help=False)
+    probe.add_argument("--config")
+    known, _ = probe.parse_known_args(argv)
+    return known.config
 
 
 # NOTE: _apply_config() is CALLED once at the bottom of the module (after
@@ -13936,6 +13947,13 @@ except ImportError:
 # (including the QUEST_* block above) exists by now, so no config section
 # misses (#251). Then sync the catalog copies from the tuned values.
 _apply_config_or_exit()
+if __name__ == "__main__":
+    # --config is a config source too: apply it before load_commissions()
+    # validates persisted bounties against the caps (#1560).
+    _cli_config = _argv_config_path(sys.argv[1:])
+    if _cli_config and _cli_config != CONFIG_FILE:
+        CONFIG_FILE = _cli_config
+        _apply_config_or_exit()
 _commissions = load_commissions()
 _sync_extra_spawns()
 _refresh_quests()
@@ -19598,15 +19616,6 @@ if __name__ == "__main__":
             if _state == "error":
                 _status = 1
         raise SystemExit(_status)
-    if _args.config:
-        # Config also loads at import (before flags exist); re-apply here so
-        # the flag wins. All tunables are read at runtime, so late override
-        # is equivalent to an early one -- plus a catalog sync, since QUESTS
-        # holds value copies (#251).
-        CONFIG_FILE = _args.config
-        _apply_config_or_exit()
-        _sync_extra_spawns()
-        _refresh_quests()
     _mode_name = _args.mode or os.environ.get("TEXTMMO_MODE")
     if _mode_name:
         try:
