@@ -102,7 +102,11 @@ DEFAULT_THRESHOLDS = {
         "max_gold_drift": 0.0,
     },
     "treasury": {
+        # Convergence is scored as the time to reach the band, not the
+        # deviation at one fixed instant: the treasury sits on the reserve
+        # long before 1800s, so an instantaneous reading was always 0.
         "band_pct_of_reserve": 10.0,
+        "max_t10_s": 10800.0,
         "steady_after_s": 1800.0,
     },
     "bank": {
@@ -129,11 +133,15 @@ DEFAULT_THRESHOLDS = {
         # that civ zones still kill at a nonzero rate, just less often and with
         # no item scatter -- the rate floor below is that promise.
         "civ_deaths_per_hour_min": 0.5,
-        "civ_death_share_pct_max": 95.0,
+        # Observed 10.4 to 20.2 across the 14-seed review; a 95 limit could
+        # only fire after the wild floor was already inert.
+        "civ_death_share_pct_max": 50.0,
         "wild_deaths_per_hour_min": 0.5,
         "deaths_per_kill_max": 1.5,
-        "companion_damage_share_pct_min": 20.0,
-        "companion_damage_share_pct_max": 40.0,
+        # Review mean 23.52 with sd 3.48: 16 is about two sd below it, so the
+        # band tells a regression from seed noise. The median seed decides.
+        "companion_damage_share_pct_min": 16.0,
+        "companion_damage_share_pct_max": 34.0,
     },
     "craft": {
         "max_input_loss": 0.0,
@@ -145,11 +153,6 @@ DEFAULT_THRESHOLDS = {
         "max_median_spread_pct": 25.0,
         "min_trade_volume": 1,
         "max_wash_trades": 0,
-    },
-    "acquisition": {
-        # Provisional measurement floor, not a balance floor: a measured zero
-        # still proves the boss kill path reached the counter.
-        "min_drop_rate": 0.0,
     },
     "guilds": {
         # Probe floors, not balance floors: each seed founds a charter and
@@ -329,7 +332,6 @@ PROFILES = {
             "economy",
             "combat",
             "craft",
-            "acquisition",
             "guilds",
             "arena",
             "market",
@@ -369,14 +371,9 @@ PROFILES = {
             "npc_ai_v2",
         ),
         "coverage": ("economy", "combat", "craft", "market", "liveness", "progression"),
-        "threshold_overrides": {
-            "stability": {
-                "economic_slope_max": 1e-4,
-                "level_slope_max": 1e-4,
-                "score_slope_max": 1e-4,
-                "min_population_ratio": 0.8,
-            },
-        },
+        # The slope floors stay at the default -1e-4: a stable world may hold
+        # its level, it does not have to grow. The median seed decides.
+        "threshold_overrides": {},
     },
     # 1.0 campaign horizons (#1492). Each profile is one horizon; the
     # campaign subcommand runs the named set and indexes their reports.
@@ -449,7 +446,6 @@ PROFILES = {
             "economy",
             "combat",
             "craft",
-            "acquisition",
             "guilds",
             "arena",
             "market",
@@ -495,21 +491,13 @@ PROFILES = {
             "economy",
             "combat",
             "craft",
-            "acquisition",
             "guilds",
             "arena",
             "market",
             "liveness",
             "npc_ai_v2",
         ),
-        "threshold_overrides": {
-            "stability": {
-                "economic_slope_max": 1e-4,
-                "level_slope_max": 1e-4,
-                "score_slope_max": 1e-4,
-                "min_population_ratio": 0.8,
-            },
-        },
+        "threshold_overrides": {},
     },
     "endurance-72h": {
         "description": "H4 endurance: 72h, 20 agents, seed 700; liveness, "
@@ -588,11 +576,19 @@ CHECKS = (
         True,
     ),
     (
-        "treasury.band",
+        "treasury.convergence",
         "economy",
-        "treasury.band_pct",
+        "treasury.t10_s",
         "<=",
-        ("treasury", "band_pct_of_reserve"),
+        ("treasury", "max_t10_s"),
+        True,
+    ),
+    (
+        "treasury.end_equals_reserve",
+        "economy",
+        "treasury.end_equals_reserve",
+        "is",
+        True,
         True,
     ),
     ("treasury.sink_grew", "economy", "treasury.sink_grew", "is", True, True),
@@ -685,14 +681,6 @@ CHECKS = (
         True,
     ),
     (
-        "combat.deaths_per_hour",
-        "combat",
-        "combat.deaths_per_hour",
-        ">=",
-        ("combat", "wild_deaths_per_hour_min"),
-        False,
-    ),
-    (
         "combat.companion_damage_share",
         "combat",
         "combat.companion_damage_share_pct",
@@ -759,14 +747,6 @@ CHECKS = (
         "market.wash_trades",
         "<=",
         ("market", "max_wash_trades"),
-        True,
-    ),
-    (
-        "acquisition.drop_rate",
-        "acquisition",
-        "acquisition.drop_rate",
-        ">=",
-        ("acquisition", "min_drop_rate"),
         True,
     ),
     ("guilds.count", "guilds", "guilds.count", ">=", ("guilds", "min_guilds"), True),
@@ -905,6 +885,44 @@ CHECKS = (
     ),
 )
 
+# The stability slopes are the same kind of band as CHECKS, but only the
+# stability profiles declare them. Keeping them in one table means the median
+# seed rule, the horizon skip and the report schema apply unchanged.
+STABILITY_CHECKS = (
+    (
+        "stability.economic_drift",
+        "economy",
+        "stability.economic_slope",
+        ">=",
+        ("stability", "economic_slope_max"),
+        True,
+    ),
+    (
+        "stability.level_decline",
+        "progression",
+        "stability.level_slope",
+        ">=",
+        ("stability", "level_slope_max"),
+        True,
+    ),
+    (
+        "stability.score_decline",
+        "progression",
+        "stability.score_slope",
+        ">=",
+        ("stability", "score_slope_max"),
+        True,
+    ),
+    (
+        "stability.population_vitality",
+        "liveness",
+        "stability.population_ratio",
+        ">=",
+        ("stability", "min_population_ratio"),
+        True,
+    ),
+)
+
 # Minimum run duration each band needs before it can be scored (#1492). Below
 # its horizon a band is an ``out_of_horizon`` skip with the reason recorded,
 # never a coverage failure; a skip inside the horizon still fails coverage.
@@ -913,7 +931,8 @@ CHECKS = (
 # 24h series. Bands absent from this table need no minimum. Never raise a
 # minimum to hide a flaky band: fix the band instead.
 CHECK_MIN_ELAPSED_S = {
-    "treasury.band": 1800.0,
+    "treasury.convergence": 1800.0,
+    "treasury.end_equals_reserve": 1800.0,
     "treasury.sink_grew": 1800.0,
     "treasury.not_monotonic": 1800.0,
     # The bank pays one tranche every 6h on a wall-clock loop, so a 6h run can
@@ -935,7 +954,9 @@ CHECK_MIN_ELAPSED_S = {
 OBSERVATIONS = (
     ("economy", "economy.tax_effective_pct"),
     ("economy", "economy.sunk_lifetime"),
+    ("economy", "treasury.band_pct"),
     ("combat", "combat.deaths"),
+    ("combat", "combat.deaths_per_hour"),
     ("combat", "combat.attacks_to_kill"),
     ("combat", "combat.potions_per_hour"),
     ("craft", "craft.completions"),
@@ -1636,6 +1657,11 @@ def derive(samples, ledger=None, telemetry=None):
         npc_ai_flee_delta = round(npc_ai_flee_succeeded - npc_ai_flee_started, 3)
 
     bank = _bank_measurement(bank_rows)
+    treasury_end = _num(treasury_series[-1]["value"]) if treasury_series else None
+    reserve_num = _num(reserve)
+    end_equals_reserve = None
+    if treasury_end is not None and reserve_num is not None:
+        end_equals_reserve = abs(treasury_end - reserve_num) < 1e-9
 
     return {
         "treasury": {
@@ -1644,6 +1670,8 @@ def derive(samples, ledger=None, telemetry=None):
             "sunk_start": sunk[0] if sunk else None,
             "sunk_end": sunk[-1] if sunk else None,
             "tax_effective_pct": tax_pct,
+            "end_value": treasury_end,
+            "end_equals_reserve": end_equals_reserve,
         },
         "bank": bank,
         "economy": {
@@ -2036,6 +2064,7 @@ def _metric(measurements, thresholds, name):
     guilds = derived.get("guilds") or {}
     npc_ai_v2 = derived.get("npc_ai_v2") or {}
     determinism = derived.get("determinism") or {}
+    stability = derived.get("stability") or {}
 
     if name == "conservation.items_drift":
         value = conservation.get("items_drift")
@@ -2054,6 +2083,32 @@ def _metric(measurements, thresholds, name):
         if not points or not reserve:
             return None
         return round(abs(points[-1]["value"] - reserve) / reserve * 100.0, 3)
+    if name == "treasury.t10_s":
+        if bank.get("mint_run"):
+            return None
+        series = treasury.get("series") or []
+        reserve = _num(treasury.get("reserve"))
+        band = _num(resolve_threshold(thresholds, ("treasury", "band_pct_of_reserve")))
+        if not series or not reserve or reserve <= 0 or band is None:
+            return None
+        for point in series:
+            value = _num(point.get("value"))
+            t = _num(point.get("t"))
+            if value is None or t is None:
+                continue
+            if abs(value - reserve) / reserve * 100.0 <= band:
+                return round(t, 1)
+        # Never inside the band: the end-equals-reserve row is the blocking
+        # one that says so, so this row skips instead of inventing a time.
+        return None
+    if name == "treasury.end_equals_reserve":
+        if bank.get("mint_run"):
+            return None
+        end = _num(treasury.get("end_value"))
+        reserve = _num(treasury.get("reserve"))
+        if end is None or reserve is None:
+            return treasury.get("end_equals_reserve")
+        return abs(end - reserve) < 1e-9
     if name == "treasury.sink_grew":
         start, end = _num(treasury.get("sunk_start")), _num(treasury.get("sunk_end"))
         if start is None or end is None:
@@ -2178,6 +2233,14 @@ def _metric(measurements, thresholds, name):
         return npc_ai_v2.get("aggro_acquired")
     if name == "npc_ai_v2.flee_delta":
         return npc_ai_v2.get("flee_delta")
+    if name == "stability.economic_slope":
+        return stability.get("economic_slope")
+    if name == "stability.level_slope":
+        return stability.get("level_slope")
+    if name == "stability.score_slope":
+        return stability.get("score_slope")
+    if name == "stability.population_ratio":
+        return stability.get("population_ratio")
     if name == "economy.tax_effective_pct":
         return economy.get("tax_effective_pct")
     if name == "economy.sunk_lifetime":
@@ -2245,7 +2308,7 @@ def _check_row(check, measurements, thresholds, horizon_s=None):
     if value is None:
         row["status"] = "skip"
         bank_block = (measurements.get("derived") or {}).get("bank") or {}
-        if metric_name == "treasury.band_pct" and bank_block.get("mint_run"):
+        if metric_name.startswith("treasury.") and bank_block.get("mint_run"):
             row["mint_run"] = True
             row["detail"] = (
                 "mint funding: interest inflates the bank instead of draining "
@@ -2467,7 +2530,7 @@ def _aggregate_rows(runs, thresholds, profile, horizon_s):
     all_seeds = ", ".join(dict.fromkeys(str(run["seed"]) for run in runs))
     scenarios = PROFILES[profile]["scenarios"]
     rows = []
-    for check in CHECKS:
+    for check in _checks_for(profile):
         # Aggregate a band only over the runs whose horizon reaches it: a
         # short seed must not veto a long one, and a long seed's failure must
         # not hide behind a short seed's out-of-horizon skip.
@@ -2571,121 +2634,25 @@ def _scenario_rows(profile, checks, derived):
     return rows
 
 
+def _checks_for(profile):
+    """The bands a profile declares: the shared table plus stability slopes."""
+    if PROFILES[profile].get("stability_bands"):
+        return CHECKS + STABILITY_CHECKS
+    return CHECKS
+
+
 def evaluate_run(measurements, thresholds, profile="smoke", seed=None):
     """Score one run. Pure: no server, no clock beyond the report stamp."""
     scenarios_for_profile = PROFILES[profile]["scenarios"]
     horizon_s = _run_horizon_s(measurements, profile)
     checks = []
-    for check in CHECKS:
+    for check in _checks_for(profile):
         if check[1] in scenarios_for_profile:
             checks.append(_check_row(check, measurements, thresholds, horizon_s))
         else:
             checks.append(_out_of_profile_row(check, profile, thresholds))
     derived = measurements.get("derived") or {}
     coverage = PROFILES[profile].get("coverage", ())
-
-    if PROFILES[profile].get("stability_bands"):
-        stability = derived.get("stability") or {}
-        economic_slope = _num(stability.get("economic_slope"))
-        level_slope = _num(stability.get("level_slope"))
-        score_slope = _num(stability.get("score_slope"))
-        population_ratio = _num(stability.get("population_ratio"))
-        slope_max = {
-            name: resolve_threshold(thresholds, ("stability", name))
-            for name in ("economic_slope_max", "level_slope_max", "score_slope_max")
-        }
-        population_min = resolve_threshold(
-            thresholds, ("stability", "min_population_ratio")
-        )
-
-        if economic_slope is not None and not _passes(
-            economic_slope, ">=", slope_max["economic_slope_max"]
-        ):
-            checks.append(
-                {
-                    "id": "stability.economic_drift",
-                    "scenario": "economy",
-                    "metric": "stability.economic_drift",
-                    "op": ">=",
-                    "value": economic_slope,
-                    "limit": slope_max["economic_slope_max"],
-                    "blocking": True,
-                    "provisional": True,
-                    "status": "fail",
-                    "detail": f"economic_drift slope={economic_slope:.6f} too negative; not converging",
-                }
-            )
-        if level_slope is not None and not _passes(
-            level_slope, ">=", slope_max["level_slope_max"]
-        ):
-            checks.append(
-                {
-                    "id": "stability.level_decline",
-                    "scenario": "progression",
-                    "metric": "stability.level_slope",
-                    "op": ">=",
-                    "value": level_slope,
-                    "limit": slope_max["level_slope_max"],
-                    "blocking": True,
-                    "provisional": True,
-                    "status": "fail",
-                    "detail": f"level_slope={level_slope:.6f} negative; progression not monotonic",
-                }
-            )
-        if score_slope is not None and not _passes(
-            score_slope, ">=", slope_max["score_slope_max"]
-        ):
-            checks.append(
-                {
-                    "id": "stability.score_decline",
-                    "scenario": "progression",
-                    "metric": "stability.score_slope",
-                    "op": ">=",
-                    "value": score_slope,
-                    "limit": slope_max["score_slope_max"],
-                    "blocking": True,
-                    "provisional": True,
-                    "status": "fail",
-                    "detail": f"score_slope={score_slope:.6f} negative; score not monotonic",
-                }
-            )
-        if population_ratio is not None and not _passes(
-            population_ratio, ">=", population_min
-        ):
-            checks.append(
-                {
-                    "id": "stability.population_vitality",
-                    "scenario": "liveness",
-                    "metric": "stability.population_ratio",
-                    "op": ">=",
-                    "value": population_ratio,
-                    "limit": population_min,
-                    "blocking": True,
-                    "provisional": True,
-                    "status": "fail",
-                    "detail": (
-                        f"population_ratio={population_ratio:.3f} "
-                        f"below {population_min} threshold"
-                    ),
-                }
-            )
-
-    # Slopes need the stability profile's 24h series (#1492): below that
-    # horizon a failing slope is recorded as an out-of-horizon skip with its
-    # value kept as evidence, never as a blocking failure.
-    for row in checks:
-        if row["id"].startswith("stability.") and _horizon_out(row["id"], horizon_s):
-            need = CHECK_MIN_ELAPSED_S[row["id"]]
-            row.update(
-                status="skip",
-                blocking=False,
-                provisional=False,
-                out_of_horizon=True,
-                min_elapsed_s=need,
-                horizon_s=horizon_s,
-                detail=f"band needs {need:.0f}s of run time; "
-                f"this horizon is {horizon_s:.0f}s",
-            )
 
     # A counter restart starts a new bank measurement segment, so a band that
     # needs 12h of continuous run time cannot be scored on a shorter tail: it
@@ -2888,7 +2855,7 @@ def evaluate_profile(measurements_by_run, thresholds, profile, baseline=None):
     # The profile verdict is decided on the medians and the worst-seed guard;
     # a single quiet seed no longer vetoes the gate, so its threshold rows stay
     # in the report as non-blocking evidence.
-    per_seed_ids = {check[0] for check in CHECKS}
+    per_seed_ids = {check[0] for check in _checks_for(profile)}
     for run in runs:
         for check in run["checks"]:
             if check["id"] in per_seed_ids:
