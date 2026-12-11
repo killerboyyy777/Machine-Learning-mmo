@@ -7,6 +7,7 @@ materials, plus the craft counters, mastery, discovery and tier rewards.
 """
 
 import asyncio
+import copy
 import os
 import sys
 import time
@@ -299,6 +300,9 @@ def test_craft_ledger_counts_take_complete_cancel():
     original_send = srv.send
     original_points = srv.award_points_to_name
     original_xp = srv.award_xp
+    original_feed = list(srv.craft_feed)
+    original_seq = srv.craft_feed_seq
+    original_acquisition = copy.deepcopy(srv.ACQUISITION_STATS)
 
     async def capture(player, payload):
         return None
@@ -340,6 +344,10 @@ def test_craft_ledger_counts_take_complete_cancel():
         srv.award_xp = original_xp
         unplayer(player)
         srv.SCORES.pop(player.name.lower(), None)
+        srv.craft_feed[:] = original_feed
+        srv.craft_feed_seq = original_seq
+        srv.ACQUISITION_STATS.clear()
+        srv.ACQUISITION_STATS.update(original_acquisition)
         for key in srv.CRAFT_LEDGER:
             srv.CRAFT_LEDGER[key] = 0
     print("CRAFT_LEDGER_SERVER_OK")

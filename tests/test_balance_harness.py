@@ -2588,26 +2588,38 @@ def test_craft_ledger_identity_and_restart_segment():
     leaked = dict(end, completed=11)
     ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, leaked)])
     assert ledger["craft_input_loss"] == 1, ledger
-    excess = dict(end, refunded=15)
-    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, excess)])
+    # Escrow carried into the window may come back without reading as excess.
+    carried = dict(end, refunded=15)
+    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, carried)])
+    assert ledger["craft_refund_excess"] == 0, ledger
+    # With no carried escrow the same refund is a real excess.
+    no_carry = dict(start, in_flight=0)
+    ledger = bal._ledger(
+        [_craft_sample(0, no_carry), _craft_sample(10, dict(end, refunded=15))]
+    )
     assert ledger["craft_refund_excess"] == 2, ledger
+    # A take that is still in flight is not a loss.
+    opened = dict(start, taken=11, in_flight=3)
+    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, opened)])
+    assert ledger["craft_input_loss"] == 0, ledger
+    # A carried job that finishes: the in-flight delta must cancel its inputs.
+    carried_start = dict(start, completed=0, in_flight=2)
+    carried_end = dict(carried_start, completed=2, in_flight=0)
+    ledger = bal._ledger(
+        [_craft_sample(0, carried_start), _craft_sample(10, carried_end)]
+    )
+    assert ledger["craft_input_loss"] == 0, ledger
     # A server restart resets the counters; the post-restart segment is used.
-    # in_flight is a gauge of saved jobs, so a job carried across the restart
-    # still cancels out when it finishes in the window.
-    restart = {
-        "taken": 0,
-        "completed": 0,
-        "burned": 0,
-        "refunded": 0,
-        "negative_inventory": 0,
-        "in_flight": 1,
-    }
-    later = dict(restart, taken=1, completed=1, in_flight=1)
+    restart = dict(start, taken=0, completed=0, burned=0, refunded=0, in_flight=2)
+    later = dict(restart, taken=1, completed=2, in_flight=1)
     ledger = bal._ledger(
         [_craft_sample(0, start), _craft_sample(10, restart), _craft_sample(20, later)]
     )
     assert ledger["craft_escrowed_total"] == 1, ledger
     assert ledger["craft_input_loss"] == 0, ledger
+    # A partial block is no measurement, never a false loss.
+    partial = {k: v for k, v in end.items() if k != "in_flight"}
+    assert bal._ledger([_craft_sample(0, start), _craft_sample(10, partial)]) == {}
     print("CRAFT_LEDGER_OK")
 
 
@@ -2640,6 +2652,27 @@ def test_guild_probe_completed_is_the_blocking_row():
         broken["samples"], LEDGER, bal._telemetry(broken["samples"])
     )
     report = bal.evaluate_run(broken, bal.load_thresholds(profile="gate"), "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["guilds.probe_completed"]["status"] == "fail", rows[
+        "guilds.probe_completed"
+    ]
+    # A completed probe over an empty snapshot is a contradiction, not a pass.
+    empty_world = copy.deepcopy(measurements)
+    empty_world["samples"][-1]["state"]["guilds"] = {
+        "count": 0,
+        "members_total": 0,
+        "vault_gold_total": 0,
+        "vault_items_total": 0,
+        "audit_entries": 0,
+        "vault_gold_in_total": 0,
+        "vault_gold_out_total": 0,
+    }
+    empty_world["derived"] = bal.derive(
+        empty_world["samples"], LEDGER, bal._telemetry(empty_world["samples"])
+    )
+    report = bal.evaluate_run(
+        empty_world, bal.load_thresholds(profile="gate"), "gate", 700
+    )
     rows = {row["id"]: row for row in report["checks"]}
     assert rows["guilds.probe_completed"]["status"] == "fail", rows[
         "guilds.probe_completed"

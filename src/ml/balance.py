@@ -1186,6 +1186,23 @@ def _vault_drift(stats):
     return round(gold_in - gold_out - held, 3)
 
 
+def _probe_completed(guild_stats, probe):
+    """The probe finished and its peak snapshot shows the charter it drove.
+
+    A completed probe over an empty snapshot is a contradiction, not a pass:
+    the six charter readings stay non-blocking evidence, so this boolean
+    carries their minimum.
+    """
+    raw = probe.get("completed")
+    if raw is None:
+        return None
+    if not raw:
+        return False
+    count = _num(guild_stats.get("count")) or 0.0
+    gold_in = _num(guild_stats.get("vault_gold_in_total")) or 0.0
+    return count >= 1 and gold_in >= 1
+
+
 def _guild_skip_reason(probe):
     if probe.get("skipped"):
         return f"{GUILD_SURFACE_ISSUE} {probe['skipped']}"
@@ -1319,10 +1336,15 @@ def _ledger(samples):
     overdraw = delta("negative_inventory")
     if None in (taken, completed, burned, refunded, overdraw):
         return {}
-    in_flight = int(end.get("in_flight") or 0) - int(base.get("in_flight") or 0)
+    if base.get("in_flight") is None or end.get("in_flight") is None:
+        return {}
+    in_flight_start = int(base["in_flight"])
+    in_flight = int(end["in_flight"]) - in_flight_start
     return {
         "craft_input_loss": taken - completed - burned - refunded - in_flight,
-        "craft_refund_excess": max(0, refunded - taken),
+        # Escrow carried into the window may legitimately come back, so the
+        # excess is measured against what this window could refund.
+        "craft_refund_excess": max(0, refunded - taken - in_flight_start),
         "negative_inventory": overdraw,
         "craft_refunded_total": refunded,
         "craft_escrowed_total": taken,
@@ -1817,7 +1839,7 @@ def derive(samples, ledger=None, telemetry=None):
             "invites_pending": _num(guild_stats.get("invites_pending")),
             "conservation_drift": _vault_drift(guild_stats),
             "gold_conserved": guild_probe.get("gold_conserved"),
-            "probe_completed": guild_probe.get("completed"),
+            "probe_completed": _probe_completed(guild_stats, guild_probe),
             "steps": _num(guild_probe.get("steps")),
             "skip_reason": _guild_skip_reason(guild_probe),
         },
@@ -3264,7 +3286,7 @@ async def _guild_sample(args, cond, seed, started, seen_death_ids=None):
     try:
         probe = await run_guild_probe(args.url, args.http_url, seed, fetch_state)
     except Exception as exc:  # noqa: BLE001 - a probe crash must fail the gate
-        probe = {"error": f"{type(exc).__name__}: {exc}"}
+        probe = {"error": f"{type(exc).__name__}: {exc}", "completed": False}
     for problem in probe.get("problems") or []:
         print(f"[balance] guild probe problem: {problem}", flush=True)
     print(

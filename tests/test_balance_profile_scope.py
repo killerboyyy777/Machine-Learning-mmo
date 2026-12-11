@@ -184,7 +184,18 @@ def test_smoke_ignores_guild_bands():
 def test_gate_scores_every_guild_band():
     measurements = _measurement(_derived())
     thresholds = bal.load_thresholds(profile="gate")
-    blocking = {check[0]: check[5] for check in bal.CHECKS}
+    blocking = {
+        "guilds.count": False,
+        "guilds.members": False,
+        "guilds.vault_gold_in": False,
+        "guilds.vault_gold_out": False,
+        "guilds.vault_items": False,
+        "guilds.audit_entries": False,
+        "guilds.conservation": True,
+        "guilds.gold_conserved": True,
+        "guilds.probe_completed": True,
+    }
+    assert set(blocking) == set(_guild_ids())
 
     run = bal.evaluate_run(measurements, thresholds, "gate", 700)
     rows = _rows(run)
