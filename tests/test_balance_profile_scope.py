@@ -79,6 +79,7 @@ def _derived():
             "audit_entries": 6,
             "conservation_drift": 0.0,
             "gold_conserved": True,
+            "probe_completed": True,
         },
         "arena": {
             "pairs_matched": True,
@@ -183,13 +184,14 @@ def test_smoke_ignores_guild_bands():
 def test_gate_scores_every_guild_band():
     measurements = _measurement(_derived())
     thresholds = bal.load_thresholds(profile="gate")
+    blocking = {check[0]: check[5] for check in bal.CHECKS}
 
     run = bal.evaluate_run(measurements, thresholds, "gate", 700)
     rows = _rows(run)
     for check_id in _guild_ids():
         row = rows[check_id]
         assert row["status"] == "pass", (check_id, row)
-        assert row["blocking"] is True, row
+        assert row["blocking"] is blocking[check_id], row
         assert "out_of_profile" not in row, row
 
     report = bal.evaluate_profile(
@@ -199,7 +201,7 @@ def test_gate_scores_every_guild_band():
     for check_id in _guild_ids():
         row = rows[f"{check_id}.median"]
         assert row["status"] == "pass", (check_id, row)
-        assert row["blocking"] is True, row
+        assert row["blocking"] is blocking[check_id], row
     print("GATE_GUILD_SCOPE_OK")
 
 

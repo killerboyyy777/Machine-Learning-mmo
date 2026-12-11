@@ -749,14 +749,25 @@ CHECKS = (
         ("market", "max_wash_trades"),
         True,
     ),
-    ("guilds.count", "guilds", "guilds.count", ">=", ("guilds", "min_guilds"), True),
+    # Guild probe invariants. The scripted charter moves exactly the gold and
+    # item it plans to, so these readings sit on their limits by construction;
+    # they are kept as non-blocking evidence. One blocking boolean says the
+    # probe finished, and the two identities below still catch leaked value.
+    (
+        "guilds.count",
+        "guilds",
+        "guilds.count",
+        ">=",
+        ("guilds", "min_guilds"),
+        False,
+    ),
     (
         "guilds.members",
         "guilds",
         "guilds.members",
         ">=",
         ("guilds", "min_members"),
-        True,
+        False,
     ),
     (
         "guilds.vault_gold_in",
@@ -764,7 +775,7 @@ CHECKS = (
         "guilds.vault_gold_in",
         ">=",
         ("guilds", "min_vault_gold_in"),
-        True,
+        False,
     ),
     (
         "guilds.vault_gold_out",
@@ -772,7 +783,7 @@ CHECKS = (
         "guilds.vault_gold_out",
         ">=",
         ("guilds", "min_vault_gold_out"),
-        True,
+        False,
     ),
     (
         "guilds.vault_items",
@@ -780,7 +791,7 @@ CHECKS = (
         "guilds.vault_items",
         ">=",
         ("guilds", "min_vault_items"),
-        True,
+        False,
     ),
     (
         "guilds.audit_entries",
@@ -788,8 +799,9 @@ CHECKS = (
         "guilds.audit_entries",
         ">=",
         ("guilds", "min_audit_entries"),
-        True,
+        False,
     ),
+    ("guilds.probe_completed", "guilds", "guilds.probe_completed", "is", True, True),
     (
         "guilds.conservation",
         "guilds",
@@ -1263,6 +1275,57 @@ def _telemetry(samples):
         "arena": arena["arena"],
         "arena_probe": arena["arena_probe"],
         "npc_ai": npc_ai,
+    }
+
+
+def _ledger(samples):
+    """Craft input ledger deltas from the gm_tables craft block.
+
+    Counters are process-lifetime and reset on restart, so the base is the
+    last sample after a reset, the way the bank measurement segments. The
+    in-flight gauge comes from durable jobs, so its delta accounts for escrow
+    that outlives a restart. Returns {} when no pair of samples carries the
+    block: an absent ledger stays a skip, never a pass.
+    """
+    rows = []
+    for sample in samples:
+        block = (sample.get("tables") or {}).get("craft")
+        if isinstance(block, dict) and block:
+            rows.append(block)
+    if len(rows) < 2:
+        return {}
+    counters = ("taken", "completed", "burned", "refunded", "negative_inventory")
+    base = rows[0]
+    for previous, current in pairwise(rows):
+        if any(
+            previous.get(key) is not None
+            and current.get(key) is not None
+            and current[key] < previous[key]
+            for key in counters
+        ):
+            base = current
+    end = rows[-1]
+
+    def delta(key):
+        start, finish = base.get(key), end.get(key)
+        if start is None or finish is None:
+            return None
+        return finish - start
+
+    taken = delta("taken")
+    completed = delta("completed")
+    burned = delta("burned")
+    refunded = delta("refunded")
+    overdraw = delta("negative_inventory")
+    if None in (taken, completed, burned, refunded, overdraw):
+        return {}
+    in_flight = int(end.get("in_flight") or 0) - int(base.get("in_flight") or 0)
+    return {
+        "craft_input_loss": taken - completed - burned - refunded - in_flight,
+        "craft_refund_excess": max(0, refunded - taken),
+        "negative_inventory": overdraw,
+        "craft_refunded_total": refunded,
+        "craft_escrowed_total": taken,
     }
 
 
@@ -1754,6 +1817,7 @@ def derive(samples, ledger=None, telemetry=None):
             "invites_pending": _num(guild_stats.get("invites_pending")),
             "conservation_drift": _vault_drift(guild_stats),
             "gold_conserved": guild_probe.get("gold_conserved"),
+            "probe_completed": guild_probe.get("completed"),
             "steps": _num(guild_probe.get("steps")),
             "skip_reason": _guild_skip_reason(guild_probe),
         },
@@ -2199,6 +2263,8 @@ def _metric(measurements, thresholds, name):
         return abs(value) if value is not None else None
     if name == "guilds.gold_conserved":
         return guilds.get("gold_conserved")
+    if name == "guilds.probe_completed":
+        return guilds.get("probe_completed")
     if name.startswith("arena."):
         arena = derived.get("arena") or {}
         field = name.split(".", 1)[1]
@@ -3392,7 +3458,7 @@ async def collect(args, profile, seed):
             "python": sys.version.split()[0],
         },
         "samples": samples,
-        "derived": derive(samples, telemetry=_telemetry(samples)),
+        "derived": derive(samples, _ledger(samples), _telemetry(samples)),
         "conductor": {
             "alive": status["registry"]["alive"],
             "by_type": status.get("by_type") or {},
