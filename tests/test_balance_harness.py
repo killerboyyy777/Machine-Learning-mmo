@@ -2358,6 +2358,47 @@ def test_bank_wall_clock_gauges_leave_the_fingerprint():
     print("BANK_WALL_CLOCK_FINGERPRINT_OK")
 
 
+def test_npc_and_acquisition_wall_clock_gauges_leave_the_fingerprint():
+    tables = {
+        "npc_ai": {"since": 10.0, "time_in_combat_s": 6.015, "aggro_acquired": 3},
+        "acquisition": {
+            "sources": {
+                "shop": {
+                    "earned": 1,
+                    "attempts": 2,
+                    "first_earn_at": 11.0,
+                    "first_earn_s": 3.8,
+                }
+            }
+        },
+    }
+    view, gauges = bal._split_wall_clock(tables)
+    assert view == {
+        "npc_ai": {"aggro_acquired": 3},
+        "acquisition": {"sources": {"shop": {"earned": 1, "attempts": 2}}},
+    }, view
+    assert gauges["npc_ai.time_in_combat_s"] == 6.015, gauges
+    assert gauges["acquisition.sources.first_earn_s"] == {"shop": 3.8}, gauges
+    shifted = {
+        "npc_ai": {"since": 99.0, "time_in_combat_s": 1.0, "aggro_acquired": 3},
+        "acquisition": {
+            "sources": {
+                "shop": {
+                    "earned": 1,
+                    "attempts": 2,
+                    "first_earn_at": 99.0,
+                    "first_earn_s": 9.9,
+                }
+            }
+        },
+    }
+    assert bal.fingerprint(tables, [4]) == bal.fingerprint(shifted, [4])
+    moved = copy.deepcopy(tables)
+    moved["npc_ai"]["aggro_acquired"] = 4
+    assert bal.fingerprint(tables, [4]) != bal.fingerprint(moved, [4])
+    print("NPC_ACQUISITION_WALL_CLOCK_FINGERPRINT_OK")
+
+
 def main():
     test_conservation_identity()
     test_derive_metrics()
@@ -2385,6 +2426,7 @@ def main():
     test_bank_interest_mint_run_is_labelled()
     test_bank_interest_horizon_and_restart()
     test_bank_wall_clock_gauges_leave_the_fingerprint()
+    test_npc_and_acquisition_wall_clock_gauges_leave_the_fingerprint()
     test_stability_slope_below_horizon_is_not_a_coverage_failure()
     test_stability_24h_scores_the_slope_bands()
     test_mixed_horizons_keep_a_long_run_failure()
