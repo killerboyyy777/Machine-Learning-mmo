@@ -401,6 +401,16 @@ PROFILES = {
         "scenarios": ("determinism",),
         "coverage": ("determinism",),
         "threshold_overrides": {},
+        # A live run does not control the command/tick interleaving and the
+        # fingerprint includes the episode count, so exact same-seed equality
+        # is recorded as an observation, not a gate (#1561). Determinism is
+        # promised for a replay under a fixed interleaving.
+        "out_of_scope": {
+            "determinism": "#1561: live same-seed fingerprint equality is not "
+            "promised; the world is deterministic only under a fixed "
+            "command/tick interleaving, and the fingerprint includes the "
+            "episode count",
+        },
     },
     "gate-12h": {
         "description": "H2 extended gate: full matrix, 12h, seeds 700-704",
@@ -2776,8 +2786,12 @@ def _summarize(checks):
     }
 
 
-def _determinism_checks(measurements_by_run, runs):
-    """One same-seed fingerprint check per seed (skipped without repeats)."""
+def _determinism_checks(measurements_by_run, runs, out_of_scope=None):
+    """One same-seed fingerprint check per seed (skipped without repeats).
+
+    ``out_of_scope`` records why a profile keeps the result as a non-blocking
+    observation instead of a gate (#1561).
+    """
     by_seed = {}
     for entry, run in zip(measurements_by_run, runs, strict=False):
         measurements = entry.get("measurements", entry)
@@ -2820,11 +2834,13 @@ def _determinism_checks(measurements_by_run, runs):
             "limit": True,
             # A single run cannot prove determinism: without a repeat the
             # check is an explicit skip, not a blocking verdict (#1492).
-            "blocking": len(fingerprints) >= 2,
+            "blocking": len(fingerprints) >= 2 and not out_of_scope,
             "provisional": True,
             "status": status,
             "detail": detail,
         }
+        if out_of_scope:
+            row["out_of_scope"] = out_of_scope
         if len(fingerprints) < 2:
             row.update(
                 out_of_horizon=True,
@@ -2845,7 +2861,11 @@ def evaluate_profile(measurements_by_run, thresholds, profile, baseline=None):
 
     determinism_on = bool((thresholds.get("determinism") or {}).get("enabled", True))
     if runs and determinism_on and "determinism" in PROFILES[profile]["scenarios"]:
-        repeat_checks = _determinism_checks(measurements_by_run, runs)
+        repeat_checks = _determinism_checks(
+            measurements_by_run,
+            runs,
+            (PROFILES[profile].get("out_of_scope") or {}).get("determinism"),
+        )
         for index, run in enumerate(runs):
             seed = run["seed"]
             own = [

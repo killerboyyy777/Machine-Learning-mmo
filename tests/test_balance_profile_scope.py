@@ -3,6 +3,7 @@
 Run from the repo root with python tests/test_balance_profile_scope.py.
 """
 
+import copy
 import os
 import sys
 
@@ -200,6 +201,37 @@ def test_gate_scores_every_guild_band():
     print("GATE_GUILD_SCOPE_OK")
 
 
+def _determinism_report(profile, fingerprints):
+    entries = []
+    for value in fingerprints:
+        measurements = _measurement(copy.deepcopy(_derived()))
+        measurements["derived"]["determinism"] = {"fingerprint": value}
+        entries.append({"seed": 700, "measurements": measurements})
+    return bal.evaluate_profile(entries, bal.load_thresholds(profile=profile), profile)
+
+
+def test_h0_determinism_is_a_non_blocking_observation():
+    # #1561: live same-seed equality is not promised, so H0 records the
+    # fingerprints and their disagreement without failing the campaign.
+    report = _determinism_report("determinism-1h", ["aaaa", "bbbb"])
+    det = [c for c in report["checks"] if c["id"] == "determinism.same_seed.700"]
+    assert len(det) == 1, det
+    row = det[0]
+    assert row["status"] == "fail", row
+    assert row["value"] is False, row
+    assert row["blocking"] is False, row
+    assert row["out_of_scope"].startswith("#1561"), row
+    assert report["summary"]["verdict"] == "PASS", report["summary"]
+    assert "determinism.same_seed.700" in report["summary"]["failing"], report[
+        "summary"
+    ]
+
+    # Every other profile keeps the blocking check.
+    gate = _determinism_report("gate", ["aaaa", "bbbb"])
+    assert gate["summary"]["verdict"] == "FAIL", gate["summary"]
+    print("H0_DETERMINISM_OBSERVATION_OK")
+
+
 def test_declared_scenario_without_data_fails_coverage():
     measurements = _measurement({"guilds": _zero_guilds()})
     report = bal.evaluate_run(
@@ -245,6 +277,7 @@ def test_every_profile_scores_only_declared_scenarios():
 def main():
     test_smoke_ignores_guild_bands()
     test_gate_scores_every_guild_band()
+    test_h0_determinism_is_a_non_blocking_observation()
     test_declared_scenario_without_data_fails_coverage()
     test_every_profile_scores_only_declared_scenarios()
     print("BALANCE_PROFILE_SCOPE_OK")

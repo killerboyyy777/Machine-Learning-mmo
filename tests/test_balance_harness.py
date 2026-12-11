@@ -1424,6 +1424,9 @@ def test_determinism_repeats():
         r for r in repeated["coverage"]["scenarios"] if r["name"] == "determinism"
     )
     assert row["status"] == "scored", row
+    det = [c for c in repeated["checks"] if c["id"] == "determinism.same_seed.700"]
+    assert len(det) == 1 and det[0]["blocking"] is False, det
+    assert det[0]["out_of_scope"].startswith("#1561"), det
 
     other = copy.deepcopy(measurements)
     other["derived"]["determinism"]["fingerprint"] = "different"
