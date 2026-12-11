@@ -1344,7 +1344,7 @@ def test_fingerprint_separates_wall_clock():
     tables = {
         "treasury": 700.0,
         "bank": {"last_tick": 100.0, "total": 50},
-        "npc_ai": {"since": 10.0, "aggro_acquired": 4},
+        "npc_ai": {"since": 10.0, "time_in_combat_s": 12.0, "aggro_acquired": 4},
         "intel": {
             "since": 5.0,
             "ages": {"oldest_age_s": 3.0},
@@ -1363,9 +1363,11 @@ def test_fingerprint_separates_wall_clock():
     shifted = copy.deepcopy(tables)
     shifted["bank"]["last_tick"] = 999.0
     shifted["npc_ai"]["since"] = 888.0
+    shifted["npc_ai"]["time_in_combat_s"] = 98.0
     shifted["intel"]["since"] = 777.0
     shifted["intel"]["ages"] = {"oldest_age_s": 1.0}
     shifted["acquisition"]["sources"]["boss"]["first_earn_at"] = 666.0
+    shifted["acquisition"]["sources"]["boss"]["first_earn_s"] = 14.0
     assert balance.fingerprint(tables, [70]) == balance.fingerprint(shifted, [70])
 
     changed = copy.deepcopy(tables)
@@ -1375,15 +1377,19 @@ def test_fingerprint_separates_wall_clock():
     gauges = balance.wall_clock_tables(tables)
     assert gauges["bank.last_tick"] == 100.0
     assert gauges["npc_ai.since"] == 10.0
+    assert gauges["npc_ai.time_in_combat_s"] == 12.0
     assert gauges["intel.since"] == 5.0
     assert gauges["acquisition.sources.first_earn_at"] == {"boss": 20.0}
+    assert gauges["acquisition.sources.first_earn_s"] == {"boss": 15.0}
     state = balance.simulation_tables(tables)
     assert "last_tick" not in state["bank"]
     assert "ages" not in state["intel"]
     assert state["intel"]["counters"] == {"logged": 2}
+    assert state["npc_ai"] == {"aggro_acquired": 4}
     boss = state["acquisition"]["sources"]["boss"]
     assert "first_earn_at" not in boss
-    assert boss["first_earn_s"] == 15.0
+    assert "first_earn_s" not in boss
+    assert boss["earned"] == 1
     print("SCALE_FINGERPRINT_OK")
 
 

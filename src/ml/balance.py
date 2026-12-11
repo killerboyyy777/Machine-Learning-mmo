@@ -1782,10 +1782,11 @@ WALL_CLOCK_TABLE_PATHS = (
     ("bank", "interest_paid_treasury"),
     ("bank", "interest_paid_mint"),
     ("npc_ai", "since"),
+    ("npc_ai", "time_in_combat_s"),
     ("intel", "since"),
     ("intel", "ages"),
 )
-ACQUISITION_WALL_CLOCK_KEY = "first_earn_at"
+ACQUISITION_WALL_CLOCK_KEYS = ("first_earn_at", "first_earn_s")
 
 
 def _split_wall_clock(tables):
@@ -1800,12 +1801,13 @@ def _split_wall_clock(tables):
             gauges[".".join(path)] = parent.pop(path[-1])
     sources = state.get("acquisition")
     if isinstance(sources, dict):
-        earned = {}
-        for name, row in (sources.get("sources") or {}).items():
-            if isinstance(row, dict) and ACQUISITION_WALL_CLOCK_KEY in row:
-                earned[name] = row.pop(ACQUISITION_WALL_CLOCK_KEY)
-        if earned:
-            gauges["acquisition.sources.first_earn_at"] = earned
+        for key in ACQUISITION_WALL_CLOCK_KEYS:
+            values = {}
+            for name, row in (sources.get("sources") or {}).items():
+                if isinstance(row, dict) and key in row:
+                    values[name] = row.pop(key)
+            if values:
+                gauges[f"acquisition.sources.{key}"] = values
     return state, gauges
 
 
