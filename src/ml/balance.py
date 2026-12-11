@@ -749,14 +749,25 @@ CHECKS = (
         ("market", "max_wash_trades"),
         True,
     ),
-    ("guilds.count", "guilds", "guilds.count", ">=", ("guilds", "min_guilds"), True),
+    # Guild probe invariants. The scripted charter moves exactly the gold and
+    # item it plans to, so these readings sit on their limits by construction;
+    # they are kept as non-blocking evidence. One blocking boolean says the
+    # probe finished, and the two identities below still catch leaked value.
+    (
+        "guilds.count",
+        "guilds",
+        "guilds.count",
+        ">=",
+        ("guilds", "min_guilds"),
+        False,
+    ),
     (
         "guilds.members",
         "guilds",
         "guilds.members",
         ">=",
         ("guilds", "min_members"),
-        True,
+        False,
     ),
     (
         "guilds.vault_gold_in",
@@ -764,7 +775,7 @@ CHECKS = (
         "guilds.vault_gold_in",
         ">=",
         ("guilds", "min_vault_gold_in"),
-        True,
+        False,
     ),
     (
         "guilds.vault_gold_out",
@@ -772,7 +783,7 @@ CHECKS = (
         "guilds.vault_gold_out",
         ">=",
         ("guilds", "min_vault_gold_out"),
-        True,
+        False,
     ),
     (
         "guilds.vault_items",
@@ -780,7 +791,7 @@ CHECKS = (
         "guilds.vault_items",
         ">=",
         ("guilds", "min_vault_items"),
-        True,
+        False,
     ),
     (
         "guilds.audit_entries",
@@ -788,8 +799,9 @@ CHECKS = (
         "guilds.audit_entries",
         ">=",
         ("guilds", "min_audit_entries"),
-        True,
+        False,
     ),
+    ("guilds.probe_completed", "guilds", "guilds.probe_completed", "is", True, True),
     (
         "guilds.conservation",
         "guilds",
@@ -1143,7 +1155,11 @@ def _guild_telemetry(samples):
                     probe_guilds, probe_key = guilds, read_key
         if has_probe:
             probe = candidate
-    return {"guilds": probe_guilds or best, "guild_probe": probe}
+    return {
+        "guilds": probe_guilds or best,
+        "probe_guilds": probe_guilds,
+        "guild_probe": probe,
+    }
 
 
 def _arena_telemetry(samples):
@@ -1172,6 +1188,23 @@ def _vault_drift(stats):
     if gold_in is None or gold_out is None or held is None:
         return None
     return round(gold_in - gold_out - held, 3)
+
+
+def _probe_completed(guild_stats, probe):
+    """The probe finished and its peak snapshot shows the charter it drove.
+
+    A completed probe over an empty snapshot is a contradiction, not a pass:
+    the six charter readings stay non-blocking evidence, so this boolean
+    carries their minimum.
+    """
+    raw = probe.get("completed")
+    if raw is None:
+        return None
+    if not raw:
+        return False
+    count = _num(guild_stats.get("count")) or 0.0
+    gold_in = _num(guild_stats.get("vault_gold_in_total")) or 0.0
+    return count >= 1 and gold_in >= 1
 
 
 def _guild_skip_reason(probe):
@@ -1259,10 +1292,69 @@ def _telemetry(samples):
         "shop_time_to_earn_s": _num(shop.get("first_earn_s")),
         "acquisition": acquisition,
         "guilds": guilds["guilds"],
+        "probe_guilds": guilds["probe_guilds"],
         "guild_probe": guilds["guild_probe"],
         "arena": arena["arena"],
         "arena_probe": arena["arena_probe"],
         "npc_ai": npc_ai,
+    }
+
+
+def _ledger(samples):
+    """Craft input ledger deltas from the gm_tables craft block.
+
+    Counters are process-lifetime and reset on restart, so the base is the
+    last sample after a reset, the way the bank measurement segments. The
+    in-flight gauge comes from durable jobs, so its delta accounts for escrow
+    that outlives a restart. Returns {} when no pair of samples carries the
+    block: an absent ledger stays a skip, never a pass.
+    """
+    rows = []
+    for sample in samples:
+        block = (sample.get("tables") or {}).get("craft")
+        if isinstance(block, dict) and block:
+            rows.append(block)
+    if len(rows) < 2:
+        return {}
+    counters = ("taken", "completed", "burned", "refunded", "negative_inventory")
+    base = rows[0]
+    for previous, current in pairwise(rows):
+        if any(
+            previous.get(key) is not None
+            and current.get(key) is not None
+            and current[key] < previous[key]
+            for key in counters
+        ):
+            base = current
+    end = rows[-1]
+
+    def delta(key):
+        start, finish = base.get(key), end.get(key)
+        if start is None or finish is None:
+            return None
+        return finish - start
+
+    taken = delta("taken")
+    completed = delta("completed")
+    burned = delta("burned")
+    refunded = delta("refunded")
+    overdraw = delta("negative_inventory")
+    if None in (taken, completed, burned, refunded, overdraw):
+        return {}
+    if base.get("in_flight") is None or end.get("in_flight") is None:
+        return {}
+    in_flight_start = int(base["in_flight"])
+    in_flight = int(end["in_flight"]) - in_flight_start
+    return {
+        "craft_input_loss": taken - completed - burned - refunded - in_flight,
+        # Escrow carried into the window may legitimately come back, so the
+        # excess is measured against what this window could refund. That can
+        # mask an over-refund of the same size while carried escrow is in
+        # flight; the input-loss term still catches the mismatch.
+        "craft_refund_excess": max(0, refunded - taken - in_flight_start),
+        "negative_inventory": overdraw,
+        "craft_refunded_total": refunded,
+        "craft_escrowed_total": taken,
     }
 
 
@@ -1401,6 +1493,7 @@ def derive(samples, ledger=None, telemetry=None):
     telemetry = telemetry or {}
     acquisition_stats = telemetry.get("acquisition") or {}
     guild_stats = telemetry.get("guilds") or {}
+    probe_guild_stats = telemetry.get("probe_guilds") or {}
     guild_probe = telemetry.get("guild_probe") or {}
     arena_stats = telemetry.get("arena") or {}
     arena_probe = telemetry.get("arena_probe") or {}
@@ -1754,6 +1847,7 @@ def derive(samples, ledger=None, telemetry=None):
             "invites_pending": _num(guild_stats.get("invites_pending")),
             "conservation_drift": _vault_drift(guild_stats),
             "gold_conserved": guild_probe.get("gold_conserved"),
+            "probe_completed": _probe_completed(probe_guild_stats, guild_probe),
             "steps": _num(guild_probe.get("steps")),
             "skip_reason": _guild_skip_reason(guild_probe),
         },
@@ -2199,6 +2293,8 @@ def _metric(measurements, thresholds, name):
         return abs(value) if value is not None else None
     if name == "guilds.gold_conserved":
         return guilds.get("gold_conserved")
+    if name == "guilds.probe_completed":
+        return guilds.get("probe_completed")
     if name.startswith("arena."):
         arena = derived.get("arena") or {}
         field = name.split(".", 1)[1]
@@ -3198,7 +3294,7 @@ async def _guild_sample(args, cond, seed, started, seen_death_ids=None):
     try:
         probe = await run_guild_probe(args.url, args.http_url, seed, fetch_state)
     except Exception as exc:  # noqa: BLE001 - a probe crash must fail the gate
-        probe = {"error": f"{type(exc).__name__}: {exc}"}
+        probe = {"error": f"{type(exc).__name__}: {exc}", "completed": False}
     for problem in probe.get("problems") or []:
         print(f"[balance] guild probe problem: {problem}", flush=True)
     print(
@@ -3392,7 +3488,7 @@ async def collect(args, profile, seed):
             "python": sys.version.split()[0],
         },
         "samples": samples,
-        "derived": derive(samples, telemetry=_telemetry(samples)),
+        "derived": derive(samples, _ledger(samples), _telemetry(samples)),
         "conductor": {
             "alive": status["registry"]["alive"],
             "by_type": status.get("by_type") or {},

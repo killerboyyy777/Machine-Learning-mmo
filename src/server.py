@@ -9064,10 +9064,17 @@ def _craft_missing_input(player, inputs):
 def _take_craft_inputs(player, inputs):
     gathered = {}
     for iid, qty in inputs.items():
+        qty = int(qty)
         credits = _gather_credits(player.name)
         before = int(credits.get(iid, 0) or 0)
+        # Count before removing: an overdraw is a bug, and the removal below
+        # still raises exactly as it did before the ledger existed.
+        missing = max(0, qty - player.inventory.count(iid))
+        if missing:
+            CRAFT_LEDGER["negative_inventory"] += missing
         for _ in range(qty):
             player.inventory.remove(iid)
+        CRAFT_LEDGER["taken"] += qty
         _spend_gathered(player, iid, qty)
         spent = min(before - int(credits.get(iid, 0) or 0), qty)
         if spent > 0:
@@ -9155,6 +9162,7 @@ async def _record_craft_completion(
 ):
     global craft_feed_seq
     entry = entry or get_score_entry(name)
+    CRAFT_LEDGER["completed"] += sum(int(qty) for qty in (inputs or {}).values())
     tier_num = _craft_tier(tier)
     input_value = _craft_input_value(inputs)
     output_value = _craft_output_value(result, output_qty)
@@ -9192,6 +9200,35 @@ async def _record_craft_completion(
     while len(craft_feed) > CRAFT_FEED_SIZE:
         del craft_feed[0]
     _note_acquisition("craft", attempts=1, earned=result in COMPANION_ITEMS)
+
+
+def _craft_ledger_snapshot():
+    """Craft input accounting plus the durable in-flight gauge (GM only).
+
+    Over a window the identity is
+    taken == completed + burned + refunded + in_flight.
+    taken, completed, burned and refunded are process-lifetime counters;
+    in_flight is read from the saved jobs, so escrow that outlives a restart
+    still cancels out. A positive input loss is material that left the pack
+    and reached neither a finished craft, a cancel split, nor a live job.
+    """
+    in_flight = 0
+    for entry in SCORES.values():
+        if not isinstance(entry, dict):
+            continue
+        for job in entry.get("craft_jobs") or []:
+            if not isinstance(job, dict):
+                continue
+            for qty in (job.get("inputs") or {}).values():
+                in_flight += int(qty)
+    return {
+        "taken": CRAFT_LEDGER["taken"],
+        "completed": CRAFT_LEDGER["completed"],
+        "burned": CRAFT_LEDGER["burned"],
+        "refunded": CRAFT_LEDGER["refunded"],
+        "negative_inventory": CRAFT_LEDGER["negative_inventory"],
+        "in_flight": in_flight,
+    }
 
 
 async def _craft_quest_hint(entry, result, player=None):
@@ -9505,6 +9542,8 @@ async def _cmd_craft_cancel(player, msg):
         except (TypeError, ValueError):
             continue
         refund = (qty * ticks_left) // total
+        CRAFT_LEDGER["refunded"] += refund
+        CRAFT_LEDGER["burned"] += qty - refund
         if not refund:
             continue
         gathered = min(int(gathered_inputs.get(iid, 0) or 0), refund)
@@ -13790,6 +13829,16 @@ quest_feed_seq = 0
 CRAFT_FEED_SIZE = 50
 craft_feed = []
 craft_feed_seq = 0
+# Process-lifetime craft input accounting for the balance gate (#1567).
+# Counters reset with the world like ACQUISITION_STATS; the GM snapshot pairs
+# them with the durable in-flight gauge so the identity survives a restart.
+CRAFT_LEDGER = {
+    "taken": 0,
+    "completed": 0,
+    "burned": 0,
+    "refunded": 0,
+    "negative_inventory": 0,
+}
 CRAFT_JOB_MAX = 3
 CRAFT_JOB_DEFAULT_TICKS = 5
 COMM_FEED_SIZE = 100
@@ -15503,6 +15552,7 @@ async def cmd_gm_tables(player, msg):
             "treasury_lifetime": round(tax_collected_lifetime, 2),
             "players_online": len(players),
             "bank": _bank_snapshot(),
+            "craft": _craft_ledger_snapshot(),
             "guilds": guild_telemetry(),
             "acquisition": _acquisition_snapshot(),
             "npc_ai": _npc_ai_snapshot(),

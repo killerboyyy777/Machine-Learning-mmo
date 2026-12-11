@@ -149,6 +149,7 @@ GUILD_PROBE = {
     "guild": "Probe Guild 700001234",
     "item": "Iron Ore",
     "steps": 15,
+    "completed": True,
     "gold_conserved": True,
     "problems": [],
     "skipped": "",
@@ -2559,6 +2560,148 @@ def test_stability_slopes_are_a_floor_decided_on_the_median():
     print("STABILITY_MEDIAN_OK")
 
 
+def _craft_sample(t, block):
+    return {"t": t, "tables": {"craft": dict(block)}}
+
+
+def test_craft_ledger_identity_and_restart_segment():
+    start = {
+        "taken": 10,
+        "completed": 4,
+        "burned": 1,
+        "refunded": 3,
+        "negative_inventory": 0,
+        "in_flight": 2,
+    }
+    end = {
+        "taken": 20,
+        "completed": 12,
+        "burned": 2,
+        "refunded": 4,
+        "negative_inventory": 0,
+        "in_flight": 2,
+    }
+    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, end)])
+    assert ledger["craft_input_loss"] == 0, ledger
+    assert ledger["craft_refund_excess"] == 0, ledger
+    assert ledger["craft_escrowed_total"] == 10
+    leaked = dict(end, completed=11)
+    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, leaked)])
+    assert ledger["craft_input_loss"] == 1, ledger
+    # Escrow carried into the window may come back without reading as excess.
+    carried = dict(end, refunded=15)
+    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, carried)])
+    assert ledger["craft_refund_excess"] == 0, ledger
+    # With no carried escrow the same refund is a real excess.
+    no_carry = dict(start, in_flight=0)
+    ledger = bal._ledger(
+        [_craft_sample(0, no_carry), _craft_sample(10, dict(end, refunded=15))]
+    )
+    assert ledger["craft_refund_excess"] == 2, ledger
+    # A take that is still in flight is not a loss.
+    opened = dict(start, taken=11, in_flight=3)
+    ledger = bal._ledger([_craft_sample(0, start), _craft_sample(10, opened)])
+    assert ledger["craft_input_loss"] == 0, ledger
+    # A carried job that finishes: the in-flight delta must cancel its inputs.
+    carried_start = dict(start, completed=0, in_flight=2)
+    carried_end = dict(carried_start, completed=2, in_flight=0)
+    ledger = bal._ledger(
+        [_craft_sample(0, carried_start), _craft_sample(10, carried_end)]
+    )
+    assert ledger["craft_input_loss"] == 0, ledger
+    # A server restart resets the counters; the post-restart segment is used.
+    restart = dict(start, taken=0, completed=0, burned=0, refunded=0, in_flight=2)
+    later = dict(restart, taken=1, completed=2, in_flight=1)
+    ledger = bal._ledger(
+        [_craft_sample(0, start), _craft_sample(10, restart), _craft_sample(20, later)]
+    )
+    assert ledger["craft_escrowed_total"] == 1, ledger
+    assert ledger["craft_input_loss"] == 0, ledger
+    # A partial block is no measurement, never a false loss.
+    partial = {k: v for k, v in end.items() if k != "in_flight"}
+    assert bal._ledger([_craft_sample(0, start), _craft_sample(10, partial)]) == {}
+    print("CRAFT_LEDGER_OK")
+
+
+def test_guild_probe_completed_is_the_blocking_row():
+    measurements = make_measurements(profile="gate", alive=16)
+    measurements["meta"]["duration_s"] = 14400
+    report = bal.evaluate_run(
+        measurements, bal.load_thresholds(profile="gate"), "gate", 700
+    )
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["guilds.probe_completed"]["status"] == "pass", rows[
+        "guilds.probe_completed"
+    ]
+    # The six probe readings stay in the report as non-blocking invariants.
+    for check_id in (
+        "guilds.count",
+        "guilds.members",
+        "guilds.vault_gold_in",
+        "guilds.vault_gold_out",
+        "guilds.vault_items",
+        "guilds.audit_entries",
+    ):
+        assert rows[check_id]["blocking"] is False, rows[check_id]
+    broken = copy.deepcopy(measurements)
+    broken["samples"][-1]["state"]["guild_probe"] = {
+        "skipped": "not in this build",
+        "completed": False,
+    }
+    broken["derived"] = bal.derive(
+        broken["samples"], LEDGER, bal._telemetry(broken["samples"])
+    )
+    report = bal.evaluate_run(broken, bal.load_thresholds(profile="gate"), "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["guilds.probe_completed"]["status"] == "fail", rows[
+        "guilds.probe_completed"
+    ]
+    # A completed probe over an empty snapshot is a contradiction, not a pass.
+    empty_world = copy.deepcopy(measurements)
+    empty_world["samples"][-1]["state"]["guilds"] = {
+        "count": 0,
+        "members_total": 0,
+        "vault_gold_total": 0,
+        "vault_items_total": 0,
+        "audit_entries": 0,
+        "vault_gold_in_total": 0,
+        "vault_gold_out_total": 0,
+    }
+    empty_world["derived"] = bal.derive(
+        empty_world["samples"], LEDGER, bal._telemetry(empty_world["samples"])
+    )
+    report = bal.evaluate_run(
+        empty_world, bal.load_thresholds(profile="gate"), "gate", 700
+    )
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["guilds.probe_completed"]["status"] == "fail", rows[
+        "guilds.probe_completed"
+    ]
+    # Another player's guild in the world must not stand in for the charter
+    # the probe itself failed to capture.
+    missed = copy.deepcopy(measurements)
+    missed["samples"][0]["state"]["guilds"] = dict(GUILD_PEAK)
+    missed["samples"][-1]["state"]["guilds"] = {
+        "count": 0,
+        "members_total": 0,
+        "vault_gold_total": 0,
+        "vault_items_total": 0,
+        "audit_entries": 0,
+        "vault_gold_in_total": 0,
+        "vault_gold_out_total": 0,
+    }
+    missed["derived"] = bal.derive(
+        missed["samples"], LEDGER, bal._telemetry(missed["samples"])
+    )
+    assert missed["derived"]["guilds"]["count"] == 1
+    report = bal.evaluate_run(missed, bal.load_thresholds(profile="gate"), "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["guilds.probe_completed"]["status"] == "fail", rows[
+        "guilds.probe_completed"
+    ]
+    print("GUILD_PROBE_COMPLETED_OK")
+
+
 def main():
     test_conservation_identity()
     test_derive_metrics()
@@ -2593,6 +2736,8 @@ def main():
     test_civ_death_share_limit_is_fifty()
     test_treasury_convergence_replaces_the_instant_reading()
     test_stability_slopes_are_a_floor_decided_on_the_median()
+    test_craft_ledger_identity_and_restart_segment()
+    test_guild_probe_completed_is_the_blocking_row()
     test_mixed_horizons_keep_a_long_run_failure()
     test_campaign_profiles()
     test_campaign_index()

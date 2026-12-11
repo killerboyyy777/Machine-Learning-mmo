@@ -7,6 +7,7 @@ materials, plus the craft counters, mastery, discovery and tier rewards.
 """
 
 import asyncio
+import copy
 import os
 import sys
 import time
@@ -295,11 +296,69 @@ def test_material_cost_and_profitability():
     print("CRAFT_PROFITABILITY_OK")
 
 
+def test_craft_ledger_counts_take_complete_cancel():
+    original_send = srv.send
+    original_points = srv.award_points_to_name
+    original_xp = srv.award_xp
+    original_feed = list(srv.craft_feed)
+    original_seq = srv.craft_feed_seq
+    original_acquisition = copy.deepcopy(srv.ACQUISITION_STATS)
+
+    async def capture(player, payload):
+        return None
+
+    async def noop(*args, **kwargs):
+        return None
+
+    srv.send = capture
+    srv.award_points_to_name = noop
+    srv.award_xp = noop
+    for key in srv.CRAFT_LEDGER:
+        srv.CRAFT_LEDGER[key] = 0
+    player = mkplayer("CraftLedgerTester", 95002)
+    entry = fresh_entry(player.name)
+    recipe = srv.RECIPES["arrows"]
+    units = sum(int(qty) for qty in recipe["inputs"].values())
+    for iid, qty in recipe["inputs"].items():
+        player.inventory.extend([iid] * (qty * 2))
+    try:
+        asyncio.run(srv._cmd_craft_start(player, {"recipe": "arrows"}))
+        job = entry["craft_jobs"][0]
+        assert srv.CRAFT_LEDGER["taken"] == units
+        assert srv._craft_ledger_snapshot()["in_flight"] == units
+        asyncio.run(srv._cmd_craft_cancel(player, {"id": job["id"]}))
+        assert srv.CRAFT_LEDGER["refunded"] == units
+        assert srv.CRAFT_LEDGER["burned"] == 0
+        assert srv._craft_ledger_snapshot()["in_flight"] == 0
+
+        asyncio.run(srv._cmd_craft_start(player, {"recipe": "arrows"}))
+        job = entry["craft_jobs"][0]
+        entry["craft_jobs"] = [j for j in entry["craft_jobs"] if j is not job]
+        asyncio.run(srv._finish_craft_job(entry, job, time.time() + 10**6))
+        assert srv.CRAFT_LEDGER["completed"] == units
+        assert srv.CRAFT_LEDGER["taken"] == 2 * units
+        assert srv._craft_ledger_snapshot()["in_flight"] == 0
+    finally:
+        srv.send = original_send
+        srv.award_points_to_name = original_points
+        srv.award_xp = original_xp
+        unplayer(player)
+        srv.SCORES.pop(player.name.lower(), None)
+        srv.craft_feed[:] = original_feed
+        srv.craft_feed_seq = original_seq
+        srv.ACQUISITION_STATS.clear()
+        srv.ACQUISITION_STATS.update(original_acquisition)
+        for key in srv.CRAFT_LEDGER:
+            srv.CRAFT_LEDGER[key] = 0
+    print("CRAFT_LEDGER_SERVER_OK")
+
+
 def main():
     test_material_sources()
     test_safe_gather_and_fighter_guard()
     test_craft_mastery_and_tier_rewards()
     test_material_cost_and_profitability()
+    test_craft_ledger_counts_take_complete_cancel()
 
 
 if __name__ == "__main__":

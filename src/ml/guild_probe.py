@@ -178,6 +178,7 @@ async def run_guild_probe(
         "problems": [],
         "skipped": "",
         "error": "",
+        "completed": False,
         "state": None,
     }
     problems = report["problems"]
@@ -330,6 +331,7 @@ async def run_guild_probe(
         elif drift != 0:
             problems.append(f"after disband: vault identity drifted by {drift}")
         report["steps"] += 1
+        report["completed"] = True
     finally:
         if created and not disbanded:
             await _disband_quietly(leader)
