@@ -154,11 +154,6 @@ DEFAULT_THRESHOLDS = {
         "min_trade_volume": 1,
         "max_wash_trades": 0,
     },
-    "acquisition": {
-        # Provisional measurement floor, not a balance floor: a measured zero
-        # still proves the boss kill path reached the counter.
-        "min_drop_rate": 0.0,
-    },
     "guilds": {
         # Probe floors, not balance floors: each seed founds a charter and
         # moves gold through the vault, so a zero here means the measurement

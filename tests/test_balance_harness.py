@@ -1835,6 +1835,7 @@ def test_matrix_catalog():
     assert thresholds["treasury"]["max_t10_s"] == 10800.0
     assert "combat.deaths_per_hour" not in {check[0] for check in bal.CHECKS}
     assert ("combat", "combat.deaths_per_hour") in bal.OBSERVATIONS
+    assert ("economy", "treasury.band_pct") in bal.OBSERVATIONS
     assert bal.WORST_SEED_DEATHS_PER_HOUR_MIN == 0.25
     assert set(bal.WORST_SEED_GUARD_IDS) == {
         "combat.wild_deaths_per_hour",
@@ -2494,7 +2495,11 @@ def _treasury_measurements(series, reserve=500.0):
 def test_treasury_convergence_replaces_the_instant_reading():
     thresholds = bal.load_thresholds(profile="gate")
     fast = _treasury_measurements(
-        [{"t": 0.0, "value": 400.0}, {"t": 9000.0, "value": 460.0}]
+        [
+            {"t": 0.0, "value": 400.0},
+            {"t": 9000.0, "value": 500.0},
+            {"t": 10000.0, "value": 500.0},
+        ]
     )
     report = bal.evaluate_run(fast, thresholds, "gate", 700)
     rows = {row["id"]: row for row in report["checks"]}
@@ -2502,6 +2507,8 @@ def test_treasury_convergence_replaces_the_instant_reading():
         "treasury.convergence"
     ]
     assert rows["treasury.convergence"]["value"] == 9000.0
+    assert rows["treasury.end_equals_reserve"]["status"] == "pass"
+    assert report["verdict"] == "PASS", report["summary"]
     # The old reading at 1800s would have seen nothing yet.
     slow = _treasury_measurements(
         [{"t": 0.0, "value": 400.0}, {"t": 11000.0, "value": 460.0}]
