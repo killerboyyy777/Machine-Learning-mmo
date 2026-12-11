@@ -723,18 +723,19 @@ def _apply_config_or_exit():
 
 
 def _argv_config_path(argv):
-    """The --config value from raw argv, before argparse runs.
+    """The --config value from raw argv, before the real parser runs.
 
     Applied at the module bottom, before any state loader validates persisted
     rows, so a cap raised only on the command line still covers them (#1560).
-    Matches both --config path and --config=path.
+    A throwaway parser matches argparse's own spellings: --config path,
+    --config=path, abbreviations, and the last occurrence winning.
     """
-    for index, arg in enumerate(argv):
-        if arg == "--config":
-            return argv[index + 1] if index + 1 < len(argv) else None
-        if arg.startswith("--config="):
-            return arg.partition("=")[2]
-    return None
+    import argparse
+
+    probe = argparse.ArgumentParser(add_help=False)
+    probe.add_argument("--config")
+    known, _ = probe.parse_known_args(argv)
+    return known.config
 
 
 # NOTE: _apply_config() is CALLED once at the bottom of the module (after
@@ -19615,14 +19616,6 @@ if __name__ == "__main__":
             if _state == "error":
                 _status = 1
         raise SystemExit(_status)
-    if _args.config and _args.config != CONFIG_FILE:
-        # Fallback for spellings the early scan does not match (argparse
-        # abbreviations). The normal --config path already applied above,
-        # before the state loaders (#1560).
-        CONFIG_FILE = _args.config
-        _apply_config_or_exit()
-        _sync_extra_spawns()
-        _refresh_quests()
     _mode_name = _args.mode or os.environ.get("TEXTMMO_MODE")
     if _mode_name:
         try:
