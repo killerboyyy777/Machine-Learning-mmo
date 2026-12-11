@@ -279,8 +279,10 @@ jobs:
       - run: pip install websockets==17.4 playwright
       - run: node --version
       # install-deps shells out to apt; the EC2 mirror can stall mid-download
-      # without failing, so interrupting apt leaves the dpkg frontend lock held
-      # and no retry can recover. Point apt at the fast mirror before installing.
+      # without failing, and interrupting apt then leaves the dpkg frontend lock
+      # held, which a retry cannot clear. Point apt at the fast mirror instead.
+      # Azure can still drop a fetch, so apt retries with a short timeout and
+      # the install gets a few attempts with dpkg reconfigured between them.
       - name: Cache Playwright browser
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -290,8 +292,17 @@ jobs:
         run: |
           printf 'http://azure.archive.ubuntu.com/ubuntu/\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           sudo find /etc/apt -maxdepth 2 -type f \( -name '*.list' -o -name '*.sources' \) -exec sed -i -E 's#https?://[^/]*ec2\.archive\.ubuntu\.com#http://azure.archive.ubuntu.com#g' {} + || true
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/99-retries >/dev/null
       - name: Install Firefox system dependencies
-        run: python -m playwright install-deps firefox
+        run: |
+          for attempt in 1 2 3; do
+            if python -m playwright install-deps firefox; then
+              exit 0
+            fi
+            sudo dpkg --configure -a || true
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          exit 1
       - name: Install Firefox browser
         run: python -m playwright install firefox
       - run: echo '{}' > scores.json
