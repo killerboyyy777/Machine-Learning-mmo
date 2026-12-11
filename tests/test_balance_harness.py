@@ -2677,6 +2677,28 @@ def test_guild_probe_completed_is_the_blocking_row():
     assert rows["guilds.probe_completed"]["status"] == "fail", rows[
         "guilds.probe_completed"
     ]
+    # Another player's guild in the world must not stand in for the charter
+    # the probe itself failed to capture.
+    missed = copy.deepcopy(measurements)
+    missed["samples"][0]["state"]["guilds"] = dict(GUILD_PEAK)
+    missed["samples"][-1]["state"]["guilds"] = {
+        "count": 0,
+        "members_total": 0,
+        "vault_gold_total": 0,
+        "vault_items_total": 0,
+        "audit_entries": 0,
+        "vault_gold_in_total": 0,
+        "vault_gold_out_total": 0,
+    }
+    missed["derived"] = bal.derive(
+        missed["samples"], LEDGER, bal._telemetry(missed["samples"])
+    )
+    assert missed["derived"]["guilds"]["count"] == 1
+    report = bal.evaluate_run(missed, bal.load_thresholds(profile="gate"), "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["guilds.probe_completed"]["status"] == "fail", rows[
+        "guilds.probe_completed"
+    ]
     print("GUILD_PROBE_COMPLETED_OK")
 
 

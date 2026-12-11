@@ -1155,7 +1155,11 @@ def _guild_telemetry(samples):
                     probe_guilds, probe_key = guilds, read_key
         if has_probe:
             probe = candidate
-    return {"guilds": probe_guilds or best, "guild_probe": probe}
+    return {
+        "guilds": probe_guilds or best,
+        "probe_guilds": probe_guilds,
+        "guild_probe": probe,
+    }
 
 
 def _arena_telemetry(samples):
@@ -1288,6 +1292,7 @@ def _telemetry(samples):
         "shop_time_to_earn_s": _num(shop.get("first_earn_s")),
         "acquisition": acquisition,
         "guilds": guilds["guilds"],
+        "probe_guilds": guilds["probe_guilds"],
         "guild_probe": guilds["guild_probe"],
         "arena": arena["arena"],
         "arena_probe": arena["arena_probe"],
@@ -1343,7 +1348,9 @@ def _ledger(samples):
     return {
         "craft_input_loss": taken - completed - burned - refunded - in_flight,
         # Escrow carried into the window may legitimately come back, so the
-        # excess is measured against what this window could refund.
+        # excess is measured against what this window could refund. That can
+        # mask an over-refund of the same size while carried escrow is in
+        # flight; the input-loss term still catches the mismatch.
         "craft_refund_excess": max(0, refunded - taken - in_flight_start),
         "negative_inventory": overdraw,
         "craft_refunded_total": refunded,
@@ -1486,6 +1493,7 @@ def derive(samples, ledger=None, telemetry=None):
     telemetry = telemetry or {}
     acquisition_stats = telemetry.get("acquisition") or {}
     guild_stats = telemetry.get("guilds") or {}
+    probe_guild_stats = telemetry.get("probe_guilds") or {}
     guild_probe = telemetry.get("guild_probe") or {}
     arena_stats = telemetry.get("arena") or {}
     arena_probe = telemetry.get("arena_probe") or {}
@@ -1839,7 +1847,7 @@ def derive(samples, ledger=None, telemetry=None):
             "invites_pending": _num(guild_stats.get("invites_pending")),
             "conservation_drift": _vault_drift(guild_stats),
             "gold_conserved": guild_probe.get("gold_conserved"),
-            "probe_completed": _probe_completed(guild_stats, guild_probe),
+            "probe_completed": _probe_completed(probe_guild_stats, guild_probe),
             "steps": _num(guild_probe.get("steps")),
             "skip_reason": _guild_skip_reason(guild_probe),
         },
