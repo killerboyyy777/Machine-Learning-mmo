@@ -23,6 +23,8 @@ def _derived():
             ],
             "sunk_start": 0.0,
             "sunk_end": 10.0,
+            "end_value": 500.0,
+            "end_equals_reserve": True,
         },
         "conservation": {"items_drift": 0.0, "gold_drift": 0.0},
         "bank": {

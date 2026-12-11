@@ -104,11 +104,11 @@ def make_samples(alive=8, final_deaths=(2, 2), craft_seq=(1,)):
     trades = [{"buyer": "alpha", "seller": "beta", "item": "Wolf Pelt", "price": 100}]
     return [
         sample(0.0, (0, 0), 500.0, 0.0, 0),
-        sample(1800.0, (1, 1), 510.0, 10.0, 6, book_ask, book_bid, trades),
+        sample(1800.0, (1, 1), 500.0, 10.0, 6, book_ask, book_bid, trades),
         sample(
             2400.0,
             final_deaths,
-            505.0,
+            500.0,
             15.0,
             12,
             book_ask,
@@ -277,7 +277,8 @@ def test_derive_metrics():
     assert derived["treasury"]["sunk_start"] == 0.0
     assert derived["treasury"]["sunk_end"] == 15.0
     assert derived["treasury"]["tax_effective_pct"] == 22.22
-    assert derived["treasury"]["series"][-1] == {"t": 2400.0, "value": 505.0}
+    assert derived["treasury"]["series"][-1] == {"t": 2400.0, "value": 500.0}
+    assert derived["treasury"]["end_equals_reserve"] is True
     # Two players x 2400s = 1.333 agent-hours; four deaths => 3.0/h.
     assert derived["combat"]["deaths"] == 4
     assert abs(derived["combat"]["agent_hours"] - 1.333) < 0.01
@@ -510,14 +511,13 @@ def test_evaluate_pass_and_schema():
     ids = {check["id"] for check in report["checks"]}
     for expected in (
         "conservation.items_drift",
-        "treasury.band",
+        "treasury.convergence",
+        "treasury.end_equals_reserve",
         "combat.civ_deaths_per_hour",
         "combat.civ_death_share",
         "combat.wild_deaths_per_hour",
         "combat.deaths_per_kill",
-        "combat.deaths_per_hour",
         "craft.completions",
-        "acquisition.drop_rate",
         "market.median_spread",
         "liveness.min_agents",
     ):
@@ -564,7 +564,7 @@ def test_evaluate_fail_paths():
     assert {
         "combat.civ_death_share",
         "market.median_spread",
-        "treasury.band",
+        "treasury.end_equals_reserve",
     } <= failing, failing
     assert report["summary"]["fail"] == len(failing)
     print("EVALUATE_FAIL_OK")
@@ -608,7 +608,12 @@ def test_horizon_band_boundary():
     measurements["meta"]["duration_s"] = 600
     short = bal.evaluate_run(measurements, thresholds, "gate", 700)
     rows = {row["id"]: row for row in short["checks"]}
-    for check_id in ("treasury.band", "treasury.sink_grew", "treasury.not_monotonic"):
+    for check_id in (
+        "treasury.convergence",
+        "treasury.end_equals_reserve",
+        "treasury.sink_grew",
+        "treasury.not_monotonic",
+    ):
         row = rows[check_id]
         assert row["status"] == "skip", row
         assert row["out_of_horizon"] is True, row
@@ -619,7 +624,12 @@ def test_horizon_band_boundary():
     measurements["meta"]["duration_s"] = 14400
     long = bal.evaluate_run(measurements, thresholds, "gate", 700)
     rows = {row["id"]: row for row in long["checks"]}
-    for check_id in ("treasury.band", "treasury.sink_grew", "treasury.not_monotonic"):
+    for check_id in (
+        "treasury.convergence",
+        "treasury.end_equals_reserve",
+        "treasury.sink_grew",
+        "treasury.not_monotonic",
+    ):
         assert rows[check_id]["status"] == "pass", rows[check_id]
         assert "out_of_horizon" not in rows[check_id], rows[check_id]
     print("HORIZON_BAND_BOUNDARY_OK")
@@ -668,8 +678,12 @@ def test_in_horizon_skip_still_blocks_coverage():
     }
     report = bal.evaluate_run(empty, bal.load_thresholds(profile="gate"), "gate", 700)
     rows = {row["id"]: row for row in report["checks"]}
-    assert rows["treasury.band"]["status"] == "skip", rows["treasury.band"]
-    assert not rows["treasury.band"].get("out_of_horizon"), rows["treasury.band"]
+    assert rows["treasury.convergence"]["status"] == "skip", rows[
+        "treasury.convergence"
+    ]
+    assert not rows["treasury.convergence"].get("out_of_horizon"), rows[
+        "treasury.convergence"
+    ]
     row = next(r for r in report["coverage"]["scenarios"] if r["name"] == "economy")
     assert row["status"] == "skipped", row
     assert "coverage.economy" in _failing(report), report["summary"]
@@ -747,7 +761,7 @@ def test_mixed_horizons_keep_a_long_run_failure():
         "gate",
     )
     rows = {row["id"]: row for row in report["checks"]}
-    median = rows["treasury.band.median"]
+    median = rows["treasury.end_equals_reserve.median"]
     assert median["status"] == "fail", median
     assert median["blocking"] is True, median
     assert report["summary"]["verdict"] == "FAIL", report["summary"]
@@ -801,7 +815,14 @@ def test_campaign_profiles():
     assert bal.PROFILES["gate-12h"]["coverage"] == bal.PROFILES["gate"]["coverage"]
     assert bal.PROFILES["stability-24h"]["duration_s"] == 86400.0
     assert bal.PROFILES["stability-24h"]["coverage"] == bal.PROFILES["gate"]["coverage"]
-    assert bal.PROFILES["stability-24h"]["threshold_overrides"]["stability"]
+    # The slope floors are a not-declining floor, not a growth demand, and no
+    # profile override moves them.
+    assert bal.load_thresholds(profile="stability-24h")["stability"] == {
+        "economic_slope_max": -1e-4,
+        "level_slope_max": -1e-4,
+        "score_slope_max": -1e-4,
+        "min_population_ratio": 0.8,
+    }
     assert bal.PROFILES["endurance-72h"]["duration_s"] == 259200.0
     assert bal.PROFILES["endurance-72h"]["seeds"] == (700,)
     assert set(bal.PROFILES["endurance-72h"]["coverage"]) == {
@@ -953,7 +974,8 @@ def test_acquisition_telemetry_survives_trim_and_derive():
         700,
     )
     rows = {row["id"]: row for row in report["checks"]}
-    assert rows["acquisition.drop_rate"]["status"] == "pass"
+    assert "acquisition.drop_rate" not in rows
+    assert ("acquisition", "acquisition.drop_rate") in bal.OBSERVATIONS
     assert "coverage.acquisition" not in _failing(report)
     print("ACQUISITION_TELEMETRY_OK")
 
@@ -1773,7 +1795,7 @@ def test_baseline_comparison():
     assert block["meta"]["master_sha"] == "08f7453"
     rows = {row["metric"]: row for row in block["deltas"]}
     assert rows["treasury.end"]["baseline"] == 700.0
-    assert rows["treasury.end"]["current"] == 505.0
+    assert rows["treasury.end"]["current"] == 500.0
     assert rows["market.trade_count"]["baseline"] == 33
     assert rows["combat.deaths"]["baseline"] == 917
     assert rows["liveness.final_alive"]["current"] == 8
@@ -1797,13 +1819,22 @@ def test_matrix_catalog():
     assert "npc_ai_v2" in bal.PROFILES["gate"]["coverage"]
     assert "unlanded" not in bal.SCENARIOS["npc_ai_v2"]
     assert "unlanded" not in bal.SCENARIOS["acquisition"]
-    assert "acquisition" in bal.PROFILES["gate"]["coverage"]
+    # Acquisition is observation-only now: its vacuous drop-rate floor was
+    # retired, so it is reported but no longer demanded as coverage.
+    assert "acquisition" in bal.PROFILES["gate"]["scenarios"]
+    assert "acquisition" not in bal.PROFILES["gate"]["coverage"]
+    assert ("acquisition", "acquisition.drop_rate") in bal.OBSERVATIONS
     assert bal.SCENARIOS["progression"]["observed_only"]
     thresholds = bal.load_thresholds(profile="gate")
     assert thresholds["liveness"]["min_agents"] == 16
     assert thresholds["combat"]["civ_deaths_per_hour_min"] == 0.5
-    assert thresholds["combat"]["civ_death_share_pct_max"] == 95.0
+    assert thresholds["combat"]["civ_death_share_pct_max"] == 50.0
     assert thresholds["combat"]["wild_deaths_per_hour_min"] == 0.5
+    assert thresholds["combat"]["companion_damage_share_pct_min"] == 16.0
+    assert thresholds["combat"]["companion_damage_share_pct_max"] == 34.0
+    assert thresholds["treasury"]["max_t10_s"] == 10800.0
+    assert "combat.deaths_per_hour" not in {check[0] for check in bal.CHECKS}
+    assert ("combat", "combat.deaths_per_hour") in bal.OBSERVATIONS
     assert bal.WORST_SEED_DEATHS_PER_HOUR_MIN == 0.25
     assert set(bal.WORST_SEED_GUARD_IDS) == {
         "combat.wild_deaths_per_hour",
@@ -2221,8 +2252,12 @@ def test_bank_interest_mint_run_is_labelled():
     assert rows["bank.mint_on_treasury"]["status"] == "skip", rows[
         "bank.mint_on_treasury"
     ]
-    assert rows["treasury.band"]["status"] == "skip", rows["treasury.band"]
-    assert rows["treasury.band"]["mint_run"] is True, rows["treasury.band"]
+    assert rows["treasury.convergence"]["status"] == "skip", rows[
+        "treasury.convergence"
+    ]
+    assert rows["treasury.convergence"]["mint_run"] is True, rows[
+        "treasury.convergence"
+    ]
     print("BANK_INTEREST_MINT_LABEL_OK")
 
 
@@ -2402,6 +2437,121 @@ def test_npc_and_acquisition_wall_clock_gauges_leave_the_fingerprint():
     print("NPC_ACQUISITION_WALL_CLOCK_FINGERPRINT_OK")
 
 
+def test_companion_damage_band_is_evidence_backed():
+    thresholds = bal.load_thresholds(profile="gate")
+    runs = []
+    for seed, share in ((700, 15.5), (701, 24.0), (702, 25.0)):
+        measurements = make_measurements(profile="gate", alive=16)
+        measurements["meta"]["duration_s"] = 14400
+        measurements["derived"]["combat"]["companion_damage_share_pct"] = share
+        runs.append({"seed": seed, "measurements": measurements})
+    report = bal.evaluate_profile(runs, thresholds, "gate")
+    rows = {row["id"]: row for row in report["checks"]}
+    # 15.5 is about two sd below the review mean: still a per-seed failure,
+    # but the median seed decides the profile.
+    statuses = [
+        row["status"]
+        for row in report["checks"]
+        if row["id"] == "combat.companion_damage_share"
+    ]
+    assert statuses.count("fail") == 1, statuses
+    assert rows["combat.companion_damage_share.median"]["status"] == "pass"
+    assert rows["combat.companion_damage_share.median"]["value"] == 24.0
+    for seed, share in ((700, 35.0), (701, 36.0), (702, 37.0)):
+        runs[seed - 700]["measurements"]["derived"]["combat"][
+            "companion_damage_share_pct"
+        ] = share
+    report = bal.evaluate_profile(runs, thresholds, "gate")
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["combat.companion_damage_share.median"]["status"] == "fail"
+    print("COMPANION_BAND_OK")
+
+
+def test_civ_death_share_limit_is_fifty():
+    thresholds = bal.load_thresholds(profile="gate")
+    for share, status in ((20.19, "pass"), (51.0, "fail")):
+        measurements = make_measurements(profile="gate", alive=16)
+        measurements["meta"]["duration_s"] = 14400
+        measurements["derived"]["combat"]["civ_death_share_pct"] = share
+        report = bal.evaluate_run(measurements, thresholds, "gate", 700)
+        rows = {row["id"]: row for row in report["checks"]}
+        assert rows["combat.civ_death_share"]["status"] == status, (share, rows)
+    print("CIV_DEATH_SHARE_OK")
+
+
+def _treasury_measurements(series, reserve=500.0):
+    measurements = make_measurements(profile="gate", alive=16)
+    measurements["meta"]["duration_s"] = 14400
+    measurements["derived"]["treasury"].update(
+        series=series,
+        reserve=reserve,
+        end_value=series[-1]["value"],
+        end_equals_reserve=series[-1]["value"] == reserve,
+    )
+    return measurements
+
+
+def test_treasury_convergence_replaces_the_instant_reading():
+    thresholds = bal.load_thresholds(profile="gate")
+    fast = _treasury_measurements(
+        [{"t": 0.0, "value": 400.0}, {"t": 9000.0, "value": 460.0}]
+    )
+    report = bal.evaluate_run(fast, thresholds, "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["treasury.convergence"]["status"] == "pass", rows[
+        "treasury.convergence"
+    ]
+    assert rows["treasury.convergence"]["value"] == 9000.0
+    # The old reading at 1800s would have seen nothing yet.
+    slow = _treasury_measurements(
+        [{"t": 0.0, "value": 400.0}, {"t": 11000.0, "value": 460.0}]
+    )
+    report = bal.evaluate_run(slow, thresholds, "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["treasury.convergence"]["status"] == "fail"
+    never = _treasury_measurements(
+        [{"t": 0.0, "value": 400.0}, {"t": 14400.0, "value": 440.0}]
+    )
+    report = bal.evaluate_run(never, thresholds, "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["treasury.convergence"]["status"] == "skip"
+    assert rows["treasury.end_equals_reserve"]["status"] == "fail"
+    print("TREASURY_CONVERGENCE_OK")
+
+
+def test_stability_slopes_are_a_floor_decided_on_the_median():
+    thresholds = bal.load_thresholds(profile="stability-24h")
+    runs = []
+    for seed, slope in ((700, -0.0005), (701, 0.0), (702, 0.0002)):
+        measurements = make_measurements(profile="stability-24h", alive=16)
+        measurements["meta"]["duration_s"] = 86400
+        measurements["derived"]["stability"].update(
+            economic_slope=slope,
+            level_slope=slope,
+            score_slope=slope,
+            population_ratio=1.0,
+        )
+        runs.append({"seed": seed, "measurements": measurements})
+    report = bal.evaluate_profile(runs, thresholds, "stability-24h")
+    rows = {row["id"]: row for row in report["checks"]}
+    # Median 0.0 is not declining. The old +1e-4 override demanded growth.
+    for check_id in (
+        "stability.economic_drift",
+        "stability.level_decline",
+        "stability.score_decline",
+    ):
+        per_seed = [row for row in report["checks"] if row["id"] == check_id]
+        assert [row["blocking"] for row in per_seed] == [False] * 3, per_seed
+        assert rows[f"{check_id}.median"]["status"] == "pass", rows[
+            f"{check_id}.median"
+        ]
+    runs[1]["measurements"]["derived"]["stability"]["economic_slope"] = -0.0005
+    report = bal.evaluate_profile(runs, thresholds, "stability-24h")
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["stability.economic_drift.median"]["status"] == "fail"
+    print("STABILITY_MEDIAN_OK")
+
+
 def main():
     test_conservation_identity()
     test_derive_metrics()
@@ -2432,6 +2582,10 @@ def main():
     test_npc_and_acquisition_wall_clock_gauges_leave_the_fingerprint()
     test_stability_slope_below_horizon_is_not_a_coverage_failure()
     test_stability_24h_scores_the_slope_bands()
+    test_companion_damage_band_is_evidence_backed()
+    test_civ_death_share_limit_is_fifty()
+    test_treasury_convergence_replaces_the_instant_reading()
+    test_stability_slopes_are_a_floor_decided_on_the_median()
     test_mixed_horizons_keep_a_long_run_failure()
     test_campaign_profiles()
     test_campaign_index()
