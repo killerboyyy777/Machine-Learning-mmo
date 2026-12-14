@@ -118,6 +118,10 @@ def save(agent, path=None):
     tmp = str(path) + ".tmp"
     try:
         torch.save(_payload(agent), tmp)
+        # A crash can make the rename durable while the file data is not, so
+        # the contents reach the disk before the live path is replaced (#1797).
+        with open(tmp, "rb+") as handle:
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         # The serialize step can fail too (a full disk, a bad tensor), and a
@@ -462,11 +466,21 @@ def write_farm_state(weights, steps, model_steps=None):
     payload = {"steps": steps, "last_save_step": steps}
     if model_steps is not None:
         payload["model_steps"] = int(model_steps)
+    path = sidecar_path(weights)
+    tmp = path + ".tmp"
     try:
-        with open(sidecar_path(weights), "w") as f:
+        # Truncating the sidecar in place would destroy the last good counters
+        # when the write fails, so the new payload lands through a rename.
+        with open(tmp, "w") as f:
             json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def reconcile_rnd(agent, average_pair):
