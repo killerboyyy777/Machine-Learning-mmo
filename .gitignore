@@ -23,6 +23,7 @@ claims.json*
 trust.json*
 breeding_journal.json*
 arena_tournaments.json*
+bank.json*
 
 # ML / Torch training checkpoints (local training progress, never commit)
 src/ml/ml_weights.json
