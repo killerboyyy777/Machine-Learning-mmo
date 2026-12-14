@@ -37,6 +37,7 @@ cat > "$PAYLOAD" <<'JSON'
         {"context": "Dependency audit (pip-audit)"},
         {"context": "Full-repository Ruff + Black"},
         {"context": "Dashboard smoke (node stub + headless Firefox)"},
+        {"context": "Opt-in Redis client (in-process RESP, no service)"},
         {"context": "Docker image build + container health"}
       ]}},
     {"type": "non_fast_forward"},

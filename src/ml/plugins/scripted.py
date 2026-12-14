@@ -103,13 +103,32 @@ class ScriptedPolicy(AgentPlugin):
         # One instance serves every agent on a conductor slot, so the
         # breaker keeps its history per agent, like ArenaPlugin (#1532).
         self._stuck_state = {}
+        # Last _step_count seen per agent: a smaller value is a new episode.
+        self._last_step = {}
 
     def _agent_key(self, env):
         return getattr(env, "name", None) or id(env)
 
+    def _episode_key(self, env):
+        """The agent key, with per-episode state cleared at a reset.
+
+        _step_count restarts at 0 on env.reset() and the plugin has no reset
+        hook, so a step below the last one seen is the episode boundary.
+        Stuck bans and guild clocks from the finished episode would otherwise
+        leak into the next one (#1641).
+        """
+        key = self._agent_key(env)
+        step = getattr(env, "_step_count", 0)
+        last = self._last_step.get(key)
+        if last is not None and step < last:
+            self._stuck_state.pop(key, None)
+            getattr(self, "_guild_state", {}).pop(key, None)
+        self._last_step[key] = step
+        return key
+
     def _stuck_for(self, env):
         return self._stuck_state.setdefault(
-            self._agent_key(env), {"sig": None, "n": 0, "ban": {}}
+            self._episode_key(env), {"sig": None, "n": 0, "ban": {}}
         )
 
     def _valid(self, env):
@@ -745,7 +764,7 @@ class GuildFounderPlugin(ScriptedPolicy):
 
     def _guild_for(self, env):
         return self._guild_state.setdefault(
-            self._agent_key(env),
+            self._episode_key(env),
             {"idle_guild": None, "busy_at": None, "info_at": None, "invite_at": None},
         )
 

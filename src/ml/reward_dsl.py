@@ -139,6 +139,12 @@ def _tokenize(text):
     return tokens
 
 
+# Each nesting level costs several Python frames, so this bound turns a
+# hostile or generated formula into a RewardFormulaError with a position
+# instead of letting the interpreter's RecursionError escape (#1616).
+MAX_NESTING = 100
+
+
 class _Parser:
     """Recursive descent over the token list.
 
@@ -156,6 +162,7 @@ class _Parser:
         self.text = text
         self.index = 0
         self.used = set()
+        self.depth = 0
 
     def _peek(self):
         if self.index < len(self.tokens):
@@ -207,22 +214,32 @@ class _Parser:
 
     def _unary(self):
         kind, value, position = self._take()
-        if kind == "op" and value in ("+", "-"):
-            return ("neg", self._unary()) if value == "-" else ("pos", self._unary())
-        if kind == "num":
-            return ("num", value)
-        if kind == "name":
-            if self._peek()[1] == "(":
-                return self._call(value, position)
-            self.used.add(value)
-            return ("var", value)
-        if kind == "op" and value == "(":
-            node = self._expr()
-            self._expect_op(")")
-            return node
-        if kind is None:
-            raise RewardFormulaError(self.text, position, "formula ends early")
-        raise RewardFormulaError(self.text, position, f"unexpected {_show(value)}")
+        self.depth += 1
+        if self.depth > MAX_NESTING:
+            raise RewardFormulaError(
+                self.text, position, f"formula nests deeper than {MAX_NESTING} levels"
+            )
+        try:
+            if kind == "op" and value in ("+", "-"):
+                return (
+                    ("neg", self._unary()) if value == "-" else ("pos", self._unary())
+                )
+            if kind == "num":
+                return ("num", value)
+            if kind == "name":
+                if self._peek()[1] == "(":
+                    return self._call(value, position)
+                self.used.add(value)
+                return ("var", value)
+            if kind == "op" and value == "(":
+                node = self._expr()
+                self._expect_op(")")
+                return node
+            if kind is None:
+                raise RewardFormulaError(self.text, position, "formula ends early")
+            raise RewardFormulaError(self.text, position, f"unexpected {_show(value)}")
+        finally:
+            self.depth -= 1
 
     def _call(self, name, position):
         spec = FUNCTIONS.get(name)

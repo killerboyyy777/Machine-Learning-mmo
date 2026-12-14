@@ -5,16 +5,23 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
 ## Workflow for all contributors
 
 1. **Issues first.** Report bugs and request features through the YAML issue forms in `.github/ISSUE_TEMPLATE/`. Fill in reproduction steps, logs, and the area, priority, and effort dropdowns so triage takes one click.
-2. **One branch per change.** Branch from `master` with a name like `feature/...` or `fix/...`, and keep one concern per branch. `master` is protected, so a PR merge needs nine green CI checks on an up-to-date branch. Use the PR flow even though direct pushes are technically allowed.
-3. **Prove it the way CI does.** Before opening a PR, run at least:
+2. **One branch per change.** Branch from `master` with a name like `feature/...` or `fix/...`, and keep one concern per branch. `master` is protected, so a PR merge needs ten green CI checks on an up-to-date branch. Use the PR flow even though direct pushes are technically allowed.
+3. **Prove it the way CI does.** CI splits the Python suite in two:
+   - `offline` runs every suite that needs no server, including the unit, economy, persistence, ML env and conductor tests.
+   - `live` starts a server and runs `tests/test_live.py`, `tests/test_env.py`, `tests/test_protocol_golden.py` and a soak smoke.
+
+   Run the whole offline set in CI order after installing its dependencies:
    ```bash
-   python tests/test_server_unit.py
-   python tests/test_quest_grind.py
+   pip install -r requirements.txt
+   pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
+   python scripts/run_offline_tests.py
    ```
+   `--list` prints the commands and a word like `market` runs only the matching suites. The list comes from `.github/workflows/tests.yml`, so it matches CI by construction, and `tests/test_ci_config.py` fails when the runner and the workflow disagree.
+
    If you touched the protocol or the economy, also run the live suite against a fresh server. Clear `scores.json` with `echo '{}' > scores.json`, start the server with `TEXTMMO_GM_SEED=700`, then run `python tests/test_live.py && python tests/test_env.py`.
 4. **Keep the protocol stable.** The WebSocket JSON protocol is the contract between the server, dashboard, bots, and agents. If you change a command, event, or observation shape, say so in the PR and update the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki), `src/dashboard.html`, and the ML env in the same change.
 5. **Ship docs with the change.** Every PR updates the docs it affects. Do not open a "docs later" PR. `README.md` is the landing page; the quick starts, guides, reference and deep dives live in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki), which is pushed directly. Anything user-visible goes in the PR body, which release notes are written from; docstrings cover new modules and functions; and `.github/` docs cover workflow changes. A PR with stale docs is not done.
-6. **Install the pre-commit hooks once.** Run `pip install pre-commit && pre-commit install`. Black, ruff, mypy, and a fast test subset then run on every commit. See `.pre-commit-config.yaml`.
+6. **Install the pre-commit hooks once.** Run `pip install pre-commit && pre-commit install`. Black, ruff, and a fast test subset then run on every commit. See `.pre-commit-config.yaml`.
 
 ## Lane 1: non-coders (config, dashboard, balance)
 
@@ -45,7 +52,7 @@ Run `python tests/test_metrics_route.py`, `python tests/test_telemetry.py`, and 
 
 ## Branch protection
 
-The "Master Branch Protection" ruleset guards `master`. A PR merge needs nine green CI checks on an up-to-date branch, and force pushes and deletions are forbidden.
+The "Master Branch Protection" ruleset guards `master`. A PR merge needs ten green CI checks on an up-to-date branch, and force pushes and deletions are forbidden.
 
 There is deliberately no approval requirement. The owner cannot approve their own PR, so any approval count above zero deadlocks every merge. This was verified the hard way. Add `required_approving_review_count` when a second human joins. The convention stays branches, PRs, and green CI, then `gh pr merge --squash` once clean. Never bypass the rule for yourself.
 
