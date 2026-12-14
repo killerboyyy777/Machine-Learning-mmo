@@ -230,14 +230,20 @@ def test_offline_covers_policy_budget_and_wheel():
         r"pip install[^\n]*build==[^\n]*setuptools==", offline
     ), "wheel backend not installed"
     # #1632: the wheel is installed and run, not only inspected as an archive.
-    assert "python -m build --wheel" in offline, "wheel not built"
     assert (
-        "wheel-venv/bin/pip install --no-deps dist/*.whl" in offline
+        'python -m build --wheel --outdir "$RUNNER_TEMP/dist"' in offline
+    ), "wheel not built"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/pip" install --no-deps "$RUNNER_TEMP"/dist/*.whl'
+        in offline
     ), "wheel not installed"
-    assert "wheel-venv/bin/small-text-mmo --help" in offline, "entry point not run"
     assert (
-        "import server, ml, tui.app, harness, torch_agents" in offline
-    ), "top-level imports not smoke tested"
+        '"$RUNNER_TEMP/wheel-venv/bin/small-text-mmo" --help' in offline
+    ), "entry point not run"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/python" -c '
+        '"import server, ml, tui.app, harness, torch_agents"'
+    ) in offline, "top-level imports not smoke tested"
     print("OFFLINE_COVERAGE_OK")
 
 
@@ -728,7 +734,13 @@ def _job_display_names(text):
     """Expand every job's display name, matrix versions included."""
     jobs = {}
     job = None
+    started = False
     for line in text.splitlines():
+        if line == "jobs:":
+            started = True
+            continue
+        if not started:
+            continue
         header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
         if header:
             job = header.group(1)
@@ -746,9 +758,7 @@ def _job_display_names(text):
             ]
     expanded = set()
     for job, entry in jobs.items():
-        name = entry["name"]
-        if name is None:
-            continue
+        name = entry["name"] or job
         if "${{ matrix.python-version }}" in name:
             assert entry["matrix"], job
             for version in entry["matrix"]:
