@@ -151,15 +151,13 @@ class LinearQAgent:
             except (OverflowError, ValueError):
                 return False
 
-        format_version = (
-            data["format_version"]
-            if isinstance(data, dict) and "format_version" in data
-            else CHECKPOINT_FORMAT_VERSION
-        )
+        # A payload without format_version is format 1, like the torch
+        # checkpoint loader; an older format is not read as current.
+        format_version = data.get("format_version", 1) if isinstance(data, dict) else 1
         if (
             isinstance(format_version, bool)
             or not isinstance(format_version, int)
-            or not 1 <= format_version <= CHECKPOINT_FORMAT_VERSION
+            or format_version != CHECKPOINT_FORMAT_VERSION
         ):
             print(
                 f"Warning: {path} has format_version {format_version!r}; this "
