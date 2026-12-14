@@ -264,6 +264,9 @@ async def main():
             # --- INV-2: item deposit/withdraw conserve the multiset ------
             aria.inventory = ["rat_tail", "healing_herb", "rusty_sword"]
             choir["vault_items"] = []
+            choir["vault_gathered"] = {}
+            # The rat tail is harvested, so its marker must come back (#1708).
+            srv._credit_gathered("Aria", "rat_tail", 1)
             multiset_before = sorted(aria.inventory + vault_items(choir))
             srv._guilds_dirty = False
             inbox.clear()
@@ -298,6 +301,19 @@ async def main():
             assert aria.inventory == ["rusty_sword", "rat_tail"]
             assert vault_items(choir) == ["healing_herb"]
             assert sorted(aria.inventory + vault_items(choir)) == multiset_before
+            assert srv._gather_credits("Aria").get("rat_tail") == 1
+            assert choir["vault_gathered"] == {}, choir["vault_gathered"]
+            # A saved marker never exceeds the units actually in the vault.
+            norm = srv._normalize_guild_record(
+                choir["id"],
+                {
+                    **choir,
+                    "vault_items": ["rat_tail"],
+                    "vault_gathered": {"rat_tail": 5},
+                },
+            )
+            assert norm["vault_gathered"] == {"rat_tail": 1}, norm["vault_gathered"]
+            srv._gather_credits("Aria").pop("rat_tail", None)
             assert srv._guilds_dirty is True
             inbox.clear()
             await srv.cmd_guild(
@@ -587,6 +603,15 @@ async def main():
                 eira, {"action": "vault", "op": "withdraw", "gold": 150}
             )
             assert vault_gold(bell) == 250
+            gathered_item = "iron_ore"
+            eira.inventory = [gathered_item]
+            srv._credit_gathered("Eira", gathered_item, 1)
+            inbox.clear()
+            await srv.cmd_guild(
+                eira, {"action": "vault", "op": "deposit", "item": gathered_item}
+            )
+            assert bell["vault_gathered"] == {gathered_item: 1}, bell["vault_gathered"]
+            assert not srv._gather_credits("Eira").get(gathered_item)
             assert srv.GUILD_VAULT_GOLD_IN_TOTAL == in_before + 400
             out_before_disband = srv.GUILD_VAULT_GOLD_OUT_TOTAL
             returned = vault_gold(bell)
@@ -594,9 +619,11 @@ async def main():
             inbox.clear()
             await srv.cmd_guild(eira, {"action": "disband"})
             assert texts(inbox)[0] == (
-                "Silent Bell is disbanded. Its vault (250 gold, 0 item(s)) "
+                "Silent Bell is disbanded. Its vault (250 gold, 1 item(s)) "
                 "is returned to you."
             )
+            assert srv._gather_credits("Eira").get(gathered_item) == 1
+            assert bell["vault_gathered"] == {}
             assert eira.gold == 1000
             assert bell["vault_gold"] == 0
             assert srv.GUILD_VAULT_GOLD_OUT_TOTAL == out_before_disband + returned
