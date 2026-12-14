@@ -5,8 +5,9 @@
 # the source of the engine's direct pins; tests/test_compose_packaging.py
 # fails when the two disagree.
 #
-# Regenerate after changing requirements.txt, on the image platform (Linux
-# x86_64, CPython 3.14):
+# Regenerate after changing requirements.txt, on the image platform (Linux,
+# CPython 3.14). docker-publish.yml builds amd64 and arm64, so keep the wheel
+# hash of both architectures:
 #     pip download -r requirements.txt --only-binary :all: \
 #         --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 \
 #         --platform manylinux_2_28_x86_64 --python-version 3.14 \
@@ -21,4 +22,5 @@ pygments==2.21.0 \
 rich==15.0.0 \
     --hash=sha256:33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb
 websockets==17.4 \
-    --hash=sha256:ef03fb4b3685df0ed9dc6a074a090f030345cad2c23c61818da3e08e693a9caa
+    --hash=sha256:ef03fb4b3685df0ed9dc6a074a090f030345cad2c23c61818da3e08e693a9caa \
+    --hash=sha256:c5e970d3996c597186c9dbb6e77a8048737a834ac03cb13186a54999e0e1c31e

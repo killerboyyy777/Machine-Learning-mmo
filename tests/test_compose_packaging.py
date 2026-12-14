@@ -180,13 +180,14 @@ assert (
 LOCK = (ROOT / "requirements-docker.txt").read_text(encoding="utf-8")
 REQUIREMENTS = (ROOT / "requirements.txt").read_text(encoding="utf-8")
 lock_entries = re.findall(
-    r"^([A-Za-z0-9_.-]+)==(\S+) \\\n((?:    --hash=sha256:[0-9a-f]{64}\n)+)",
+    r"^([A-Za-z0-9_.-]+)==(\S+) \\\n((?:    --hash=sha256:[0-9a-f]{64}(?: \\)?\n)+)",
     LOCK,
     re.M,
 )
 locked = {name: version for name, version, _ in lock_entries}
 assert len(lock_entries) == len(locked), "duplicate package in the docker lock"
-assert len(lock_entries) == LOCK.count("--hash=sha256:"), "unparsed lock entry"
+hashes = sum(block.count("--hash=sha256:") for _, _, block in lock_entries)
+assert hashes == LOCK.count("--hash=sha256:"), "unparsed lock entry"
 for name, version in re.findall(r"^([A-Za-z0-9_.-]+)==(\S+)", REQUIREMENTS, re.M):
     assert (
         locked.get(name) == version
