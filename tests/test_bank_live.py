@@ -10,6 +10,7 @@ real tick, then checks the GM stream and treasury floor.
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -157,9 +158,15 @@ def main():
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=10)
-                if proc.returncode not in (0, -1, 1):
+                # terminate() is SIGTERM on POSIX (-15), TerminateProcess on
+                # Windows (1); 0 is a clean handler exit. Anything else is a
+                # crash after the cycle and must fail, not just print (#1789).
+                if proc.returncode not in (0, -1, 1, -signal.SIGTERM):
                     with open(log, encoding="utf-8", errors="replace") as fh:
-                        print(fh.read()[-2000:])
+                        raise AssertionError(
+                            f"server exited {proc.returncode} after the cycle:\n"
+                            + fh.read()[-2000:]
+                        )
 
 
 if __name__ == "__main__":

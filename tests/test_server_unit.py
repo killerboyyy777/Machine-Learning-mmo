@@ -8045,7 +8045,18 @@ async def _test_commands(srv):
     ), sent
     print("DRONE_CMD_SET_INVALID_OK")
 
-    await srv.cmd_companion(comp_owner, {"action": "script", "sub": "show"})
+    saved_send = srv.send
+    shown = []
+
+    async def capture_show(player, payload):
+        shown.append(payload)
+
+    srv.send = capture_show
+    try:
+        await srv.cmd_companion(comp_owner, {"action": "script", "sub": "show"})
+    finally:
+        srv.send = saved_send
+    assert any(valid_script in str(row.get("text", "")) for row in shown), shown
     print("DRONE_CMD_SHOW_OK")
 
     # Test companion script clear

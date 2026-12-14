@@ -19684,8 +19684,10 @@ def start_dashboard():
         httpd = BoundedThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         print(f"Live dashboard: http://localhost:{HTTP_PORT}/")
+        return httpd
     except OSError as e:
         print(f"Warning: dashboard could not start on port {HTTP_PORT}: {e}")
+        return None
 
 
 # ---------------------------------------------------------------------------
