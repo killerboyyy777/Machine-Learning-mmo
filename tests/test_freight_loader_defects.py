@@ -187,6 +187,24 @@ def test_bad_state_recovered(tmp):
     print("FREIGHT_BAD_STATE_RECOVERY_OK")
 
 
+def test_duplicate_rejected_rows_paid_once(tmp):
+    srv.SCORES.clear()
+    path = os.path.join(tmp, "freight.json")
+    bad = _row(11, state="bogus")
+    _write(
+        path,
+        {"version": srv.FREIGHT_VERSION, "contracts": [bad, dict(bad)], "stats": {}},
+    )
+    assert srv.load_freight(path) == {}
+    entry = srv.get_score_entry("FreightPoster")
+    # Equal rejected rows are one piece of property: _recovery_claims would
+    # give each occurrence its own claim and pay the escrow twice.
+    assert entry.get("gold_bank") == 20, entry
+    assert len(entry.get("recovery_claims", [])) == 1, entry
+    assert entry.get("item_bank", []).count(ITEM) == 1, entry
+    print("FREIGHT_DUPLICATE_REJECTED_ONCE_OK")
+
+
 def test_forged_refund_rejected(tmp):
     srv.SCORES.clear()
     path = os.path.join(tmp, "freight.json")
@@ -395,6 +413,7 @@ def main():
             test_bonus_seconds_atomic(tmp)
             test_future_expiry_recovered(tmp)
             test_bad_state_recovered(tmp)
+            test_duplicate_rejected_rows_paid_once(tmp)
             test_forged_refund_rejected(tmp)
             test_forged_escrow_rejected(tmp)
             test_carried_future_expiry(tmp)

@@ -3744,7 +3744,6 @@ def _decode_freight(data, source, path):
         )
     recovery = None
     if rejected or duplicates or over_cap:
-        rows = list(rejected)
         # A dropped row whose id is still live is a stale copy of the kept
         # property, so it is discarded instead of refunded (#1713). The id can
         # be raw garbage here, which has no kept row and stays journaled.
@@ -3756,7 +3755,10 @@ def _decode_freight(data, source, path):
                 retained = False
             if not retained:
                 dropped.append(row)
-        rows.extend(_distinct_recovery(dropped + duplicates, loaded))
+        # One journal row per distinct state: _recovery_claims makes equal
+        # rows distinct by occurrence, so a duplicated rejected row would pay
+        # its escrow twice (#1778).
+        rows = _distinct_recovery(rejected + dropped + duplicates, loaded)
         clean_rows = list(loaded.values())
         clean_stats = dict(FREIGHT_STATS)
         # The rejected rows are journaled before they leave disk and their
