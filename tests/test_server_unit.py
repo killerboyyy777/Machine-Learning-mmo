@@ -387,6 +387,74 @@ def config_editor_check(folder):
     assert not ok and "not valid JSON" in note, (ok, note)
     assert read_bytes(path) == digest
 
+    # --- a failed read aborts the save (#1770) ------------------------------
+    # _read used to fold every OSError into "", so a sharing violation during
+    # another save rewrote the whole config from the edited section alone.
+    # Opening a directory raises OSError on every platform.
+    assert config_write._read(folder) is None, "a failed read must not look empty"
+    path = sandbox("server_config.json", "server_config.json")
+    digest = read_bytes(path)
+    real_read = config_write._read
+    config_write._read = lambda _path: None
+    try:
+        ok, note, changed = config_write.write_edits(
+            path, "server", {"scoring": {"ACTION_WINDOW": 25}}
+        )
+    finally:
+        config_write._read = real_read
+    assert not ok and "could not read" in note and changed == [], (ok, note)
+    assert read_bytes(path) == digest
+
+    # The dashboard handler answers an error, not a 200 that silently
+    # dropped every other section.
+    saved_path = srv._config_path
+    srv._config_path = lambda _file_id: path
+    config_write._read = lambda _path: None
+    try:
+        status, body = srv._config_apply("server", {"scoring.ACTION_WINDOW": 25})
+    finally:
+        config_write._read = real_read
+        srv._config_path = saved_path
+    assert status == 500 and not body["ok"], (status, body)
+    assert read_bytes(path) == digest
+
+    # Two overlapping saves serialize on the write lock: the second reads the
+    # first's result instead of the pre-save text.
+    path = sandbox("server_config.json", "server_config.json")
+    srv._config_path = lambda _file_id: path
+    first_read = threading.Event()
+
+    def slow_first_read(target):
+        text = real_read(target)
+        if not first_read.is_set():
+            first_read.set()
+            time.sleep(0.3)
+        return text
+
+    outcomes = []
+
+    def save(dotted, value):
+        outcomes.append(srv._config_apply("server", {dotted: value}))
+
+    config_write._read = slow_first_read
+    try:
+        threads = [
+            threading.Thread(target=save, args=("scoring.ACTION_WINDOW", 25)),
+            threading.Thread(target=save, args=("economy.TAX_RATE", 0.123456789)),
+        ]
+        threads[0].start()
+        assert first_read.wait(10), "first save never read the file"
+        threads[1].start()
+        for thread in threads:
+            thread.join(30)
+    finally:
+        config_write._read = real_read
+        srv._config_path = saved_path
+    assert [status for status, _ in outcomes] == [200, 200], outcomes
+    saved = json.loads(read_text(path))
+    assert saved["scoring"]["ACTION_WINDOW"] == 25, "first edit lost"
+    assert saved["economy"]["TAX_RATE"] == 0.123456789, "second edit lost"
+
     # --- the loopback gates, one per direction -----------------------------
     for peer, want in (
         ("127.0.0.1", True),
