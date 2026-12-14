@@ -15643,8 +15643,9 @@ def _gm_origin_ok(ws):
 async def handle_gm_connection(ws):
     # Loopback-only gate. remote_address is a (host, port) tuple on the
     # websockets versions we run; parse defensively and fail closed.
-    # "localhost" never appears here (it is an IP tuple, not a hostname),
-    # so the allowlist is loopback IPs only.
+    # _loopback_peer decides what loopback means, so this gate and the
+    # dashboard accept the same peers. remote_address is never a hostname,
+    # so "localhost" here is a malformed peer and stays refused.
     host = "?"
     try:
         peer = ws.remote_address if hasattr(ws, "remote_address") else None
@@ -15654,7 +15655,7 @@ async def handle_gm_connection(ws):
             host = str(peer)
     except Exception:
         host = "?"
-    if host not in ("127.0.0.1", "::1") or not _gm_origin_ok(ws):
+    if host == "localhost" or not _loopback_peer(host) or not _gm_origin_ok(ws):
         try:
             await ws.close()
         except Exception:

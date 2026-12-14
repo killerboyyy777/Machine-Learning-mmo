@@ -390,6 +390,9 @@ def config_editor_check(folder):
     # --- the loopback gates, one per direction -----------------------------
     for peer, want in (
         ("127.0.0.1", True),
+        # #1589: the whole /8 and IPv4-mapped peers are this machine.
+        ("127.0.0.2", True),
+        ("::ffff:127.0.0.1", True),
         ("::1", True),
         ("10.0.0.5", False),
         ("", False),
@@ -6087,6 +6090,12 @@ async def main():
         _w = _GMWS(_peer)
         await srv.handle_gm_connection(_w)
         assert _w.closed is True, _peer
+    # #1589: the GM gate uses the same allowlist as the dashboard.
+    server_src = read_bytes(os.path.join(ROOT, "server.py")).decode("utf-8")
+    gm_gate_src = server_src.split("async def handle_gm_connection", 1)[1].split(
+        "player = GMStream", 1
+    )[0]
+    assert "not _loopback_peer(host)" in gm_gate_src, gm_gate_src
     print("GM_GATE_OK")
 
     # history rings record crafts + commission fills/cancels with seq (#333)
