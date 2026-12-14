@@ -323,6 +323,8 @@ def write_edits(path, file_id, edits):
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(updated)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(tmp, path)
     except OSError as exc:
         try:
@@ -451,6 +453,8 @@ def migrate_file(path, file_id):
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(updated)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(tmp, path)
     except OSError as exc:
         try:

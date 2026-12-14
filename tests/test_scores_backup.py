@@ -124,6 +124,48 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES.update(saved_scores)
         srv._last_scores_backup_rotation = saved_rotation
 
+# --- #1590: the claim list trim keeps anything a recovery sidecar still owes.
+# Dropping such a claim lets the sidecar pay it again on the next start.
+saved_applied = dict(srv._RECOVERY_APPLIED)
+srv._RECOVERY_APPLIED.clear()
+try:
+    entry = {}
+    srv._RECOVERY_APPLIED["batch"] = ("sidecar.recovery.abc", {"pending"})
+    for i in range(srv.RECOVERY_CLAIMS_MAX):
+        srv._recovery_record(entry, f"old{i}")
+    assert len(entry["recovery_claims"]) == srv.RECOVERY_CLAIMS_MAX
+    srv._recovery_record(entry, "pending")
+    claims = entry["recovery_claims"]
+    assert "pending" in claims, claims
+    assert "old0" not in claims, claims
+    assert len(claims) == srv.RECOVERY_CLAIMS_MAX, claims
+    # When every claim is still pending the list grows instead of dropping one.
+    srv._RECOVERY_APPLIED["all"] = ("sidecar.recovery.def", set(claims))
+    srv._recovery_record(entry, "new")
+    assert len(entry["recovery_claims"]) == srv.RECOVERY_CLAIMS_MAX + 1
+    assert "new" in entry["recovery_claims"]
+    # A claim being settled right now is pending before its batch reaches
+    # _RECOVERY_APPLIED, so a second in-flight claim must not trim the first.
+    srv._RECOVERY_APPLIED["seed"] = (
+        "sidecar.recovery.jkl",
+        {f"seed{i}" for i in range(srv.RECOVERY_CLAIMS_MAX)},
+    )
+    busy = {}
+    for i in range(srv.RECOVERY_CLAIMS_MAX):
+        srv._recovery_record(busy, f"seed{i}")
+    srv._recovery_settle_begin(("new0", "new1"))
+    try:
+        srv._recovery_record(busy, "new0")
+        srv._recovery_record(busy, "new1")
+    finally:
+        srv._recovery_settle_end(("new0", "new1"))
+    assert {"new0", "new1"} <= set(busy["recovery_claims"]), busy
+finally:
+    srv._RECOVERY_APPLIED.clear()
+    srv._RECOVERY_APPLIED.update(saved_applied)
+    srv._RECOVERY_SETTLING.clear()
+print("RECOVERY_CLAIM_TRIM_OK")
+
 # --- #173 flag parsing (defaults preserve current behavior) ---
 d = srv.parse_args([])
 assert (d.host, d.port, d.http_port, d.gm_port) == ("0.0.0.0", 8765, 8766, 8767), d

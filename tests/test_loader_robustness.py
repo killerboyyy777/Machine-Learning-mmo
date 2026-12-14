@@ -662,6 +662,94 @@ def test_market_startup_recovery_order():
     print("MARKET_STARTUP_RECOVERY_ORDER_OK")
 
 
+def test_torn_collections_try_backup(tmp):
+    """A versioned envelope with a null collection is torn, not empty (#1587)."""
+    path = os.path.join(tmp, "torn.json")
+    cases = (
+        ("companions", srv._decode_companions, "players"),
+        ("freight", srv._decode_freight, "contracts"),
+        ("guilds", srv._decode_guilds, "guilds"),
+        ("claims", srv._decode_claims, "claims"),
+        ("trust", srv._decode_trust, "receivers"),
+        ("market orders", srv._decode_market, "orders"),
+        ("market bids", srv._decode_market, "bids"),
+        ("commissions", srv._decode_commissions, "commissions"),
+        ("arena", srv._decode_arena, "ratings"),
+    )
+    for name, decode, key in cases:
+        torn = {"version": 1, key: None}
+        assert decode(torn, path, path) is srv.durable_state.RETRY, name
+        # A missing key is a legacy file and still decodes.
+        assert decode({"version": 1}, path, path) is not srv.durable_state.RETRY, name
+    # End to end for one store: the readable backup is what loads, not empty.
+    guilds_path = os.path.join(tmp, "guilds.json")
+    _write(guilds_path, {"version": srv.GUILD_VERSION, "guilds": None})
+    _write(
+        guilds_path + ".1",
+        {"version": srv.GUILD_VERSION, "guilds": {"1": _guild(1, "Kept")}},
+    )
+    guilds, _ = srv.load_guilds(guilds_path)
+    assert set(guilds) == {1}, guilds
+    print("TORN_COLLECTIONS_RETRY_OK")
+
+
+def test_freight_over_cap_journal(tmp):
+    """Rows past the contract cap are journaled, not silently dropped (#1713)."""
+    path = os.path.join(tmp, "freight-over-cap.json")
+    rows = [_freight_row(i) for i in range(1, srv.FREIGHT_MAX_CONTRACTS + 2)]
+    rows[0].update(
+        {
+            "poster": "OverCapPoster",
+            "fee": 10,
+            "deposit": max(1, 10 * srv.FREIGHT_DEPOSIT_PCT // 100),
+            "refund": 5,
+        }
+    )
+    _write(path, {"version": srv.FREIGHT_VERSION, "contracts": rows, "stats": {}})
+    saved = (dict(srv.FREIGHT), dict(srv.SCORES), dict(srv._RECOVERY_APPLIED))
+    srv.FREIGHT.clear()
+    srv.SCORES.clear()
+    srv._RECOVERY_APPLIED.clear()
+    try:
+        loaded = srv.load_freight(path)
+        assert len(loaded) == srv.FREIGHT_MAX_CONTRACTS, len(loaded)
+        entry = srv.get_score_entry("OverCapPoster")
+        assert entry.get("gold_bank") == 10, entry
+        assert "iron_ore" in entry.get("item_bank", []), entry
+
+        # A dropped row whose id is still live is a stale copy: it must not be
+        # refunded on top of the kept row (#1713).
+        srv.FREIGHT.clear()
+        srv.SCORES.clear()
+        dup_path = os.path.join(tmp, "freight-over-cap-dup.json")
+        rows = [_freight_row(i) for i in range(1, srv.FREIGHT_MAX_CONTRACTS + 2)]
+        stale = dict(rows[1])
+        stale.update(
+            {
+                "poster": "DupPoster",
+                "fee": 10,
+                "deposit": max(1, 10 * srv.FREIGHT_DEPOSIT_PCT // 100),
+                "refund": 5,
+            }
+        )
+        rows[0] = stale
+        _write(
+            dup_path, {"version": srv.FREIGHT_VERSION, "contracts": rows, "stats": {}}
+        )
+        assert len(srv.load_freight(dup_path)) == srv.FREIGHT_MAX_CONTRACTS
+        stale_entry = srv.SCORES.get("dupposter", {})
+        assert stale_entry.get("gold_bank", 0) == 0, stale_entry
+        assert not stale_entry.get("item_bank"), stale_entry
+    finally:
+        srv.FREIGHT.clear()
+        srv.FREIGHT.update(saved[0])
+        srv.SCORES.clear()
+        srv.SCORES.update(saved[1])
+        srv._RECOVERY_APPLIED.clear()
+        srv._RECOVERY_APPLIED.update(saved[2])
+    print("FREIGHT_OVER_CAP_JOURNAL_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -669,6 +757,8 @@ def main():
             test_invalid_utf8_recovery(tmp)
             test_parser_level_errors(tmp)
             test_score_rows_survive_login(tmp)
+            test_torn_collections_try_backup(tmp)
+            test_freight_over_cap_journal(tmp)
             test_startup_recovery_order()
             test_market_startup_recovery_order()
             test_gm_seed_env_guard()
