@@ -397,8 +397,8 @@ if (els["ovPlayersVal"]._text !== "9") { failed++; console.error("FAIL hover res
 // Steam chart: idx 0 shows the bucket label, null restores the caption.
 const stU = vm.runInContext("charts['st-chart']", sandbox);
 const stHook = stU.opts.hooks.setCursor[0];
-stHook({ cursor: { idx: 0 }, _labels: ["8g median · 2 fills"] });
-if (els["st-tip"]._text !== "8g median · 2 fills") { failed++; console.error("FAIL steam hover: " + els["st-tip"]._text); }
+stHook({ cursor: { idx: 0 }, _labels: ["8g median | 2 fills"] });
+if (els["st-tip"]._text !== "8g median | 2 fills") { failed++; console.error("FAIL steam hover: " + els["st-tip"]._text); }
 stHook({ cursor: { idx: null }, _labels: [] });
 if (els["st-tip"]._text !== "hover a bucket for its median + fills") {
   failed++; console.error("FAIL steam hover restore: " + els["st-tip"]._text);

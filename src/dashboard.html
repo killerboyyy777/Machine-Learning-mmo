@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Text MMO — Live Dashboard</title>
+<title>Text MMO - Live Dashboard</title>
 <script src="/uplot.min.js"></script>
 <!-- Live dashboard (revamp #205/#206/#209, phases 1-3; promoted to the
      canonical / dashboard in #207, old file deleted with the swap).
@@ -238,9 +238,9 @@
 </head>
 <body>
 <header>
-  <h1>Text MMO — Live Dashboard</h1>
-  <button id="themeToggle" title="Toggle light/dark theme">◐ theme</button>
-  <span class="meta"><span id="dot"></span><span id="status">connecting…</span></span>
+  <h1>Text MMO - Live Dashboard</h1>
+  <button id="themeToggle" title="Toggle light/dark theme">theme</button>
+  <span class="meta"><span id="dot"></span><span id="status">connecting...</span></span>
   <span class="meta">uptime <b id="uptime">-</b></span>
   <span class="meta">players online <b id="online">-</b></span>
   <span class="meta">connections <b id="conns">-</b></span>
@@ -289,7 +289,7 @@
   <div class="grid">
     <div>
       <div class="panel">
-        <h2>World <span class="legend" style="font-size:11px;color:var(--dim);font-weight:normal">north is up · drag to pan · wheel to zoom · click a room for detail · solid tile = indoor, dashed = outdoor · red wash + W = wild (pack drops on death)</span></h2>
+        <h2>World <span class="legend" style="font-size:11px;color:var(--dim);font-weight:normal">north is up | drag to pan | wheel to zoom | click a room for detail | solid tile = indoor, dashed = outdoor | red wash + W = wild (pack drops on death)</span></h2>
         <div class="world-map"><canvas id="worldMapCanvas" width="1200" height="480" style="width:100%;height:480px;cursor:grab"></canvas></div>
         <div id="roomDrawer" style="display:none"></div>
         <div id="rooms" class="rooms"></div>
@@ -377,7 +377,7 @@
     <p class="empty" id="noBids" style="display:none">No buy orders posted.</p>
   </div>
   <div class="panel">
-    <h2>Item market <span class="legend">one item at a time · asks + bids with spread</span></h2>
+    <h2>Item market <span class="legend">one item at a time | asks + bids with spread</span></h2>
     <select id="steamItem"></select>
     <span class="sortctl">window<select id="steamRange"><option value="0">session</option><option value="25">last 25 fills</option><option value="10">last 10 fills</option></select></span>
     <div class="statrow" style="margin-top:8px">
@@ -387,7 +387,7 @@
       <div class="stat"><div class="v" id="st-med">-</div><div class="l">median (window)</div></div>
       <div class="stat"><div class="v" id="st-vol">-</div><div class="l">fills (window)</div></div>
     </div>
-    <div class="dim" style="font-size:11px;margin:8px 0 4px">Median sale price (line) + fills per bucket (bars) · <span id="st-tip">hover a bucket for its median + fills</span></div>
+    <div class="dim" style="font-size:11px;margin:8px 0 4px">Median sale price (line) + fills per bucket (bars) | <span id="st-tip">hover a bucket for its median + fills</span></div>
     <div class="trend" id="st-chart" style="height:110px"></div>
     <p class="empty" id="st-nochart" style="display:none">No sales in this window yet.</p>
     <div class="dim" style="font-size:11px;margin:8px 0 4px" id="st-ladderHead"></div>
@@ -400,10 +400,10 @@
   </div>
   <div class="panel">
     <h2>Price per completed sale</h2>
-    <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">One point per sale, oldest to newest — empty until the first trade <b class="trendval" id="m-priceHistVal">-</b></div><div class="trend" id="m-priceHist"></div></div>
+    <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">One point per sale, oldest to newest - empty until the first trade <b class="trendval" id="m-priceHistVal">-</b></div><div class="trend" id="m-priceHist"></div></div>
   </div>
   <div class="panel">
-    <h2>Buy &amp; sell history <span class="legend"><span class="buy">■</span> buyer <span class="sell">■</span> seller</span></h2>
+    <h2>Buy &amp; sell history <span class="legend"><span class="buy">buyer</span> <span class="sell">seller</span></span></h2>
     <div class="tscroll"><table data-sort="tradeHistory">
       <thead><tr><th>#</th><th>time</th><th>buyer</th><th>seller</th><th>item</th><th>price</th><th>tax</th><th>seller gets</th></tr></thead>
       <tbody id="tradeHistory"></tbody>
@@ -631,7 +631,7 @@
   </div>
   <div class="panel">
     <h2>Recipe browser <span class="legend">all craftable recipes</span></h2>
-    <input id="recipeSearch" placeholder="filter by result or ingredient…" style="width:100%;margin-bottom:8px">
+    <input id="recipeSearch" placeholder="filter by result or ingredient..." style="width:100%;margin-bottom:8px">
     <div class="tscroll"><table data-sort="recipeRows">
       <thead><tr><th>result</th><th>tier</th><th>category</th><th>ingredients</th></tr></thead>
       <tbody id="recipeRows"></tbody>
@@ -796,11 +796,11 @@
       <input id="gm-boss-room" list="gm-rooms" placeholder="room id">
       <label for="gm-boss-str">Strength</label>
       <select id="gm-boss-str">
-        <option value="1" id="gm-boss-opt-1">★</option>
-        <option value="2" id="gm-boss-opt-2">★★</option>
-        <option value="3" id="gm-boss-opt-3" selected>★★★</option>
-        <option value="4" id="gm-boss-opt-4">★★★★</option>
-        <option value="5" id="gm-boss-opt-5">★★★★★</option>
+        <option value="1" id="gm-boss-opt-1">*</option>
+        <option value="2" id="gm-boss-opt-2">**</option>
+        <option value="3" id="gm-boss-opt-3" selected>***</option>
+        <option value="4" id="gm-boss-opt-4">****</option>
+        <option value="5" id="gm-boss-opt-5">*****</option>
       </select>
       <label>Cost</label><span id="gm-boss-cost" class="gm-cost"></span>
       <label></label><button id="gm-send-boss">Spawn boss</button>
@@ -1069,14 +1069,14 @@ function renderRoomDrawer(byId) {
   box.style.display = "";
   setHTML("roomDrawer", `<div class="room">
       <h3>${esc(r.name)} <span class="dim">${esc(r.id)}</span>
-        <button id="roomClose" style="float:right">×</button></h3>
+        <button id="roomClose" style="float:right">x</button></h3>
       <div>${(r.players || []).map(p => {
         const name = p.name ?? p, lvl = p.level ?? 1;
         return `<span class="tag alive">${esc(name)} <span class="dim">(lv${lvl})</span></span>`; }).join("")}</div>
       <div>${(r.npcs || []).map(n => `<span class="tag ${n.alive ? "alive" : "dead"}">${esc(n.name)}${n.alive ? (n.max_hp ? ` (${n.hp}/${n.max_hp})` : "") : " (dead)"}</span>`).join("")}</div>
       <div>${(r.items || []).map(i => `<span class="tag itemtag">${esc(i)}</span>`).join("")}</div>
       ${(r.gold > 0) ? `<div><span class="tag itemtag">${esc(r.gold)} gold (death drop)</span></div>` : ""}
-      <div>${exitEntries(r).map(e => `<span class="tag exittag">${esc(e[0])} → ${esc(e[2])}</span>`).join("")}</div>
+      <div>${exitEntries(r).map(e => `<span class="tag exittag">${esc(e[0])} -> ${esc(e[2])}</span>`).join("")}</div>
     </div>`);
   $("roomClose").onclick = () => {
     openRoomId = null;
@@ -1261,7 +1261,7 @@ function renderRooms(rooms) {
           ${n.alive ? (n.max_hp ? ` (${n.hp}/${n.max_hp})` : "") : " (dead)"}</span>`).join(""))}
       ${((r.items || []).map(i => `<span class="tag itemtag">${esc(i)}</span>`).join(""))}
       ${(r.gold > 0) ? `<span class="tag itemtag">${esc(r.gold)} gold (death drop)</span>` : ""}
-      ${exitEntries(r).map(e => `<span class="tag exittag">${esc(e[0])} → ${esc(e[2])}</span>`).join("")}
+      ${exitEntries(r).map(e => `<span class="tag exittag">${esc(e[0])} -> ${esc(e[2])}</span>`).join("")}
       ${(!(r.players || []).length && !(r.npcs || []).length && !(r.items || []).length) ? `<span class="empty">empty</span>` : ""}
     </div>`).join(""));
 }
@@ -1815,7 +1815,7 @@ function renderSteam(market) {
       u._h = H;
       u._sizedW = 0;
     }
-    u._labels = meds.map((m, i) => `${m}g median · ${vols[i]} fill${vols[i] === 1 ? "" : "s"}`);
+    u._labels = meds.map((m, i) => `${m}g median | ${vols[i]} fill${vols[i] === 1 ? "" : "s"}`);
     if (w && w !== u._sizedW) {
       try { u.setSize({width: w, height: u._h || H}); u._sizedW = w; }
       catch (e) {}
@@ -1832,7 +1832,7 @@ function renderSteam(market) {
   const total = itemOrders.length;
   setHTML("st-ladderHead", item == null ? "" :
     `${total} for sale starting at ${sorted.length ? sorted[0][0] + "g" : "-"}` +
-    (bidPx.length ? ` · ${itemBids.length} wanted up to ${Math.max(...bidPx)}g` : ""));
+    (bidPx.length ? ` | ${itemBids.length} wanted up to ${Math.max(...bidPx)}g` : ""));
   // Bid ladder: price levels descending (quantity = bid count, every bid
   // is one indivisible stack-lot); top 8 levels, then a tail bucket.
   const blevels = new Map();
@@ -1841,17 +1841,17 @@ function renderSteam(market) {
   const bshown = bsorted.slice(0, 8), btail = bsorted.slice(8);
   setHTML("st-ladder", shown.map(([p, n]) => `
     <div class="row"><span class="t">${p}g</span>
-      <span class="c">× ${n} order${n === 1 ? "" : "s"}</span></div>`).join("") +
+      <span class="c">x ${n} order${n === 1 ? "" : "s"}</span></div>`).join("") +
     (tail.length ? `
     <div class="row"><span class="t">${tail[0][0]}g or more</span>
-      <span class="c">× ${tail.reduce((a, [, n]) => a + n, 0)} order(s)</span></div>` : "") +
+      <span class="c">x ${tail.reduce((a, [, n]) => a + n, 0)} order(s)</span></div>` : "") +
     (bshown.length ? `<div class="dim" style="font-size:11px;margin:6px 0 2px">bids</div>` +
       bshown.map(([p, n]) => `
     <div class="row"><span class="t buy">${p}g</span>
-      <span class="c">× ${n} bid${n === 1 ? "" : "s"}</span></div>`).join("") +
+      <span class="c">x ${n} bid${n === 1 ? "" : "s"}</span></div>`).join("") +
       (btail.length ? `
     <div class="row"><span class="t buy">${btail[btail.length - 1][0]}g or less</span>
-      <span class="c">× ${btail.reduce((a, [, n]) => a + n, 0)} bid(s)</span></div>` : "") : "") ||
+      <span class="c">x ${btail.reduce((a, [, n]) => a + n, 0)} bid(s)</span></div>` : "") : "") ||
     `<span class="empty">No open orders for this item.</span>`);
   // That item's open orders (sortable like every table).
   const srows = sortRows("steamOrders", itemOrders,
@@ -1873,7 +1873,7 @@ function renderBuffs(b) {
   for (const k of ["xp", "gold"]) {
     const s = b[k] || 0;
     parts.push(`<span class="buff ${s > 0 ? "on" : ""}">${k.toUpperCase()}x2 ${
-      s > 0 ? `— ${mmss(s)} left` : "— inactive"}</span>`);
+      s > 0 ? `- ${mmss(s)} left` : "- inactive"}</span>`);
   }
   setHTML("buffs", parts.join("") || `<span class="empty">no active buffs</span>`);
 }
@@ -2118,20 +2118,20 @@ function renderQuests(q) {
   const chainFor = c => {
     const g = `${c.giver_name || "the giver"} (${c.room || "?"})`;
     if (c.id === "guard_charm")
-      return `1. accept from ${g} · 2. craft the ${c.result_name || "charm"} · ` +
-             `3. bring it to ${g} (must be there) · 4. hand it over — it is consumed`;
+      return `1. accept from ${g} | 2. craft the ${c.result_name || "charm"} | ` +
+             `3. bring it to ${g} (must be there) | 4. hand it over - it is consumed`;
     if (c.id === "delver") {
       const n = c.floors_required ?? 1;
-      return `1. accept from ${g} · 2. clear ${n} dungeon floor${n === 1 ? "" : "s"} ` +
-             `in your party's instance · 3. report back to ${g}`;
+      return `1. accept from ${g} | 2. clear ${n} dungeon floor${n === 1 ? "" : "s"} ` +
+             `in your party's instance | 3. report back to ${g}`;
     }
     if (c.id === "remedy")
-      return `1. accept from ${g} · 2. gather 3 Healing Herbs · ` +
-             `3. bring them to ${g} (must be there) · 4. hand them over — consumed`;
+      return `1. accept from ${g} | 2. gather 3 Healing Herbs | ` +
+             `3. bring them to ${g} (must be there) | 4. hand them over - consumed`;
     if (c.id === "tonic")
-      return `1. accept from ${g} · 2. brew 1 Fortitude Tonic (Iron Ore + Mountain Berry + Mountain Herb) · ` +
-             `3. bring it to ${g} (must be there) · 4. hand it over — consumed`;
-    return `1. accept from ${g} · 2. do the work · 3. bring the goods to ${g} · 4. hand them over`;
+      return `1. accept from ${g} | 2. brew 1 Fortitude Tonic (Iron Ore + Mountain Berry + Mountain Herb) | ` +
+             `3. bring it to ${g} (must be there) | 4. hand it over - consumed`;
+    return `1. accept from ${g} | 2. do the work | 3. bring the goods to ${g} | 4. hand them over`;
   };
   const rows = sortRows("questCatalog", qs.catalog || [],
     [c => c.id || "", c => c.giver_name || "", c => c.room || "",
@@ -2177,9 +2177,9 @@ function renderRecipes(recipes) {
     [r => r.result || "", r => r.tier ?? 0, r => r.category || "",
      r => (r.inputs || []).map(i => i.item).join(" ")], 0, 1);
   setHTML("recipeRows", rows.map(r => `
-    <tr><td><b>${esc(r.result)}</b>${r.result_qty > 1 ? ` ×${r.result_qty}` : ""}</td>
+    <tr><td><b>${esc(r.result)}</b>${r.result_qty > 1 ? ` x${r.result_qty}` : ""}</td>
         <td>${r.tier ?? "-"}</td><td>${esc(r.category || "-")}</td>
-        <td>${(r.inputs || []).map(i => `${i.qty}× ${esc(i.item)}`).join(", ")}</td></tr>`).join(""));
+        <td>${(r.inputs || []).map(i => `${i.qty}x ${esc(i.item)}`).join(", ")}</td></tr>`).join(""));
   $("noRecipes").style.display = rows.length ? "none" : "";
 }
 
@@ -2444,9 +2444,9 @@ function renderTracker(players) {
     .map(([category, buff]) => `${category} +${buff.amount} (${buff.remaining})`)
     .join(", ") || "none";
   setHTML("trackDetail", `
-    <div class="tmeta"><b>${esc(p.name)}</b> (lv${p.level ?? 1}) · ${esc(p.room)} ·
-      score <b>${(p.score ?? 0).toFixed(1)}</b> · ${p.hp}/${p.max_hp} HP ${hpbar(p.hp, p.max_hp)} ·
-      ${p.gold} gold · ammo ${esc(ammo)} · buffs ${esc(buffs)} ·
+    <div class="tmeta"><b>${esc(p.name)}</b> (lv${p.level ?? 1}) | ${esc(p.room)} |
+      score <b>${(p.score ?? 0).toFixed(1)}</b> | ${p.hp}/${p.max_hp} HP ${hpbar(p.hp, p.max_hp)} |
+      ${p.gold} gold | ammo ${esc(ammo)} | buffs ${esc(buffs)} |
       ${acts.length} recent action${acts.length === 1 ? "" : "s"}</div>` +
     (acts.length ? acts.map(a => `
       <div class="row">
@@ -2794,10 +2794,10 @@ function renderOverview(s) {
     `<div class="stat"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join(""));
   const pill = $("ovHealth");
   if ((sv.players_online ?? 0) > 0) {
-    pill.textContent = "● Healthy";
+    pill.textContent = "Healthy";
     pill.style.color = "var(--good)";
   } else {
-    pill.textContent = "○ Idle";
+    pill.textContent = "Idle";
     pill.style.color = "var(--dim)";
   }
   const hist = s.history || [];
@@ -2959,7 +2959,7 @@ async function arenaFollowTick(id, gen) {
     if (gen !== arenaFollowGen) return;
     const teams = v.teams || {team1: [], team2: []};
     const line = t => (t || []).map(p => `${p.name} ${p.hp}hp (${p.rating})`).join(", ");
-    $("arenaFollowStatus").textContent = `match #${v.match_id} · ${v.state} · round ${v.round} · ${v.scores.team1}-${v.scores.team2}`;
+    $("arenaFollowStatus").textContent = `match #${v.match_id} | ${v.state} | round ${v.round} | ${v.scores.team1}-${v.scores.team2}`;
     const events = (v.events || []).slice().reverse().map(e => esc(e)).join("<br>");
     setHTML("arenaFollow", `<div class="dim">${esc(line(teams.team1))} vs ${esc(line(teams.team2))}</div><div class="dim" style="margin-top:6px">${events}</div>`);
   } catch (e) {
@@ -3610,7 +3610,7 @@ function gmOpen() {
       // A CLOSING socket can be replaced while it drains; its late close
       // must not relabel the replacement's connection.
       if (ev && ev.target !== gmws) return;
-      $("g-status").textContent = "ws: disconnected — click a button to reconnect";
+      $("g-status").textContent = "ws: disconnected - click a button to reconnect";
       $("g-status").style.color = "var(--bad)";
       gmws = null;
     };
@@ -3675,7 +3675,7 @@ function gmRuleLabels() {
   set("gm-opt-teleport", `Teleport player (${GM_RULES.teleport_cost} tax flat)`);
   set("gm-opt-slay", `Slay NPC (${GM_RULES.slay_cost_per_hp} tax/HP, min ${GM_RULES.slay_min_cost})`);
   for (let n = 1; n <= 5; n++) {
-    set(`gm-boss-opt-${n}`, `${"★".repeat(n)} (${n * GM_RULES.boss_cost_per_strength} tax)`);
+    set(`gm-boss-opt-${n}`, `${"*".repeat(n)} (${n * GM_RULES.boss_cost_per_strength} tax)`);
   }
 }
 gmRuleLabels();

@@ -1,4 +1,4 @@
-# area:server — game engine, protocol, world systems (+ Docker packaging,
+# area:server - game engine, protocol, world systems (+ Docker packaging,
 # which ships the server)
 area:server:
   - changed-files:
@@ -9,19 +9,19 @@ area:server:
           - compose.yaml
           - .dockerignore
 
-# area:ml-env — observations, actions, rewards
+# area:ml-env - observations, actions, rewards
 area:ml-env:
   - changed-files:
       - any-glob-to-any-file:
           - src/ml/**/*
 
-# area:torch-agents — PyTorch DQN agent and farm
+# area:torch-agents - PyTorch DQN agent and farm
 area:torch-agents:
   - changed-files:
       - any-glob-to-any-file:
           - src/torch_agents/**/*
 
-# area:tests — unit, live, grind, persistence suites
+# area:tests - unit, live, grind, persistence suites
 area:tests:
   - changed-files:
       - any-glob-to-any-file:
@@ -40,7 +40,7 @@ area:docs:
       - any-glob-to-any-file:
           - README.md
 
-# area:dashboard — live dashboard, GM panel, charts
+# area:dashboard - live dashboard, GM panel, charts
 area:dashboard:
   - changed-files:
       - any-glob-to-any-file:
@@ -51,7 +51,7 @@ area:dashboard:
 # everything else, so auto-tagging them here mistagged most PRs (seen on
 # #220, #259). Humans add these labels per-PR when relevant.
 
-# area:conductor — large-scale orchestrator
+# area:conductor - large-scale orchestrator
 area:conductor:
   - changed-files:
       - any-glob-to-any-file:
