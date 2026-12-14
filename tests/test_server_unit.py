@@ -3533,7 +3533,8 @@ async def main():
     for c in _s_new:
         srv._standing_expire(c, time.time())  # expire, keep rows tidy
     assert srv.tax_treasury == srv.TREASURY_RESERVE  # refunds bank up to the reserve
-    assert srv.tax_collected_lifetime == _bx_refund
+    # A refund is principal, not income: the gross gauge must not grow (#1595).
+    assert srv.tax_collected_lifetime == 0.0
     assert srv.tax_sunk_lifetime == 940.0 - srv.TREASURY_RESERVE
     srv.tax_treasury = _t_saved
     srv.tax_collected_lifetime = _bx_coll_saved
@@ -3561,7 +3562,7 @@ async def main():
     srv._standing_expire(srv._commissions[_scid], time.time())
     assert srv._commissions[_scid]["status"] == "expired"
     assert srv.tax_treasury == 916.0  # above reserve: refund is sunk
-    assert srv.tax_collected_lifetime == 24.0
+    assert srv.tax_collected_lifetime == 0.0
     assert srv.tax_sunk_lifetime == 24.0
     srv.tax_treasury = _t2_saved
     srv.tax_collected_lifetime = _bx2_coll_saved
@@ -3587,7 +3588,8 @@ async def main():
         assert srv._commissions[_bx3_cid]["status"] == "expired"
         assert srv.tax_treasury <= srv.TREASURY_RESERVE, srv.tax_treasury
         assert srv.tax_sunk_lifetime == 100.0, srv.tax_sunk_lifetime
-        assert srv.tax_collected_lifetime == 200.0, srv.tax_collected_lifetime
+        # Only the explicit _treasury_credit above counts as income.
+        assert srv.tax_collected_lifetime == 100.0, srv.tax_collected_lifetime
         print("GUILD_EXPIRE_RESERVE_SINK_OK")
     finally:
         srv.tax_treasury, srv.tax_collected_lifetime, srv.tax_sunk_lifetime = _bx3_saved
@@ -4615,7 +4617,8 @@ async def main():
     unplayer(capper)
     print("OPEN_CAP_OK")
 
-    # market TTL: aged order returns to the online seller, stays for offline
+    # market TTL: an aged order returns to the seller either way, the online
+    # one to the pack and the offline one to the item bank (#1596)
     ager = mkplayer("AgedSeller", 50023, room="market")
     ager.inventory.append("healing_herb")
     await srv.cmd_market_post(ager, {"item": herb_name, "price": 10})
@@ -4636,9 +4639,9 @@ async def main():
             o["ts"] -= srv.MARKET_ORDER_TTL_SECONDS + 1
     unplayer(ager)  # goes offline holding a live listing
     srv._last_market_prune = 0.0
-    assert await srv.prune_market_orders() == 0
-    assert any(o["id"] == boid for o in srv.market_orders)
-    srv.market_orders[:] = [o for o in srv.market_orders if o["id"] != boid]
+    assert await srv.prune_market_orders() == 1
+    assert not any(o["id"] == boid for o in srv.market_orders)
+    assert "healing_herb" in srv.get_score_entry("AgedSeller").get("item_bank", [])
     print("MARKET_TTL_OK")
 
     # invite TTL: stale accept rejected, sweep drops non-responder rows
