@@ -3558,7 +3558,7 @@ def _decode_freight(data, source, path):
     loaded = {}
     rejected = []
     duplicates = []
-    for row in raw[:FREIGHT_MAX_CONTRACTS]:
+    for row in raw[-FREIGHT_MAX_CONTRACTS:]:
         rec = _normalize_freight_record(row)
         if rec is None:
             rejected.append(row)
