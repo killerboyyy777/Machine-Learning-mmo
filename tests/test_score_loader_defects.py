@@ -313,6 +313,30 @@ def test_history_keeps_newest(tmp):
     print("SCORE_HISTORY_NEWEST_OK")
 
 
+def test_record_action_bounds_strings():
+    name = "HistoryBoundProbe"
+    saved = srv.SCORES.pop(name.lower(), None)
+    try:
+        entry = srv.get_score_entry(name)
+        srv.record_action(name, ("attack", "x" * 900000))
+        assert entry["history"][-1][0] == "attack"
+        assert len(entry["history"][-1][1]) == 120, len(entry["history"][-1][1])
+        for _ in range(srv.ACTION_WINDOW + 5):
+            srv.record_action(name, ("move", "y" * 5000))
+        assert len(entry["history"]) == srv.ACTION_WINDOW
+        assert all(
+            len(part) <= 120
+            for row in entry["history"]
+            for part in row
+            if isinstance(part, str)
+        )
+    finally:
+        srv.SCORES.pop(name.lower(), None)
+        if saved is not None:
+            srv.SCORES[name.lower()] = saved
+    print("RECORD_ACTION_BOUND_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -327,6 +351,7 @@ def main():
             test_invalid_job_view(tmp)
             test_non_object_primary_falls_back(tmp)
             test_history_keeps_newest(tmp)
+            test_record_action_bounds_strings()
     finally:
         _restore()
     print("ALL_SCORE_LOADER_DEFECTS_OK")

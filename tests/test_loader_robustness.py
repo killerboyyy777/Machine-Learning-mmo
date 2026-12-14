@@ -334,6 +334,40 @@ def test_invalid_utf8_recovery(tmp):
     print("COMPANION_UTF8_OK")
 
 
+def test_parser_level_errors(tmp):
+    """Non-JSONDecodeError parse failures still fall back to the backup (#1690)."""
+    scores_path = os.path.join(tmp, "scores.json")
+    srv.SCORES_FILE = scores_path
+    _write(
+        scores_path + ".1",
+        {"version": srv.SCORES_VERSION, "scores": {"alice": {"level": 2}}},
+    )
+    # CPython raises a plain ValueError for an integer literal past the
+    # 4300-digit conversion limit.
+    with open(scores_path, "w", encoding="utf-8") as f:
+        f.write(
+            '{"version": 1, "scores": {"alice": {"gold_bank": ' + "9" * 5000 + "}}}"
+        )
+    assert srv.load_scores()["alice"]["level"] == 2
+    print("SCORES_HUGE_INT_OK")
+
+    # Deep nesting raises RecursionError from json.load. The depth the C
+    # scanner tolerates depends on the platform stack, so raise it directly.
+    real_load = srv.durable_state.json.load
+
+    def deep_load(handle):
+        if handle.name == scores_path:
+            raise RecursionError("deeply nested")
+        return real_load(handle)
+
+    srv.durable_state.json.load = deep_load
+    try:
+        assert srv.load_scores()["alice"]["level"] == 2
+    finally:
+        srv.durable_state.json.load = real_load
+    print("SCORES_DEEP_NEST_OK")
+
+
 def test_score_rows_survive_login(tmp):
     path = os.path.join(tmp, "scores.json")
     srv.SCORES_FILE = path
@@ -598,11 +632,13 @@ def test_market_startup_recovery_order():
             "ts": 1.0,
             "gathered": True,
         }
-        # The first row keeps id 1. The duplicate is rejected and refunded, and
-        # its gathered marker must still reach _credit_gathered.
+        # The first row keeps id 1. The colliding row differs, so it is rejected
+        # and refunded, and its gathered marker must still reach _credit_gathered.
+        dupe = dict(row)
+        dupe["price"] = 11
         _write(
             os.path.join(data, "market.json"),
-            {"version": srv.MARKET_VERSION, "orders": [row, dict(row)], "bids": []},
+            {"version": srv.MARKET_VERSION, "orders": [row, dupe], "bids": []},
         )
         env = dict(os.environ)
         env["TEXTMMO_DATA_DIR"] = data
@@ -631,6 +667,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             test_oversized_numbers(tmp)
             test_invalid_utf8_recovery(tmp)
+            test_parser_level_errors(tmp)
             test_score_rows_survive_login(tmp)
             test_startup_recovery_order()
             test_market_startup_recovery_order()

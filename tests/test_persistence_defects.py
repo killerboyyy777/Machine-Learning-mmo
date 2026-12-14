@@ -605,6 +605,33 @@ def test_arena_backup_survives_save_after_recovery():
         print("PERSIST_ARENA_BACKUP_OK")
 
 
+def test_arena_case_variant_keys():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "arena.json")
+        saved = (srv.ARENA_FILE_BLOCKED, srv._ARENA_RECOVERED_FROM_BACKUP)
+        try:
+            srv.ARENA_FILE_BLOCKED = False
+            srv._ARENA_RECOVERED_FROM_BACKUP = False
+            _write(
+                path,
+                {
+                    "version": srv.ARENA_VERSION,
+                    "ratings": {
+                        "Alice": {"name": "Alice", "rating": 1500.0, "matches": 50},
+                        "alice": {"name": "alice", "rating": 900.0, "matches": 1},
+                    },
+                    "history": [],
+                    "clamps": 0,
+                },
+            )
+            ratings, _, _ = srv.load_arena(path)
+            assert set(ratings) == {"alice"}, ratings
+            assert ratings["alice"]["rating"] == 1500.0, ratings
+        finally:
+            srv.ARENA_FILE_BLOCKED, srv._ARENA_RECOVERED_FROM_BACKUP = saved
+        print("PERSIST_ARENA_CASE_VARIANT_OK")
+
+
 def test_claims_backup_survives_save_after_recovery():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "claims.json")
@@ -661,6 +688,7 @@ def main():
     test_market_backup_survives_save_after_recovery()
     test_commissions_backup_survives_save_after_recovery()
     test_arena_backup_survives_save_after_recovery()
+    test_arena_case_variant_keys()
     test_claims_backup_survives_save_after_recovery()
     test_trust_backup_survives_save_after_recovery()
     test_lineage_rows_stay_bounded()
