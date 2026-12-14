@@ -135,6 +135,13 @@ def test_market_slots_cap(tmp):
     )
     asyncio.run(srv.cmd_market_expand(buyer, {}))
     assert buyer.gold == 10, buyer.gold
+    # At the cap the expand is refused before any gold moves (#1599).
+    entry = srv.get_score_entry("SlotBuyer")
+    entry["market_slots"] = srv.MARKET_SLOTS_MAX
+    buyer.gold = 10**40
+    asyncio.run(srv.cmd_market_expand(buyer, {}))
+    assert buyer.gold == 10**40, buyer.gold
+    assert entry["market_slots"] == srv.MARKET_SLOTS_MAX
     print("SCORE_MARKET_SLOTS_CAP_OK")
 
 

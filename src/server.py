@@ -1567,9 +1567,10 @@ _last_invite_prune = 0.0
 async def prune_market_orders(now=None):
     """Expire stale market listings (MARKET_ORDER_TTL_SECONDS).
 
-    Expired items go back to online sellers with a notice (into the item
-    bank when their pack is full). Offline sellers keep their listings until
-    they return: voiding player property is worse than listing it.
+    Both sides expire the same way: the row leaves the market and its
+    property returns to the owner, into the pack or purse when online and
+    into the item or gold bank when offline. A stale ask used to stay
+    buyable forever while a stale bid was refunded (#1596).
     """
     global _last_market_prune
     now = now if now is not None else time.time()
@@ -1585,26 +1586,33 @@ async def prune_market_orders(now=None):
             if p.logged_in:
                 seller = p
                 break
-        if seller is None:
-            continue
         market_orders.remove(o)
-        in_pack = _deliver_item_or_bank(seller, o["item"])
-        if o.get("gathered"):
-            _credit_gathered(seller.name, o["item"], 1)
+        if seller is not None:
+            in_pack = _deliver_item_or_bank(seller, o["item"])
+            if o.get("gathered"):
+                _credit_gathered(seller.name, o["item"], 1)
+            name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
+            where = (
+                "back in your pack"
+                if in_pack
+                else "waiting in your item bank (pack full)"
+            )
+            await send(
+                seller,
+                {
+                    "type": "message",
+                    "text": f"Your market order #{o['id']} ({name}) expired after a day unfilled; the item is {where}.",
+                },
+            )
+            await send(seller, stats_view(seller))
+        else:
+            owner = str(o.get("seller", ""))
+            entry = get_score_entry(owner)
+            entry.setdefault("item_bank", []).append(o["item"])
+            if o.get("gathered"):
+                _credit_gathered(owner, o["item"], 1)
         mark_scores_dirty()
         pruned += 1
-        name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
-        where = (
-            "back in your pack" if in_pack else "waiting in your item bank (pack full)"
-        )
-        await send(
-            seller,
-            {
-                "type": "message",
-                "text": f"Your market order #{o['id']} ({name}) expired after a day unfilled; the item is {where}.",
-            },
-        )
-        await send(seller, stats_view(seller))
     for b in list(market_bids):
         if now - b.get("ts", now) <= MARKET_ORDER_TTL_SECONDS:
             continue
@@ -7780,6 +7788,25 @@ def _treasury_credit(amount):
     if sunk:
         tax_sunk_lifetime = round(tax_sunk_lifetime + sunk, 2)
     return sunk
+
+
+def _treasury_refund(amount):
+    """Return principal the treasury paid out, without counting it as income.
+
+    Banks like _treasury_credit, so the reserve sink still holds, but leaves
+    tax_collected_lifetime alone: this money was already the treasury's, and
+    counting it again inflates the lifetime tax reading on every post and
+    expire cycle (#1595).
+    """
+    global tax_treasury, tax_sunk_lifetime
+    if amount <= 0:
+        return
+    banked = min(amount, max(0.0, TREASURY_RESERVE - tax_treasury))
+    sunk = round(amount - banked, 2)
+    if banked:
+        tax_treasury = round(tax_treasury + banked, 2)
+    if sunk:
+        tax_sunk_lifetime = round(tax_sunk_lifetime + sunk, 2)
 
 
 def bank_interest_amount(balance):
@@ -15140,6 +15167,15 @@ async def cmd_market_expand(player, msg):
     """Buy +1 market stall slot. Fee goes to the GM treasury (gold sink)."""
     entry = get_score_entry(player.name)
     slots = entry.get("market_slots", MARKET_ORDER_SLOTS_BASE)
+    if slots >= MARKET_SLOTS_MAX:
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"Your market stall already has the maximum {MARKET_SLOTS_MAX} slots.",
+            },
+        )
+        return
     price = market_slot_price(slots)
     if player.gold < price:
         await send(
@@ -19493,10 +19529,10 @@ def _standing_post(family_key, target, kills, reward_gold, reward_xp, now):
 
 
 def _standing_expire(commission, now):
-    """Expire one standing bounty, returning escrow through the reserve sink."""
+    """Expire one standing bounty, returning its escrow to the treasury."""
     _ = now
     commission["status"] = "expired"
-    _treasury_credit(commission.get("escrow", 0))
+    _treasury_refund(commission.get("escrow", 0))
     commission["escrow"] = 0
     mark_scores_dirty()
     mark_commissions_dirty()
