@@ -215,6 +215,11 @@ def test_interest_clock_persists():
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write('{"version": 1, "last_interest_ts": "x"}')
             assert srv.load_bank(path) == 0.0
+            # A clock from the future caps at now instead of locking interest
+            # out until it passes.
+            assert srv._bank_clock(5000.0, now=1000.0) == 1000.0
+            assert srv._bank_clock(400.0, now=1000.0) == 400.0
+            assert srv._bank_clock(0.0, now=1000.0) == 1000.0
             print("BANK_CLOCK_PERSISTS_OK")
         finally:
             srv._last_bank_interest_ts, srv._bank_dirty = saved

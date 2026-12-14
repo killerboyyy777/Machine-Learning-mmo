@@ -5968,9 +5968,15 @@ async def bank_save_loop():
 # clock that moved backwards caps at now. A missing file starts the clock now,
 # exactly like a fresh server.
 _saved_bank_ts = load_bank()
-_last_bank_interest_ts = (
-    min(_saved_bank_ts, time.time()) if _saved_bank_ts > 0 else time.time()
-)
+
+
+def _bank_clock(saved, now=None):
+    """The interest clock to start from: never ahead of the wall clock."""
+    now = time.time() if now is None else now
+    return min(saved, now) if saved > 0 else now
+
+
+_last_bank_interest_ts = _bank_clock(_saved_bank_ts)
 # Lifetime interest accounting since process start (#1489). A sampled bank
 # balance cannot tell interest from a deposit or any other bank credit, so the
 # tick records what it paid and which source funded it.
