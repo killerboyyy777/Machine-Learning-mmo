@@ -1839,7 +1839,7 @@ def test_matrix_catalog():
     assert (
         thresholds["combat"]["companion_damage_share_expected_saturation_pct"] == 43.0
     )
-    assert thresholds["combat"]["companion_damage_share_expected_half_hours"] == 2.9
+    assert thresholds["combat"]["companion_damage_share_expected_half_hours"] == 2.88
     assert thresholds["combat"]["companion_damage_share_residual_min"] == -9.0
     assert thresholds["combat"]["companion_damage_share_residual_max"] == 9.0
     assert thresholds["combat"]["companion_damage_share_pct_max"] == 50.0
@@ -2478,12 +2478,27 @@ def test_companion_damage_band_is_horizon_aware():
     assert rows["combat.companion_damage_share_ceiling"]["status"] == "fail", rows[
         "combat.companion_damage_share_ceiling"
     ]
+    # It has no minimum horizon: a 1h run at 51 percent still fails it while
+    # the calibrated band is out of horizon.
+    rows = scored(3600, 51.0)
+    assert rows["combat.companion_damage_share_ceiling"]["status"] == "fail"
+    assert rows["combat.companion_damage_share"]["status"] == "skip"
     # Below 4h the startup transient is out of horizon, not scored.
     rows = scored(3600, 25.0)
     assert rows["combat.companion_damage_share"]["status"] == "skip", rows[
         "combat.companion_damage_share"
     ]
     assert rows["combat.companion_damage_share"]["out_of_horizon"] is True
+    # A measurement without a declared duration cannot pick a horizon, so it
+    # skips rather than scoring against the last sample time.
+    no_duration = make_measurements(profile="gate", alive=16)
+    no_duration["meta"].pop("duration_s")
+    no_duration["derived"]["combat"]["companion_damage_share_pct"] = 11.0
+    report = bal.evaluate_run(no_duration, thresholds, "gate", 700)
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["combat.companion_damage_share"]["status"] == "skip", rows[
+        "combat.companion_damage_share"
+    ]
 
     # One seed about two sd below the curve still fails alone while the
     # median seed passes, as before.
@@ -2502,39 +2517,46 @@ def test_companion_damage_band_is_horizon_aware():
     ]
     assert statuses.count("fail") == 1, statuses
     assert rows["combat.companion_damage_share.median"]["status"] == "pass"
-    assert rows["combat.companion_damage_share.median"]["value"] == -0.928
+    assert rows["combat.companion_damage_share.median"]["value"] == -1.0
+    # All seeds above the curve: the median fails too.
+    for index, share in enumerate((36.0, 37.0, 38.0)):
+        runs[index]["measurements"]["derived"]["combat"][
+            "companion_damage_share_pct"
+        ] = share
+    report = bal.evaluate_profile(runs, thresholds, "gate")
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["combat.companion_damage_share.median"]["status"] == "fail"
     print("COMPANION_HORIZON_OK")
 
 
 def test_companion_damage_hourly_bins():
+    def sample(t, player=None, companion=None):
+        state = {}
+        if player is not None:
+            state["combat"] = {"player_damage": player, "companion_damage": companion}
+        return {"t": float(t), "alive": 8, "state": state}
+
     samples = [
-        {
-            "t": float(t),
-            "alive": 8,
-            "state": {
-                "combat": {"player_damage": player, "companion_damage": companion}
-            },
-        }
-        for t, player, companion in (
-            (0.0, 0, 0),
-            (3600.0, 100, 50),
-            (7200.0, 300, 150),
-            (10800.0, 400, 350),
-        )
+        sample(0, 0, 0),
+        sample(1800, 40, 20),
+        sample(3600, 100, 50),
+        sample(5400, 200, 100),
+        # A sample without the combat block is skipped, not a zero bin.
+        sample(9000),
+        sample(7200, 300, 150),
+        sample(10800, 400, 350),
+        # A partial hour is dropped.
+        sample(12600, 500, 400),
     ]
     derived = bal.derive(samples, {}, {})
     bins = derived["combat"]["damage_hourly"]
     assert [b["hour"] for b in bins] == [1, 2, 3], bins
+    assert [b["start_t"] for b in bins] == [0.0, 3600.0, 7200.0], bins
+    assert [b["duration_s"] for b in bins] == [3600.0, 3600.0, 3600.0], bins
     assert [b["share_pct"] for b in bins] == [33.333, 33.333, 66.667], bins
-    assert derived["combat"]["companion_damage_share_pct"] == 46.667
+    assert derived["combat"]["companion_damage_share_pct"] == 44.444
     # A counter restart starts a new segment instead of a negative bin.
-    samples.append(
-        {
-            "t": 14400.0,
-            "alive": 8,
-            "state": {"combat": {"player_damage": 10, "companion_damage": 5}},
-        }
-    )
+    samples.append(sample(14400, 10, 5))
     derived = bal.derive(samples, {}, {})
     assert len(derived["combat"]["damage_hourly"]) == 3
     print("COMPANION_HOURLY_BINS_OK")

@@ -144,13 +144,13 @@ DEFAULT_THRESHOLDS = {
         # changed since v0.50.0. A flat interval calibrated on 4h runs fails
         # 12h seeds. The expected curve is a saturating fit anchored on both
         # horizons (mean 25.05 at 4h, 34.71 at 12h):
-        #   expected(h) = 43.0 * h / (h + 2.9)
-        # It caps at 43.0, the observed late-hour plateau (41 to 43.5 at hour
-        # 12). The +/-9 tolerance reproduces the old 4h band exactly, [16, 34],
-        # and yields [25.7, 43.7] at 12h. The 1h startup transient is excluded
-        # by the 4h minimum horizon.
+        #   expected(h) = 43.0 * h / (h + 2.88)
+        # At 4h it is exactly 25.0, so the +/-9 tolerance reproduces the old
+        # band exactly, [16, 34], and yields [25.68, 43.68] at 12h. It caps at
+        # 43.0, the observed late-hour plateau (41 to 43.5 at hour 12). The 1h
+        # startup transient is excluded by the 4h minimum horizon.
         "companion_damage_share_expected_saturation_pct": 43.0,
-        "companion_damage_share_expected_half_hours": 2.9,
+        "companion_damage_share_expected_half_hours": 2.88,
         "companion_damage_share_residual_min": -9.0,
         "companion_damage_share_residual_max": 9.0,
         # Hard dominance guard, independent of the horizon model: companions
@@ -979,9 +979,9 @@ CHECK_MIN_ELAPSED_S = {
     "bank.treasury_negative": 43200.0,
     "bank.treasury_gap": 43200.0,
     # The companion share model is anchored on the 4h and 12h gate horizons;
-    # the first hour is a startup transient with few companions adopted.
+    # the first hour is a startup transient with few companions adopted. The
+    # 50 percent dominance ceiling has no minimum: it is a hard cap.
     "combat.companion_damage_share": 14400.0,
-    "combat.companion_damage_share_ceiling": 14400.0,
     "stability.economic_drift": 86400.0,
     "stability.level_decline": 86400.0,
     "stability.score_decline": 86400.0,
@@ -995,7 +995,6 @@ OBSERVATIONS = (
     ("economy", "treasury.band_pct"),
     ("combat", "combat.deaths"),
     ("combat", "combat.deaths_per_hour"),
-    ("combat", "combat.companion_damage_share_expected_pct"),
     ("combat", "combat.attacks_to_kill"),
     ("combat", "combat.potions_per_hour"),
     ("craft", "craft.completions"),
@@ -1594,7 +1593,9 @@ def derive(samples, ledger=None, telemetry=None):
                 damage_bins.append(
                     {
                         "hour": len(damage_bins) + 1,
+                        "start_t": round(damage_prev[0], 1),
                         "t": round(t, 1),
+                        "duration_s": round(t - damage_prev[0], 1),
                         "player": round(hour_player, 3),
                         "companion": round(hour_companion, 3),
                         "share_pct": (
@@ -2207,9 +2208,6 @@ def _companion_share_expected(measurements, thresholds):
     late-hour plateau instead of extrapolating a linear climb.
     """
     duration = _num((measurements.get("meta") or {}).get("duration_s"))
-    if duration is None:
-        samples = measurements.get("samples") or []
-        duration = _num(samples[-1].get("t")) if samples else None
     saturation = _num(
         resolve_threshold(
             thresholds, ("combat", "companion_damage_share_expected_saturation_pct")
@@ -2318,8 +2316,6 @@ def _metric(measurements, thresholds, name):
         return combat.get("civ_death_share_pct")
     if name == "combat.companion_damage_share_pct":
         return combat.get("companion_damage_share_pct")
-    if name == "combat.companion_damage_share_expected_pct":
-        return _companion_share_expected(measurements, thresholds)
     if name == "combat.companion_damage_share_residual_pct":
         share = _num(combat.get("companion_damage_share_pct"))
         expected = _companion_share_expected(measurements, thresholds)
@@ -2525,6 +2521,14 @@ def _check_row(check, measurements, thresholds, horizon_s=None):
                 f" (ticks={bank_block.get('ticks')!r}, "
                 f"paid_treasury={bank_block.get('paid_treasury')!r}, "
                 f"paid_mint={bank_block.get('paid_mint')!r})"
+            )
+        if metric_name == "combat.companion_damage_share_residual_pct":
+            share = ((measurements.get("derived") or {}).get("combat") or {}).get(
+                "companion_damage_share_pct"
+            )
+            row["detail"] += (
+                f" (share={share!r}, "
+                f"expected={_companion_share_expected(measurements, thresholds)!r})"
             )
     return row
 
