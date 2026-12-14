@@ -1,7 +1,7 @@
 """Run records: a durable index of training invocations (dashboard #65).
 
 Before this, nothing in the repo identified "this training run".  Checkpoints
-are overwritten in place (ml_weights.json / ml_farm_weights.json), the
+are overwritten in place (ml_weights.json / ml_farm_weights.pt), the
 per-step progress series only ever reached stdout, hyper-parameters were never
 persisted, and no seed was ever recorded.  Comparing two runs therefore
 meant keeping notes by hand.
