@@ -8041,6 +8041,13 @@ async def tick_bank_interest(now=None, force=False):
         balance = entry.get("gold_bank", 0)
         if not isinstance(balance, int) or isinstance(balance, bool) or balance <= 0:
             continue
+        # The tick clock lives in bank.json, the payout stamp in scores.json
+        # with the balance it paid into. A crash between the two saves leaves
+        # the clock a period behind, so the stamp is the authority on whether
+        # this account was already paid (#1781).
+        stamp = _finite_number(entry.get("bank_interest_ts", 0))
+        if not force and stamp is not None and now - stamp < BANK_INTEREST_SECONDS:
+            continue
         due = bank_interest_amount(balance)
         if due <= 0:
             continue

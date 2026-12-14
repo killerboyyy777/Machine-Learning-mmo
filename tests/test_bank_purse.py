@@ -488,6 +488,56 @@ def test_ml_bank_state_mask_and_observation():
     print("ML_BANK_MASK_OK")
 
 
+def test_interest_restart_no_double_pay():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "SCORES",
+        "SCORES_FILE",
+        "BANK_FILE",
+        "_bank_dirty",
+        "_scores_dirty",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+            srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+            srv.BANK_INTEREST_CAP = 500
+            srv.BANK_INTEREST_SOURCE = 0
+            srv.SCORES_FILE = os.path.join(tmp, "scores.json")
+            srv.BANK_FILE = os.path.join(tmp, "bank.json")
+            srv.SCORES = {}
+            srv.tax_treasury = 10000.0
+            srv._last_bank_interest_ts = 1000.0
+            entry = srv.get_score_entry("RestartSaver")
+            entry["gold_bank"] = 10000
+            assert srv.save_bank()
+            assert srv.save_scores()
+
+            now = 1000.0 + srv.BANK_INTEREST_SECONDS + 1
+            paid = asyncio.run(srv.tick_bank_interest(now))
+            assert [row["amount"] for row in paid] == [200], paid
+            assert entry["gold_bank"] == 10200, entry
+            # The crash lands between the two save loops: scores keeps the
+            # balance and its stamp, bank.json keeps the old clock.
+            assert srv.save_scores()
+
+            srv.SCORES = srv.load_scores()
+            srv._last_bank_interest_ts = srv._bank_clock(srv.load_bank())
+            again = asyncio.run(srv.tick_bank_interest(now + 1))
+            assert again == [], again
+            assert srv.get_score_entry("RestartSaver")["gold_bank"] == 10200
+            print("BANK_INTEREST_RESTART_OK")
+        finally:
+            for key, value in saved.items():
+                setattr(srv, key, value)
+
+
 if __name__ == "__main__":
     test_deposit_withdraw_and_stats()
     test_interest_tranches_and_treasury_floor()
@@ -498,6 +548,7 @@ if __name__ == "__main__":
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()
     test_bank_persistence_old_and_current()
+    test_interest_restart_no_double_pay()
     test_snapshot_and_gm_stream()
     test_ml_bank_state_mask_and_observation()
     print("BANK_PURSE_OK")
