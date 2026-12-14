@@ -105,9 +105,18 @@ DEFAULT_THRESHOLDS = {
         # Convergence is scored as the time to reach the band, not the
         # deviation at one fixed instant: the treasury sits on the reserve
         # long before 1800s, so an instantaneous reading was always 0.
+        # Once converged, the treasury may dip by this band plus interest
+        # paid (a tranche is a legitimate debit the reserve cannot absorb)
+        # and may not climb above the band. The 14 stored 4h gate runs read
+        # 4.8 percent below and 6.8 above; the 12h seeds read 19.8 below
+        # with 147 interest paid, so 10 percent plus interest covers both.
         "band_pct_of_reserve": 10.0,
         "max_t10_s": 10800.0,
         "steady_after_s": 1800.0,
+        # Non-blocking end-balance probe: 2.5 times the 10 percent band, so a
+        # normal interest dip is recorded as evidence without gating, while
+        # a collapse stays visible in the report.
+        "end_probe_pct": 25.0,
     },
     "bank": {
         # A 6h tranche means a 12h seed pays at least once; a zero payment is
@@ -125,6 +134,10 @@ DEFAULT_THRESHOLDS = {
         # treasury outflows only widen the margin; one gold absorbs counter
         # rounding. The campaign calibrates it against a live 12h run.
         "max_treasury_gap": 1,
+        # The treasury can only grow by what the market banked into it, so a
+        # positive delta-minus-banked is an unexplained mint. The 12h seeds
+        # read -1395, -1968 and -1591.
+        "max_treasury_delta_excess": 0,
     },
     "combat": {
         # Civilian rooms are most of the map and the normal hunting ground, so
@@ -598,12 +611,30 @@ CHECKS = (
         True,
     ),
     (
-        "treasury.end_equals_reserve",
+        "treasury.reserve_floor",
         "economy",
-        "treasury.end_equals_reserve",
-        "is",
+        "treasury.converged_floor_excess_pct",
+        "<=",
+        ("treasury", "band_pct_of_reserve"),
         True,
+    ),
+    (
+        "treasury.reserve_ceiling",
+        "economy",
+        "treasury.converged_ceiling_pct",
+        "<=",
+        ("treasury", "band_pct_of_reserve"),
         True,
+    ),
+    # Evidence, not a gate: the end balance is one instant of an oscillating
+    # series, so it is recorded with a generous limit and never blocks.
+    (
+        "treasury.end_probe",
+        "economy",
+        "treasury.end_band_pct",
+        "<=",
+        ("treasury", "end_probe_pct"),
+        False,
     ),
     ("treasury.sink_grew", "economy", "treasury.sink_grew", "is", True, True),
     (
@@ -660,6 +691,14 @@ CHECKS = (
         "bank.treasury_gap",
         "<=",
         ("bank", "max_treasury_gap"),
+        True,
+    ),
+    (
+        "bank.treasury_no_mint",
+        "economy",
+        "bank.treasury_delta_excess",
+        "<=",
+        ("bank", "max_treasury_delta_excess"),
         True,
     ),
     (
@@ -966,7 +1005,9 @@ STABILITY_CHECKS = (
 # minimum to hide a flaky band: fix the band instead.
 CHECK_MIN_ELAPSED_S = {
     "treasury.convergence": 1800.0,
-    "treasury.end_equals_reserve": 1800.0,
+    "treasury.reserve_floor": 1800.0,
+    "treasury.reserve_ceiling": 1800.0,
+    "treasury.end_probe": 1800.0,
     "treasury.sink_grew": 1800.0,
     "treasury.not_monotonic": 1800.0,
     # The bank pays one tranche every 6h on a wall-clock loop, so a 6h run can
@@ -978,6 +1019,7 @@ CHECK_MIN_ELAPSED_S = {
     "bank.cap_excess": 43200.0,
     "bank.treasury_negative": 43200.0,
     "bank.treasury_gap": 43200.0,
+    "bank.treasury_no_mint": 43200.0,
     # The companion share model is anchored on the 4h and 12h gate horizons;
     # the first hour is a startup transient with few companions adopted. The
     # 50 percent dominance ceiling has no minimum: it is a hard cap.
@@ -2226,6 +2268,54 @@ def _companion_share_expected(measurements, thresholds):
     return round(saturation * hours / (hours + half), 3)
 
 
+def _treasury_band_reading(measurements, thresholds):
+    """t10 and the post-convergence spread of the treasury around the reserve.
+
+    ``floor_pct`` and ``ceiling_pct`` are the largest deviations below and
+    above the reserve after the first sample inside the band, in percent of the
+    reserve. ``last_t`` is the final sample time, so a run that never enters
+    the band can report that it did not converge by its own end.
+    """
+    treasury = (measurements.get("derived") or {}).get("treasury") or {}
+    reserve = _num(treasury.get("reserve"))
+    band = _num(resolve_threshold(thresholds, ("treasury", "band_pct_of_reserve")))
+    points = [
+        (t, value)
+        for t, value in (
+            (_num(point.get("t")), _num(point.get("value")))
+            for point in treasury.get("series") or []
+        )
+        if t is not None and value is not None
+    ]
+    if not points or not reserve or reserve <= 0 or band is None:
+        return None
+    steady = _num(resolve_threshold(thresholds, ("treasury", "steady_after_s"))) or 0.0
+    t10 = next(
+        (t for t, value in points if abs(value - reserve) / reserve * 100.0 <= band),
+        None,
+    )
+    if t10 is None:
+        return {
+            "t10": None,
+            "last_t": points[-1][0],
+            "floor_pct": None,
+            "ceiling_pct": None,
+        }
+    # The warm-up window is excluded even when the treasury starts inside the
+    # band, so a spawn transient cannot tighten or excuse the reading.
+    after = [value for t, value in points if t >= max(t10, steady)]
+    if not after:
+        after = [value for t, value in points if t >= t10]
+    floor = max(0.0, max((reserve - value) / reserve * 100.0 for value in after))
+    ceiling = max(0.0, max((value - reserve) / reserve * 100.0 for value in after))
+    return {
+        "t10": round(t10, 1),
+        "last_t": points[-1][0],
+        "floor_pct": round(floor, 3),
+        "ceiling_pct": round(ceiling, 3),
+    }
+
+
 def _metric(measurements, thresholds, name):
     derived = measurements.get("derived") or {}
     treasury = derived.get("treasury") or {}
@@ -2261,32 +2351,47 @@ def _metric(measurements, thresholds, name):
         if not points or not reserve:
             return None
         return round(abs(points[-1]["value"] - reserve) / reserve * 100.0, 3)
-    if name == "treasury.t10_s":
+    if name in (
+        "treasury.t10_s",
+        "treasury.converged_floor_excess_pct",
+        "treasury.converged_ceiling_pct",
+    ):
         if bank.get("mint_run"):
             return None
-        series = treasury.get("series") or []
+        reading = _treasury_band_reading(measurements, thresholds)
+        if reading is None:
+            return None
+        if name == "treasury.t10_s":
+            if reading["t10"] is not None:
+                return reading["t10"]
+            # Never inside the band. Past the time limit that is a failure;
+            # a shorter run is inconclusive, so it skips instead. The horizon
+            # counts even when the series was truncated before it.
+            limit = _num(resolve_threshold(thresholds, ("treasury", "max_t10_s")))
+            horizon = _num((measurements.get("meta") or {}).get("duration_s"))
+            seen = max(reading["last_t"], horizon or 0.0)
+            if limit is None or seen < limit:
+                return None
+            # At exactly the limit, returning the limit would still satisfy
+            # "<=", so report one second past it.
+            return round(max(seen, limit + 1.0), 1)
+        if reading["t10"] is None:
+            return None
+        if name == "treasury.converged_ceiling_pct":
+            return reading["ceiling_pct"]
         reserve = _num(treasury.get("reserve"))
-        band = _num(resolve_threshold(thresholds, ("treasury", "band_pct_of_reserve")))
-        if not series or not reserve or reserve <= 0 or band is None:
-            return None
-        for point in series:
-            value = _num(point.get("value"))
-            t = _num(point.get("t"))
-            if value is None or t is None:
-                continue
-            if abs(value - reserve) / reserve * 100.0 <= band:
-                return round(t, 1)
-        # Never inside the band: the end-equals-reserve row is the blocking
-        # one that says so, so this row skips instead of inventing a time.
-        return None
-    if name == "treasury.end_equals_reserve":
-        if bank.get("mint_run"):
-            return None
+        paid = _num(bank.get("paid_treasury"))
+        if paid is None:
+            paid = _num(bank.get("paid")) or 0.0
+        # Interest is the one treasury debit the reserve cannot absorb, so it
+        # widens the floor by exactly what was paid.
+        return round(reading["floor_pct"] - paid / reserve * 100.0, 3)
+    if name == "treasury.end_band_pct":
         end = _num(treasury.get("end_value"))
         reserve = _num(treasury.get("reserve"))
-        if end is None or reserve is None:
-            return treasury.get("end_equals_reserve")
-        return abs(end - reserve) < 1e-9
+        if end is None or not reserve:
+            return None
+        return round(abs(end - reserve) / reserve * 100.0, 3)
     if name == "treasury.sink_grew":
         start, end = _num(treasury.get("sunk_start")), _num(treasury.get("sunk_end"))
         if start is None or end is None:
@@ -2408,6 +2513,12 @@ def _metric(measurements, thresholds, name):
         return None if minimum is None else minimum < 0
     if name == "bank.treasury_gap":
         return bank.get("treasury_gap")
+    if name == "bank.treasury_delta_excess":
+        delta = _num(bank.get("treasury_delta"))
+        banked = _num(bank.get("treasury_banked"))
+        if delta is None or banked is None:
+            return None
+        return round(delta - banked, 3)
     if name == "npc_ai_v2.telemetry_present":
         # Absent block is None (so the scenario is a skipped coverage gap),
         # not False: an empty run must fail coverage.npc_ai_v2, not a
