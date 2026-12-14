@@ -201,11 +201,28 @@ async def main():
         # Team-mates are not targets.
         await srv.cmd_attack(one, {"target": "ArenaTwo"})
         assert "team-mate" in text_of("ArenaOne")[-1]
+        # Pin the damage roll high so a killing blow is more than 1 damage.
+        real_randint = srv.random.randint
+
+        def max_randint(a, b):
+            return b
+
         three.hp = 1
-        await srv.cmd_attack(one, {"target": "ArenaThree"})
+        srv.random.randint = max_randint
+        try:
+            await srv.cmd_attack(one, {"target": "ArenaThree"})
+        finally:
+            srv.random.randint = real_randint
         assert three.hp == 0, three.hp
         assert match.state == "pause" and match.scores[1] == 1
-        assert any("ArenaThree is down" in t for t in text_of("ArenaOne"))
+        round_line = f"ArenaThree is down. Score {match.scores[1]}-{match.scores[2]}."
+        # One copy per fighter: the broadcast already reaches the room (#1704).
+        assert text_of("ArenaOne").count(round_line) == 1, text_of("ArenaOne")
+        assert text_of("ArenaThree").count(round_line) == 1, text_of("ArenaThree")
+        # A killing blow never puts a negative HP on the wire (#1701).
+        assert all(f["hp"] >= 0 for f in frames("ArenaThree", "stats")), frames(
+            "ArenaThree", "stats"
+        )
         assert len(srv.DEATH_LOG) == deaths_before
         for fighter in fighters:
             assert fighter.room == match.room_id
@@ -217,13 +234,25 @@ async def main():
         await srv._arena_tick_match(match, time.time())
         assert (match.state, match.round) == ("fighting", 2), (match.state, match.round)
         assert all(p.hp == p.max_hp for p in fighters)
+        # The round owns HP: world regen must not heal a fighter (#1699).
+        one.hp = 5
+        one.last_regen_ts = 0
+        one.last_damage_ts = 0
+        await srv.regen_players(time.time() + 100)
+        assert one.hp == 5, one.hp
         three.hp = 1
         await srv.cmd_attack(one, {"target": "ArenaThree"})
         assert match.scores[1] == 2
         match.timer = time.time() - 1
         await srv._arena_tick_match(match, time.time())
         assert match.id not in srv.ARENA_MATCHES
+        end_line = "The match is over. Team 1 wins 2-0."
         for fighter in fighters:
+            # One copy per fighter, not the broadcast plus an echo (#1704).
+            assert text_of(fighter.name).count(end_line) == 1, (
+                fighter.name,
+                text_of(fighter.name),
+            )
             assert fighter.arena_match == 0 and fighter.room == "town_square"
             assert fighter.hp == 20
         gold_before = 0
@@ -256,10 +285,18 @@ async def main():
         await srv.cmd_arena(three, {"action": "enter", "mode": "1v1"})
         await srv.cmd_arena(four, {"action": "enter", "mode": "1v1"})
         match = next(iter(srv.ARENA_MATCHES.values()))
+        # A 1-0 lead is not a decided match: the leaver must lose (#1700).
+        match.scores[1] = 1
         await srv.cmd_arena(three, {"action": "leave"})
         assert match.id not in srv.ARENA_MATCHES
         assert four.arena_match == 0 and four.room == "town_square"
         assert any("leaves the arena" in t for t in text_of("ArenaFour"))
+        rated = srv.ARENA_HISTORY[-1]
+        assert rated["winner"] == 2, rated
+        assert rated["deltas"]["ArenaThree"] < 0 < rated["deltas"]["ArenaFour"], rated
+        assert any("Team 2 wins 1-0" in t for t in text_of("ArenaFour")), text_of(
+            "ArenaFour"
+        )
         await srv.cmd_arena(three, {"action": "enter", "mode": "1v1"})
         await srv.cmd_arena(four, {"action": "enter", "mode": "1v1"})
         match = next(iter(srv.ARENA_MATCHES.values()))

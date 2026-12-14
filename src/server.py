@@ -16635,15 +16635,26 @@ def _arena_winner(match):
     return 1 if match.scores[1] > match.scores[2] else 2
 
 
+def _arena_decided_winner(match):
+    """The scoreboard winner only once the match is decided.
+
+    A lead at 1-0 is not a win: a forfeit or disconnect there is a loss for
+    the leaver with the ordinary delta (#868, #1700).
+    """
+    if max(match.scores.values()) < ARENA_ROUNDS_TO_WIN:
+        return 0
+    return _arena_winner(match)
+
+
 async def _arena_end_round(match, winner_team, reason):
     match.state = "pause"
     match.timer = time.time() + ARENA_ROUND_PAUSE_SECONDS
     if winner_team:
         match.scores[winner_team] += 1
     line = f"{reason} Score {match.scores[1]}-{match.scores[2]}."
+    # _arena_send already reaches the fighters through their room.
     await _arena_send(match, line)
     for player, _ in _arena_live(match):
-        await send(player, {"type": "message", "text": line})
         await send(player, stats_view(player))
 
 
@@ -16658,7 +16669,6 @@ async def _arena_finish(match, winner_team, reason):
     deltas = _arena_rate_match(match, winner_team)
     await _end_match(match, winner_team)
     for player, rec in _arena_live(match):
-        await send(player, {"type": "message", "text": line})
         if player.name in deltas:
             await send(
                 player,
@@ -16782,7 +16792,9 @@ async def arena_attack(player, target_name):
         )
         return True
     dmg = max(1, random.randint(1, player.attack) - _player_defense(target))
-    target.hp -= dmg
+    # Clamp before the stats frame goes out: a killing blow used to put a
+    # negative HP on the wire before the correction (#1701).
+    target.hp = max(0, target.hp - dmg)
     await send(player, {"type": "combat", "text": f"You hit {target.name} for {dmg}."})
     await broadcast_room(
         match.room_id,
@@ -16797,7 +16809,6 @@ async def arena_attack(player, target_name):
     )
     await send(target, stats_view(target))
     if target.hp <= 0:
-        target.hp = 0
         await _arena_end_round(
             match, match.team_of(player.id), f"{target.name} is down."
         )
@@ -16806,7 +16817,9 @@ async def arena_attack(player, target_name):
 
 async def _arena_forfeit(match, player, reason):
     team = match.team_of(player.id)
-    winner = _arena_winner(match) or (2 if team == 1 else (1 if team == 2 else 0))
+    winner = _arena_decided_winner(match) or (
+        2 if team == 1 else (1 if team == 2 else 0)
+    )
     rec = match.players.pop(player.id, None)
     await _arena_send(match, f"{player.name} {reason}.")
     if rec is not None:
@@ -16830,7 +16843,9 @@ async def arena_on_disconnect(player):
         player.arena_team = 0
         return
     team = match.team_of(player.id)
-    winner = _arena_winner(match) or (2 if team == 1 else (1 if team == 2 else 0))
+    winner = _arena_decided_winner(match) or (
+        2 if team == 1 else (1 if team == 2 else 0)
+    )
     match.players.pop(player.id, None)
     match.forfeits.append({"name": player.name, "team": team})
     player.arena_match = 0
@@ -19541,6 +19556,10 @@ async def npc_apply(npc, intent, ctx, now):
 async def regen_players(now):
     """Restore HP for logged-in players outside the damage window."""
     for player in list(players.values()):
+        # The round owns a fighter's HP (reset at round start and scored on
+        # remaining HP), so world regen must not heal during a match (#1699).
+        if player.arena_match:
+            continue
         if player.logged_in and player.hp < player.max_hp:
             if now - player.last_regen_ts >= HP_REGEN_SECONDS:
                 if now - player.last_damage_ts >= HP_REGEN_DAMAGE_WINDOW:

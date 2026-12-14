@@ -486,10 +486,11 @@ async def main():
         assert row["scores"] == {"team1": 2, "team2": 0}, row
         assert rating_of("DecidedQuit") > before_quit, row
         assert rating_of("DecidedStay") < before_stay, row
+        # The line is broadcast to the match room, which this roster never
+        # entered; the event feed is the record of what was sent (#1704).
         assert any(
-            "Team 1 wins 2-0." in frame.get("text", "")
-            for frame in inbox["DecidedStay"]
-        ), inbox["DecidedStay"]
+            "Team 1 wins 2-0." in line for line in decided.events
+        ), decided.events
         print("FORFEIT_DECIDED_OK")
 
         # --- A forfeit while scores are tied still awards the opponent ----
@@ -518,8 +519,8 @@ async def main():
         assert rating_of("DcWinQuit") > srv.ARENA_RATING_DEFAULT, row
         assert rating_of("DcWinStay") < srv.ARENA_RATING_DEFAULT, row
         assert any(
-            "Team 2 wins 0-2." in frame.get("text", "") for frame in inbox["DcWinStay"]
-        ), inbox["DcWinStay"]
+            "Team 2 wins 0-2." in line for line in dc_decided.events
+        ), dc_decided.events
         print("DISCONNECT_DECIDED_OK")
 
         # --- A disconnect while tied still awards the opposing team -------
