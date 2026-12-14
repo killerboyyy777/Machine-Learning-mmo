@@ -113,8 +113,9 @@ DEFAULT_THRESHOLDS = {
         "band_pct_of_reserve": 10.0,
         "max_t10_s": 10800.0,
         "steady_after_s": 1800.0,
-        # Non-blocking end-balance probe: 15 percent was the worst 12h end
-        # (425 against 500), so 25 keeps it as evidence with room to spare.
+        # Non-blocking end-balance probe: twice the 10 percent band, so a
+        # normal interest dip is recorded as evidence without gating, while
+        # a collapse stays visible in the report.
         "end_probe_pct": 25.0,
     },
     "bank": {
@@ -2369,7 +2370,11 @@ def _metric(measurements, thresholds, name):
             limit = _num(resolve_threshold(thresholds, ("treasury", "max_t10_s")))
             horizon = _num((measurements.get("meta") or {}).get("duration_s"))
             seen = max(reading["last_t"], horizon or 0.0)
-            return round(seen, 1) if limit is not None and seen > limit else None
+            if limit is None or seen < limit:
+                return None
+            # At exactly the limit, returning the limit would still satisfy
+            # "<=", so report one second past it.
+            return round(max(seen, limit + 1.0), 1)
         if reading["t10"] is None:
             return None
         if name == "treasury.converged_ceiling_pct":

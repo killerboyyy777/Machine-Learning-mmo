@@ -2304,6 +2304,9 @@ def test_bank_treasury_identity():
     assert _rows(report)["bank.treasury_no_mint"]["status"] == "fail", _rows(report)[
         "bank.treasury_no_mint"
     ]
+    assert (
+        _rows(report)["bank.treasury_no_mint"]["metric"] == "bank.treasury_delta_excess"
+    )
     assert _rows(report)["bank.treasury_no_mint"]["value"] == 0.5
     print("BANK_TREASURY_IDENTITY_OK")
 
@@ -2637,9 +2640,9 @@ def test_civ_death_share_limit_is_fifty():
     print("CIV_DEATH_SHARE_OK")
 
 
-def _treasury_measurements(series, reserve=500.0, interest=None):
+def _treasury_measurements(series, reserve=500.0, interest=None, duration=14400):
     measurements = make_measurements(profile="gate", alive=16)
-    measurements["meta"]["duration_s"] = 14400
+    measurements["meta"]["duration_s"] = duration
     measurements["derived"]["treasury"].update(
         series=series,
         reserve=reserve,
@@ -2678,7 +2681,6 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
     assert report["verdict"] == "PASS", report["summary"]
 
     # The 14 stored 4h runs oscillate 24 gold below the reserve (4.8 percent).
-    # The last sample is a dip, so a floor that only reads the end fails.
     oscillating = _treasury_measurements(
         [
             {"t": 0.0, "value": 500.0},
@@ -2688,6 +2690,19 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
     )
     rows, _ = _treasury_rows(oscillating)
     assert rows["treasury.reserve_floor"]["status"] == "pass", rows[
+        "treasury.reserve_floor"
+    ]
+    # A dip that recovers by the end still fails: the floor scans the whole
+    # post-convergence window, not the last sample.
+    dip_then_recover = _treasury_measurements(
+        [
+            {"t": 0.0, "value": 500.0},
+            {"t": 5000.0, "value": 380.0},
+            {"t": 9000.0, "value": 500.0},
+        ]
+    )
+    rows, _ = _treasury_rows(dip_then_recover)
+    assert rows["treasury.reserve_floor"]["status"] == "fail", rows[
         "treasury.reserve_floor"
     ]
 
@@ -2711,6 +2726,7 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
     # The same dip without the interest debit is a real loss.
     uncredited = copy.deepcopy(interest)
     uncredited["derived"]["bank"]["paid"] = 0.0
+    uncredited["derived"]["bank"]["paid_treasury"] = 0.0
     rows, _ = _treasury_rows(uncredited)
     assert rows["treasury.reserve_floor"]["status"] == "fail", rows[
         "treasury.reserve_floor"
@@ -2754,6 +2770,18 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
         "treasury.convergence"
     ]
     assert rows["treasury.convergence"]["value"] == 14400.0
+
+    # A run ending exactly at the limit without converging also fails: the
+    # reported value is one second past the limit so "<=" cannot pass it.
+    exact = _treasury_measurements(
+        [{"t": 0.0, "value": 400.0}, {"t": 10800.0, "value": 430.0}],
+        duration=10800,
+    )
+    rows, _ = _treasury_rows(exact)
+    assert rows["treasury.convergence"]["status"] == "fail", rows[
+        "treasury.convergence"
+    ]
+    assert rows["treasury.convergence"]["value"] == 10801.0
     print("TREASURY_RESERVE_BAND_OK")
 
 
