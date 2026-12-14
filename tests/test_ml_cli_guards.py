@@ -553,6 +553,10 @@ if HAVE_TORCH:
                     raise PermissionError(13, "weights file held open")
                 if mode == "clean":
                     return
+                if mode == "stopped":
+                    # The reset path exits None when the farm is stopping.
+                    self.stopped = True
+                    return
                 if mode == "steps":
                     self.farm.steps = self.farm.args.steps
                     return
@@ -600,13 +604,23 @@ if HAVE_TORCH:
         assert _record.kwargs["crashed"] == 1, _record.kwargs
         # The two peers were cancelled by the crash, not left running.
         assert _record.kwargs["stopped"] == 2, _record.kwargs
+        assert _record.kwargs["runners_alive"] == 0, _record.kwargs
     print("TORCHFARM_OSERROR_EXIT_OK")
+
+    # #1613: a runner that exits None from the stop path is not alive.
+    _code, _record = asyncio.run(_run_main("stopped", 0))
+    assert _code == 0, _code
+    assert _record.kwargs["stopped"] == 3, _record.kwargs
+    assert _record.kwargs["runners_alive"] == 0, _record.kwargs
+    print("TORCHFARM_STOPPED_EXIT_OK")
 
     for _mode, _steps in (("clean", 0), ("clean", 10), ("steps", 1)):
         _code, _record = asyncio.run(_run_main(_mode, _steps))
         assert _code == 0, (_mode, _steps, _code)
         assert _record.status == "finished", _record.status
         assert _record.kwargs["crashed"] == 0, _record.kwargs
+        # No runner ended on a stop path either: all three are healthy.
+        assert _record.kwargs["runners_alive"] == 3, _record.kwargs
     print("TORCHFARM_CLEAN_EXIT_OK")
 
 # --- #1001: standalone DQN trainer CLI guards (torch-gated) ---

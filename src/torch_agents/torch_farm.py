@@ -314,6 +314,9 @@ class Runner:
         # summary, which silently deflated the shared step rate.
         self.reset_retries = 0
         self.last_error = None
+        # Set when the farm asked to stop during a reset: the runner then
+        # returns None, which a result alone cannot tell from a clean finish.
+        self.stopped = False
 
     def log_retry(self, attempt, delay, error):
         self.reset_retries += 1
@@ -356,6 +359,7 @@ class Runner:
         except CONNECTION_ERRORS:
             if not self.farm.should_stop():
                 raise
+            self.stopped = True
             return False
         return True
 
@@ -579,10 +583,19 @@ async def main_async(args):
         # both surface as exceptions here, and counting them would deflate
         # runners_alive on every clean Ctrl-C or step-limit exit (#420).
         crashed = [r for r in results if _is_crash(r)]
-        stopped = sum(1 for r in results if _is_stop(r))
+        # A runner that ended on a stop path is not alive either: counting
+        # only crashes overstated a farm that lost half its runners (#1613).
+        # A stop-path exit returns None, which the result alone cannot tell
+        # from a clean finish, so the runner's own flag counts too.
+        stopped = sum(
+            1
+            for runner, result in zip(farm.runners, results, strict=False)
+            if _is_stop(result) or getattr(runner, "stopped", False)
+        )
+        runners_alive = len(results) - len(crashed) - stopped
         print(
             f"[torch-farm] finished: total_steps={farm.steps} "
-            f"runners_alive={len(farm.runners) - len(crashed)} "
+            f"runners_alive={runners_alive} "
             f"crashed={len(crashed)} stopped={stopped}"
         )
         for runner, result in zip(farm.runners, results, strict=False):
@@ -605,7 +618,7 @@ async def main_async(args):
                     if farm.last_best_score == float("-inf")
                     else farm.last_best_score
                 ),
-                runners_alive=len(farm.runners) - len(crashed),
+                runners_alive=runners_alive,
                 crashed=len(crashed),
                 stopped=stopped,
             )
