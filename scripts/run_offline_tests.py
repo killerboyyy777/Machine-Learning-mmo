@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
-RUN_STEP = re.compile(r"^      - run: (python tests/\S+)$", re.MULTILINE)
+RUN_STEP = re.compile(r"^      - run: (python tests/[^#\n]+?)\s*$", re.MULTILINE)
 
 
 def offline_commands(text):
