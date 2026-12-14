@@ -289,18 +289,24 @@ def _mode_config_version(path, version):
 def _split_mode_config(path, data):
     """(version, modes) for one parsed mode config.
 
-    The envelope is recognized by its "modes" key or a version at or above 1.
-    Anything else is the v0 bare shape, where an explicit "version": 0 is
-    dropped rather than read as a mode named "version". Load and migration
-    share this, so they cannot disagree about what a file means.
+    The envelope is recognized by its "modes" key. A version alone is not
+    an envelope: a hand-added "version": 1 on a bare config must not load as
+    empty while migration calls it current (#1739), so it is read as the v0
+    bare shape and migration rewrites the real envelope. An explicit
+    "version": 0 is dropped rather than read as a mode named "version". Load
+    and migration share this, so they cannot disagree about what a file
+    means.
     """
     version = _mode_config_version(path, data.get("version", 0))
-    if "modes" in data or version >= 1:
-        modes = data.get("modes", {})
+    if "modes" in data:
+        modes = data["modes"]
         if not isinstance(modes, dict):
             raise ValueError(f"mode config {path}: modes must be an object")
         return version, modes
-    return version, {key: value for key, value in data.items() if key != "version"}
+    rest = {key: value for key, value in data.items() if key != "version"}
+    if version >= 1 and rest:
+        return 0, rest
+    return version, rest
 
 
 def load_config(path):

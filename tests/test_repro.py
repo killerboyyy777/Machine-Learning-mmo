@@ -383,10 +383,54 @@ def test_runlog_list_runs_survives_malformed_metrics():
     print("RUNLOG_BAD_METRICS_OK")
 
 
+def test_runlog_manifest_stays_strict_json():
+    # #1702: a non-finite metric used to reach run.json verbatim, and the
+    # browser's JSON.parse then rejected the whole /api/runs document.
+    def strict(text):
+        def reject(value):
+            raise AssertionError(f"non-JSON constant {value}")
+
+        return json.loads(text, parse_constant=reject)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        run = runlog.start_run("dqn", root=tmp)
+        run.record(steps=50, td_loss=float("nan"), score=float("inf"))
+        run.finish(final=float("-inf"))
+        path = os.path.join(run.path, runlog.MANIFEST_NAME)
+        with open(path, encoding="utf-8") as fh:
+            parsed = strict(fh.read())
+        assert parsed["metrics"]["td_loss"] is None, parsed["metrics"]
+        assert parsed["metrics"]["score"] is None, parsed["metrics"]
+        assert parsed["metrics"]["final"] is None, parsed["metrics"]
+        assert parsed["metrics"]["steps"] == 50, parsed["metrics"]
+        # The sample log keeps the raw value for the loss gate.
+        samples = runlog.read_samples(tmp, run.run_id)
+        assert samples[0]["td_loss"] != samples[0]["td_loss"], samples  # NaN
+        # A manifest written before the fix still reads back as strict JSON.
+        old = os.path.join(tmp, "20260101-000000")
+        os.makedirs(old)
+        with open(os.path.join(old, runlog.MANIFEST_NAME), "w", encoding="utf-8") as fh:
+            fh.write(
+                '{"run_id": "20260101-000000", "kind": "dqn", "started": 1.0,'
+                ' "ended": 0.0, "metrics": {"loss": NaN}}'
+            )
+        got = runlog.read_run(tmp, "20260101-000000")
+        assert got["metrics"]["loss"] is None, got
+        payload = runlog.runs_payload(tmp)
+        strict(json.dumps(payload))
+        # The per-sample series the dashboard requests is sanitized too, while
+        # the files on disk keep the raw values.
+        series = runlog.runs_payload(tmp, ids=[run.run_id])
+        strict(json.dumps(series))
+        assert series["series"][run.run_id][0]["td_loss"] is None, series
+    print("RUNLOG_STRICT_JSON_OK")
+
+
 def main():
     test_runlog_list_runs_skips_invalid_started()
     test_repro_ignores_oversized_numeric_fields()
     test_runlog_list_runs_survives_malformed_metrics()
+    test_runlog_manifest_stays_strict_json()
     test_compact_repro_filters_sorts_and_diffs()
     test_compact_repro_incarnation_and_max_steps()
     test_compact_repro_orders_episodes_before_steps()

@@ -72,6 +72,28 @@ def test_writer_stamps_incarnation_and_carried_clock():
     print("TRANSCRIPT_INCARNATION_OK")
 
 
+def test_resumed_writer_continues_incarnation_and_clock():
+    # #1737: a resumed run appends to the same file, so a fresh writer used
+    # to restart both the incarnation and the clock and write two overlapping
+    # timelines into one transcript.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a.jsonl")
+        base = time.time() - 100.0
+        TranscriptWriter(path, incarnation=3, started=base).record(
+            agent_id="a", episode=1, step=0
+        )
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("not-json\n")  # a torn row is skipped, not inherited
+        resumed = TranscriptWriter(path)
+        assert resumed.incarnation == 3, resumed.incarnation
+        assert abs(resumed.started - base) < 5.0, (resumed.started, base)
+        resumed.record(agent_id="a", episode=2, step=0)
+        rows = read_transcript(path)
+        assert len(rows) == 2, rows
+        assert rows[1]["elapsed_s"] >= rows[0]["elapsed_s"], rows
+    print("TRANSCRIPT_RESUME_TIMELINE_OK")
+
+
 def test_writer_never_raises_and_reader_empty():
     assert (
         read_transcript(os.path.join(tempfile.gettempdir(), "no-such-transcript.jsonl"))
@@ -254,6 +276,7 @@ if __name__ == "__main__":
     test_writer_reader_round_trip()
     test_reader_skips_torn_records()
     test_writer_stamps_incarnation_and_carried_clock()
+    test_resumed_writer_continues_incarnation_and_clock()
     test_writer_never_raises_and_reader_empty()
     test_agent_task_records_steps_without_changing_episode_event()
     test_supervisor_builds_writer_from_transcript_dir()

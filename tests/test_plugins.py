@@ -1046,5 +1046,80 @@ def _api_version_1487():
     print("PLUGIN_API_VERSION_GATE_OK")
 
 
+def _dropin_namespace_and_duplicates():
+    """#1703/#1705: every drop-in is admitted or rejected, never silently lost."""
+    from ml.plugins import load_plugins
+
+    body = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class {cls}(AgentPlugin):\n"
+        "    name = '{name}'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        # A file named after an already-imported module must still load.
+        with open(os.path.join(tmp, "json.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="ShadowJson", name="shadow_json"))
+        admitted, rejected = load_plugins(tmp)
+        assert "shadow_json" in admitted, (admitted, rejected)
+        assert instantiate("shadow_json").act(None, "x") == 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A duplicate registration is a rejection, not the end of the run.
+        with open(os.path.join(tmp, "mine.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="DupMine", name="linear"))
+        with open(os.path.join(tmp, "partial.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="PartialNew", name="partial_new"))
+            fh.write(body.format(cls="PartialDup", name="linear"))
+        with open(os.path.join(tmp, "good.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="GoodNext", name="good_next"))
+        admitted, rejected = load_plugins(tmp)
+        assert "good_next" in admitted, (admitted, rejected)
+        reasons = dict(rejected)
+        assert "duplicate plugin name" in reasons["mine"], reasons
+        assert "duplicate plugin name" in reasons["partial"], reasons
+        assert "partial_new" not in REGISTRY, "a failed import must roll back"
+        assert REGISTRY["linear"].__name__ != "DupMine", REGISTRY["linear"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A sibling that registers is executed once, whether imported by the
+        # loader or by another drop-in (#1703 review).
+        with open(os.path.join(tmp, "helper.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="Helper", name="sibling_helper"))
+        with open(os.path.join(tmp, "main.py"), "w", encoding="utf-8") as fh:
+            fh.write("import helper\n" + body.format(cls="Main", name="sibling_main"))
+        admitted, rejected = load_plugins(tmp)
+        assert sorted(admitted) == ["sibling_helper", "sibling_main"], (
+            admitted,
+            rejected,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # discover() imports a package entry and stays idempotent (#1705 review).
+        os.makedirs(os.path.join(tmp, "pkgbot"))
+        with open(
+            os.path.join(tmp, "pkgbot", "__init__.py"), "w", encoding="utf-8"
+        ) as fh:
+            fh.write(body.format(cls="PkgBot", name="pkg_bot"))
+        discover(tmp)
+        assert "pkg_bot" in REGISTRY, sorted(REGISTRY)
+        discover(tmp)  # a second pass must not re-register or raise
+    for name in (
+        "shadow_json",
+        "good_next",
+        "sibling_helper",
+        "sibling_main",
+        "pkg_bot",
+    ):
+        REGISTRY.pop(name, None)
+    print("PLUGIN_DROPIN_NAMESPACE_OK")
+
+
 _api_version_1487()
+_dropin_namespace_and_duplicates()
 print("ALL_PLUGINS_OK")

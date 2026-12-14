@@ -173,6 +173,18 @@ with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
     migrated = json.loads(Path(path).read_text())
     assert migrated == {"version": 1, "modes": {"arena": {"kill_points": 4}}}, migrated
 
+    # A version without the envelope is not an empty envelope (#1739): the
+    # modes must survive and migration must write the real envelope.
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "arena": {"kill_points": 3}}, handle)
+    assert load_config(path) == {"arena": {"kill_points": 3}}
+    state, message = modes.migrate_config(path)
+    assert state == "migrated", (state, message)
+    assert json.loads(Path(path).read_text()) == {
+        "version": 1,
+        "modes": {"arena": {"kill_points": 3}},
+    }
+
     # A "modes" object without a version keeps its meaning through migration.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"modes": {"arena": {"kill_points": 2}}}, handle)

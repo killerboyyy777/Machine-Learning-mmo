@@ -33,7 +33,9 @@ by :func:`discover`::
             ...
 """
 
+import hashlib
 import importlib
+import importlib.util
 import os
 import pkgutil
 import string
@@ -175,12 +177,16 @@ class AgentPlugin:
         return lambda obs, aid, mask=None: self.act(obs, aid, mask)
 
 
+class DuplicatePluginError(ValueError):
+    """A drop-in registered a name the registry already holds."""
+
+
 def register(plugin_cls):
     """Class decorator enrolling a plugin under its ``name``."""
     if not plugin_cls.name or plugin_cls.name == "base":
         raise ValueError(f"plugin {plugin_cls} needs a unique name")
     if plugin_cls.name in REGISTRY:
-        raise ValueError(f"duplicate plugin name: {plugin_cls.name!r}")
+        raise DuplicatePluginError(f"duplicate plugin name: {plugin_cls.name!r}")
     REGISTRY[plugin_cls.name] = plugin_cls
     return plugin_cls
 
@@ -195,6 +201,73 @@ def _import_builtins():
             # optional dependency (e.g. torch) missing
 
 
+_DROPIN_PREFIX = "_ml_dropin_"
+
+
+def _dropin_module_name(plugin_dir, mod_name):
+    """Private module name for one drop-in file.
+
+    A bare name resolves to whatever the process already imported, so a
+    drop-in called ``json.py`` used to load the stdlib module and register
+    nothing (#1703). The directory digest keeps same-named files from
+    different plugin directories apart.
+    """
+    digest = hashlib.sha1(os.path.abspath(plugin_dir).encode("utf-8")).hexdigest()[:8]
+    return f"{_DROPIN_PREFIX}{digest}_{mod_name}"
+
+
+def _dropin_target(plugin_dir, mod):
+    """File the loader executes for one pkgutil entry (a package's __init__)."""
+    if mod.ispkg:
+        return os.path.join(plugin_dir, mod.name, "__init__.py")
+    return os.path.join(plugin_dir, f"{mod.name}.py")
+
+
+def _same_file(left, right):
+    if not left or not right:
+        return False
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.abspath(left) == os.path.abspath(right)
+
+
+def _import_dropin(plugin_dir, mod):
+    """Import one drop-in under a private name, exactly once.
+
+    The file may already have run as a sibling import from another drop-in,
+    under its bare name; executing it again would duplicate module state and
+    trip the duplicate-name refusal (#1703 review). The private name is cached
+    too, so a second discover() is a no-op instead of a second registration
+    (#1705 review).
+    """
+    path = _dropin_target(plugin_dir, mod)
+    name = _dropin_module_name(plugin_dir, mod.name)
+    existing = sys.modules.get(mod.name)
+    if existing is not None and _same_file(getattr(existing, "__file__", None), path):
+        sys.modules.setdefault(name, existing)
+        return
+    if name in sys.modules:
+        return
+    spec = importlib.util.spec_from_file_location(
+        name,
+        path,
+        # A package's __init__ needs its directory as the search location for
+        # its submodules, exactly as a normal package import would set it.
+        submodule_search_locations=[os.path.dirname(path)] if mod.ispkg else None,
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    # A later sibling import of this file reuses it instead of running it a
+    # second time; a real module of the same name (stdlib json) keeps its slot.
+    sys.modules.setdefault(mod.name, module)
+
+
 def discover(plugin_dir=None):
     """Import built-ins plus every ``*.py`` in ``plugin_dir``.
 
@@ -202,9 +275,10 @@ def discover(plugin_dir=None):
     (a broken plugin should fail loudly, not vanish silently)."""
     _import_builtins()
     if plugin_dir:
-        sys.path.insert(0, os.path.abspath(plugin_dir))
-        for mod in pkgutil.iter_modules([os.path.abspath(plugin_dir)]):
-            importlib.import_module(mod.name)
+        plugin_dir = os.path.abspath(plugin_dir)
+        sys.path.insert(0, plugin_dir)
+        for mod in pkgutil.iter_modules([plugin_dir]):
+            _import_dropin(plugin_dir, mod)
     return REGISTRY
 
 
@@ -225,12 +299,17 @@ IMPORT_PROBE_TIMEOUT_S = 10.0
 # anything else that looks itself up in sys.modules needs it there).
 _PROBE_SOURCE = """
 import importlib.util
+import os
 import sys
 
-root, plugin_dir, path, name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root, plugin_dir, path, name, is_pkg = sys.argv[1:6]
 sys.path.insert(0, root)
 sys.path.insert(0, plugin_dir)
-spec = importlib.util.spec_from_file_location(name, path)
+spec = importlib.util.spec_from_file_location(
+    name,
+    path,
+    submodule_search_locations=[os.path.dirname(path)] if is_pkg == "1" else None,
+)
 module = importlib.util.module_from_spec(spec)
 sys.modules[name] = module
 spec.loader.exec_module(module)
@@ -238,7 +317,7 @@ print("PROBE_OK")
 """
 
 
-def probe_import(path, timeout=None, plugin_dir=None):
+def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
     """Import one plugin file in a child process; None when it imports.
 
     Returns the reason string when it does not: a crash (an exception on
@@ -250,10 +329,19 @@ def probe_import(path, timeout=None, plugin_dir=None):
         plugin_dir = os.path.dirname(path)
     # Same module name the real loader uses, so a file that introspects itself
     # is probed under the name it will actually have.
-    name = os.path.splitext(os.path.basename(path))[0]
+    name = _dropin_module_name(plugin_dir, os.path.splitext(os.path.basename(path))[0])
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", _PROBE_SOURCE, _ROOT, plugin_dir, path, name],
+            [
+                sys.executable,
+                "-c",
+                _PROBE_SOURCE,
+                _ROOT,
+                plugin_dir,
+                path,
+                name,
+                "1" if is_pkg else "0",
+            ],
             capture_output=True,
             text=True,
             timeout=budget,
@@ -389,13 +477,18 @@ def load_plugins(plugin_dir=None):
     if probe_dir:
         sys.path.insert(0, probe_dir)
         for mod in sorted(pkgutil.iter_modules([probe_dir]), key=lambda m: m.name):
-            why = probe_import(
-                os.path.join(probe_dir, f"{mod.name}.py"), plugin_dir=probe_dir
-            )
+            path = _dropin_target(probe_dir, mod)
+            why = probe_import(path, plugin_dir=probe_dir, is_pkg=mod.ispkg)
             if why:
                 rejected.append((mod.name, why))
                 continue
-            importlib.import_module(mod.name)
+            seen = set(REGISTRY)
+            try:
+                _import_dropin(probe_dir, mod)
+            except DuplicatePluginError as exc:
+                for added in [n for n in REGISTRY if n not in seen]:
+                    REGISTRY.pop(added, None)
+                rejected.append((mod.name, str(exc)))
     admitted = []
     for name in [n for n in REGISTRY if n not in before]:
         problems = manifest_problems(REGISTRY[name])
