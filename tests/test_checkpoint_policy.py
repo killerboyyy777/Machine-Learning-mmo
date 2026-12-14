@@ -167,6 +167,30 @@ if HAVE_TORCH:
         assert not os.path.exists(target + ".tmp"), "orphaned .tmp checkpoint"
         print("SAVE_TMP_CLEANUP_OK")
 
+    def test_save_removes_tmp_when_serialize_fails(tmp):
+        agent = TorchDQNAgent()
+        target = os.path.join(tmp, "torn.pt")
+
+        def torn_save(payload, path):
+            with open(path, "wb") as handle:
+                handle.write(b"partial")
+            raise OSError("disk full")
+
+        real_save = torch.save
+        torch.save = torn_save
+        try:
+            try:
+                checkpoint.save(agent, target)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("a failed torch.save must surface")
+        finally:
+            torch.save = real_save
+        assert not os.path.exists(target + ".tmp"), "orphaned .tmp checkpoint"
+        assert not os.path.exists(target)
+        print("SAVE_TMP_CLEANUP_ON_SERIALIZE_FAILURE_OK")
+
     def _partial(agent, **overrides):
         ckpt = {
             "q_state_dict": agent.q.state_dict(),
@@ -452,6 +476,7 @@ with tempfile.TemporaryDirectory() as folder:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)
         test_save_removes_tmp_when_replace_fails(folder)
+        test_save_removes_tmp_when_serialize_fails(folder)
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
         test_compatibility_matrix(folder)
