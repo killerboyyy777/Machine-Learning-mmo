@@ -1613,9 +1613,16 @@ class TextMMOEnv:
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
                 except (IndexError, ValueError):
                     pass
-            elif text.startswith("The vault holds "):
+            elif (
+                " The vault holds " in text
+                and ":" not in text.split(" The vault holds ", 1)[0]
+            ):
+                # The server confirms a deposit or withdraw with
+                # "You deposit N gold. The vault holds M gold."; chat carries a
+                # "Speaker: " prefix, so a colon before the sentence means it
+                # is prose, not a guild reply (#1729).
                 try:
-                    rest = text.split("The vault holds ", 1)[1]
+                    rest = text.split(" The vault holds ", 1)[1]
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
                 except (IndexError, ValueError):
                     pass

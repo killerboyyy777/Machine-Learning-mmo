@@ -1050,7 +1050,9 @@ def test_guild_mirror_ignores_non_guild_text():
         assert env._state["guild_vault_gold"] == 500, text
     env._apply_event({"type": "message", "text": "Keepers vault: 750 gold, 2 item(s)."})
     assert env._state["guild_vault_gold"] == 750, env._state["guild_vault_gold"]
-    env._apply_event({"type": "message", "text": "The vault holds 800 gold."})
+    env._apply_event(
+        {"type": "message", "text": "You deposit 50 gold. The vault holds 800 gold."}
+    )
     assert env._state["guild_vault_gold"] == 800, env._state["guild_vault_gold"]
     env._apply_event({"type": "message", "text": "Keepers is disbanded."})
     assert env._state["guild_name"] == "", env._state

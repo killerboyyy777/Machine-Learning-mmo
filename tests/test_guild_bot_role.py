@@ -333,7 +333,9 @@ env._apply_event(
     }
 )
 before = env._state["guild_cycle"]
-assert before == 3, before  # two clears above, plus the refusal
+# The first end message clears the mirror; the second no longer names a
+# guild we know, so only the tombstone refusal bumps the cycle again.
+assert before == 2, before
 env._apply_event(
     {"type": "error", "text": "You are already in Iron Pact. Leave it first."}
 )
