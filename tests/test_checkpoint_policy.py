@@ -92,6 +92,41 @@ def test_frozen_dims():
     print("FROZEN_DIMS_OK")
 
 
+def test_unversioned_is_format_one():
+    """#1640: a payload without format_version is format 1, not current."""
+    from unittest.mock import patch
+
+    import versioning
+
+    agent = SimpleNamespace(her=False)
+    ckpt = {"obs_size": OBS_SIZE, "n_actions": N_ACTIONS}
+    assert checkpoint._refusal(agent, ckpt) is None
+    # On the next schema bump the unversioned payload must be refused.
+    with patch.object(versioning, "CHECKPOINT_FORMAT_VERSION", 2):
+        reason = checkpoint._refusal(agent, ckpt)
+    assert reason and "format_version" in reason, reason
+    print("UNVERSIONED_FORMAT_ONE_OK")
+
+
+def test_legacy_json_resume(tmp):
+    """#1649: a pre-rename .json checkpoint still resumes a .pt default."""
+    weights = os.path.join(tmp, "ml_farm_weights.pt")
+    legacy = os.path.join(tmp, "ml_farm_weights.json")
+    assert not checkpoint.weights_present(weights)
+    with open(legacy, "w", encoding="utf-8") as handle:
+        handle.write("{}")
+    assert checkpoint.weights_present(weights)
+    # The sidecar written beside the legacy run is read through the .pt name.
+    checkpoint.write_farm_state(legacy, 104)
+    assert checkpoint.read_farm_state(weights, 100, 4) == (104, 104)
+    # Once the .pt file exists it wins, and so does its own sidecar.
+    with open(weights, "w", encoding="utf-8") as handle:
+        handle.write("{}")
+    checkpoint.write_farm_state(weights, 108)
+    assert checkpoint.read_farm_state(weights, 104, 4) == (108, 108)
+    print("LEGACY_JSON_RESUME_OK")
+
+
 try:
     import torch  # noqa: E402
     from dqn_agent import TorchDQNAgent  # noqa: E402
@@ -447,6 +482,19 @@ if HAVE_TORCH:
         )
         print("COMPATIBILITY_MATRIX_OK")
 
+    def test_legacy_json_resume_with_torch(tmp):
+        """#1649: a .json checkpoint still resumes through the .pt default."""
+        agent = TorchDQNAgent(rnd_lambda=0.1)
+        agent.t_step = 42
+        legacy = os.path.join(tmp, "legacy_farm.json")
+        checkpoint.save(agent, legacy)
+        checkpoint.write_farm_state(legacy, 55)
+        fresh = TorchDQNAgent(rnd_lambda=0.1)
+        assert checkpoint.load(fresh, legacy[:-5] + ".pt")
+        assert fresh.t_step == 42, fresh.t_step
+        assert checkpoint.read_farm_state(legacy[:-5] + ".pt", 54, 4) == (55, 55)
+        print("LEGACY_JSON_TORCH_OK")
+
     def test_failed_load_leaves_agent_untouched(tmp):
         path = os.path.join(tmp, "good.pt")
         checkpoint.save(TorchDQNAgent(), path)
@@ -472,6 +520,8 @@ with tempfile.TemporaryDirectory() as folder:
     test_sidecar_window(folder)
     test_rnd_stats_reconcile_once()
     test_frozen_dims()
+    test_unversioned_is_format_one()
+    test_legacy_json_resume(folder)
     if HAVE_TORCH:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)
@@ -480,5 +530,6 @@ with tempfile.TemporaryDirectory() as folder:
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
         test_compatibility_matrix(folder)
+        test_legacy_json_resume_with_torch(folder)
         test_failed_load_leaves_agent_untouched(folder)
 print("ALL_CHECKPOINT_POLICY_OK")

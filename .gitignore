@@ -34,6 +34,7 @@ src/torch_agents/ml_best.json
 runs/
 *.pt
 *.pth
+*.farm.json
 
 # Standalone bundle build output (#841)
 build/
