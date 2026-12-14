@@ -16880,6 +16880,7 @@ COMMANDS = {
             "craft",
             game=cmd_craft,
             score_arg=_lower_arg("recipe"),
+            string_args=("recipe",),
             arena_blocked=True,
             ticks_buffs=_craft_ticks_buffs,
         ),
