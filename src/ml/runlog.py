@@ -542,5 +542,9 @@ def runs_payload(root=None, ids=None):
         # Re-validated and re-capped here as well: a direct caller must not be
         # able to skip the checks parse_run_ids does for a query string.
         wanted = [i for i in ids if valid_run_id(i)][:MAX_RUN_IDS]
-        payload["series"] = {i: read_samples(root, i) for i in wanted}
+        # The samples stay raw on disk for the loss gate; the copy that goes
+        # to the browser is sanitized like the manifest (#1702).
+        payload["series"] = {
+            i: [_finite(sample) for sample in read_samples(root, i)] for i in wanted
+        }
     return payload

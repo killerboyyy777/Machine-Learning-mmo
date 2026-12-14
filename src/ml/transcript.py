@@ -68,11 +68,15 @@ class TranscriptWriter:
         # consumer can key on (incarnation, episode, step) and read one
         # timeline instead of two overlapping ones (#703 review). A process
         # that resumes a run has neither value at hand, so it continues the
-        # last row's instead of restarting both at zero (#1737).
+        # last row's instead of restarting both at zero (#1737). A fresh run
+        # pointed at a reused directory inherits too: pass explicit values
+        # when the new run must start its own timeline.
         last = _last_row(self.path) if os.path.exists(self.path) else None
         if last is not None:
             if incarnation is None:
-                incarnation = last.get("incarnation")
+                inherited = last.get("incarnation")
+                if isinstance(inherited, int) and not isinstance(inherited, bool):
+                    incarnation = inherited
             if started is None:
                 elapsed = last.get("elapsed_s")
                 if (

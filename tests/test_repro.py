@@ -418,6 +418,11 @@ def test_runlog_manifest_stays_strict_json():
         assert got["metrics"]["loss"] is None, got
         payload = runlog.runs_payload(tmp)
         strict(json.dumps(payload))
+        # The per-sample series the dashboard requests is sanitized too, while
+        # the files on disk keep the raw values.
+        series = runlog.runs_payload(tmp, ids=[run.run_id])
+        strict(json.dumps(series))
+        assert series["series"][run.run_id][0]["td_loss"] is None, series
     print("RUNLOG_STRICT_JSON_OK")
 
 
