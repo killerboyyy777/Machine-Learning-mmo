@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -426,7 +427,7 @@ async def test_bridge_protocol_mismatch_warns():
 
 
 async def test_run_reports_issued_token_on_failed_login():
-    """#1337: a token issued before a failed handshake must still be shown."""
+    """#1337/#1621: an issued token goes to a 0600 file, never to the log."""
 
     async def handler(ws):
         async for raw in ws:
@@ -445,18 +446,63 @@ async def test_run_reports_issued_token_on_failed_login():
 
     server = await websockets.serve(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    args = SimpleNamespace(
-        url=f"ws://127.0.0.1:{port}", name="HarnessTest", connect_timeout=1.0
+    assert (
+        _parser()
+        .parse_args(["--name", "HarnessTest", "--token-file", "tok"])
+        .token_file
+        == "tok"
     )
-    err = io.StringIO()
+    args = SimpleNamespace(
+        url=f"ws://127.0.0.1:{port}",
+        name="HarnessTest",
+        connect_timeout=1.0,
+        token_file=None,
+    )
     try:
-        with contextlib.redirect_stderr(err):
-            code = await _run(args, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = await _run(args, None)
+            assert code == 2, code
+            assert "tok-before-failure" not in err.getvalue(), err.getvalue()
+            assert "issued a login token" in err.getvalue(), err.getvalue()
+
+            # A looser pre-existing destination ends up 0600.
+            token_path = os.path.join(tmp, "issued.token")
+            with open(token_path, "w", encoding="utf-8") as fh:
+                fh.write("stale")
+            if os.name != "nt":
+                os.chmod(token_path, 0o644)
+            args.token_file = token_path
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = await _run(args, None)
+            assert code == 2, code
+            assert "tok-before-failure" not in err.getvalue(), err.getvalue()
+            assert "saved it to" in err.getvalue(), err.getvalue()
+            with open(token_path, encoding="utf-8") as fh:
+                assert fh.read().strip() == "tok-before-failure"
+            if os.name != "nt":
+                assert stat.S_IMODE(os.stat(token_path).st_mode) == 0o600
+
+            # An unwritable token path is reported and does not hide the login
+            # error or skip the close.
+            blocker = os.path.join(tmp, "blocker")
+            with open(blocker, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            args.token_file = os.path.join(blocker, "token")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = await _run(args, None)
+            assert code == 2, code
+            assert (
+                "could not save the issued login token" in err.getvalue()
+            ), err.getvalue()
+            assert "login failed" in err.getvalue(), err.getvalue()
+            assert "tok-before-failure" not in err.getvalue(), err.getvalue()
     finally:
         server.close()
         await server.wait_closed()
-    assert code == 2, code
-    assert "tok-before-failure" in err.getvalue(), err.getvalue()
     print("HARNESS_ISSUED_TOKEN_FAILURE_OK")
 
 

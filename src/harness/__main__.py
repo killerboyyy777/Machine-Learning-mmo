@@ -5,6 +5,7 @@ import asyncio
 import ipaddress
 import os
 import sys
+import tempfile
 from urllib.parse import urlparse
 
 from harness.bridge import BridgeError, GameBridge
@@ -33,6 +34,13 @@ def _parser():
         help="Environment variable holding the login token. Preferred over argv.",
     )
     parser.add_argument(
+        "--token-file",
+        help=(
+            "File that receives a server-issued login token, owner-only on "
+            "POSIX. Without it the token is never printed."
+        ),
+    )
+    parser.add_argument(
         "--allow-remote",
         action="store_true",
         help="Permit a non-loopback ws:// host (plaintext transport).",
@@ -57,17 +65,59 @@ def _validate_url(parser, url, allow_remote):
         )
 
 
-def _report_issued_token(bridge):
-    """Surface a server-issued token even when the login then fails.
+def _write_token_file(path, token):
+    """Write the token with owner-only permissions, replacing old bytes.
+
+    mkstemp creates the temp file with O_EXCL and mode 0600, so a planted file
+    or symlink at a predictable path cannot receive the secret with a looser
+    mode; replace then swaps that inode into place.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".harness-token-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _report_issued_token(bridge, args):
+    """Surface a server-issued token without putting it in a log stream.
 
     The server stores the hash as soon as it issues the token, so losing it
     on a failed handshake would lock the name out of its next login (#1337).
+    It is written to --token-file with owner-only permissions; without the
+    flag only a notice is printed, never the credential (#1621). A write
+    failure is reported, not raised: the login error and close still run.
     """
     if not bridge.issued_token:
         return
+    if args.token_file:
+        try:
+            _write_token_file(args.token_file, bridge.issued_token)
+        except OSError as exc:
+            print(
+                f"harness: could not save the issued login token to "
+                f"{args.token_file}: {exc.strerror or exc}",
+                file=sys.stderr,
+            )
+            return
+        print(
+            f"harness: server issued a login token; saved it to {args.token_file}",
+            file=sys.stderr,
+        )
+        return
     print(
-        "harness: server issued a login token; pass it back with "
-        f"--token-env to reuse it: {bridge.issued_token}",
+        "harness: server issued a login token; pass --token-file PATH to save it "
+        "for reuse",
         file=sys.stderr,
     )
 
@@ -82,11 +132,11 @@ async def _run(args, token):
     try:
         await bridge.connect()
     except BridgeError as exc:
-        _report_issued_token(bridge)
+        _report_issued_token(bridge, args)
         print(f"harness: login failed: {exc}", file=sys.stderr)
         await bridge.close()
         return 2
-    _report_issued_token(bridge)
+    _report_issued_token(bridge, args)
     try:
         await McpServer(bridge).serve()
     finally:
