@@ -273,7 +273,7 @@ class Store:
                 data = json.load(handle)
         except (
             FileNotFoundError,
-            json.JSONDecodeError,
+            ValueError,
             OSError,
             UnicodeDecodeError,
             RecursionError,
@@ -296,7 +296,10 @@ class Store:
                     data = json.load(handle)
             except FileNotFoundError:
                 continue
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as error:
+            # json.load raises plain ValueError for an integer literal past the
+            # digit limit and RecursionError for deep nesting; both are a failed
+            # read like JSONDecodeError and must try the backup (#1690).
+            except (ValueError, OSError, UnicodeDecodeError, RecursionError) as error:
                 if not adapter.quiet_read_errors:
                     print(
                         f"Warning: could not load {os.path.basename(candidate)}: "

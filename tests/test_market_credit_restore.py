@@ -423,13 +423,15 @@ def market_load_refund_restores_credit():
         "ts": 1000.0,
         "gathered": True,
     }
+    dupe = dict(row)
+    dupe["price"] = 100
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "market.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(
                 {
                     "version": srv.MARKET_VERSION,
-                    "orders": [row, dict(row)],
+                    "orders": [row, dupe],
                     "bids": [],
                 },
                 f,

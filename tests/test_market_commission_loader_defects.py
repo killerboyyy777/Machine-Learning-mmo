@@ -278,6 +278,146 @@ def test_future_market_rows(tmp):
     print("MARKET_FUTURE_TS_REJECTED_OK")
 
 
+def test_commission_runtime_fields(tmp):
+    """filled_ts and standing must be valid before a tick consumes them (#1691)."""
+    path = os.path.join(tmp, "commissions.json")
+    now = time.time()
+    _write(
+        path,
+        {
+            "version": srv.COMMISSIONS_VERSION,
+            "commissions": [
+                _commission(11, status="completed", escrow=0, filled_ts="junk"),
+                _commission(12, standing=["not", "hashable"]),
+                # A numeric string still breaks max(created_ts, filled_ts).
+                _commission(13, status="completed", escrow=0, filled_ts="5"),
+                # Family keys are longer than a player name and stay valid.
+                _commission(14, standing="spike:greater_sharpening_oil"),
+            ],
+        },
+    )
+    saved = (srv._commissions, srv._last_commission_prune, srv._last_standing_tick)
+    try:
+        srv._commissions = srv.load_commissions(path)
+        assert set(srv._commissions) == {14}, srv._commissions
+        srv._last_commission_prune = 0.0
+        srv._last_standing_tick = 0.0
+        # Both ticks raised TypeError on every pass with these rows loaded.
+        srv.prune_commissions(now)
+        srv.tick_standing_bounties(now)
+    finally:
+        srv._commissions, srv._last_commission_prune, srv._last_standing_tick = saved
+    print("COMMISSION_RUNTIME_FIELDS_OK")
+
+
+def test_identical_duplicates_not_refunded(tmp):
+    """A duplicate row pays out only when it differs from the kept row (#1712)."""
+    market_path = os.path.join(tmp, "market.json")
+    now = time.time()
+    row = {"id": 501, "seller": "DupeSeller", "item": ITEM, "price": 10, "ts": now}
+    _write(
+        market_path,
+        {"version": srv.MARKET_VERSION, "orders": [row, dict(row)], "bids": []},
+    )
+    srv.SCORES.pop("dupeseller", None)
+    orders, _ = srv.load_market(market_path)
+    assert [r["id"] for r in orders] == [501], orders
+    assert srv.SCORES.get("dupeseller", {}).get("item_bank", []) == []
+    other = dict(row)
+    other["price"] = 11
+    _write(
+        market_path,
+        {"version": srv.MARKET_VERSION, "orders": [row, other], "bids": []},
+    )
+    orders, _ = srv.load_market(market_path)
+    assert [r["id"] for r in orders] == [501], orders
+    assert ITEM in srv.get_score_entry("DupeSeller").get("item_bank", [])
+    # Two identical invalid rows are one piece of escrow, refunded once.
+    bad = {"id": 502, "seller": "BadSeller", "item": ITEM, "price": 0, "ts": now}
+    _write(
+        market_path,
+        {"version": srv.MARKET_VERSION, "orders": [bad, dict(bad)], "bids": []},
+    )
+    srv.SCORES.pop("badseller", None)
+    orders, _ = srv.load_market(market_path)
+    assert orders == [], orders
+    assert srv.get_score_entry("BadSeller").get("item_bank", []) == [ITEM]
+    print("MARKET_DUPLICATE_REFUND_OK")
+
+    commission_path = os.path.join(tmp, "commissions.json")
+    open_row = _commission(601)
+    _write(
+        commission_path,
+        {
+            "version": srv.COMMISSIONS_VERSION,
+            "commissions": [open_row, dict(open_row)],
+        },
+    )
+    srv.SCORES.pop("poster", None)
+    loaded = srv.load_commissions(commission_path)
+    assert set(loaded) == {601}, loaded
+    assert srv.SCORES.get("poster", {}).get("gold_bank", 0) == 0
+    changed = dict(open_row)
+    changed["status"] = "completed"
+    _write(
+        commission_path,
+        {"version": srv.COMMISSIONS_VERSION, "commissions": [open_row, changed]},
+    )
+    srv.SCORES.pop("poster", None)
+    loaded = srv.load_commissions(commission_path)
+    assert set(loaded) == {601}, loaded
+    assert srv.get_score_entry("Poster").get("gold_bank", 0) == 10
+    # Two identical invalid rows are one escrow, refunded once.
+    bad = _commission(602, reward_gold=0, reward_xp=0, escrow=10)
+    _write(
+        commission_path,
+        {"version": srv.COMMISSIONS_VERSION, "commissions": [bad, dict(bad)]},
+    )
+    srv.SCORES.pop("poster", None)
+    loaded = srv.load_commissions(commission_path)
+    assert loaded == {}, loaded
+    assert srv.get_score_entry("Poster").get("gold_bank", 0) == 10
+    # An unhashable persisted id is rejected, not a startup crash.
+    _write(
+        market_path,
+        {
+            "version": srv.MARKET_VERSION,
+            "orders": [
+                {"id": [1], "seller": "BadId", "item": ITEM, "price": 10, "ts": now},
+                {
+                    "id": {"x": 1},
+                    "seller": "BadId",
+                    "item": ITEM,
+                    "price": 10,
+                    "ts": now,
+                },
+            ],
+            "bids": [],
+        },
+    )
+    orders, _ = srv.load_market(market_path)
+    assert orders == [], orders
+    _write(
+        commission_path,
+        {
+            "version": srv.COMMISSIONS_VERSION,
+            "commissions": [dict(_commission(701), id=[1])],
+        },
+    )
+    assert srv.load_commissions(commission_path) == {}
+    # A duplicate whose ts is a numeric string is still the same row.
+    ts_row = {"id": 503, "seller": "TsSeller", "item": ITEM, "price": 10, "ts": "1000"}
+    _write(
+        market_path,
+        {"version": srv.MARKET_VERSION, "orders": [ts_row, dict(ts_row)], "bids": []},
+    )
+    srv.SCORES.pop("tsseller", None)
+    orders, _ = srv.load_market(market_path)
+    assert [r["id"] for r in orders] == [503], orders
+    assert srv.SCORES.get("tsseller", {}).get("item_bank", []) == []
+    print("COMMISSION_DUPLICATE_REFUND_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -286,6 +426,8 @@ def main():
             test_commissions_load_after_config(tmp)
             test_cli_config_before_commissions_load(tmp)
             test_future_market_rows(tmp)
+            test_commission_runtime_fields(tmp)
+            test_identical_duplicates_not_refunded(tmp)
     finally:
         _restore()
     print("ALL_MARKET_COMMISSION_DEFECTS_OK")

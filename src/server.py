@@ -1922,7 +1922,7 @@ def _saved_recovery_claims():
     try:
         with open(SCORES_FILE, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     entries = data.get("scores") if isinstance(data, dict) else None
     if not isinstance(entries, dict):
@@ -2581,7 +2581,14 @@ def _decode_companions(data, source, path):
             updated_at = 0.0
         if not math.isfinite(updated_at):
             updated_at = 0.0
-        loaded[str(key).lower()] = {
+        folded = str(key).lower()
+        if folded in loaded:
+            print(
+                f"Warning: {os.path.basename(source)} duplicate companion key "
+                f"{folded!r} from {key!r}; keeping the first entry"
+            )
+            continue
+        loaded[folded] = {
             "companions": records,
             "active": active,
             "updated_at": updated_at,
@@ -3441,7 +3448,15 @@ def _distinct_recovery(rows, retained):
     """Only the first copy of a persisted row can be paid out (#1239)."""
     chosen = []
     for row in rows:
-        if row == retained.get(row.get("id")) or row in chosen:
+        key = row.get("id") if isinstance(row, dict) else None
+        if key is not None:
+            try:
+                if row == retained.get(key):
+                    continue
+            except TypeError:
+                # An unhashable persisted id cannot be a retained key.
+                pass
+        if row in chosen:
             continue
         chosen.append(row)
     return chosen
@@ -4447,9 +4462,14 @@ def get_score_entry(name):
 
 def record_action(name, signature):
     """Log one performance-relevant action for variety tracking."""
+    # The loader truncates each string to 120 chars; do it at ingestion too so
+    # a 1 MB client argument is never held or persisted (#1688).
+    clean = _normalize_score_signature(signature)
+    if clean is None:
+        return
     entry = get_score_entry(name)
     hist = entry["history"]
-    hist.append(list(signature))
+    hist.append(clean)
     if len(hist) > ACTION_WINDOW:
         del hist[0]
 
@@ -5620,7 +5640,9 @@ def _decode_market(data, source, path):
     global _id_counter
     orders, bids = [], []
     seen = set()
+    kept = {}
     invalid = []
+    duplicates = []
     for key, owner_key, target in (
         ("orders", "seller", orders),
         ("bids", "buyer", bids),
@@ -5629,13 +5651,32 @@ def _decode_market(data, source, path):
         if not isinstance(rows, list):
             continue
         for row in rows:
+            oid = row.get("id") if isinstance(row, dict) else None
+            if isinstance(oid, int) and not isinstance(oid, bool) and oid in seen:
+                # The kept row was normalized, so compare like with like.
+                ts = _finite_number(row.get("ts"))
+                if ts is not None:
+                    row["ts"] = ts
+                duplicates.append((row, owner_key))
+                continue
             if not _valid_market_row(row, owner_key, seen):
                 invalid.append((row, owner_key))
                 continue
             seen.add(row["id"])
+            kept[row["id"]] = row
             target.append(row)
+    # An identical copy is the same escrowed property as the kept row, so
+    # only a colliding row that differs may be refunded (#1712).
+    recovery_rows = []
+    for row, owner_key in invalid + duplicates:
+        oid = row.get("id") if isinstance(row, dict) else None
+        if isinstance(oid, int) and not isinstance(oid, bool) and row == kept.get(oid):
+            continue
+        if any(row == other for other, _ in recovery_rows):
+            continue
+        recovery_rows.append((row, owner_key))
     recovery = None
-    if invalid:
+    if recovery_rows:
         # The rows are journaled before the clean write and their refund
         # carries a claim, so a crash cannot lose or repeat it (#1485). A
         # failed write holds the rows and blocks market saves until it lands.
@@ -5643,8 +5684,8 @@ def _decode_market(data, source, path):
             "market",
             path,
             {"version": MARKET_VERSION, "orders": orders, "bids": bids},
-            [{"row": row, "owner": owner_key} for row, owner_key in invalid],
-            lambda claims: _settle_market_rows(invalid, claims),
+            [{"row": row, "owner": owner_key} for row, owner_key in recovery_rows],
+            lambda claims: _settle_market_rows(recovery_rows, claims),
             write=lambda: _save_market_rows(path, orders, bids),
         )
     if seen:
@@ -5732,6 +5773,22 @@ def _valid_commission_row(row, cid):
             return False
         if row["escrow"] != row["reward_gold"]:
             return False
+    # prune_commissions does max(created_ts, filled_ts), so anything but a
+    # real number here kills the NPC tick loop after load (#1691).
+    filled_ts = row.get("filled_ts")
+    if filled_ts is not None and filled_ts != 0:
+        if isinstance(filled_ts, bool) or not isinstance(filled_ts, (int, float)):
+            return False
+        filled = _finite_number(filled_ts)
+        if filled is None or filled < 0:
+            return False
+    # tick_standing_bounties puts standing in a set, so a list is unhashable
+    # and crashes the same loop (#1691). Family keys vary in length, so only
+    # the type is checked.
+    standing = row.get("standing")
+    if standing:
+        if not isinstance(standing, str):
+            return False
     ts = row.get("created_ts")
     return (
         isinstance(ts, (int, float))
@@ -5789,26 +5846,32 @@ def _decode_commissions(data, source, path):
         return {}, None
     loaded = {}
     invalid = []
+    duplicates = []
     for row in rows:
         cid = row.get("id") if isinstance(row, dict) else None
+        if isinstance(cid, int) and not isinstance(cid, bool) and cid in loaded:
+            duplicates.append(row)
+            continue
         if (
             isinstance(cid, bool)
             or not isinstance(cid, int)
-            or cid in loaded
             or not _valid_commission_row(row, cid)
         ):
             invalid.append(row)
             continue
         loaded[cid] = row
+    # An identical copy is the same escrowed gold as the kept row, so only a
+    # colliding row that differs may be refunded (#1712).
+    recovery_rows = _distinct_recovery(invalid + duplicates, loaded)
     recovery = None
-    if invalid:
+    if recovery_rows:
         clean = list(loaded.values())
         recovery = _journaled_recovery(
             "commissions",
             path,
             {"version": COMMISSIONS_VERSION, "commissions": clean},
-            invalid,
-            lambda claims: _settle_commission_rows(invalid, claims),
+            recovery_rows,
+            lambda claims: _settle_commission_rows(recovery_rows, claims),
             write=lambda: _save_commission_rows(path, clean),
         )
     _commission_counter = itertools.count(max(loaded, default=0) + 1)
@@ -14112,7 +14175,7 @@ def _read_recovery_sidecar(path, sidecar):
     try:
         with open(sidecar, encoding="utf-8") as handle:
             entry = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(entry, dict) or entry.get("version") != RECOVERY_VERSION:
         return None
@@ -15839,8 +15902,16 @@ def _decode_arena(data, source, path):
     if isinstance(raw_ratings, dict):
         for key, rec in raw_ratings.items():
             row = _normalize_rating_row(key, rec)
-            if row is not None:
-                ratings[str(key).lower()] = row
+            if row is None:
+                continue
+            folded = str(key).lower()
+            if folded in ratings:
+                print(
+                    f"Warning: {os.path.basename(source)} duplicate arena key "
+                    f"{folded!r} from {key!r}; keeping the first entry"
+                )
+                continue
+            ratings[folded] = row
     raw_history = data.get("history")
     history = (
         [row for row in raw_history if isinstance(row, dict)][-ARENA_HISTORY_MAX:]
