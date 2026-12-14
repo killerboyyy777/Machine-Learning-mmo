@@ -619,6 +619,7 @@ def test_horizon_band_boundary():
         "treasury.convergence",
         "treasury.reserve_floor",
         "treasury.reserve_ceiling",
+        "treasury.end_probe",
         "treasury.sink_grew",
         "treasury.not_monotonic",
     ):
@@ -636,6 +637,7 @@ def test_horizon_band_boundary():
         "treasury.convergence",
         "treasury.reserve_floor",
         "treasury.reserve_ceiling",
+        "treasury.end_probe",
         "treasury.sink_grew",
         "treasury.not_monotonic",
     ):
@@ -1862,10 +1864,11 @@ def test_matrix_catalog():
     assert {
         "treasury.reserve_floor",
         "treasury.reserve_ceiling",
+        "treasury.end_probe",
         "bank.treasury_no_mint",
     } <= check_ids
     assert "treasury.end_equals_reserve" not in check_ids
-    assert ("economy", "treasury.end_value") in bal.OBSERVATIONS
+    assert thresholds["treasury"]["end_probe_pct"] == 25.0
     assert "combat.deaths_per_hour" not in {check[0] for check in bal.CHECKS}
     assert ("combat", "combat.deaths_per_hour") in bal.OBSERVATIONS
     assert ("economy", "treasury.band_pct") in bal.OBSERVATIONS
@@ -2266,7 +2269,8 @@ def test_bank_treasury_identity():
         "bank.treasury_gap"
     ]
 
-    # Treasury grew without any banked inflow: an unexplained mint.
+    # Treasury grew by half a gold with nothing banked: the one-gold margin
+    # lets treasury_gap pass, so only the no-mint identity catches it.
     minted = bank_measurements(
         [
             dict(
@@ -2282,7 +2286,7 @@ def test_bank_treasury_identity():
             dict(
                 t=43200.0,
                 total=1000,
-                treasury=600.0,
+                treasury=500.5,
                 funding="treasury",
                 ticks=0,
                 paid=0,
@@ -2294,9 +2298,13 @@ def test_bank_treasury_identity():
     report = bal.evaluate_run(
         minted, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
     )
+    assert _rows(report)["bank.treasury_gap"]["status"] == "pass", _rows(report)[
+        "bank.treasury_gap"
+    ]
     assert _rows(report)["bank.treasury_no_mint"]["status"] == "fail", _rows(report)[
         "bank.treasury_no_mint"
     ]
+    assert _rows(report)["bank.treasury_no_mint"]["value"] == 0.5
     print("BANK_TREASURY_IDENTITY_OK")
 
 
@@ -2670,11 +2678,12 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
     assert report["verdict"] == "PASS", report["summary"]
 
     # The 14 stored 4h runs oscillate 24 gold below the reserve (4.8 percent).
+    # The last sample is a dip, so a floor that only reads the end fails.
     oscillating = _treasury_measurements(
         [
             {"t": 0.0, "value": 500.0},
             {"t": 5000.0, "value": 476.0},
-            {"t": 9000.0, "value": 500.0},
+            {"t": 9000.0, "value": 476.0},
         ]
     )
     rows, _ = _treasury_rows(oscillating)
@@ -2696,6 +2705,9 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
     assert rows["treasury.reserve_floor"]["status"] == "pass", rows[
         "treasury.reserve_floor"
     ]
+    # The end balance is a non-blocking probe, not a verdict.
+    assert rows["treasury.end_probe"]["status"] == "pass"
+    assert rows["treasury.end_probe"]["blocking"] is False
     # The same dip without the interest debit is a real loss.
     uncredited = copy.deepcopy(interest)
     uncredited["derived"]["bank"]["paid"] = 0.0
@@ -2731,6 +2743,17 @@ def test_treasury_reserve_band_replaces_the_instant_reading():
     ]
     assert rows["treasury.convergence"]["value"] == 14400.0
     assert rows["treasury.reserve_floor"]["status"] == "skip"
+
+    # A truncated series must not hide behind a shorter last sample: the
+    # declared horizon is past the time limit, so convergence fails.
+    truncated = _treasury_measurements(
+        [{"t": 0.0, "value": 400.0}, {"t": 10800.0, "value": 430.0}]
+    )
+    rows, _ = _treasury_rows(truncated)
+    assert rows["treasury.convergence"]["status"] == "fail", rows[
+        "treasury.convergence"
+    ]
+    assert rows["treasury.convergence"]["value"] == 14400.0
     print("TREASURY_RESERVE_BAND_OK")
 
 

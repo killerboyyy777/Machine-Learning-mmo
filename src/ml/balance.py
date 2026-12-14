@@ -113,6 +113,9 @@ DEFAULT_THRESHOLDS = {
         "band_pct_of_reserve": 10.0,
         "max_t10_s": 10800.0,
         "steady_after_s": 1800.0,
+        # Non-blocking end-balance probe: 15 percent was the worst 12h end
+        # (425 against 500), so 25 keeps it as evidence with room to spare.
+        "end_probe_pct": 25.0,
     },
     "bank": {
         # A 6h tranche means a 12h seed pays at least once; a zero payment is
@@ -622,6 +625,16 @@ CHECKS = (
         ("treasury", "band_pct_of_reserve"),
         True,
     ),
+    # Evidence, not a gate: the end balance is one instant of an oscillating
+    # series, so it is recorded with a generous limit and never blocks.
+    (
+        "treasury.end_probe",
+        "economy",
+        "treasury.end_band_pct",
+        "<=",
+        ("treasury", "end_probe_pct"),
+        False,
+    ),
     ("treasury.sink_grew", "economy", "treasury.sink_grew", "is", True, True),
     (
         "treasury.not_monotonic",
@@ -993,6 +1006,7 @@ CHECK_MIN_ELAPSED_S = {
     "treasury.convergence": 1800.0,
     "treasury.reserve_floor": 1800.0,
     "treasury.reserve_ceiling": 1800.0,
+    "treasury.end_probe": 1800.0,
     "treasury.sink_grew": 1800.0,
     "treasury.not_monotonic": 1800.0,
     # The bank pays one tranche every 6h on a wall-clock loop, so a 6h run can
@@ -1020,8 +1034,6 @@ OBSERVATIONS = (
     ("economy", "economy.tax_effective_pct"),
     ("economy", "economy.sunk_lifetime"),
     ("economy", "treasury.band_pct"),
-    ("economy", "treasury.end_value"),
-    ("economy", "treasury.end_delta_pct"),
     ("combat", "combat.deaths"),
     ("combat", "combat.deaths_per_hour"),
     ("combat", "combat.attacks_to_kill"),
@@ -2276,6 +2288,7 @@ def _treasury_band_reading(measurements, thresholds):
     ]
     if not points or not reserve or reserve <= 0 or band is None:
         return None
+    steady = _num(resolve_threshold(thresholds, ("treasury", "steady_after_s"))) or 0.0
     t10 = next(
         (t for t, value in points if abs(value - reserve) / reserve * 100.0 <= band),
         None,
@@ -2287,8 +2300,12 @@ def _treasury_band_reading(measurements, thresholds):
             "floor_pct": None,
             "ceiling_pct": None,
         }
-    after = [value for t, value in points if t >= t10]
-    floor = max((reserve - value) / reserve * 100.0 for value in after)
+    # The warm-up window is excluded even when the treasury starts inside the
+    # band, so a spawn transient cannot tighten or excuse the reading.
+    after = [value for t, value in points if t >= max(t10, steady)]
+    if not after:
+        after = [value for t, value in points if t >= t10]
+    floor = max(0.0, max((reserve - value) / reserve * 100.0 for value in after))
     ceiling = max(0.0, max((value - reserve) / reserve * 100.0 for value in after))
     return {
         "t10": round(t10, 1),
@@ -2347,27 +2364,29 @@ def _metric(measurements, thresholds, name):
             if reading["t10"] is not None:
                 return reading["t10"]
             # Never inside the band. Past the time limit that is a failure;
-            # a shorter run is inconclusive, so it skips instead.
+            # a shorter run is inconclusive, so it skips instead. The horizon
+            # counts even when the series was truncated before it.
             limit = _num(resolve_threshold(thresholds, ("treasury", "max_t10_s")))
-            last = reading["last_t"]
-            return round(last, 1) if limit is not None and last > limit else None
+            horizon = _num((measurements.get("meta") or {}).get("duration_s"))
+            seen = max(reading["last_t"], horizon or 0.0)
+            return round(seen, 1) if limit is not None and seen > limit else None
         if reading["t10"] is None:
             return None
         if name == "treasury.converged_ceiling_pct":
             return reading["ceiling_pct"]
         reserve = _num(treasury.get("reserve"))
-        paid = _num(bank.get("paid")) or 0.0
+        paid = _num(bank.get("paid_treasury"))
+        if paid is None:
+            paid = _num(bank.get("paid")) or 0.0
         # Interest is the one treasury debit the reserve cannot absorb, so it
         # widens the floor by exactly what was paid.
         return round(reading["floor_pct"] - paid / reserve * 100.0, 3)
-    if name == "treasury.end_value":
-        return _num(treasury.get("end_value"))
-    if name == "treasury.end_delta_pct":
+    if name == "treasury.end_band_pct":
         end = _num(treasury.get("end_value"))
         reserve = _num(treasury.get("reserve"))
         if end is None or not reserve:
             return None
-        return round((end - reserve) / reserve * 100.0, 3)
+        return round(abs(end - reserve) / reserve * 100.0, 3)
     if name == "treasury.sink_grew":
         start, end = _num(treasury.get("sunk_start")), _num(treasury.get("sunk_end"))
         if start is None or end is None:
