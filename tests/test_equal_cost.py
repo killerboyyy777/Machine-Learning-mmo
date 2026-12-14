@@ -247,6 +247,12 @@ def test_compare_is_deterministic_and_informational():
     assert by_name["other"]["matched_reward"] == 0.0
     # 10 steps x (100 input at 3/Mtok + 50 output at 6/Mtok).
     assert by_name["other"]["cost_usd"] == 0.006
+    assert by_name["other"]["cost_is_lower_bound"] is False
+    # Missing usage counts as zero in the sum, so the figure is a floor and
+    # the report says so instead of presenting it as exact (#1646).
+    assert by_name["same"]["cost_is_lower_bound"] is True
+    assert by_name["same"]["usage_missing"] == 10
+    assert any("lower bound" in note for note in report["notes"])
     assert by_name["other"]["cost_per_matched_step"] is None
     assert by_name["other"]["over_cap"] is False
 

@@ -155,6 +155,31 @@ b._state["gold"] = 99
 assert selected(shared, b) == "move_enter", "A's ban was served to B"
 print("STUCK_SHARED_SLOT_OK")
 
+# --- a new episode clears stuck bans and guild clocks (#1641) ---
+env = stuck_env("AgentReset")
+pol = DungeonClearerPolicy()
+for _ in range(15):
+    env._step_count += 1
+    selected(pol, env)
+assert pol._stuck_state["AgentReset"]["ban"], pol._stuck_state["AgentReset"]
+
+from ml.plugins.scripted import GuildFounderPolicy  # noqa: E402
+
+guild = GuildFounderPolicy()
+guild._last_step["AgentReset"] = 15
+guild._guild_state["AgentReset"] = {
+    "idle_guild": "G",
+    "busy_at": 5,
+    "info_at": 5,
+    "invite_at": 5,
+}
+env._step_count = 0  # env.reset() restarts the counter
+selected(pol, env)
+assert pol._stuck_state["AgentReset"]["ban"] == {}, pol._stuck_state["AgentReset"]
+guild._guild_for(env)
+assert guild._guild_state["AgentReset"]["busy_at"] is None, guild._guild_state
+print("EPISODE_RESET_OK")
+
 # --- escalate resolving to index 0 must not collapse to look: 0 is a
 # real move (falsy-index bug, #358) ---
 assert ACTIONS[0].startswith("move_"), ACTIONS[0]

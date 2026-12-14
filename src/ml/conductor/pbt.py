@@ -32,6 +32,7 @@ class PBTManager:
         min_delta=0.01,
         perturb=(0.8, 1.2),
         mutate_keys=None,
+        bounds=None,
         session_id=None,
     ):
         self.registry = registry
@@ -41,7 +42,12 @@ class PBTManager:
         self.min_episodes = min_episodes
         self.min_delta = min_delta
         self.perturb = perturb
-        self.mutate_keys = mutate_keys  # None = all numeric hparams
+        self.mutate_keys = mutate_keys  # None = every bounded numeric hparam
+        # key -> (low, high), inclusive. A key with a bound may mutate even
+        # without an allowlist; an allowlisted key mutates unbounded.
+        self.bounds = {
+            k: (float(lo), float(hi)) for k, (lo, hi) in (bounds or {}).items()
+        }
         self._members = (
             {}
         )  # agent_id -> {"hparams": dict, "fitness": float, "episodes": int}
@@ -95,18 +101,31 @@ class PBTManager:
         return dict(m["hparams"])
 
     def mutate(self, hparams):
-        """Perturb numeric hyperparameters by a uniform factor in range."""
+        """Perturb numeric hyperparameters by a uniform factor in range.
+
+        A key moves only when it is allowlisted in mutate_keys or has an
+        entry in bounds; a bounded key is clamped back into its range. Blind
+        scaling of every number is how gamma=0.99 became 1.19.
+        """
         out = dict(hparams)
         lo, hi = self.perturb
         for k, v in out.items():
-            if self.mutate_keys is not None and k not in self.mutate_keys:
-                continue
             if isinstance(v, bool):
                 continue
+            if self.mutate_keys is not None and k not in self.mutate_keys:
+                continue
+            if self.mutate_keys is None and k not in self.bounds:
+                continue
             if isinstance(v, float):
-                out[k] = v * random.uniform(lo, hi)
+                value = v * random.uniform(lo, hi)
             elif isinstance(v, int):
-                out[k] = round(v * random.uniform(lo, hi))
+                value = round(v * random.uniform(lo, hi))
+            else:
+                continue
+            if k in self.bounds:
+                low, high = self.bounds[k]
+                value = type(v)(min(max(value, low), high))
+            out[k] = value
         return out
 
     def _copy_weights(self, winner_id, loser_id):
