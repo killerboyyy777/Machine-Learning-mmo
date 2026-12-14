@@ -1675,14 +1675,14 @@ function renderMarket(m) {
   setHTML("orders", orders.map((o, i) => `
     <tr><td>${i+1}</td><td>${esc(o.id)}</td><td>${esc(o.item)}</td>
         <td><b>${o.price}</b></td><td class="sell">${esc(o.seller)}</td>
-        <td>${esc(o.ts)}</td></tr>`).join(""));
+        <td>${fmtPosted(o.ts)}</td></tr>`).join(""));
   $("noOrders").style.display = orders.length ? "none" : "";
   const bids = sortRows("bidOrders", m.bids || [],
     [null, b => b.id, b => b.item || "", b => b.price ?? 0, b => b.buyer || "", b => b.ts ?? 0], 3, 1);
   setHTML("bidOrders", bids.map((b, i) => `
     <tr><td>${i+1}</td><td>${esc(b.id)}</td><td>${esc(b.item)}</td>
         <td><b>${b.price}</b></td><td class="buy">${esc(b.buyer)}</td>
-        <td>${esc(b.ts)}</td></tr>`).join(""));
+        <td>${fmtPosted(b.ts)}</td></tr>`).join(""));
   $("noBids").style.display = bids.length ? "none" : "";
   const history = sortRows("tradeHistory", m.history || [],
     [null, h => h.ts ?? h.time ?? "", h => h.buyer || "", h => h.seller || "",
@@ -1858,7 +1858,7 @@ function renderSteam(market) {
     [o => o.price ?? 0, () => 1, o => o.seller || "", o => o.ts ?? 0], 0, 1);
   setHTML("steamOrders", srows.map(o => `
     <tr><td><b>${o.price}</b></td><td>1</td><td class="sell">${esc(o.seller)}</td>
-        <td>${esc(o.ts)}</td></tr>`).join(""));
+        <td>${fmtPosted(o.ts)}</td></tr>`).join(""));
   $("noSteamOrders").style.display = srows.length ? "none" : "";
 }
 
@@ -2016,6 +2016,11 @@ function fmtAge(ts) {
   if (s < 3600) return Math.floor(s / 60) + "m";
   if (s < 86400) return Math.floor(s / 3600) + "h";
   return Math.floor(s / 86400) + "d";
+}
+// A "posted" cell from epoch seconds: the raw number means nothing to a
+// reader, and ts stays the sort key (#1723).
+function fmtPosted(ts) {
+  return ts ? fmtAge(ts) + " ago" : "-";
 }
 function renderCommHistory(hist) {
   // Commission activity ring (#333): fills + cancels, mirrors the
@@ -2576,8 +2581,10 @@ function bestRunNote(runs, field, higher) {
   const next = pick(rank[1], field);
   const diff = Math.abs(val - next);
   if (!diff) {
-    // "0 clear" reads like a rounding bug; say what actually happened.
-    const others = rank.length - 1;
+    // "0 clear" reads like a rounding bug; say what actually happened. Count
+    // only runs sharing the top value: a tie at rank 2 does not make every
+    // lower run a tie too (#1722).
+    const others = rank.filter(r => pick(r, field) === val).length - 1;
     return `${top.run_id} ties ${others} other run${others === 1 ? "" : "s"} ` +
            `on ${field} at ${fmtNum(val)}`;
   }
