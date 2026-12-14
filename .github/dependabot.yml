@@ -15,6 +15,12 @@ updates:
     open-pull-requests-limit: 3
     labels:
       - dependencies
+    groups:
+      # #1692: CodeQL refuses a workflow whose init and analyze steps are on
+      # different versions, so they must arrive in one PR.
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   - package-ecosystem: docker
     directory: /

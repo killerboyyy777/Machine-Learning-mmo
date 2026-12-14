@@ -21,6 +21,7 @@ exercised as a subprocess. #1137 pins the release dependency graph so a shared
 tag/version preflight gates every job that publishes.
 """
 
+import fnmatch
 import os
 import re
 import shutil
@@ -57,6 +58,24 @@ PYPI_PIN = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
 
 def _workflow(name):
     return (WF / name).read_text(encoding="utf-8")
+
+
+def _active_lines(text):
+    """Workflow text without comment lines (#1693).
+
+    A commented-out step still contains its script name, so matching the raw
+    text let the wiring guard pass while the suite no longer ran.
+    """
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def _missing_test_scripts(text):
+    """Test scripts with no active CI step in the given workflow text."""
+    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
+    wired = set(re.findall(r"python tests/(test_[\w]+\.py)", _active_lines(text)))
+    return sorted(scripts - wired)
 
 
 def _normalize(line):
@@ -184,6 +203,33 @@ def test_dependabot_ecosystems():
     print("DEPENDABOT_OK")
 
 
+def test_dependabot_groups_codeql():
+    """#1692: init and analyze must be bumped in one PR."""
+    text = DEPENDABOT.read_text(encoding="utf-8")
+    assert "github/codeql-action*" in text, "no group pattern for codeql-action"
+    yaml = _yaml_for("DEPENDABOT_GROUPS")
+    if yaml is None:
+        return
+    data = yaml.safe_load(text)
+    actions = [
+        update
+        for update in data["updates"]
+        if update["package-ecosystem"] == "github-actions"
+    ]
+    assert len(actions) == 1, actions
+    patterns = [
+        pattern
+        for group in (actions[0].get("groups") or {}).values()
+        for pattern in group.get("patterns", [])
+    ]
+    for step in ("github/codeql-action/init", "github/codeql-action/analyze"):
+        assert any(fnmatch.fnmatch(step, pattern) for pattern in patterns), (
+            step,
+            patterns,
+        )
+    print("DEPENDABOT_GROUPS_OK")
+
+
 def test_labeler_area_ci():
     text = LABELER.read_text(encoding="utf-8")
     assert "area:ci:" in text
@@ -264,11 +310,22 @@ def test_persistence_runs_torch_halves():
 
 
 def test_every_test_script_is_wired():
-    workflow = _workflow("tests.yml")
-    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
-    wired = set(re.findall(r"python tests/(test_[\w]+\.py)", workflow))
-    missing = sorted(scripts - wired)
+    raw = _workflow("tests.yml")
+    workflow = _active_lines(raw)
+    missing = _missing_test_scripts(raw)
     assert not missing, "test scripts without a CI step: " + ", ".join(missing)
+
+    # #1693: commenting a step out must fail the guard, not keep it green.
+    # The probe goes through the same helper as the guard, so dropping the
+    # comment strip there fails here too.
+    commented = raw.replace(
+        "      - run: python tests/test_equal_cost.py",
+        "      # - run: python tests/test_equal_cost.py",
+    )
+    assert commented != raw, "probe setup: test_equal_cost step not found"
+    assert "test_equal_cost.py" in _missing_test_scripts(
+        commented
+    ), "a commented-out step still counts as wired"
 
     node_scripts = {p.name for p in (ROOT / "tests").glob("*.cjs")}
     node_wired = set(re.findall(r"node tests/([\w.-]+\.cjs)", workflow))
@@ -722,7 +779,26 @@ def test_release_preflight_gates_publications(root=None):
 
     pypi_steps = [line for step in jobs["publish-pypi"]["steps"] for line in step]
     assert guard in pypi_steps, "publish-pypi lost its defensive check"
-    assert pypi_steps.index(guard) < pypi_steps.index("python -m build")
+    build_at = next(
+        index
+        for index, line in enumerate(pypi_steps)
+        if line.startswith("python -m build")
+    )
+    assert pypi_steps.index(guard) < build_at
+
+    # #1697: PyPI files are immutable, so a failed bundle must not consume
+    # the version. Publishing waits for the release job, which waits for the
+    # bundle matrix.
+    assert "release" in graph["publish-pypi"], graph["publish-pypi"]
+    assert "bundle" in graph["release"], graph["release"]
+
+    # #1698: the publishing job builds with the same pinned toolchain the
+    # offline wheel smoke uses, not a fresh resolution.
+    pypi = text.split("  publish-pypi:", 1)[1]
+    install = re.search(r"pip install ([^\n]*)", pypi).group(1)
+    for pin in ("build==1.6.1", "setuptools==78.1.0", "twine=="):
+        assert pin in install, (pin, install)
+    assert "python -m build --no-isolation" in pypi, "backend still resolved fresh"
     print("RELEASE_PREFLIGHT_GRAPH_OK")
 
 
@@ -878,6 +954,7 @@ if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
     test_dependabot_ecosystems()
+    test_dependabot_groups_codeql()
     test_labeler_area_ci()
     test_no_mutable_branch_refs()
     test_actions_are_pinned_to_shas()
