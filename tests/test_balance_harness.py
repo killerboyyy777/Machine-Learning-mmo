@@ -797,6 +797,8 @@ def _campaign_measurements(profile, seed):
     measurements = make_measurements(profile=profile, seed=seed, alive=16)
     measurements["meta"]["duration_s"] = bal.PROFILES[profile]["duration_s"]
     measurements["derived"]["acquisition"]["drop_rate"] = 0.5
+    # A share the horizon model accepts at every campaign horizon.
+    measurements["derived"]["combat"]["companion_damage_share_pct"] = 33.0
     if profile == "stability-24h":
         measurements["derived"]["stability"].update(
             economic_slope=0.001,
@@ -1347,6 +1349,9 @@ def test_stability_thresholds_are_resolvable_and_flip_verdicts():
     # The slope bands declare the stability profile's 24h horizon (#1492);
     # a shorter run reports them as out_of_horizon instead of failing.
     measurements["meta"]["duration_s"] = bal.PROFILES["stability"]["duration_s"]
+    # A companion share the 24h horizon model accepts; this test is about the
+    # stability limits, not the combat band.
+    measurements["derived"]["combat"]["companion_damage_share_pct"] = 33.0
     measurements["derived"]["stability"].update(
         economic_slope=-0.0005,
         level_slope=-0.0005,
@@ -1831,8 +1836,13 @@ def test_matrix_catalog():
     assert thresholds["combat"]["civ_deaths_per_hour_min"] == 0.5
     assert thresholds["combat"]["civ_death_share_pct_max"] == 50.0
     assert thresholds["combat"]["wild_deaths_per_hour_min"] == 0.5
-    assert thresholds["combat"]["companion_damage_share_pct_min"] == 16.0
-    assert thresholds["combat"]["companion_damage_share_pct_max"] == 34.0
+    assert (
+        thresholds["combat"]["companion_damage_share_expected_saturation_pct"] == 43.0
+    )
+    assert thresholds["combat"]["companion_damage_share_expected_half_hours"] == 2.9
+    assert thresholds["combat"]["companion_damage_share_residual_min"] == -9.0
+    assert thresholds["combat"]["companion_damage_share_residual_max"] == 9.0
+    assert thresholds["combat"]["companion_damage_share_pct_max"] == 50.0
     assert thresholds["treasury"]["max_t10_s"] == 10800.0
     assert "combat.deaths_per_hour" not in {check[0] for check in bal.CHECKS}
     assert ("combat", "combat.deaths_per_hour") in bal.OBSERVATIONS
@@ -2439,8 +2449,44 @@ def test_npc_and_acquisition_wall_clock_gauges_leave_the_fingerprint():
     print("NPC_ACQUISITION_WALL_CLOCK_FINGERPRINT_OK")
 
 
-def test_companion_damage_band_is_evidence_backed():
+def test_companion_damage_band_is_horizon_aware():
     thresholds = bal.load_thresholds(profile="gate")
+
+    def scored(duration, share, seed=700):
+        measurements = make_measurements(profile="gate", alive=16)
+        measurements["meta"]["duration_s"] = duration
+        measurements["derived"]["combat"]["companion_damage_share_pct"] = share
+        report = bal.evaluate_run(measurements, thresholds, "gate", seed)
+        return {row["id"]: row for row in report["checks"]}
+
+    # The model reproduces the old 4h band: expected 24.93, tolerance 9.
+    rows = scored(14400, 24.0)
+    assert rows["combat.companion_damage_share"]["status"] == "pass", rows[
+        "combat.companion_damage_share"
+    ]
+    # A 12h seed at 34.95 is inside the horizon model (expected 34.63) even
+    # though the old flat 34 ceiling failed it.
+    rows = scored(43200, 34.949)
+    assert rows["combat.companion_damage_share"]["status"] == "pass", rows[
+        "combat.companion_damage_share"
+    ]
+    # The same number at 4h is a regression.
+    rows = scored(14400, 34.949)
+    assert rows["combat.companion_damage_share"]["status"] == "fail"
+    # The hard dominance ceiling is independent of the horizon model.
+    rows = scored(43200, 51.0)
+    assert rows["combat.companion_damage_share_ceiling"]["status"] == "fail", rows[
+        "combat.companion_damage_share_ceiling"
+    ]
+    # Below 4h the startup transient is out of horizon, not scored.
+    rows = scored(3600, 25.0)
+    assert rows["combat.companion_damage_share"]["status"] == "skip", rows[
+        "combat.companion_damage_share"
+    ]
+    assert rows["combat.companion_damage_share"]["out_of_horizon"] is True
+
+    # One seed about two sd below the curve still fails alone while the
+    # median seed passes, as before.
     runs = []
     for seed, share in ((700, 15.5), (701, 24.0), (702, 25.0)):
         measurements = make_measurements(profile="gate", alive=16)
@@ -2449,8 +2495,6 @@ def test_companion_damage_band_is_evidence_backed():
         runs.append({"seed": seed, "measurements": measurements})
     report = bal.evaluate_profile(runs, thresholds, "gate")
     rows = {row["id"]: row for row in report["checks"]}
-    # 15.5 is about two sd below the review mean: still a per-seed failure,
-    # but the median seed decides the profile.
     statuses = [
         row["status"]
         for row in report["checks"]
@@ -2458,15 +2502,42 @@ def test_companion_damage_band_is_evidence_backed():
     ]
     assert statuses.count("fail") == 1, statuses
     assert rows["combat.companion_damage_share.median"]["status"] == "pass"
-    assert rows["combat.companion_damage_share.median"]["value"] == 24.0
-    for seed, share in ((700, 35.0), (701, 36.0), (702, 37.0)):
-        runs[seed - 700]["measurements"]["derived"]["combat"][
-            "companion_damage_share_pct"
-        ] = share
-    report = bal.evaluate_profile(runs, thresholds, "gate")
-    rows = {row["id"]: row for row in report["checks"]}
-    assert rows["combat.companion_damage_share.median"]["status"] == "fail"
-    print("COMPANION_BAND_OK")
+    assert rows["combat.companion_damage_share.median"]["value"] == -0.928
+    print("COMPANION_HORIZON_OK")
+
+
+def test_companion_damage_hourly_bins():
+    samples = [
+        {
+            "t": float(t),
+            "alive": 8,
+            "state": {
+                "combat": {"player_damage": player, "companion_damage": companion}
+            },
+        }
+        for t, player, companion in (
+            (0.0, 0, 0),
+            (3600.0, 100, 50),
+            (7200.0, 300, 150),
+            (10800.0, 400, 350),
+        )
+    ]
+    derived = bal.derive(samples, {}, {})
+    bins = derived["combat"]["damage_hourly"]
+    assert [b["hour"] for b in bins] == [1, 2, 3], bins
+    assert [b["share_pct"] for b in bins] == [33.333, 33.333, 66.667], bins
+    assert derived["combat"]["companion_damage_share_pct"] == 46.667
+    # A counter restart starts a new segment instead of a negative bin.
+    samples.append(
+        {
+            "t": 14400.0,
+            "alive": 8,
+            "state": {"combat": {"player_damage": 10, "companion_damage": 5}},
+        }
+    )
+    derived = bal.derive(samples, {}, {})
+    assert len(derived["combat"]["damage_hourly"]) == 3
+    print("COMPANION_HOURLY_BINS_OK")
 
 
 def test_civ_death_share_limit_is_fifty():
@@ -2732,7 +2803,8 @@ def main():
     test_npc_and_acquisition_wall_clock_gauges_leave_the_fingerprint()
     test_stability_slope_below_horizon_is_not_a_coverage_failure()
     test_stability_24h_scores_the_slope_bands()
-    test_companion_damage_band_is_evidence_backed()
+    test_companion_damage_band_is_horizon_aware()
+    test_companion_damage_hourly_bins()
     test_civ_death_share_limit_is_fifty()
     test_treasury_convergence_replaces_the_instant_reading()
     test_stability_slopes_are_a_floor_decided_on_the_median()
