@@ -17780,8 +17780,9 @@ def _config_path(file_id):
 def _loopback_peer(host):
     """Loopback-only allowlist, same one the GM stream uses.
 
-    The dashboard binds 0.0.0.0 with no auth, so an off-box viewer can read
-    the config and must not be able to write it.
+    The dashboard binds 127.0.0.1 by default; TEXTMMO_HTTP_HOST or --http-host
+    opts into LAN exposure, and that off-box viewer can read the config but
+    must not be able to write it.
 
     127.0.0.0/8 rather than just 127.0.0.1: the whole /8 is loopback by
     definition, and an IPv4-mapped peer (::ffff:127.0.0.1) arrives as that
