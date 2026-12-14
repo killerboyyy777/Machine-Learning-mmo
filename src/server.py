@@ -284,6 +284,12 @@ def _env_int(name, default):
 
 
 MAX_TOTAL_CONNECTIONS = max(1, _env_int("TEXTMMO_MAX_CONNECTIONS", 1000))
+# WebSocket liveness bounds (#1578, #1584). Pings keep an idle client that
+# answers them, and drop one that went silent. A TCP connection that never
+# finishes the handshake costs a file descriptor for at most the open timeout.
+WS_PING_INTERVAL = 20
+WS_PING_TIMEOUT = 20
+WS_OPEN_TIMEOUT = 5
 MAX_PLAYERS_PER_ROOM = _env_int("TEXTMMO_MAX_ROOM_PLAYERS", 12)
 OUTBOUND_QUEUE_MAX = _env_int("TEXTMMO_OUTBOUND_QUEUE", 64)
 AUTH_TOKEN_REQUIRED = str(
@@ -20210,6 +20216,22 @@ async def _run_resilient(task_name, coro_factory):
             await asyncio.sleep(TASK_RESTART_DELAY)
 
 
+def ws_serve_options():
+    """Liveness and handshake bounds for the player-facing WebSocket.
+
+    ping_interval/ping_timeout: an idle client that answers pings stays
+    (#330), a silent one is dropped instead of holding a slot forever
+    (#1578). open_timeout: a TCP connection that never sends the upgrade is
+    closed after WS_OPEN_TIMEOUT seconds instead of the library default
+    (#1584).
+    """
+    return {
+        "ping_interval": WS_PING_INTERVAL,
+        "ping_timeout": WS_PING_TIMEOUT,
+        "open_timeout": WS_OPEN_TIMEOUT,
+    }
+
+
 async def main():
     # Reproducible world RNG for the balance gate (#754).
     random.seed(int(float(WORLD_SEED)))
@@ -20250,13 +20272,12 @@ async def main():
                 f"Server 0.5 (instanced dungeon, parties, market, GM) on ws://{HOST}:{PORT}"
             )
             print(f"GM stream on ws://{GM_HOST}:{GM_PORT}")
-        # ping_interval=None: never proactively drop idle clients (#330). The
-        # default 20s ping/20s timeout killed any client that doesn't pong
-        # (raw-ws wanderers, slow loops), while the library clients auto-pong
-        # and were fine. A TCP-close still ends handle_connection (cleanup in
-        # its finally), and _outbound_writer reaps a dead socket on send-fail.
+        # Ping-based liveness (#1578): the default pair killed clients that
+        # don't pong (#330), but never pinging let a silent socket hold a
+        # player slot forever. ws_serve_options() keeps idle clients that
+        # answer and bounds the pre-handshake window (#1584).
         game_server = await websockets.serve(
-            handle_connection, HOST, PORT, ping_interval=None
+            handle_connection, HOST, PORT, **ws_serve_options()
         )
         try:
             gm_server = await websockets.serve(
