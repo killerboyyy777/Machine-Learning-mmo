@@ -92,10 +92,13 @@ def save(agent, path=None):
     import torch
 
     tmp = str(path) + ".tmp"
-    torch.save(_payload(agent), tmp)
     try:
+        torch.save(_payload(agent), tmp)
         os.replace(tmp, path)
-    except OSError:
+    except BaseException:
+        # The serialize step can fail too (a full disk, a bad tensor), and a
+        # partial .tmp beside the weights is exactly what recovery must not
+        # find. BaseException includes interrupts; the bare raise re-raises.
         try:
             os.remove(tmp)
         except OSError:
