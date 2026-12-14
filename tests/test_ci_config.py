@@ -229,6 +229,21 @@ def test_offline_covers_policy_budget_and_wheel():
     assert re.search(
         r"pip install[^\n]*build==[^\n]*setuptools==", offline
     ), "wheel backend not installed"
+    # #1632: the wheel is installed and run, not only inspected as an archive.
+    assert (
+        'python -m build --wheel --outdir "$RUNNER_TEMP/dist"' in offline
+    ), "wheel not built"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/pip" install --no-deps "$RUNNER_TEMP"/dist/*.whl'
+        in offline
+    ), "wheel not installed"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/small-text-mmo" --help' in offline
+    ), "entry point not run"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/python" -c '
+        '"import server, ml, tui.app, harness, torch_agents"'
+    ) in offline, "top-level imports not smoke tested"
     print("OFFLINE_COVERAGE_OK")
 
 
@@ -249,12 +264,61 @@ def test_persistence_runs_torch_halves():
 
 
 def test_every_test_script_is_wired():
-    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
     workflow = _workflow("tests.yml")
+    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
     wired = set(re.findall(r"python tests/(test_[\w]+\.py)", workflow))
     missing = sorted(scripts - wired)
     assert not missing, "test scripts without a CI step: " + ", ".join(missing)
+
+    node_scripts = {p.name for p in (ROOT / "tests").glob("*.cjs")}
+    node_wired = set(re.findall(r"node tests/([\w.-]+\.cjs)", workflow))
+    missing_node = sorted(node_scripts - node_wired)
+    assert not missing_node, "node tests without a CI step: " + ", ".join(missing_node)
+
+    # Helper modules are wired under another command (torchrun) or imported
+    # by a test suite. Match whole tokens, and imports only, so a name that
+    # merely appears inside another filename or a comment does not count.
+    helpers = {
+        p.name for p in (ROOT / "tests").glob("*.py") if not p.name.startswith("test_")
+    }
+    sources = "\n".join(
+        p.read_text(encoding="utf-8") for p in (ROOT / "tests").glob("test_*.py")
+    )
+    unwired = sorted(
+        name
+        for name in helpers
+        if not re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", workflow)
+        and not re.search(r"(?:from|import)\s+" + re.escape(name[:-3]) + r"\b", sources)
+    )
+    assert not unwired, "helper scripts never run or imported: " + ", ".join(unwired)
     print("TEST_SCRIPT_COVERAGE_OK")
+
+
+def test_offline_runner_matches_workflow():
+    """#1636: the local offline runner reads the same list as CI."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import run_offline_tests
+    finally:
+        sys.path.pop(0)
+    workflow = _workflow("tests.yml")
+    parts = workflow.split("  offline:", 1)
+    assert len(parts) == 2, "tests.yml has no offline job"
+    offline = parts[1].split("\n  live:", 1)[0]
+    expected = re.findall(r"^      - run: (python tests/\S+)$", offline, re.MULTILINE)
+    assert expected, "the offline job runs no test commands"
+    assert run_offline_tests.offline_commands(workflow) == expected
+    # Every other run step is setup (dependency install or a prepared temp
+    # dir); anything else would silently not run locally.
+    setup = [
+        line
+        for line in re.findall(r"^      - run: (.+)$", offline, re.MULTILINE)
+        if line not in expected
+    ]
+    assert all(
+        line.startswith("pip install") or line.startswith("mkdir ") for line in setup
+    ), setup
+    print("OFFLINE_RUNNER_OK")
 
 
 def test_docs_check_names_and_pins():
@@ -715,6 +779,81 @@ def test_bundle_ships_license():
     print("BUNDLE_NOTICES_OK")
 
 
+def _job_display_names(text):
+    """Expand every job's display name, matrix versions included."""
+    jobs = {}
+    job = None
+    started = False
+    in_matrix = False
+    for line in text.splitlines():
+        if line == "jobs:":
+            started = True
+            continue
+        if not started:
+            continue
+        header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if header:
+            job = header.group(1)
+            jobs[job] = {"name": None, "matrix": {}}
+            in_matrix = False
+            continue
+        if job is None:
+            continue
+        if re.match(r"^      matrix:\s*$", line):
+            in_matrix = True
+            continue
+        if in_matrix:
+            entry = re.match(r"^        ([A-Za-z0-9_-]+):\s*(.*)$", line)
+            if entry:
+                key, value = entry.group(1), entry.group(2).strip()
+                if value.startswith("[") and value.endswith("]"):
+                    jobs[job]["matrix"][key] = [
+                        item.strip().strip("'\"")
+                        for item in value[1:-1].split(",")
+                        if item.strip()
+                    ]
+                else:
+                    jobs[job]["matrix"][key] = [value]
+                continue
+            if line.strip() and not line.startswith("      "):
+                in_matrix = False
+        name = re.match(r"^    name:\s*(.+)$", line)
+        if name:
+            jobs[job]["name"] = name.group(1).strip()
+    expanded = set()
+    for job, entry in jobs.items():
+        name = entry["name"] or job
+        for key in entry["matrix"]:
+            assert "${{ matrix." + key + " }}" in name, (
+                job + ": matrix key " + key + " missing from the job name, so "
+                "GitHub appends its values to the check name"
+            )
+        if "python-version" in entry["matrix"]:
+            for version in entry["matrix"]["python-version"]:
+                expanded.add(name.replace("${{ matrix.python-version }}", version))
+        else:
+            expanded.add(name)
+    return expanded
+
+
+def test_required_checks_match_job_names():
+    """#1631: the ruleset contexts are exactly the job names that report."""
+    protection = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
+    block = protection.split('"required_status_checks": [', 1)[1].split("]", 1)[0]
+    contexts = set(re.findall(r'"context":\s*"([^"]+)"', block))
+    assert contexts, "no required contexts parsed from enable-protection.sh"
+    expected = set()
+    for workflow in ("tests.yml", "docker.yml"):
+        expected |= _job_display_names(_workflow(workflow))
+    assert contexts == expected, (
+        "required checks drifted: missing",
+        sorted(expected - contexts),
+        "stale",
+        sorted(contexts - expected),
+    )
+    print("REQUIRED_CHECKS_OK")
+
+
 def test_protection_script_resolves_ruleset():
     """#1345: the ruleset is found by name, then updated or created."""
     text = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
@@ -745,6 +884,7 @@ if __name__ == "__main__":
     test_offline_covers_policy_budget_and_wheel()
     test_persistence_runs_torch_halves()
     test_every_test_script_is_wired()
+    test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
@@ -756,5 +896,6 @@ if __name__ == "__main__":
     test_release_preflight_gates_publications()
     test_bundle_target_architecture()
     test_bundle_ships_license()
+    test_required_checks_match_job_names()
     test_protection_script_resolves_ruleset()
     print("CI_CONFIG_OK")
