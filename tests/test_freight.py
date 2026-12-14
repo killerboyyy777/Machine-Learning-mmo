@@ -745,11 +745,16 @@ def _gathered_marker_reserved():
         _reset()
 
 
-# --- #1593: the reader trims the newest rows, like the writer -------------
+# --- #1593: the reader keeps the newest rows, like the writer -------------
 
 
 def _loader_keeps_newest_rows():
-    saved = dict(srv.FREIGHT)
+    saved = (
+        dict(srv.FREIGHT),
+        dict(srv.FREIGHT_STATS),
+        srv._freight_counter,
+        srv._freight_dirty,
+    )
     _reset()
     try:
         sender = _player("TrimSender", ORIGIN, 100, [ITEM], pid=926)
@@ -758,7 +763,8 @@ def _loader_keeps_newest_rows():
         template = srv._freight_payload()["contracts"][0]
         cap = srv.FREIGHT_MAX_CONTRACTS
         rows = [dict(template, id=row_id) for row_id in range(1, cap + 2)]
-        loaded, _recovery = srv._decode_freight({"contracts": rows}, "trim-test", None)
+        loaded, recovery = srv._decode_freight({"contracts": rows}, "trim-test", None)
+        assert recovery is None, recovery
         assert len(loaded) == cap, len(loaded)
         assert 1 not in loaded, min(loaded)  # the oldest row is trimmed
         assert cap + 1 in loaded, loaded.get(cap + 1)  # the newest row stays
@@ -767,8 +773,13 @@ def _loader_keeps_newest_rows():
         srv.players.pop(926, None)
         srv.SCORES.pop("trimsender", None)
         srv.name_owners.pop("trimsender", None)
+        freight, stats, counter, dirty = saved
         srv.FREIGHT.clear()
-        srv.FREIGHT.update(saved)
+        srv.FREIGHT.update(freight)
+        srv.FREIGHT_STATS.clear()
+        srv.FREIGHT_STATS.update(stats)
+        srv._freight_counter = counter
+        srv._freight_dirty = dirty
 
 
 _gathered_marker_reserved()
