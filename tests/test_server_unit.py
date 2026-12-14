@@ -2613,12 +2613,18 @@ async def main():
     await srv.cmd_attack(griefer2, {"target": "maren"})
     assert inbox[-1]["type"] == "error" and "protection" in inbox[-1]["text"], inbox[-1]
     assert srv.npcs["healer"]["alive"]
-    # Non-givers still take damage (no blanket pacifism; merchant can't retaliate).
+    # A peaceful npc that cannot hit back is refused, not farmed (#1715).
     shopper = mkplayer("Shopper", 60003, room="market")
     merchant_hp0 = srv.npcs["merchant"]["hp"]
     await srv.cmd_attack(shopper, {"target": "merchant"})
-    assert inbox[-1]["type"] == "combat", inbox[-1]
-    assert srv.npcs["merchant"]["hp"] < merchant_hp0
+    assert inbox[-1]["type"] == "error" and "not a fighter" in inbox[-1]["text"], inbox[
+        -1
+    ]
+    assert srv.npcs["merchant"]["hp"] == merchant_hp0
+    # A non-hostile that can fight back keeps its old behaviour.
+    assert srv._attackable(srv.npcs["stray_dog"])
+    assert not srv._attackable(srv.npcs["merchant"])
+    assert srv._npc_attack(srv.npcs["merchant"]) == 0
     # Quest flow untouched: giver present, accept works after attempts.
     await srv.cmd_quest(griefer, {"action": "accept", "quest": "guard_charm"})
     assert srv.get_score_entry("Griefer").get("quest_guard_active")
@@ -6247,6 +6253,21 @@ async def main():
     _g = next(n for n in _rv2["gatherables"] if n["id"] == "ghost_node")
     assert _g["item"] == "ghost_zzz_unregistered", _g
     del srv.gather_nodes["ghost_node"]
+    # the last dungeon floor advertises only the exit the handler accepts
+    _last = _types.SimpleNamespace(
+        floors={
+            srv.DUNGEON_MAX_FLOOR: _types.SimpleNamespace(
+                guards=[], items=[], cleared=True
+            )
+        }
+    )
+    _lv = srv.dungeon_room_view(f"d_9_f{srv.DUNGEON_MAX_FLOOR}", _last)
+    assert set(_lv["exits"]) == {"up"}, _lv["exits"]
+    _first = _types.SimpleNamespace(
+        floors={1: _types.SimpleNamespace(guards=[], items=[], cleared=True)}
+    )
+    _fv = srv.dungeon_room_view("d_9_f1", _first)
+    assert set(_fv["exits"]) == {"up", "down"}, _fv["exits"]
     print("UNREGISTERED_ITEM_OK")
 
     # interaction sites resolve display names via _iname(): unregistered

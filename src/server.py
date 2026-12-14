@@ -5244,12 +5244,13 @@ async def _flee_dungeon(player, d):
         if hostiles:
             npc = hostiles[0]
             intent = _npc_swing(npc, player, "AGGRO")
-            await npc_apply(
-                npc,
-                intent,
-                {"targets": [player], "companions": []},
-                time.time(),
-            )
+            if intent is not None:
+                await npc_apply(
+                    npc,
+                    intent,
+                    {"targets": [player], "companions": []},
+                    time.time(),
+                )
         return False
     await send(player, {"type": "message", "text": f"You flee up! (odds {odds}%)"})
     if floor_no and floor_no > 1:
@@ -7300,7 +7301,10 @@ def dungeon_room_view(room_id, dungeon):
     exits = {}
     if f and f.cleared:
         exits["up"] = "up"
-        exits["down"] = "down"
+        # The move handler refuses 'down' on the last floor, so the view must
+        # not advertise it (#1718).
+        if floor_no < DUNGEON_MAX_FLOOR:
+            exits["down"] = "down"
     elif floor_no == 1:
         exits["up"] = "up"
     return {
@@ -8446,6 +8450,13 @@ async def cmd_move(player, msg):
     )
 
 
+def _attackable(npc):
+    """Whether a player may target this npc: not a giver, hostile or able to hit."""
+    if is_quest_giver(npc["id"]):
+        return False
+    return bool(npc.get("hostile")) or _npc_attack(npc) > 0
+
+
 async def cmd_attack(player, msg):
     # respawn_player restores HP only after its awaits; a dead player must
     # not re-enter here and charge the same death a second time (#893).
@@ -8473,6 +8484,18 @@ async def cmd_attack(player, msg):
             {
                 "type": "error",
                 "text": f"{npc['name']} is under the town's protection and cannot be attacked.",
+            },
+        )
+        return
+    # A peaceful npc that cannot hit back is not combat content: the market
+    # merchant alone paid a full kill reward every few seconds (#1715). The ML
+    # env already masks non-hostiles as never attackable.
+    if not _attackable(npc):
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"{npc['name']} is not a fighter and cannot be attacked.",
             },
         )
         return
@@ -8701,8 +8724,9 @@ async def cmd_attack(player, msg):
     # double-kill guard above (hp <= 0, alive already False) must not deal
     # damage from beyond the grave, let alone kill via respawn_player.
     elif npc.get("alive", True):
-        if npc["attack"] > 0:
-            retaliation = random.randint(1, npc["attack"])
+        attack = _npc_attack(npc)
+        if attack > 0:
+            retaliation = random.randint(1, attack)
             retaliation = max(0, retaliation - _player_damage_reduction(player))
             retaliation = _training_damage(retaliation)
             LAST_HIT[player.id] = (
@@ -9911,12 +9935,11 @@ async def cmd_commission_post(player, msg):
     # Targets must name something real AND fillable: fills credit kills
     # from the name-keyed kill log, so an id-only fragment (NPC ids differ
     # from display names, e.g. "healer" vs "Sister Maren") would pass
-    # validation yet never fill, locking escrow forever. Quest givers are
-    # attack-immune, so their name fragments are unfillable too. Name-match only.
+    # validation yet never fill, locking escrow forever. Unattackable NPCs
+    # (quest givers, peaceful zero-attack ones) are unfillable too.
+    # Name-match only.
     if not any(
-        target in n.get("name", "").lower()
-        for n in all_npcs()
-        if not is_quest_giver(n["id"])
+        target in n.get("name", "").lower() for n in all_npcs() if _attackable(n)
     ):
         await send(
             player,
@@ -19283,14 +19306,26 @@ def _npc_pick_target(npc, candidates, cfg):
     return random.choice(candidates)
 
 
+def _npc_attack(npc):
+    """A positive attack stat, or 0 when the npc cannot swing (#1716)."""
+    attack = npc.get("attack", 0)
+    if isinstance(attack, bool) or not isinstance(attack, int) or attack <= 0:
+        return 0
+    return attack
+
+
 def _npc_swing(npc, victim, state, event=None):
-    dmg = random.randint(1, npc["attack"])
-    if npc["attack"] > 0:
-        # A landed hit is never free. Gear (plus buffs) could absorb the whole
-        # roll from a starter mob -- 3-4 defense against atk 2-3 -- and that
-        # made every level-1 agent unkillable outside the frontier, which is
-        # why the gate's death floors read 0.35-0.43 (#590).
-        dmg = max(1, dmg - _player_damage_reduction(victim))
+    attack = _npc_attack(npc)
+    if attack <= 0:
+        # A supported config value of 0 makes the hostile miss instead of
+        # raising randint(1, 0) and killing the whole tick loop (#1716).
+        return None
+    dmg = random.randint(1, attack)
+    # A landed hit is never free. Gear (plus buffs) could absorb the whole
+    # roll from a starter mob -- 3-4 defense against atk 2-3 -- and that
+    # made every level-1 agent unkillable outside the frontier, which is
+    # why the gate's death floors read 0.35-0.43 (#590).
+    dmg = max(1, dmg - _player_damage_reduction(victim))
     dmg = _training_damage(dmg)
     intent = {
         "kind": "attack",
@@ -19454,18 +19489,21 @@ def npc_think(npc, ctx, now):
     companions = ctx.get("companions") or []
     if not targets and not companions:
         return None
+    attack = _npc_attack(npc)
+    if attack <= 0:
+        return None
     if companions and random.random() < COMPANION_AGGRO_SHARE:
         owner, _rec = random.choice(companions)
         return {
             "kind": "attack",
             "target": owner.id,
-            "dmg": random.randint(1, npc["attack"]),
+            "dmg": random.randint(1, attack),
             "companion": True,
         }
     if not targets:
         return None
     victim = random.choice(targets)
-    dmg = random.randint(1, npc["attack"])
+    dmg = random.randint(1, attack)
     dmg = max(0, dmg - _player_damage_reduction(victim))
     dmg = _training_damage(dmg)
     return {"kind": "attack", "target": victim.id, "dmg": dmg, "companion": None}
