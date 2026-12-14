@@ -229,6 +229,21 @@ def test_offline_covers_policy_budget_and_wheel():
     assert re.search(
         r"pip install[^\n]*build==[^\n]*setuptools==", offline
     ), "wheel backend not installed"
+    # #1632: the wheel is installed and run, not only inspected as an archive.
+    assert (
+        'python -m build --wheel --outdir "$RUNNER_TEMP/dist"' in offline
+    ), "wheel not built"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/pip" install --no-deps "$RUNNER_TEMP"/dist/*.whl'
+        in offline
+    ), "wheel not installed"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/small-text-mmo" --help' in offline
+    ), "entry point not run"
+    assert (
+        '"$RUNNER_TEMP/wheel-venv/bin/python" -c '
+        '"import server, ml, tui.app, harness, torch_agents"'
+    ) in offline, "top-level imports not smoke tested"
     print("OFFLINE_COVERAGE_OK")
 
 
@@ -715,6 +730,81 @@ def test_bundle_ships_license():
     print("BUNDLE_NOTICES_OK")
 
 
+def _job_display_names(text):
+    """Expand every job's display name, matrix versions included."""
+    jobs = {}
+    job = None
+    started = False
+    in_matrix = False
+    for line in text.splitlines():
+        if line == "jobs:":
+            started = True
+            continue
+        if not started:
+            continue
+        header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if header:
+            job = header.group(1)
+            jobs[job] = {"name": None, "matrix": {}}
+            in_matrix = False
+            continue
+        if job is None:
+            continue
+        if re.match(r"^      matrix:\s*$", line):
+            in_matrix = True
+            continue
+        if in_matrix:
+            entry = re.match(r"^        ([A-Za-z0-9_-]+):\s*(.*)$", line)
+            if entry:
+                key, value = entry.group(1), entry.group(2).strip()
+                if value.startswith("[") and value.endswith("]"):
+                    jobs[job]["matrix"][key] = [
+                        item.strip().strip("'\"")
+                        for item in value[1:-1].split(",")
+                        if item.strip()
+                    ]
+                else:
+                    jobs[job]["matrix"][key] = [value]
+                continue
+            if line.strip() and not line.startswith("      "):
+                in_matrix = False
+        name = re.match(r"^    name:\s*(.+)$", line)
+        if name:
+            jobs[job]["name"] = name.group(1).strip()
+    expanded = set()
+    for job, entry in jobs.items():
+        name = entry["name"] or job
+        for key in entry["matrix"]:
+            assert "${{ matrix." + key + " }}" in name, (
+                job + ": matrix key " + key + " missing from the job name, so "
+                "GitHub appends its values to the check name"
+            )
+        if "python-version" in entry["matrix"]:
+            for version in entry["matrix"]["python-version"]:
+                expanded.add(name.replace("${{ matrix.python-version }}", version))
+        else:
+            expanded.add(name)
+    return expanded
+
+
+def test_required_checks_match_job_names():
+    """#1631: the ruleset contexts are exactly the job names that report."""
+    protection = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
+    block = protection.split('"required_status_checks": [', 1)[1].split("]", 1)[0]
+    contexts = set(re.findall(r'"context":\s*"([^"]+)"', block))
+    assert contexts, "no required contexts parsed from enable-protection.sh"
+    expected = set()
+    for workflow in ("tests.yml", "docker.yml"):
+        expected |= _job_display_names(_workflow(workflow))
+    assert contexts == expected, (
+        "required checks drifted: missing",
+        sorted(expected - contexts),
+        "stale",
+        sorted(contexts - expected),
+    )
+    print("REQUIRED_CHECKS_OK")
+
+
 def test_protection_script_resolves_ruleset():
     """#1345: the ruleset is found by name, then updated or created."""
     text = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
@@ -756,5 +846,6 @@ if __name__ == "__main__":
     test_release_preflight_gates_publications()
     test_bundle_target_architecture()
     test_bundle_ships_license()
+    test_required_checks_match_job_names()
     test_protection_script_resolves_ruleset()
     print("CI_CONFIG_OK")
