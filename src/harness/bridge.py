@@ -147,6 +147,12 @@ class GameBridge:
         """Run one command and settle on the last expected frame."""
         if timeout is None:
             timeout = self.move_timeout if cmd == "move" else self.command_timeout
+        # A dead character's attack is dropped by the server without any
+        # reply (cmd_attack returns at hp <= 0), so waiting would only end in
+        # a timeout error after the full command timeout (#1771).
+        stats = self.cache["stats"] or {}
+        if cmd == "attack" and stats.get("hp", 1) <= 0:
+            return self._result(cmd, [], "character is dead; attack not sent")
 
         seen = []
         sent = False

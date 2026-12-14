@@ -117,6 +117,9 @@ class FakeQueueWS:
         if msg.get("cmd") == "move":
             self.push({"type": "room", "id": "fresh"})
             self.push(stats_view())
+        elif msg.get("cmd") == "attack":
+            # A landed hit may answer with combat text alone (#1771).
+            self.push({"type": "combat", "text": "You hit the rat for 2."})
         elif msg.get("cmd") in ("rest", "heal", "use"):
             # A successful no-op answers with a message only (#1340).
             self.push({"type": "message", "text": "no-op"})
@@ -625,6 +628,31 @@ async def test_mcp_noop_message_settles():
     print("HARNESS_MCP_NOOP_OK")
 
 
+async def test_mcp_attack_combat_settles():
+    """#1771: an attack answered only by a combat frame must settle."""
+    bridge = GameBridge("ws://127.0.0.1:1", "CombatTest", command_timeout=0.5)
+    bridge._ws = FakeQueueWS()
+    result = await McpServer(bridge)._tools_call(
+        {"name": "game_attack", "arguments": {"target": "rat"}}
+    )
+    assert result["isError"] is False, result
+    payload = json.loads(result["content"][0]["text"])
+    assert any(row["type"] == "combat" for row in payload["events"]), payload
+    print("HARNESS_MCP_ATTACK_COMBAT_OK")
+
+
+async def test_bridge_dead_attack_settles():
+    """#1771: the server drops a dead character's attack, so do not wait."""
+    bridge = GameBridge("ws://127.0.0.1:1", "DeadTest", command_timeout=30)
+    bridge.cache["stats"] = {"hp": 0, "max_hp": 20}
+    result = await asyncio.wait_for(
+        bridge.command("attack", {"target": "rat"}, expect=("room", "combat")), 5
+    )
+    assert result["ok"] is False, result
+    assert "dead" in result["error"], result
+    print("HARNESS_BRIDGE_DEAD_ATTACK_OK")
+
+
 async def test_mcp_stdio_batch_and_resource_errors():
     """#1342/#1343/#1618: batch gating and the missing-resource error code."""
     server = McpServer(bridge=None)
@@ -709,30 +737,32 @@ async def test_mcp_stdio_batch_and_resource_errors():
     print("HARNESS_MCP_BATCH_RESOURCE_OK")
 
 
+async def _stdio_replies(stdin, cap):
+    saved_in, saved_out = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = stdin, io.StringIO()
+    try:
+        with patch.object(mcp_stdio, "MAX_LINE_BYTES", cap):
+            await McpServer(None).serve()
+        return [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
+    finally:
+        sys.stdin, sys.stdout = saved_in, saved_out
+
+
+def _pipe_stdin(payload):
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, payload)
+    os.close(write_fd)
+    return SimpleNamespace(buffer=os.fdopen(read_fd, "rb"))
+
+
 async def test_mcp_stdio_caps_stdin_line():
     """#1625: an oversized stdin line is dropped and answered -32700."""
     valid = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
     payload = b"x" * 128 + b"\n" + (json.dumps(valid) + "\n").encode()
 
-    async def replies(stdin):
-        saved_in, saved_out = sys.stdin, sys.stdout
-        sys.stdin, sys.stdout = stdin, io.StringIO()
-        try:
-            with patch.object(mcp_stdio, "MAX_LINE_BYTES", 64):
-                await McpServer(None).serve()
-            return [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
-        finally:
-            sys.stdin, sys.stdout = saved_in, saved_out
-
-    for stdin in (_FakeStdin(payload, "utf-8", "strict"), None):
-        if stdin is None:
-            read_fd, write_fd = os.pipe()
-            os.write(write_fd, payload)
-            os.close(write_fd)
-            stdin = SimpleNamespace(buffer=os.fdopen(read_fd, "rb"))
-        got = await replies(stdin)
-        if getattr(stdin, "buffer", None) is not None:
-            stdin.buffer.close()
+    for stdin in (_FakeStdin(payload, "utf-8", "strict"), _pipe_stdin(payload)):
+        got = await _stdio_replies(stdin, 64)
+        stdin.buffer.close()
         assert got == [
             {
                 "jsonrpc": "2.0",
@@ -742,6 +772,20 @@ async def test_mcp_stdio_caps_stdin_line():
             {"jsonrpc": "2.0", "id": 7, "result": {}},
         ], got
     print("HARNESS_STDIO_LINE_CAP_OK")
+
+
+async def test_mcp_stdio_line_cap_parity():
+    """#1773: a line at exactly the cap is accepted on both stdin paths."""
+    valid = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+    line = json.dumps(valid).encode()
+    assert len(line) < 64, len(line)
+    payload = line + b" " * (64 - len(line)) + b"\n"
+
+    for stdin in (_FakeStdin(payload, "utf-8", "strict"), _pipe_stdin(payload)):
+        got = await _stdio_replies(stdin, 64)
+        stdin.buffer.close()
+        assert got == [{"jsonrpc": "2.0", "id": 7, "result": {}}], got
+    print("HARNESS_STDIO_CAP_PARITY_OK")
 
 
 async def test_mcp_stdio_shutdown_does_not_wait_for_stdin():
@@ -803,6 +847,23 @@ def test_url_validation_errors():
     print("HARNESS_URL_VALIDATION_OK")
 
 
+def test_connect_timeout_validation():
+    """#1772: a non-finite --connect-timeout is a usage error, not a crash."""
+    parser = _parser()
+    for bad in ("nan", "inf", "-inf", "0", "-1"):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                parser.parse_args(["--name", "X", "--connect-timeout", bad])
+        except SystemExit as exc:
+            assert exc.code == 2, (bad, exc.code)
+            continue
+        raise AssertionError(f"{bad} accepted")
+    args = parser.parse_args(["--name", "X", "--connect-timeout", "2.5"])
+    assert args.connect_timeout == 2.5
+    print("HARNESS_CONNECT_TIMEOUT_OK")
+
+
 async def main():
     await test_bridge_recursion_frame()
     await test_bridge_backlog()
@@ -812,14 +873,18 @@ async def main():
     await test_bridge_keeps_issued_token()
     test_bridge_protocol_version_is_shared()
     test_url_validation_errors()
+    test_connect_timeout_validation()
     test_bridge_import_has_no_server_side_effects()
     await test_bridge_protocol_mismatch_warns()
     await test_run_reports_issued_token_on_failed_login()
     await test_bridge_reconnect_waits_for_fresh_state()
     await test_mcp_stdio_reads_utf8()
     await test_mcp_noop_message_settles()
+    await test_mcp_attack_combat_settles()
+    await test_bridge_dead_attack_settles()
     await test_mcp_stdio_batch_and_resource_errors()
     await test_mcp_stdio_caps_stdin_line()
+    await test_mcp_stdio_line_cap_parity()
     await test_mcp_stdio_shutdown_does_not_wait_for_stdin()
     seen = []
     current = {"room": "town_square"}

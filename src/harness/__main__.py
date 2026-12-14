@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import ipaddress
+import math
 import os
 import sys
 import tempfile
@@ -20,6 +21,17 @@ def _is_loopback(host):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _positive_float(value):
+    """argparse type for a strictly positive seconds value (#1772)."""
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid number: {value}") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError(f"{value} must be a finite number > 0")
+    return number
 
 
 def _parser():
@@ -45,7 +57,7 @@ def _parser():
         action="store_true",
         help="Permit a non-loopback ws:// host (plaintext transport).",
     )
-    parser.add_argument("--connect-timeout", type=float, default=5.0)
+    parser.add_argument("--connect-timeout", type=_positive_float, default=5.0)
     return parser
 
 
