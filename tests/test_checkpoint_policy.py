@@ -8,6 +8,7 @@ once, through the checkpoint module's interface.
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -72,6 +73,26 @@ def test_sidecar_window(tmp):
             handle.write(payload)
         assert checkpoint.read_farm_state(weights, 100, 4) is None, payload
     print("SIDECAR_WINDOW_OK")
+
+
+def test_sidecar_write_is_atomic(tmp):
+    # #1798: a failed write keeps the last good counters readable.
+    weights = os.path.join(tmp, "atomic.pt")
+    checkpoint.write_farm_state(weights, 104)
+    real_dump = json.dump
+
+    def failing_dump(obj, fp, *args, **kwargs):
+        fp.write('{"steps": 10')
+        raise OSError(28, "No space left on device")
+
+    json.dump = failing_dump
+    try:
+        checkpoint.write_farm_state(weights, 108)
+    finally:
+        json.dump = real_dump
+    assert checkpoint.read_farm_state(weights, 104, 0) == (104, 104)
+    assert not os.path.exists(checkpoint.sidecar_path(weights) + ".tmp")
+    print("SIDECAR_ATOMIC_OK")
 
 
 def test_rnd_stats_reconcile_once():
@@ -190,6 +211,27 @@ if HAVE_TORCH:
         assert (fresh._rnd_mean, fresh._rnd_var) == (0.75, 2.5)
         assert torch.equal(fresh.q.q_head.bias.detach(), agent.q.q_head.bias.detach())
         print("SAVE_SCHEMA_OK")
+
+    def test_save_fsyncs_before_replace(tmp):
+        path = os.path.join(tmp, "fsync.pt")
+        calls = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def record_fsync(fd):
+            calls.append("fsync")
+            return real_fsync(fd)
+
+        def record_replace(src, dst):
+            calls.append("replace")
+            return real_replace(src, dst)
+
+        os.fsync, os.replace = record_fsync, record_replace
+        try:
+            checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+        finally:
+            os.fsync, os.replace = real_fsync, real_replace
+        assert calls.index("fsync") < calls.index("replace"), calls
+        print("SAVE_FSYNC_OK")
 
     def test_save_removes_tmp_when_replace_fails(tmp):
         agent = TorchDQNAgent()
@@ -547,6 +589,7 @@ with tempfile.TemporaryDirectory() as folder:
     test_device_policy()
     test_device_policy_without_torch()
     test_sidecar_window(folder)
+    test_sidecar_write_is_atomic(folder)
     test_default_weights_path_is_not_in_the_package(folder)
     test_rnd_stats_reconcile_once()
     test_frozen_dims()
@@ -555,6 +598,7 @@ with tempfile.TemporaryDirectory() as folder:
     if HAVE_TORCH:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)
+        test_save_fsyncs_before_replace(folder)
         test_save_removes_tmp_when_replace_fails(folder)
         test_save_removes_tmp_when_serialize_fails(folder)
         test_rnd_restore_chain(folder)
