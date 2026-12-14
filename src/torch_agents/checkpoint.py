@@ -17,6 +17,8 @@ import os
 from pathlib import Path
 
 WEIGHTS_NAME = "ml_weights.json"
+FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
+FARM_BEST_NAME = "ml_farm_best.pt"
 SIDECAR_SUFFIX = ".farm.json"
 
 
@@ -28,6 +30,22 @@ def default_weights_path():
 def sidecar_path(weights):
     """Farm counters live next to the weights they describe."""
     return str(weights) + SIDECAR_SUFFIX
+
+
+def _legacy_weights_path(weights):
+    """The pre-rename .json file that still holds a .pt checkpoint's state."""
+    stem, ext = os.path.splitext(str(weights))
+    if ext != ".pt":
+        return None
+    legacy = stem + ".json"
+    return legacy if os.path.exists(legacy) else None
+
+
+def weights_present(weights):
+    """True when a checkpoint exists under its current or legacy name."""
+    if not weights:
+        return False
+    return os.path.exists(weights) or _legacy_weights_path(weights) is not None
 
 
 def resolve_device(override=None, config=None):
@@ -260,7 +278,7 @@ def _refusal(agent, ckpt):
     from ml_env import N_ACTIONS, OBS_SIZE
     from versioning import CHECKPOINT_FORMAT_VERSION
 
-    saved_format = ckpt.get("format_version", CHECKPOINT_FORMAT_VERSION)
+    saved_format = ckpt.get("format_version", 1)
     if _dim_int(saved_format) != CHECKPOINT_FORMAT_VERSION:
         return (
             f"format_version={saved_format!r} but this build reads "
@@ -294,9 +312,11 @@ def load(agent, path=None):
     """
     if path is None:
         path = default_weights_path()
-    if not Path(path).exists():
+    if not weights_present(path):
         print(f"No weights file at {path}, starting fresh.")
         return False
+    if not os.path.exists(path):
+        path = _legacy_weights_path(path)
     import torch
     from ml_env import N_ACTIONS, OBS_SIZE
     from versioning import version_notes
@@ -350,8 +370,10 @@ def read_best_score(path, agent=None):
     With an agent, a best file that refuses this policy shape is ignored:
     a leftover from another run must not pin the peak forever.
     """
-    if not path or not os.path.exists(path):
+    if not weights_present(path):
         return float("-inf")
+    if not os.path.exists(path):
+        path = _legacy_weights_path(path)
     import torch
 
     try:
@@ -376,7 +398,7 @@ def resume(agent, weights, best_weights=None):
     if load(agent, weights):
         agent.best_score = max(agent.best_score, read_best_score(best_weights, agent))
         return True, False
-    if best_weights and os.path.exists(best_weights) and load(agent, best_weights):
+    if best_weights and weights_present(best_weights) and load(agent, best_weights):
         return True, True
     return False, False
 
@@ -392,14 +414,26 @@ def read_farm_state(weights, model_steps, window):
     checkpoint.
     """
     try:
-        with open(sidecar_path(weights)) as f:
-            state = json.load(f)
+        paths = [sidecar_path(weights)]
+        legacy = _legacy_weights_path(weights)
+        if legacy is not None:
+            paths.append(sidecar_path(legacy))
+        state = None
+        for path in paths:
+            try:
+                with open(path) as f:
+                    state = json.load(f)
+                break
+            except OSError:
+                continue
+        if state is None:
+            return None
         if not isinstance(state, dict):
             raise TypeError("sidecar root must be an object")
         saved = int(state.get("steps", 0))
         if 0 <= saved - int(model_steps) <= max(1, int(window)):
             return saved, int(state.get("last_save_step", -1))
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         pass
     return None
 

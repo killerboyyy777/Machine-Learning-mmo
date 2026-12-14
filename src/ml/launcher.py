@@ -41,8 +41,8 @@ TRAINER_SCRIPT = ("torch_agents", "torch_farm.py")
 
 # Must match torch_farm.py's own fallback names, or a dashboard fleet and a
 # CLI fleet write different files and cannot resume each other by default.
-DEFAULT_WEIGHTS = join("torch_agents", "ml_farm_weights.json")
-DEFAULT_BEST_WEIGHTS = join("torch_agents", "ml_farm_best.json")
+DEFAULT_WEIGHTS = join("torch_agents", "ml_farm_weights.pt")
+DEFAULT_BEST_WEIGHTS = join("torch_agents", "ml_farm_best.pt")
 
 # Where trainers write checkpoints, and the only places --weights may name.
 # An allowlist, not merely "inside the repo": --weights is overwritten on
