@@ -904,14 +904,18 @@ class TorchDQNAgent:
                             rnd_loss=_round_or_none(losses.get("rnd")),
                         )
 
+                if obs["score_raw"] > self.best_score:
+                    # Save the peak when it happens, not at the next boundary:
+                    # a best between boundaries was lost, and the boundary's
+                    # own (possibly worse) score could replace it (#1733).
+                    self.best_score = obs["score_raw"]
+                    self.save_weights(BEST_WEIGHTS)
+                    print(
+                        f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
+                    )
+
                 if self.t_step % save_every == 0:
                     self.save_weights()
-                    if obs["score_raw"] > self.best_score:
-                        self.best_score = obs["score_raw"]
-                        self.save_weights(BEST_WEIGHTS)
-                        print(
-                            f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
-                        )
 
                 if done:
                     obs = await self.reset_env(env)

@@ -431,6 +431,15 @@ def read_farm_state(weights, model_steps, window):
         if not isinstance(state, dict):
             raise TypeError("sidecar root must be an object")
         saved = int(state.get("steps", 0))
+        saved_model = state.get("model_steps")
+        if saved_model is not None:
+            # The sidecar names the model it was saved with. A match means
+            # the lead is reserved attempts (in flight plus lost connections,
+            # which never advance t_step), however large; a different model
+            # makes it stale (#1734).
+            if int(saved_model) == int(model_steps) and saved >= int(model_steps):
+                return saved, int(state.get("last_save_step", -1))
+            return None
         if 0 <= saved - int(model_steps) <= max(1, int(window)):
             return saved, int(state.get("last_save_step", -1))
     except (ValueError, TypeError, AttributeError):
@@ -438,11 +447,14 @@ def read_farm_state(weights, model_steps, window):
     return None
 
 
-def write_farm_state(weights, steps):
+def write_farm_state(weights, steps, model_steps=None):
     """Persist the counters the saved weights describe, ignoring a full disk."""
+    payload = {"steps": steps, "last_save_step": steps}
+    if model_steps is not None:
+        payload["model_steps"] = int(model_steps)
     try:
         with open(sidecar_path(weights), "w") as f:
-            json.dump({"steps": steps, "last_save_step": steps}, f)
+            json.dump(payload, f)
     except OSError:
         pass
 

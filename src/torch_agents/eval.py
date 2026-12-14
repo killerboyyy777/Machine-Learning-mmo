@@ -2,12 +2,12 @@
 mean/std reports over N seeds. Answers "is agent A better than B?" by
 running both checkpoints on identical seeds.
 
-Live (needs the server)::
+Live (needs the server), from the repo root::
 
     python src/server.py                                  # terminal 1
-    python -m torch_agents.eval --checkpoint src/torch_agents/ml_best.json --seeds 10
-    python -m torch_agents.eval --checkpoint A.pt --baseline B.pt --seeds 10
-    python -m torch_agents.eval --checkpoint goal.pt --her --seeds 10
+    python src/torch_agents/eval.py --checkpoint src/torch_agents/ml_best.json --seeds 10
+    python src/torch_agents/eval.py --checkpoint A.pt --baseline B.pt --seeds 10
+    python src/torch_agents/eval.py --checkpoint goal.pt --her --seeds 10
 
 Seeds control agent-side RNG only (action sampling is off at epsilon=0,
 but torch/linear tie-breaks and env timing still vary); the world itself
