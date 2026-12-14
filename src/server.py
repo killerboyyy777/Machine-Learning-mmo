@@ -488,6 +488,9 @@ MARKET_SLOTS_MAX = economy_rules.MARKET_SLOTS_MAX
 # item bank, and voiding player property is worse than listing it.
 MARKET_ORDER_TTL_SECONDS = 86400
 MARKET_TIME_SKEW_SECONDS = 300
+# The broker fee and the sale tax are priced in floating point, so an
+# unbounded price overflows before the gold check. Far above any real price.
+MARKET_PRICE_MAX = 10**12
 
 # Starting purse for brand-new characters (#258): 0 starting gold plus
 # unprovoked attrition forms a circular poverty trap (nothing affordable
@@ -6090,6 +6093,15 @@ RELIST_FEE_PCT = economy_rules.RELIST_FEE_PCT
 def _broker_fee(value, pct):
     """Sunk bid-management fee: percent of value, at least 1 gold."""
     return economy_rules.broker_fee(value, pct)
+
+
+def _bounded_price(value):
+    """A non-negative int price the fee float math can handle, or None.
+
+    int(value * pct / 100) overflows for an int past the double range, which
+    used to surface as "command failed on that input" (#1720).
+    """
+    return _finite_int(value, minimum=0, maximum=MARKET_PRICE_MAX)
 
 
 def item_suggested_price(iid):
@@ -14922,17 +14934,33 @@ async def _sweep_crossed_orders(iid):
             fill_price, via = best_bid["price"], "bid"
         else:
             fill_price, via = best_ask["price"], "ask"
+        journal = _market_fill_begin(
+            best_bid["buyer"],
+            best_ask["seller"],
+            iid,
+            fill_price,
+            refund=best_bid["price"] - fill_price,
+            order=best_ask,
+            bid=best_bid,
+        )
+        if journal is None:
+            return
         market_bids.remove(best_bid)
         market_orders.remove(best_ask)
         mark_market_dirty()
-        refund = best_bid["price"] - fill_price
-        if refund > 0:
-            await credit_gold(best_bid["buyer"], refund)
+        await _market_fill_refund(journal)
         buyer_obj = _online_player(best_bid["buyer"])
         seller_obj = _online_player(best_ask["seller"])
         await _settle_market_fill(
-            buyer_obj, best_bid["buyer"], best_ask["seller"], iid, fill_price, via
+            buyer_obj,
+            best_bid["buyer"],
+            best_ask["seller"],
+            iid,
+            fill_price,
+            via,
+            journal,
         )
+        _market_fill_finish(journal)
         if buyer_obj is not None:
             await send(
                 buyer_obj,
@@ -14959,10 +14987,10 @@ async def cmd_market_post(player, msg):
     if not iid:
         await send(player, {"type": "error", "text": "You don't have that."})
         return
-    try:
-        price = int(msg.get("price", 0) or 0)
-    except (TypeError, ValueError):
-        price = 0
+    price = _bounded_price(msg.get("price", 0) or 0)
+    if price is None:
+        await send(player, {"type": "error", "text": "That price is too large."})
+        return
     if price <= 0:
         price = item_suggested_price(iid)
     entry = get_score_entry(player.name)
@@ -15008,12 +15036,21 @@ async def cmd_market_post(player, msg):
     # exactly that, so there is no refund.
     bid = _best_bid_for_ask(iid, player.name, price)
     if bid is not None:
+        journal = _market_fill_begin(
+            bid["buyer"], player.name, iid, bid["price"], order=ask, bid=bid
+        )
+        if journal is None:
+            await send(
+                player, {"type": "error", "text": "The market is busy; try again."}
+            )
+            return
         market_orders.remove(ask)
         market_bids.remove(bid)
         buyer_obj = _online_player(bid["buyer"])
         await _settle_market_fill(
-            buyer_obj, bid["buyer"], player.name, iid, bid["price"], "bid"
+            buyer_obj, bid["buyer"], player.name, iid, bid["price"], "bid", journal
         )
+        _market_fill_finish(journal)
         if buyer_obj is not None:
             await send(
                 buyer_obj,
@@ -15121,7 +15158,200 @@ async def cmd_market_expand(player, msg):
     await send(player, stats_view(player))
 
 
-async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
+# A fill spans two stores: the market row leaves market.json while the payout
+# and the goods land in scores.json. A crash in between sold the item and paid
+# nobody (#1591). Each fill journals itself first; claims recorded in the paid
+# entries make the settlement idempotent, and a sidecar stays until a scores
+# save holds every claim, like the loader recovery journal.
+MARKET_FILL_VERSION = 1
+MARKET_FILL_SUFFIX = ".fill"
+MARKET_FILL_CLAIMS = ("seller", "delivered", "refund")
+
+
+def _market_fill_sidecar(claim):
+    return f"{MARKET_FILE}{MARKET_FILL_SUFFIX}.{claim}"
+
+
+def _market_fill_claims(entry):
+    blob = json.dumps(
+        [entry["seq"], entry["buyer"], entry["seller"], entry["item"], entry["price"]],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return {
+        kind: hashlib.sha1(f"{kind}:{blob}".encode("utf-8")).hexdigest()[:16]
+        for kind in MARKET_FILL_CLAIMS
+    }
+
+
+def _market_fill_begin(
+    buyer_name,
+    seller_name,
+    iid,
+    price,
+    refund=0,
+    order=None,
+    bid=None,
+):
+    """Journal a fill before its rows leave memory; None when it cannot."""
+    if _finite_number(price) is None:
+        # The tax and payout math is float-based; a huge price must not leave
+        # a journal every restart would crash on.
+        return None
+    entry = {
+        "version": MARKET_FILL_VERSION,
+        "seq": time.time_ns(),
+        "buyer": str(buyer_name),
+        "seller": str(seller_name),
+        "item": str(iid),
+        "price": int(price),
+        "refund": max(0, int(refund)),
+        "order": order,
+        "bid": bid,
+    }
+    entry["claims"] = _market_fill_claims(entry)
+    path = _market_fill_sidecar(entry["claims"]["seller"])
+    if not _atomic_json_write(path, entry, generations=0):
+        return None
+    entry["_path"] = path
+    return entry
+
+
+async def _market_fill_refund(journal):
+    refund = journal["refund"]
+    if refund <= 0:
+        return
+    entry = get_score_entry(journal["buyer"])
+    claim = journal["claims"]["refund"]
+    if _recovery_claimed(entry, claim):
+        return
+    await credit_gold(journal["buyer"], refund)
+    _recovery_record(entry, claim)
+
+
+def _market_fill_finish(journal):
+    """Keep the sidecar until a scores save holds every claim it paid."""
+    buyer = get_score_entry(journal["buyer"])
+    seller = get_score_entry(journal["seller"])
+    claims = {
+        journal["claims"][kind]
+        for kind in MARKET_FILL_CLAIMS
+        if _recovery_claimed(buyer, journal["claims"][kind])
+    }
+    if _recovery_claimed(seller, journal["claims"]["seller"]):
+        claims.add(journal["claims"]["seller"])
+    _RECOVERY_APPLIED[journal["claims"]["seller"]] = (journal["_path"], claims)
+
+
+def _read_market_fill(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            entry = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or entry.get("version") != MARKET_FILL_VERSION:
+        return None
+    if not isinstance(entry.get("seq"), int):
+        return None
+    for key in ("buyer", "seller", "item"):
+        if not isinstance(entry.get(key), str) or not entry[key]:
+            return None
+    if not isinstance(entry.get("price"), int) or entry["price"] <= 0:
+        return None
+    if _finite_number(entry["price"]) is None:
+        return None
+    if (
+        # The refund is excess bid escrow over the fill price, so it can
+        # exceed the price itself; only the market bound applies.
+        not isinstance(entry.get("refund"), int)
+        or not 0 <= entry["refund"] <= MARKET_PRICE_MAX
+    ):
+        return None
+    claims = entry.get("claims")
+    if not isinstance(claims, dict) or not all(
+        isinstance(claims.get(kind), str) for kind in MARKET_FILL_CLAIMS
+    ):
+        return None
+    if claims != _market_fill_claims(entry):
+        return None
+    for key in ("order", "bid"):
+        if entry.get(key) is not None and not isinstance(entry[key], dict):
+            return None
+    return entry
+
+
+def _market_drop_row(row, rows):
+    """Drop the journaled row, never a different one that reused its id."""
+    if not isinstance(row, dict):
+        return
+    oid = row.get("id")
+    owner = "buyer" if "buyer" in row else "seller"
+    for index, held in enumerate(rows):
+        if not isinstance(held, dict) or held.get("id") != oid:
+            continue
+        if held.get("item") != row.get("item"):
+            continue
+        # Not the price: a modified bid changed it in memory while the file
+        # still holds the old one. ts identifies the row's lifetime.
+        if held.get("ts") != row.get("ts"):
+            continue
+        if held.get(owner) != row.get(owner):
+            continue
+        del rows[index]
+        return
+
+
+def _replay_market_fill(path, entry):
+    """Finish a fill a crash interrupted before its payout was flushed."""
+    _market_drop_row(entry.get("bid"), market_bids)
+    _market_drop_row(entry.get("order"), market_orders)
+    buyer = get_score_entry(entry["buyer"])
+    seller = get_score_entry(entry["seller"])
+    if not _recovery_claimed(seller, entry["claims"]["seller"]):
+        tax, payout = economy_rules.settle_sale(entry["price"], TAX_RATE, TAX_MINIMUM)
+        _treasury_credit(tax)
+        seller["gold_bank"] = seller.get("gold_bank", 0) + payout
+        _recovery_record(seller, entry["claims"]["seller"])
+    satisfied = {entry["claims"]["seller"]}
+    if not _recovery_claimed(buyer, entry["claims"]["delivered"]):
+        buyer.setdefault("item_bank", []).append(entry["item"])
+        _recovery_record(buyer, entry["claims"]["delivered"])
+    satisfied.add(entry["claims"]["delivered"])
+    if entry["refund"] > 0:
+        refund_claim = entry["claims"]["refund"]
+        if not _recovery_claimed(buyer, refund_claim):
+            buyer["gold_bank"] = buyer.get("gold_bank", 0) + entry["refund"]
+            _recovery_record(buyer, refund_claim)
+        # Already-claimed refunds must count too, or the sidecar never clears.
+        satisfied.add(refund_claim)
+    mark_scores_dirty()
+    mark_market_dirty()
+    _RECOVERY_APPLIED[entry["claims"]["seller"]] = (path, satisfied)
+    return 1
+
+
+def _replay_market_fills():
+    entries = []
+    pattern = glob.escape(MARKET_FILE) + MARKET_FILL_SUFFIX + ".*"
+    for path in sorted(glob.glob(pattern)):
+        entry = _read_market_fill(path)
+        if entry is None:
+            print(
+                f"Warning: could not replay market fill journal "
+                f"{os.path.basename(path)}"
+            )
+            continue
+        entries.append((entry["seq"], path, entry))
+    for _seq, path, entry in sorted(entries):
+        _replay_market_fill(path, entry)
+
+
+_replay_market_fills()
+
+
+async def _settle_market_fill(
+    buyer, buyer_name, seller_name, iid, price, via, journal=None
+):
     """Settle one indivisible stack-lot fill at `price` (the resting side set
     it: `via` is 'bid' when a resting bid is lifted, 'ask' when a resting ask
     is taken). Gold movement for the trade itself stays with the caller
@@ -15140,7 +15370,13 @@ async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
     seller_entry["tax_paid"] = seller_entry.get("tax_paid", 0.0) + tax
     # credit_gold pays live sellers directly (spendable immediately) and
     # banks it for offline ones.
-    await credit_gold(seller_name, seller_payout)
+    seller_claim = journal["claims"]["seller"] if journal else None
+    if seller_claim is None or not _recovery_claimed(seller_entry, seller_claim):
+        await credit_gold(seller_name, seller_payout)
+        # A live purse is session state, so a claim there would outlive its
+        # payout after a crash. The bank is durable and takes the claim.
+        if seller_claim is not None and _online_player(seller_name) is None:
+            _recovery_record(seller_entry, seller_claim)
     delivered = False
     if buyer is not None and not _pack_full(buyer):
         buyer.inventory.append(iid)
@@ -15149,6 +15385,8 @@ async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
         # Offline or pack-full buyer: the item waits in their bank, handed
         # over at login (escrow already covered the price).
         buyer_entry.setdefault("item_bank", []).append(iid)
+        if journal is not None:
+            _recovery_record(buyer_entry, journal["claims"]["delivered"])
     market_history.append(
         {
             "time": time.strftime("%H:%M:%S"),
@@ -15222,6 +15460,12 @@ async def cmd_market_buy(player, msg):
         await send(player, {"type": "error", "text": _pack_full_error()})
         return
     price = choice["price"]
+    journal = _market_fill_begin(
+        player.name, choice["seller"], choice["item"], price, order=choice
+    )
+    if journal is None:
+        await send(player, {"type": "error", "text": "The market is busy; try again."})
+        return
     player.gold -= price
     market_orders.remove(choice)
     mark_scores_dirty()
@@ -15234,8 +15478,9 @@ async def cmd_market_buy(player, msg):
         },
     )
     await _settle_market_fill(
-        player, player.name, choice["seller"], choice["item"], price, "ask"
+        player, player.name, choice["seller"], choice["item"], price, "ask", journal
     )
+    _market_fill_finish(journal)
     await send(player, stats_view(player))
 
 
@@ -15249,10 +15494,10 @@ async def cmd_market_buy_order(player, msg):
     if not iid:
         await send(player, {"type": "error", "text": "No such item."})
         return
-    try:
-        price = int(msg.get("price", 0) or 0)
-    except (TypeError, ValueError):
-        price = 0
+    price = _bounded_price(msg.get("price", 0) or 0)
+    if price is None:
+        await send(player, {"type": "error", "text": "That bid price is too large."})
+        return
     if price <= 0:
         price = item_suggested_price(iid)
     fee = _broker_fee(price, BROKER_FEE_PCT)
@@ -15297,15 +15542,28 @@ async def cmd_market_buy_order(player, msg):
     # refunded the difference from prepaid escrow.
     ask = _best_ask_for_bid(bid["item"], bid["buyer"], price)
     if ask is not None:
+        journal = _market_fill_begin(
+            player.name,
+            ask["seller"],
+            iid,
+            ask["price"],
+            refund=price - ask["price"],
+            order=ask,
+            bid=bid,
+        )
+        if journal is None:
+            await send(
+                player, {"type": "error", "text": "The market is busy; try again."}
+            )
+            return
         market_bids.remove(bid)
         market_orders.remove(ask)
-        refund = price - ask["price"]
-        if refund > 0:
-            await credit_gold(player.name, refund)
+        await _market_fill_refund(journal)
         seller_obj = _online_player(ask["seller"])
         await _settle_market_fill(
-            player, player.name, ask["seller"], iid, ask["price"], "ask"
+            player, player.name, ask["seller"], iid, ask["price"], "ask", journal
         )
+        _market_fill_finish(journal)
         if seller_obj is not None:
             await send(
                 seller_obj,
@@ -15354,10 +15612,10 @@ async def cmd_market_buy_modify(player, msg):
     if bid is None:
         await send(player, {"type": "error", "text": f"No bid #{msg.get('id')}."})
         return
-    try:
-        new_price = int(msg.get("price", 0) or 0)
-    except (TypeError, ValueError):
-        new_price = 0
+    new_price = _bounded_price(msg.get("price", 0) or 0)
+    if new_price is None:
+        await send(player, {"type": "error", "text": "That bid price is too large."})
+        return
     if new_price <= 0:
         new_price = item_suggested_price(bid["item"])
     fee = _broker_fee(new_price, RELIST_FEE_PCT)
@@ -15381,15 +15639,34 @@ async def cmd_market_buy_modify(player, msg):
     # Modify keeps id and queue position; sweep once like a new bid.
     ask = _best_ask_for_bid(bid["item"], bid["buyer"], new_price)
     if ask is not None:
+        journal = _market_fill_begin(
+            player.name,
+            ask["seller"],
+            bid["item"],
+            ask["price"],
+            refund=new_price - ask["price"],
+            order=ask,
+            bid=bid,
+        )
+        if journal is None:
+            await send(
+                player, {"type": "error", "text": "The market is busy; try again."}
+            )
+            return
         market_bids.remove(bid)
         market_orders.remove(ask)
-        refund = new_price - ask["price"]
-        if refund > 0:
-            await credit_gold(player.name, refund)
+        await _market_fill_refund(journal)
         seller_obj = _online_player(ask["seller"])
         await _settle_market_fill(
-            player, player.name, ask["seller"], bid["item"], ask["price"], "ask"
+            player,
+            player.name,
+            ask["seller"],
+            bid["item"],
+            ask["price"],
+            "ask",
+            journal,
         )
+        _market_fill_finish(journal)
         if seller_obj is not None:
             await send(
                 seller_obj,
@@ -17707,6 +17984,19 @@ def _companion_lineage_snapshot():
     return _lineage_snapshot_from_summary(_lineage_with_window(base, entries, facts))
 
 
+def _market_spread(orders, bids):
+    """Top-of-book gap, reported only when both sides are the same item.
+
+    The highest bid and the lowest ask can belong to unrelated goods; the
+    difference between them is not a spread (#1719).
+    """
+    best_bid = max(bids, key=lambda b: b["price"], default=None)
+    best_ask = min(orders, key=lambda o: o["price"], default=None)
+    if best_bid is None or best_ask is None or best_bid["item"] != best_ask["item"]:
+        return {"best_bid": None, "best_ask": None}
+    return {"best_bid": best_bid["price"], "best_ask": best_ask["price"]}
+
+
 def world_snapshot():
     rooms = []
     player_list = list(players.values())
@@ -17887,10 +18177,7 @@ def world_snapshot():
                 }
                 for b in market_bid_list
             ],
-            "spread": {
-                "best_bid": max((b["price"] for b in market_bid_list), default=None),
-                "best_ask": min((o["price"] for o in market_order_list), default=None),
-            },
+            "spread": _market_spread(market_order_list, market_bid_list),
             "history": list(market_history),
         },
         "combat": {

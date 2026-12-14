@@ -952,7 +952,126 @@ def save_loops_flush():
     print("SAVE_LOOPS_FLUSH_OK")
 
 
+def market_fill_journal():
+    """A fill crash between the market removal and the payout is replayed (#1591)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        saved_scores = json.loads(json.dumps(srv.SCORES))
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._id_counter,
+            srv._market_dirty,
+            srv._scores_dirty,
+            list(srv.market_history),
+            srv.tax_treasury,
+            srv.tax_collected_lifetime,
+            srv.tax_sunk_lifetime,
+        )
+        buyer = srv.Player(
+            ws=None,
+            id=99001,
+            name="JournalBuyer",
+            logged_in=True,
+            room="market",
+            gold=10,
+        )
+        try:
+            srv.MARKET_FILE = path
+            srv.market_orders = []
+            srv.market_bids = []
+            srv._id_counter = itertools.count(900)
+            srv.players[buyer.id] = buyer
+            item = _item()
+            ask = {
+                "id": 901,
+                "seller": "JournalSeller",
+                "item": item,
+                "price": 10,
+                "ts": 1000.0,
+            }
+            srv.market_orders.append(ask)
+            assert srv.save_market(path) is True
+            seller_entry = srv.get_score_entry("JournalSeller")
+            seller_entry["gold_bank"] = 0
+            buyer_entry = srv.get_score_entry("JournalBuyer")
+            buyer_entry["item_bank"] = []
+            snapshot = json.loads(json.dumps(srv.SCORES))
+            asyncio.run(srv.cmd_market_buy(buyer, {"id": 901}))
+            _tax, payout = srv.economy_rules.settle_sale(
+                10, srv.TAX_RATE, srv.TAX_MINIMUM
+            )
+            assert payout > 0
+            assert not srv.market_orders, srv.market_orders
+            assert seller_entry["gold_bank"] == payout, seller_entry
+            assert buyer.inventory == [item], buyer.inventory
+            sidecars = [n for n in os.listdir(d) if ".fill." in n]
+            assert len(sidecars) == 1, sidecars
+            # Crash before the scores save: the in-memory payout and the
+            # delivered pack item are gone, the journal is not.
+            srv.SCORES.clear()
+            srv.SCORES.update(snapshot)
+            srv._RECOVERY_APPLIED.clear()
+            buyer.inventory = []
+            srv._replay_market_fills()
+            assert srv.get_score_entry("JournalSeller")["gold_bank"] == payout
+            assert srv.get_score_entry("JournalBuyer")["item_bank"] == [item]
+            # A second replay pays nothing twice.
+            srv._replay_market_fills()
+            assert srv.get_score_entry("JournalSeller")["gold_bank"] == payout
+            assert srv.get_score_entry("JournalBuyer")["item_bank"] == [item]
+            # A bid lift refunds the excess escrow, which can exceed the fill
+            # price; that sidecar must still be readable on restart (#1591).
+            srv.get_score_entry("JournalBidder")["gold_bank"] = 0
+            old = {n for n in os.listdir(d) if ".fill." in n}
+            ask2 = {
+                "id": 903,
+                "seller": "JournalSeller2",
+                "item": item,
+                "price": 100,
+                "ts": 1001.0,
+            }
+            bid2 = {
+                "id": 902,
+                "buyer": "JournalBidder",
+                "item": item,
+                "price": 300,
+                "ts": 1002.0,
+            }
+            srv.market_orders[:] = [ask2]
+            srv.market_bids[:] = [bid2]
+            asyncio.run(srv._sweep_crossed_orders(item))
+            fresh = [n for n in os.listdir(d) if ".fill." in n and n not in old]
+            assert len(fresh) == 1, fresh
+            row = srv._read_market_fill(os.path.join(d, fresh[0]))
+            assert row is not None, "a refund above the price must still replay"
+            assert row["refund"] == 200 and row["price"] == 100, row
+            print("MARKET_FILL_JOURNAL_OK")
+        finally:
+            srv.players.pop(buyer.id, None)
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._id_counter,
+                srv._market_dirty,
+                srv._scores_dirty,
+                history,
+                srv.tax_treasury,
+                srv.tax_collected_lifetime,
+                srv.tax_sunk_lifetime,
+            ) = saved
+            srv.market_history[:] = history
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+
+
 if __name__ == "__main__":
+    market_fill_journal()
     market_round_trip()
     market_invalid_row_refunds()
     market_version_and_backup()

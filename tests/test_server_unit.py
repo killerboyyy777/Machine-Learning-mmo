@@ -6636,6 +6636,47 @@ async def main():
     unplayer(_tp)
     print("TRADE_GHOST_OK")
 
+    # #1719: the top-of-book spread only exists when both sides are one item.
+    _sp_orders, _sp_bids = list(srv.market_orders), list(srv.market_bids)
+    try:
+        srv.market_orders[:] = [
+            {"id": 1, "seller": "A", "item": "healing_herb", "price": 2, "ts": 1.0},
+            {"id": 2, "seller": "B", "item": "rusty_sword", "price": 500, "ts": 1.0},
+        ]
+        srv.market_bids[:] = [
+            {"id": 3, "buyer": "C", "item": "rat_tail", "price": 300, "ts": 1.0}
+        ]
+        assert srv._market_spread(srv.market_orders, srv.market_bids) == {
+            "best_bid": None,
+            "best_ask": None,
+        }
+        srv.market_bids[:] = [
+            {"id": 4, "buyer": "C", "item": "healing_herb", "price": 1, "ts": 1.0}
+        ]
+        assert srv._market_spread(srv.market_orders, srv.market_bids) == {
+            "best_bid": 1,
+            "best_ask": 2,
+        }
+    finally:
+        srv.market_orders[:] = _sp_orders
+        srv.market_bids[:] = _sp_bids
+    print("MARKET_SPREAD_OK")
+
+    # #1720: an unbounded bid price is a game error, not an OverflowError.
+    _bp = mkplayer("BidProbe", 67020, room="market")
+    _bp.gold = 100
+    for _huge in (10**308, 10**400):
+        inbox.clear()
+        await srv.cmd_market_buy_order(
+            _bp, {"item": sorted(srv.ITEM_DEFS)[0], "price": _huge}
+        )
+        assert inbox[-1]["type"] == "error" and "too large" in inbox[-1]["text"], (
+            _huge,
+            inbox[-1],
+        )
+    unplayer(_bp)
+    print("BID_PRICE_BOUND_OK")
+
     # #1025: an endless gather node must not pay full retail buyback, but a
     # looted copy of the SAME item id still pays full value. With yield 2 per
     # 30s, the old 8g/unit printed up to 0.53 g/s; a quarter payout caps the
