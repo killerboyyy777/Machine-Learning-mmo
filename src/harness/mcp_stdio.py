@@ -12,6 +12,13 @@ from harness.bridge import BridgeError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
+# MCP removed JSON-RPC batching in 2025-03-26, so only a client that
+# negotiated the older revision may send a batch (#1618).
+BATCH_PROTOCOL_VERSION = "2024-11-05"
+# A single stdin line is capped so a client that never sends a newline
+# cannot grow the reader buffer without bound (#1625).
+MAX_LINE_BYTES = 4 * 1024 * 1024
+_LINE_TOO_LONG = object()
 MINIMAL = {"type": "object", "properties": {}, "additionalProperties": False}
 # A successful no-op (rest, heal or use at full HP) answers with only a
 # message frame, so these commands must also settle on one (#1340).
@@ -363,6 +370,7 @@ def _command_params(dispatch, arguments):
 class McpServer:
     def __init__(self, bridge):
         self.bridge = bridge
+        self.protocol_version = None
 
     async def serve(self):
         # MCP stdio messages are UTF-8 by spec. Reading the text wrapper
@@ -386,6 +394,9 @@ class McpServer:
             raw = await lines.get()
             if raw is None:
                 return
+            if raw is _LINE_TOO_LONG:
+                self._write(_error(None, -32700, "parse error"))
+                continue
             try:
                 line = raw.decode("utf-8").strip()
             except UnicodeDecodeError:
@@ -404,7 +415,7 @@ class McpServer:
 
     async def _handle(self, request):
         if isinstance(request, list):
-            if not request:
+            if not request or self.protocol_version != BATCH_PROTOCOL_VERSION:
                 return _error(None, -32600, "invalid request")
             responses = []
             for entry in request:
@@ -419,6 +430,11 @@ class McpServer:
             return _error(None, -32600, "invalid request")
         request_id = request.get("id")
         has_id = "id" in request
+        if has_id and (
+            isinstance(request_id, bool)
+            or not isinstance(request_id, (str, int, float, type(None)))
+        ):
+            return _error(None, -32600, "invalid request")
         # A message that cannot be parsed as a Request object gets the
         # Invalid Request error even without an id, with id null; only a
         # valid notification stays unanswered.
@@ -464,6 +480,7 @@ class McpServer:
             if requested in SUPPORTED_PROTOCOL_VERSIONS
             else LATEST_PROTOCOL_VERSION
         )
+        self.protocol_version = version
         return {
             "protocolVersion": version,
             "capabilities": {
@@ -556,13 +573,20 @@ def _feed_stdin(stream, loop, lines):
     if fd is None:
         # In-memory test doubles have no descriptor; read through their API.
         while True:
-            raw = stream.readline()
+            raw = stream.readline(MAX_LINE_BYTES + 1)
             if not raw:
                 put(None)
                 return
+            if len(raw) > MAX_LINE_BYTES:
+                if not put(_LINE_TOO_LONG):
+                    return
+                while raw and not raw.endswith(b"\n"):
+                    raw = stream.readline(MAX_LINE_BYTES + 1)
+                continue
             if not put(raw):
                 return
     pending = b""
+    discarding = False
     while True:
         try:
             chunk = os.read(fd, 65536)
@@ -573,11 +597,24 @@ def _feed_stdin(stream, loop, lines):
                 put(pending)
             put(None)
             return
+        if discarding:
+            if b"\n" not in chunk:
+                continue
+            chunk = chunk.split(b"\n", 1)[1]
+            discarding = False
         pending += chunk
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
-            if not put(line):
+            if len(line) > MAX_LINE_BYTES:
+                if not put(_LINE_TOO_LONG):
+                    return
+            elif not put(line):
                 return
+        if len(pending) > MAX_LINE_BYTES:
+            if not put(_LINE_TOO_LONG):
+                return
+            pending = b""
+            discarding = True
 
 
 def _error(request_id, code, message):

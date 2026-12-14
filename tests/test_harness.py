@@ -19,6 +19,7 @@ REPO = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(REPO))
 
 import harness.bridge as bridge_module  # noqa: E402
+import harness.mcp_stdio as mcp_stdio  # noqa: E402
 from harness.__main__ import _run  # noqa: E402
 from harness.bridge import (  # noqa: E402
     DRAIN_FRAME_LIMIT,
@@ -579,9 +580,34 @@ async def test_mcp_noop_message_settles():
 
 
 async def test_mcp_stdio_batch_and_resource_errors():
-    """#1342/#1343: batch replies and the missing-resource error code."""
+    """#1342/#1343/#1618: batch gating and the missing-resource error code."""
     server = McpServer(bridge=None)
-    single = await server._handle([{"jsonrpc": "2.0", "id": 1, "method": "ping"}])
+    batch = [{"jsonrpc": "2.0", "id": 1, "method": "ping"}]
+    refused = await server._handle(batch)
+    assert refused == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32600, "message": "invalid request"},
+    }, refused
+    await server._handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        }
+    )
+    refused = await server._handle(batch)
+    assert refused["error"]["code"] == -32600, refused
+    await server._handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        }
+    )
+    single = await server._handle(batch)
     assert single == [{"jsonrpc": "2.0", "id": 1, "result": {}}], single
     mixed = await server._handle(
         [
@@ -593,6 +619,23 @@ async def test_mcp_stdio_batch_and_resource_errors():
     assert await server._handle([{"jsonrpc": "2.0", "method": "noop"}]) is None
     empty = await server._handle([])
     assert empty["error"]["code"] == -32600, empty
+
+    # #1624: only string, number or null ids are valid JSON-RPC ids.
+    for bad_id in ({"nested": True}, [1], True):
+        reply = await server._handle({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
+        assert reply == {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "invalid request"},
+        }, (bad_id, reply)
+    for good_id in ("text", 3, 3.5, None):
+        reply = await server._handle(
+            {"jsonrpc": "2.0", "id": good_id, "method": "ping"}
+        )
+        assert reply == {"jsonrpc": "2.0", "id": good_id, "result": {}}, (
+            good_id,
+            reply,
+        )
 
     # A malformed Request without an id is answered with id null; only a
     # valid notification is silent (#1514).
@@ -617,6 +660,41 @@ async def test_mcp_stdio_batch_and_resource_errors():
         else:
             raise AssertionError(f"expected RpcError for {params}")
     print("HARNESS_MCP_BATCH_RESOURCE_OK")
+
+
+async def test_mcp_stdio_caps_stdin_line():
+    """#1625: an oversized stdin line is dropped and answered -32700."""
+    valid = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+    payload = b"x" * 128 + b"\n" + (json.dumps(valid) + "\n").encode()
+
+    async def replies(stdin):
+        saved_in, saved_out = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = stdin, io.StringIO()
+        try:
+            with patch.object(mcp_stdio, "MAX_LINE_BYTES", 64):
+                await McpServer(None).serve()
+            return [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
+        finally:
+            sys.stdin, sys.stdout = saved_in, saved_out
+
+    for stdin in (_FakeStdin(payload, "utf-8", "strict"), None):
+        if stdin is None:
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, payload)
+            os.close(write_fd)
+            stdin = SimpleNamespace(buffer=os.fdopen(read_fd, "rb"))
+        got = await replies(stdin)
+        if getattr(stdin, "buffer", None) is not None:
+            stdin.buffer.close()
+        assert got == [
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "parse error"},
+            },
+            {"jsonrpc": "2.0", "id": 7, "result": {}},
+        ], got
+    print("HARNESS_STDIO_LINE_CAP_OK")
 
 
 async def test_mcp_stdio_shutdown_does_not_wait_for_stdin():
@@ -679,6 +757,7 @@ async def main():
     await test_mcp_stdio_reads_utf8()
     await test_mcp_noop_message_settles()
     await test_mcp_stdio_batch_and_resource_errors()
+    await test_mcp_stdio_caps_stdin_line()
     await test_mcp_stdio_shutdown_does_not_wait_for_stdin()
     seen = []
     current = {"room": "town_square"}

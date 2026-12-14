@@ -131,6 +131,23 @@ def test_wheel_archive():
         assert len(wheels) == 1, wheels
         with zipfile.ZipFile(wheels[0]) as archive:
             names = set(archive.namelist())
+            metadata = archive.read(
+                next(name for name in names if name.endswith(".dist-info/METADATA"))
+            ).decode("utf-8")
+        requires = [
+            line for line in metadata.splitlines() if line.startswith("Requires-Dist:")
+        ]
+        assert any(
+            line.startswith("Requires-Dist: websockets>=17.4") for line in requires
+        ), requires
+        assert any(
+            line.startswith("Requires-Dist: rich") and 'extra == "tui"' in line
+            for line in requires
+        ), requires
+        assert not any(
+            line.startswith("Requires-Dist: rich") and 'extra == "tui"' not in line
+            for line in requires
+        ), requires
         missing = [rel for rel in ASSETS if rel not in names]
         assert not missing, f"wheel is missing runtime assets: {missing}"
         modules = {path.name for path in SRC.glob("*.py")}
