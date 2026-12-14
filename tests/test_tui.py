@@ -740,9 +740,37 @@ def test_poller_wakes_for_requests():
         while poller.version() == seen and time.monotonic() - started < 2.0:
             time.sleep(0.01)
         assert poller.version() > seen, "refresh waited out a 30s interval"
+        # Paused still honors a manual refresh: the request decides, not the
+        # interval.
+        poller.set_paused(True)
+        seen = poller.version()
+        started = time.monotonic()
+        poller.request_refresh()
+        while poller.version() == seen and time.monotonic() - started < 2.0:
+            time.sleep(0.01)
+        assert poller.version() > seen, "paused poller dropped a refresh"
     finally:
         poller.stop()
     print("POLLER_WAKE_OK")
+
+
+def test_entry_point_only_blames_rich():
+    """#1620: a broken tui import is not reported as missing rich."""
+    import tui.__main__ as entry
+
+    captured = io.StringIO()
+    with contextlib.redirect_stderr(captured):
+        assert (
+            entry._report_import_error(
+                ImportError("No module named 'rich'", name="rich")
+            )
+            == 2
+        )
+    assert "tui needs rich" in captured.getvalue(), captured.getvalue()
+    # A real breakage keeps its traceback rather than a rich message.
+    assert entry._report_import_error(ImportError("bad helper", name="tui.app")) is None
+    assert entry._report_import_error(ImportError("circular import")) is None
+    print("ENTRY_POINT_IMPORT_OK")
 
 
 def test_poller_stop_is_bounded():
@@ -1870,6 +1898,7 @@ def main():
     test_client_survives_http_exceptions()
     test_poller_keeps_last_good_snapshot()
     test_poller_wakes_for_requests()
+    test_entry_point_only_blames_rich()
     test_poller_stop_is_bounded()
     test_engine_never_imports_rich()
     if HAVE_RICH:

@@ -212,6 +212,12 @@ class SnapshotPoller:
 
     def _run(self):
         while not self._stop.is_set():
+            # Clear before reading the request flag: a request that lands
+            # after this point sets both the flag and the event, so it is
+            # either seen right here or cuts the wait below. Clearing after
+            # the wait can drop the event of a request that arrived just
+            # before it (#1628).
+            self._wake.clear()
             with self._lock:
                 forced = self._refresh_requested
                 self._refresh_requested = False
@@ -227,7 +233,6 @@ class SnapshotPoller:
                         self._version += 1
             self._drain_extras()
             self._wake.wait(self.interval)
-            self._wake.clear()
             if self._stop.is_set():
                 break
 
