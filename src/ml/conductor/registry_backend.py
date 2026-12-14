@@ -11,8 +11,6 @@ import os
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from .registry_store import RegistryStore
-
 BACKEND_ENV = "TEXTMMO_REGISTRY_BACKEND"
 REDIS_URL_ENV = "TEXTMMO_REDIS_URL"
 MEMORY_BACKENDS = ("", "memory", "inprocess", "in-process")
@@ -30,15 +28,6 @@ class RegistryBackend(ABC):
     """
 
     max_agents = 0
-    base_dir = None
-
-    def contained_checkpoint(self, checkpoint_path):
-        """Resolve a checkpoint path under this registry's root, or None.
-
-        Row checkpoint paths are persisted state, so a write path asks this
-        before touching the file (#1742).
-        """
-        return RegistryStore(self.base_dir).contained_checkpoint(checkpoint_path)
 
     @abstractmethod
     def register(
