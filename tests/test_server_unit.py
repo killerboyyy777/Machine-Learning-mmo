@@ -510,6 +510,21 @@ def config_editor_check(folder):
             assert status == 400 and fragment in body["error"], (fragment, body)
         assert read_bytes(path) == digest, "a refused save wrote bytes"
 
+        # A valid JSON root that is not an object is the loader's error, and
+        # the write path must answer with a JSON error instead of raising
+        # AttributeError and dropping the dashboard connection (#1695).
+        bad_root = os.path.join(folder, "bad_root.json")
+        with open(bad_root, "w", newline="") as fh:
+            fh.write("[]\n")
+        kept_path = srv.CONFIG_FILE
+        srv.CONFIG_FILE = bad_root
+        try:
+            status, body = srv._config_apply("server", {"economy.TAX_RATE": "0.2"})
+        finally:
+            srv.CONFIG_FILE = kept_path
+        assert status == 500 and not body["ok"], (status, body)
+        assert "top-level value must be an object" in body["error"], body
+
         status, body = srv._config_apply(
             "server", {"economy.TAX_RATE": "0.25", "scoring.ACTION_WINDOW": "30"}
         )
@@ -3694,6 +3709,28 @@ async def main():
     unplayer(broke)
     unplayer(rich)
     print("DEATH_SCALE_OK")
+
+    # #1694: the two death percentages are independent knobs, so their sum
+    # can exceed 100. The purse must never go negative, the preview must
+    # agree with the real split, and the dropped pile stays recoverable.
+    saved_drop, saved_lost = srv.DEATH_GOLD_DROP_PCT, srv.DEATH_GOLD_LOST_PCT
+    srv.DEATH_GOLD_DROP_PCT = srv.DEATH_GOLD_LOST_PCT = 100
+    spender = mkplayer("PurseSpender", 40023)
+    spender.gold = 100
+    spentry = srv.get_score_entry("PurseSpender")
+    spentry["score"] = 1000.0
+    spentry["level"] = 1
+    spentry["xp"] = 0.0
+    spentry["xp_to_next"] = srv.xp_to_next(1)
+    preview = srv.death_preview(spender)
+    assert preview["gold_dropped"] + preview["gold_lost"] <= 100, preview
+    floor_before = srv.room_gold.get("town_square", 0)
+    await srv.respawn_player(spender)
+    assert spender.gold == 0, spender.gold
+    assert srv.room_gold.get("town_square", 0) - floor_before == preview["gold_dropped"]
+    srv.DEATH_GOLD_DROP_PCT, srv.DEATH_GOLD_LOST_PCT = saved_drop, saved_lost
+    unplayer(spender)
+    print("DEATH_PURSE_CLAMP_OK")
 
     # --- XP loss on death (#334): percentual of total XP, de-levels ---
     old_pct = srv.XP_LOSS_PCT

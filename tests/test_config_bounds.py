@@ -10,6 +10,7 @@ keeping the default.
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -144,6 +145,33 @@ try:
             pass
         assert srv.TAX_RATE == before_bad, "half of a bad file applied"
         print("CONFIG_NO_PARTIAL_APPLY_OK")
+
+        # An explicit --config that is missing is an error, while the
+        # implicit default file stays optional (#1696). --migrate-config
+        # keeps the probe short: it exits before doing any migration work.
+        srv.CONFIG_FILE = os.path.join(tmp, "typo.json")
+        srv._apply_config()
+        try:
+            srv._apply_config(required=True)
+        except config_schema.ConfigError as exc:
+            assert "typo.json" in str(exc) and "not found" in str(exc), exc
+        else:
+            raise AssertionError("a missing explicit --config was ignored")
+        out = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(ROOT, "server.py"),
+                "--config",
+                os.path.join(tmp, "typo.json"),
+                "--migrate-config",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=tmp,
+        )
+        assert out.returncode == 2, (out.returncode, out.stdout, out.stderr)
+        assert "typo.json" in out.stdout and "file not found" in out.stdout, out.stdout
+        print("CONFIG_EXPLICIT_MISSING_OK")
 finally:
     for key, value in _saved.items():
         setattr(srv, key, value)

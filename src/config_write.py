@@ -268,6 +268,14 @@ def write_edits(path, file_id, edits):
         before = json.loads(original) if original.strip() else {}
     except ValueError as exc:
         return False, f"{os.path.basename(path)} is not valid JSON ({exc})", []
+    if not isinstance(before, dict):
+        # The loader already refuses this file with a ConfigError; the writer
+        # must answer the editor the same way instead of raising (#1695).
+        return (
+            False,
+            f"{FILES[file_id]['label']}: top-level value must be an object",
+            [],
+        )
 
     lines = original.splitlines()
     changed = []
