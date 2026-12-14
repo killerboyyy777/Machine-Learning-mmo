@@ -18587,6 +18587,10 @@ _ML_CONFIG_FILE = _config_file(join("ml", "ml_config.json"))
 _CONFIG_BODY_MAX = 64 * 1024
 _CONFIG_VALUES_MAX = 200
 _CONFIG_TEXT_MAX = 200
+# ThreadingHTTPServer runs each POST in its own thread, and a save is a
+# read-modify-write of the whole file: without this, two overlapping saves
+# both read the old text and the last writer drops the other's edit (#1770).
+_CONFIG_WRITE_LOCK = threading.Lock()
 
 
 def _config_path(file_id):
@@ -18840,7 +18844,8 @@ def _config_apply(file_id, edits):
         return 400, {"ok": False, "error": "; ".join(errors[:5])}
 
     path = _config_path(file_id)
-    ok, message, changed = config_write.write_edits(path, file_id, resolved)
+    with _CONFIG_WRITE_LOCK:
+        ok, message, changed = config_write.write_edits(path, file_id, resolved)
     if not ok:
         return 500, {"ok": False, "error": message}
     # No live apply, deliberately: both files say "restart after changes",
