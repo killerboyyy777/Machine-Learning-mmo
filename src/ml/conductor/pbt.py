@@ -60,6 +60,9 @@ class PBTManager:
         # default; a caller can tighten or extend the table.
         merged = dict(DEFAULT_BOUNDS)
         merged.update(bounds or {})
+        for key, (lo, hi) in merged.items():
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+                raise ValueError(f"bounds[{key!r}] must be a finite low <= high")
         self.bounds = {k: (float(lo), float(hi)) for k, (lo, hi) in merged.items()}
         self._members = (
             {}

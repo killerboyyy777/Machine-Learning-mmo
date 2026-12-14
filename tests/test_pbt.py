@@ -89,14 +89,26 @@ for _ in range(200):
     assert moved["momentum"] == 0.9, moved
 # The shipped plugin keys are bounded without any caller config.
 defaults = PBTManager(None, None, perturb=(0.1, 10.0))
+original = {"gamma": 0.99, "epsilon": 0.5, "learn_every": 4}
+moved_keys = set()
 for _ in range(200):
-    moved = defaults.mutate({"gamma": 0.99, "epsilon": 0.5, "learn_every": 4})
+    moved = defaults.mutate(original)
     assert 0.0 <= moved["gamma"] <= 0.999, moved
     assert 0.0 <= moved["epsilon"] <= 1.0, moved
     assert 1 <= moved["learn_every"] <= 1024, moved
+    moved_keys.update(k for k, v in moved.items() if v != original[k])
+assert moved_keys == set(original), moved_keys
 # A fractional low bound on an int key still leaves the value inside it.
 fractional = PBTManager(None, None, perturb=(0.1, 0.1), bounds={"batch": (2.5, 8)})
 assert fractional.mutate({"batch": 1})["batch"] >= 3
+# Inverted or non-finite bounds are a config error, not a silent clamp.
+for bad in ({"batch": (8, 1)}, {"gamma": (0.0, float("nan"))}):
+    try:
+        PBTManager(None, None, bounds=bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"bounds {bad!r} must be refused")
 print("PBT_BOUNDS_OK")
 
 # --- no-op when the gap is within noise (tied pair skips exploit) ---
