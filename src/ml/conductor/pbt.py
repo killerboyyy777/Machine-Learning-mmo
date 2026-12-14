@@ -92,8 +92,16 @@ class PBTManager:
             goal = entry.goal if entry is not None else None
             if goal:
                 fitness = goal_reward(vector, goal)
-        m["fitness"] = float(fitness)
-        m["episodes"] += episodes
+        # A member is ranked by its mean over every reported episode, not by
+        # the last sample: one lucky or unlucky episode must not decide an
+        # exploit round, and min_delta is a margin on the mean (#1607).
+        value = float(fitness)
+        done = m["episodes"]
+        if done <= 0:
+            m["fitness"] = value
+        else:
+            m["fitness"] = (m["fitness"] * done + value * episodes) / (done + episodes)
+        m["episodes"] = done + episodes
 
     def prune(self, alive_ids):
         """Drop members whose agent is gone; return the removed ids.
@@ -198,6 +206,8 @@ class PBTManager:
             copied = self._copy_weights(winner_id, loser_id)
             loser["hparams"] = new_hparams
             loser["episodes"] = 0  # re-prove after adopting new genes
+            # The old mean described the old genes; start the mean over.
+            loser["fitness"] = float("-inf")
             op = {
                 "loser": loser_id,
                 "winner": winner_id,

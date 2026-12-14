@@ -499,6 +499,10 @@ def attribute_market_pnl(
         if oid in cur or net > pool:
             continue
         name = srv.ITEM_DEFS.get(prev[oid].get("item"), {}).get("name")
+        if name is None:
+            # Market order rows carry the display name, which is not an
+            # ITEM_DEFS key, so fall back to it as-is (#1606).
+            name = prev[oid].get("item")
         if name and name in returned:
             # The item came back: a cancel or an expiry, not a sale.
             returned.remove(name)
@@ -763,6 +767,9 @@ HEALER_NAME = "Sister Maren"
 # Carry-cap mirror (server authoritative; this only gates masks the same way
 # cmd_take/gather/buy/market_buy reject: worn gear and up to 5 arrows ride free).
 INVENTORY_CAP = getattr(srv, "INVENTORY_CAP", 24)
+# stats_view truncates the inventory to this many display names
+# (src/server.py), so at the cap the obs list cannot show a new item.
+INV_NAMES_CAP = 20
 AMMO_EXEMPT_COUNT = getattr(srv, "AMMO_EXEMPT_COUNT", 5)
 PARTY_MAX_MEMBERS = getattr(srv, "PARTY_MAX_MEMBERS", 4)
 AMMO_IDS = frozenset(
@@ -780,7 +787,9 @@ AMMO_IDS = frozenset(
 )
 # Server combat reads ITEM_DEFS[best]["ammo_effect"]["kind"]. The "none"
 # slot covers an uneffected arrow or no fired arrow at all. The other slots
-# follow the kinds present in world data, so a new effect grows OBS_SIZE.
+# follow the kinds present in world data; the frozen OBS_SIZE check below
+# fails loudly if a world edit adds one, and a rename with the same count
+# reorders the flags, so it is a 2.0 change too.
 AMMO_EFFECT_KINDS = ("none",) + tuple(
     sorted(
         {
@@ -1215,9 +1224,25 @@ def flatten_obs(obs):
     return out
 
 
-OBS_SIZE = sum(field.width for field in OBS_FIELDS)
 # Frozen for the 1.x line (#1493): adding a field, even an optional one,
-# changes the policy input and is a 2.0 checkpoint-format change.
+# changes the policy input and is a 2.0 checkpoint-format change. A literal
+# rather than a sum, so a world edit that widens a derived field (ammo effect
+# kinds, room or item lists) is refused by assert_obs_size instead of
+# silently invalidating every checkpoint (#1609).
+OBS_SIZE = 228
+
+
+def assert_obs_size(fields, size=OBS_SIZE):
+    """Fail loudly when the declared schema no longer matches the frozen
+    width: every 1.x checkpoint is keyed to `size`."""
+    width = sum(field.width for field in fields)
+    if width != size:
+        raise RuntimeError(
+            f"observation schema drifted: fields sum to {width}, but the "
+            f"frozen OBS_SIZE is {size}; a new field or ammo effect kind "
+            f"invalidates every 1.x checkpoint"
+        )
+    return size
 
 
 def declared_obs(obs):
@@ -1264,6 +1289,10 @@ class TextMMOEnv:
             raise ValueError(
                 f"reward_mode must be one of {REWARD_MODES}, got {reward_mode!r}"
             )
+        # The world tables this schema was built from are fixed by now (a
+        # plugin or test may have changed them after import): refuse to build
+        # an env whose observation width no longer matches the 1.x contract.
+        assert_obs_size(OBS_FIELDS)
         if curriculum_stage not in (0, 1, 2, 3):
             raise ValueError(f"curriculum_stage must be 0-3, got {curriculum_stage!r}")
         if spawn_room is not None and spawn_room not in srv.ROOMS:
@@ -2405,13 +2434,20 @@ class TextMMOEnv:
 
     def _detect_fill(self, action, gold_before, inv_before):
         """Heuristic fill detection for our own market_buy / market_buy_order:
-        inventory grew and gold dropped => we bought at
-        gold_before - gold_after (bid fills include the sunk broker fee)."""
+        gold left the purse => we bought at gold_before - gold_after (bid
+        fills include the sunk broker fee). A gain can be a new name or one
+        more copy of an existing one, and the inventory list is capped at
+        INV_NAMES_CAP display names, so at the cap a bought item can be
+        invisible: a visible gain is evidence, its absence is not (#1608)."""
         if action != "market_buy" and action != "market_buy_order":
             return None
         after = self._state["inv_names"] or []
-        if len(after) > len(inv_before):
-            return {"side": "buy", "cost": max(0.0, gold_before - self._state["gold"])}
+        spent = max(0.0, gold_before - self._state["gold"])
+        if spent <= 0:
+            return None
+        gained = len(after) > len(inv_before) or set(after) - set(inv_before)
+        if gained or len(inv_before) >= INV_NAMES_CAP:
+            return {"side": "buy", "cost": spent}
         return None
 
     async def close(self):

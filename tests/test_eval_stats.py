@@ -108,12 +108,19 @@ assert first != second and len(first) == len(second) == 24
 print("EVAL_TAG_OK")
 
 # --- #944/#1425: zero paired variance keeps the direction in mean_diff ---
-# t and d are infinite there, and JSON has no Infinity, so they are null.
+# t and d are undefined there, and JSON has no Infinity, so they are null.
+# A nonzero identical shift is consistent, not significant: no p-value
+# exists without t (#1610).
 c = compare([1] * 5, [2] * 5)
 assert c["mean_diff"] == -1.0, c
 assert c["t"] is None and c["cohen_d"] is None, c
-assert c["p_value"] == 0.0 and c["verdict"] == "SIGNIFICANT", c
+assert c["p_value"] is None and c["verdict"] == "INCONCLUSIVE", c
+assert c["consistent"] is True and "zero paired variance" in c["reason"], c
 json.dumps(c, allow_nan=False)  # strict JSON: no Infinity/NaN
+# Identical scores: the shift is zero, so no consistent label either.
+c0 = compare([3] * 5, [3] * 5)
+assert c0["t"] == 0.0 and c0["p_value"] == 1.0 and c0["verdict"] == "INCONCLUSIVE", c0
+assert "consistent" not in c0, c0
 # --- #1425: the comparative path is strict-JSON clean too ---
 cn = compare([1] * 5, [2] * 5, isolated=False)
 assert cn["cohen_d"] is None and cn["mean_diff"] == -1.0, cn
