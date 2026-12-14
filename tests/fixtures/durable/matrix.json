@@ -7,6 +7,7 @@
         {
           "alice": {
             "draws": 0,
+            "last_played": 0.0,
             "losses": 0,
             "matches": 0,
             "name": "Alice",
@@ -36,6 +37,21 @@
         [],
         0
       ]
+    },
+    "bank/v1": {
+      "blocked": false,
+      "extra": {},
+      "state": 1234.5
+    },
+    "bank/v1+backup-v2": {
+      "blocked": true,
+      "extra": {},
+      "state": 0.0
+    },
+    "bank/v2": {
+      "blocked": true,
+      "extra": {},
+      "state": 0.0
     },
     "breeding_journal/v1": {
       "blocked": false,
