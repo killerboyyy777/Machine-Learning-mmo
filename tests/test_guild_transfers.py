@@ -216,6 +216,18 @@ async def main():
                 "transfer_proposed" in actions and "transfer_sent" in actions
             ), actions
             assert "transfer_received" in [row["action"] for row in theirs["audit"]]
+            sent = next(
+                row for row in mine["audit"] if row["action"] == "transfer_sent"
+            )
+            assert sent["actor"] == "Aria", sent
+            assert "sent 50 gold to Salt Company" in srv._guild_audit_line(sent)
+            incoming = next(
+                row for row in theirs["audit"] if row["action"] == "transfer_incoming"
+            )
+            assert incoming["actor"] == "Aria", incoming
+            assert "Aria offered 50 gold from Iron Pact" in srv._guild_audit_line(
+                incoming
+            ), srv._guild_audit_line(incoming)
             print("TRANSFER_COMPLETES_OK")
 
             # --- a claim the vault no longer backs moves nothing ---

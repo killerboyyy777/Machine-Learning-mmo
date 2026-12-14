@@ -586,6 +586,8 @@ GUILD_VERSION = 1
 GUILD_MAX_MEMBERS = 20
 GUILD_MAX_GUILDS = 200
 GUILD_AUDIT_CAP = 500
+# The newest timestamp time.localtime can render on every platform (9999-12-31).
+GUILD_AUDIT_TS_MAX = 253402300799.0
 # Above this a JSON number stops being exact in a browser, so an audit seq
 # beyond it is corrupt data rather than a real counter (#1402).
 GUILD_AUDIT_SEQ_MAX = 2**53 - 1
@@ -3212,6 +3214,7 @@ def new_guild_record(guild_id, name, founder, created_ts=None):
         "members": {founder.lower(): {"rank": "leader", "joined_ts": ts}},
         "vault_gold": 0,
         "vault_items": [],
+        "vault_gathered": {},
         "audit": [],
         "permissions": {},
         "withdrawn_today": {"day": "", "gold": 0, "items": 0},
@@ -3230,6 +3233,10 @@ def _guild_audit_trim(entries):
         if seq is None:
             continue
         entry["seq"] = seq
+        # One unrepresentable row used to make 'guild audit' raise forever
+        # (#1709). A timestamp outside localtime's range becomes 0.
+        ts = _finite_number(entry.get("ts", 0) or 0)
+        entry["ts"] = 0.0 if ts is None or not 0 <= ts <= GUILD_AUDIT_TS_MAX else ts
         rows.append(entry)
     return rows[-GUILD_AUDIT_CAP:]
 
@@ -3265,6 +3272,17 @@ def _normalize_guild_record(guild_id, rec):
         if isinstance(raw_items, list)
         else []
     )
+    # Harvest provenance per vault stack: a saved marker never exceeds the
+    # units actually in the vault (#1708).
+    vault_gathered = {}
+    raw_gathered = rec.get("vault_gathered")
+    if isinstance(raw_gathered, dict):
+        for iid, count in raw_gathered.items():
+            if not isinstance(iid, str):
+                continue
+            kept = _finite_int(count, minimum=0)
+            if kept:
+                vault_gathered[iid] = min(kept, vault_items.count(iid))
     audit = _guild_audit_trim(rec.get("audit"))
     withdrawn = rec.get("withdrawn_today")
     if not isinstance(withdrawn, dict):
@@ -3284,6 +3302,7 @@ def _normalize_guild_record(guild_id, rec):
         "members": members,
         "vault_gold": vault_gold,
         "vault_items": vault_items,
+        "vault_gathered": vault_gathered,
         "audit": audit,
         "permissions": _guild_permissions({"permissions": rec.get("permissions")}),
         "withdrawn_today": {
@@ -10537,6 +10556,9 @@ async def _guild_return_vault(player, record):
     record["vault_gold"] = 0
     for iid in items:
         _deliver_item_or_bank(player, iid)
+        if _guild_vault_take_gathered(record, iid):
+            _credit_gathered(player.name, iid, 1)
+    record["vault_gathered"] = {}
     if gold > 0:
         await credit_gold(player.name, gold)
         # The ledger counts vault exits, so a disband return is an out too.
@@ -10562,7 +10584,12 @@ _GUILD_AUDIT_WORDS = {
 
 def _guild_audit_line(entry):
     """One readable line per entry: the log is a list, never a JSON dump."""
-    stamp = time.strftime("%H:%M:%S", time.localtime(_guild_ts(entry.get("ts"))))
+    ts = _guild_ts(entry.get("ts"))
+    try:
+        stamp = time.strftime("%H:%M:%S", time.localtime(ts))
+    except (OSError, OverflowError, ValueError):
+        # The loader clamps, but a row can arrive from another path.
+        stamp = time.strftime("%H:%M:%S", time.localtime(0))
     actor = str(entry.get("actor") or "world")
     action = str(entry.get("action") or "?")
     target = str(entry.get("target") or "")
@@ -10579,7 +10606,7 @@ def _guild_audit_line(entry):
     elif action == "transfer_proposed":
         said = f"offered {target} {amount} gold"
     elif action == "transfer_incoming":
-        said = f"was offered {amount} gold by {target}"
+        said = f"offered {amount} gold from {target}"
     elif action == "transfer_sent":
         said = f"sent {amount} gold to {target}"
     elif action == "transfer_received":
@@ -11431,6 +11458,29 @@ async def _guild_vault_withdraw_gold(player, record, raw):
     await send(player, stats_view(player))
 
 
+def _guild_vault_add_gathered(record, iid):
+    tracked = record.get("vault_gathered")
+    if not isinstance(tracked, dict):
+        tracked = {}
+        record["vault_gathered"] = tracked
+    tracked[iid] = _guild_int(tracked.get(iid)) + 1
+
+
+def _guild_vault_take_gathered(record, iid):
+    """Pop one harvest marker from the vault stack; True when it had one."""
+    tracked = record.get("vault_gathered")
+    if not isinstance(tracked, dict):
+        return False
+    held = _guild_int(tracked.get(iid))
+    if held <= 0:
+        return False
+    if held == 1:
+        tracked.pop(iid, None)
+    else:
+        tracked[iid] = held - 1
+    return True
+
+
 async def _guild_vault_deposit_item(player, record, raw):
     iid = find_item_by_name(_unequipped_inventory(player), raw)
     if not iid:
@@ -11449,8 +11499,14 @@ async def _guild_vault_deposit_item(player, record, raw):
             },
         )
         return
+    # The unit's harvest marker moves with it: spending it here and never
+    # returning it made a vault round trip launder the merchant discount
+    # (#1708).
+    was_gathered = int(_gather_credits(player.name).get(iid, 0) or 0) > 0
     player.inventory.remove(iid)
     _spend_gathered(player, iid)
+    if was_gathered:
+        _guild_vault_add_gathered(record, iid)
     vault_items.append(iid)
     _guild_audit(record, player.name, "deposit_item", amount=1, item=iid)
     mark_guilds_dirty()
@@ -11499,6 +11555,8 @@ async def _guild_vault_withdraw_item(player, record, raw):
         state["items"] = used + 1
     vault_items.remove(iid)
     in_pack = _deliver_item_or_bank(player, iid)
+    if _guild_vault_take_gathered(record, iid):
+        _credit_gathered(player.name, iid, 1)
     _guild_audit(record, player.name, "withdraw_item", amount=1, item=iid)
     mark_guilds_dirty()
     text = f"You withdraw {_iname(iid)}."
@@ -11929,8 +11987,14 @@ async def _cmd_guild_accept(player, msg):
     GUILD_TRANSFERS.pop(tid, None)
     GUILD_TRANSFERS_COMPLETED += 1
     GUILD_GOLD_TRANSFERRED += amount
+    # The vault left because Aria offered it; Dune only accepted. Naming the
+    # accepter here put a non-member's name on the sender's ledger (#1710).
     _guild_audit(
-        source, player.name, "transfer_sent", target=record["name"], amount=amount
+        source,
+        row.get("by") or player.name,
+        "transfer_sent",
+        target=record["name"],
+        amount=amount,
     )
     _guild_audit(
         record, player.name, "transfer_received", target=source["name"], amount=amount

@@ -145,6 +145,26 @@ def test_infinite_audit_seq(tmp):
     print("GUILD_AUDIT_SEQ_VALIDATED_OK")
 
 
+def test_out_of_range_audit_ts(tmp):
+    path = os.path.join(tmp, "guilds.json")
+    now = time.time()
+    record = srv.new_guild_record(1, "Good Guild", "Aria", now)
+    record["audit"] = [
+        {"seq": 1, "ts": now, "actor": "Aria", "action": "create"},
+        {"seq": 2, "ts": 1e18, "actor": "Aria", "action": "join"},
+        {"seq": 3, "ts": -5, "actor": "Aria", "action": "join"},
+    ]
+    _write(path, _payload({"1": record}))
+    loaded, _ = srv.load_guilds(path)
+    rows = loaded[1]["audit"]
+    assert [row["ts"] for row in rows] == [now, 0.0, 0.0], rows
+    for row in rows:
+        srv._guild_audit_line(row)
+    # A row that bypasses the loader still cannot hide the whole log.
+    srv._guild_audit_line({"seq": 4, "ts": 1e18, "actor": "Aria", "action": "join"})
+    print("GUILD_AUDIT_TS_VALIDATED_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +172,7 @@ def main():
             test_bad_tombstones(tmp)
             test_bad_vault_items(tmp)
             test_infinite_audit_seq(tmp)
+            test_out_of_range_audit_ts(tmp)
     finally:
         _restore()
     print("ALL_GUILD_LOADER_DEFECTS_OK")
