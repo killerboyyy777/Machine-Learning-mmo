@@ -30,8 +30,14 @@ def poisson_interval(rate_per_minute):
 
 
 def geometric_lifetime(mean_episodes):
-    """Draw an agent lifetime (in episodes) from a geometric distribution."""
-    return max(1, int(random.expovariate(1.0 / mean_episodes)))
+    """Draw an agent lifetime (in episodes) from a geometric distribution.
+
+    A mean below one episode is clamped to one. Every draw below one lands
+    on the same lifetime anyway, and 0 used to divide by zero at the first
+    spawn when it reached Conductor(mean_lifetime_episodes=0).
+    """
+    mean = max(1.0, float(mean_episodes))
+    return max(1, int(random.expovariate(1.0 / mean)))
 
 
 def wave_startup(count, wave_size, wave_delay_seconds):
