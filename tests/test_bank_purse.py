@@ -200,6 +200,78 @@ def test_interest_counters_in_snapshot():
             setattr(srv, key, value)
 
 
+def test_interest_clock_persists():
+    saved = (srv._last_bank_interest_ts, srv._bank_dirty)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "bank.json")
+        try:
+            srv._last_bank_interest_ts = 12345.5
+            srv._bank_dirty = True
+            assert srv.save_bank(path)
+            assert not srv._bank_dirty
+            srv._last_bank_interest_ts = 0.0
+            assert srv.load_bank(path) == 12345.5
+            # A foreign value is no saved clock, not a crash.
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write('{"version": 1, "last_interest_ts": "x"}')
+            assert srv.load_bank(path) == 0.0
+            # A clock from the future caps at now instead of locking interest
+            # out until it passes.
+            assert srv._bank_clock(5000.0, now=1000.0) == 1000.0
+            assert srv._bank_clock(400.0, now=1000.0) == 400.0
+            assert srv._bank_clock(0.0, now=1000.0) == 1000.0
+            print("BANK_CLOCK_PERSISTS_OK")
+        finally:
+            srv._last_bank_interest_ts, srv._bank_dirty = saved
+
+
+def test_interest_pays_oldest_first():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "SCORES",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    try:
+        srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+        srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+        srv.BANK_INTEREST_CAP = 500
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 250.0
+        srv.SCORES = {}
+        # Insertion order is the opposite of payout order on purpose: the
+        # newest-paid account is inserted first.
+        newest = srv.get_score_entry("BankNewest")
+        newest["gold_bank"] = 10000
+        newest["bank_interest_ts"] = 300.0
+        middle = srv.get_score_entry("BankMiddle")
+        middle["gold_bank"] = 10000
+        middle["bank_interest_ts"] = 200.0
+        oldest = srv.get_score_entry("BankOldest")
+        oldest["gold_bank"] = 10000
+        oldest["bank_interest_ts"] = 100.0
+
+        paid = asyncio.run(srv.tick_bank_interest(now=1000.0, force=True))
+        # 200 due each and 250 in the treasury: the two oldest-paid are paid.
+        assert [row["player"] for row in paid] == ["BankOldest", "BankMiddle"], paid
+        assert oldest["bank_interest_ts"] == 1000.0, oldest
+        assert middle["bank_interest_ts"] == 1000.0, middle
+        assert newest["bank_interest_ts"] == 300.0, newest
+
+        # The next tick rotates: the account that never got paid is first.
+        srv.tax_treasury = 200.0
+        paid = asyncio.run(srv.tick_bank_interest(now=2000.0, force=True))
+        assert [row["player"] for row in paid] == ["BankNewest"], paid
+        print("BANK_INTEREST_ORDER_OK")
+    finally:
+        for key, value in saved.items():
+            setattr(srv, key, value)
+
+
 def test_death_hits_purse_only():
     pl = mkplayer("BankDeath", 96002, room="deep_forest")
     entry = srv.get_score_entry(pl.name)
@@ -421,6 +493,8 @@ if __name__ == "__main__":
     test_interest_tranches_and_treasury_floor()
     test_interest_mint_is_opt_in()
     test_interest_counters_in_snapshot()
+    test_interest_clock_persists()
+    test_interest_pays_oldest_first()
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()
     test_bank_persistence_old_and_current()
