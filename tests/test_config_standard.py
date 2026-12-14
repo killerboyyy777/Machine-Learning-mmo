@@ -141,6 +141,24 @@ def test_noop_save_keeps_bytes_and_hash():
         print("OVERRIDE_DELETE_AND_RESTORE_OK")
 
 
+def test_writer_refuses_non_object_root():
+    """#1695: a valid JSON root that is not an object is an error, not a crash."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "server_config.json"
+        for root in ("[]", "5", '"text"'):
+            path.write_text(root, encoding="utf-8")
+            ok, note, changed = config_write.write_edits(
+                str(path), "server", {"economy": {"TAX_RATE": 0.1}}
+            )
+            assert not ok and changed == [], (root, ok, note, changed)
+            assert note == "server_config.json: top-level value must be an object", (
+                root,
+                note,
+            )
+            assert path.read_text(encoding="utf-8") == root, "file was rewritten"
+    print("WRITER_ROOT_OBJECT_OK")
+
+
 def test_migration_is_byte_stable_and_once():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -318,6 +336,7 @@ if __name__ == "__main__":
     test_server_does_not_import_ml()
     test_knob_coerce_keeps_type()
     test_noop_save_keeps_bytes_and_hash()
+    test_writer_refuses_non_object_root()
     test_migration_is_byte_stable_and_once()
     test_migrate_config_cli()
     test_shipped_files_declare_version()

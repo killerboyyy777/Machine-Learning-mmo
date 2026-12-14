@@ -688,15 +688,20 @@ def _config_file(relative):
 CONFIG_FILE = _config_file("server_config.json")
 
 
-def _apply_config():
+def _apply_config(required=False):
     """Load server_config.json and override schema-backed global constants.
 
     The 1.0 contract is strict: a malformed file, an unknown key, a misplaced
     key or an out-of-range value raises config_schema.ConfigError instead of
     warning and running on the default. The token gate is TEXTMMO_REQUIRE_TOKEN
     only; the old AUTH_TOKEN_REQUIRED file key is retired.
+
+    The implicit default file stays optional; an explicit --config must exist
+    (#1696), or a typo would silently start the server on the defaults.
     """
     if not os.path.isfile(CONFIG_FILE):
+        if required:
+            raise config_schema.ConfigError(f"{CONFIG_FILE}: file not found")
         return
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
@@ -721,9 +726,9 @@ def _apply_config():
     print(f"Config loaded from {os.path.basename(CONFIG_FILE)}")
 
 
-def _apply_config_or_exit():
+def _apply_config_or_exit(required=False):
     try:
-        _apply_config()
+        _apply_config(required=required)
     except config_schema.ConfigError as exc:
         print(f"Could not start server: {exc}")
         raise SystemExit(2) from None
@@ -7508,6 +7513,19 @@ def _sheltered_gold(name):
     return escrow + freight + bids + entry.get("gold_bank", 0) + vault
 
 
+def _death_gold_split(gold):
+    """Dropped and permanently lost gold from one purse (#1694).
+
+    The two percentages are independent knobs, so their sum can exceed 100.
+    The dropped pile is credited first because it is recoverable, and the
+    permanent loss takes only what is left: the purse never goes negative.
+    """
+    gold = max(0, gold)
+    dropped = (gold * DEATH_GOLD_DROP_PCT) // 100
+    lost = (gold * DEATH_GOLD_LOST_PCT) // 100
+    return dropped, min(lost, gold - dropped)
+
+
 def death_preview(player):
     """Worst-case death loss in the player's current room (telegraph, #334).
 
@@ -7528,8 +7546,7 @@ def death_preview(player):
         }
     entry = get_score_entry(player.name)
     gold = player.gold or 0
-    dropped = (gold * DEATH_GOLD_DROP_PCT) // 100
-    lost = (gold * DEATH_GOLD_LOST_PCT) // 100
+    dropped, lost = _death_gold_split(gold)
     risk = _room_is_risk(player.room)
     items_at_risk = []
     if risk:
@@ -7588,8 +7605,7 @@ async def respawn_player(player):
     )
     if len(DEATH_LOG) > DEATH_LOG_CAP:
         del DEATH_LOG[:-DEATH_LOG_CAP]
-    dropped = (player.gold * DEATH_GOLD_DROP_PCT) // 100
-    lost = (player.gold * DEATH_GOLD_LOST_PCT) // 100
+    dropped, lost = _death_gold_split(player.gold)
     player.gold -= dropped + lost
     # Credit the floor pile next to the debit, before any await: a crash
     # between here and the old credit site vaporized `dropped` (neither on
@@ -14263,11 +14279,12 @@ except ImportError:
 _apply_config_or_exit()
 if __name__ == "__main__":
     # --config is a config source too: apply it before load_commissions()
-    # validates persisted bounties against the caps (#1560).
+    # validates persisted bounties against the caps (#1560). It is explicit,
+    # so a missing file is an error, not a silent fallback (#1696).
     _cli_config = _argv_config_path(sys.argv[1:])
-    if _cli_config and _cli_config != CONFIG_FILE:
+    if _cli_config:
         CONFIG_FILE = _cli_config
-        _apply_config_or_exit()
+        _apply_config_or_exit(required=True)
 _commissions = load_commissions()
 _sync_extra_spawns()
 _refresh_quests()
