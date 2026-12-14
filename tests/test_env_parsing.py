@@ -1093,9 +1093,78 @@ def test_huge_market_prices_stay_finite():
     print("HUGE_MARKET_PRICE_OK")
 
 
+def test_market_cancel_is_not_a_sale():
+    """A vanished listing whose item is back is a cancel or expiry, never a
+    sale (#1606): market rows carry the display name, ITEM_DEFS is by id."""
+    order = {"id": 7, "price": 100, "item": "Healing Herb"}
+    pnl, pending = ml_env.attribute_market_pnl(
+        [order], [], 90.0, inv_names=["Healing Herb"]
+    )
+    assert (pnl, pending) == (0.0, 0.0), (pnl, pending)
+    # Same row, no returned item: the purse did receive the sale.
+    pnl, pending = ml_env.attribute_market_pnl([order], [], 90.0, inv_names=[])
+    assert (pnl, pending) == (90.0, 0.0), (pnl, pending)
+    print("MARKET_CANCEL_GUARD_OK")
+
+
+def test_detect_fill_at_inventory_cap():
+    """The 20-name stats list cannot grow, so a gold fall is the evidence
+    (#1608)."""
+    e = TextMMOEnv("FillCap")
+    capped = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    e._state["inv_names"] = list(capped)
+    e._state["gold"] = 90
+    assert e._detect_fill("market_buy", 100, list(capped)) == {
+        "side": "buy",
+        "cost": 10,
+    }
+    # No gold left the purse: nothing was bought.
+    assert e._detect_fill("market_buy", 90, list(capped)) is None
+    # Below the cap a visible gain still detects the buy, and a second copy
+    # of an item already carried is a gain too.
+    e._state["inv_names"] = ["a", "b"]
+    assert e._detect_fill("market_buy", 100, ["a"]) == {"side": "buy", "cost": 10}
+    e._state["inv_names"] = ["a", "b", "b"]
+    assert e._detect_fill("market_buy", 100, ["a", "b"]) == {
+        "side": "buy",
+        "cost": 10,
+    }
+    print("DETECT_FILL_CAP_OK")
+
+
+def test_obs_size_is_frozen():
+    """OBS_SIZE is the 1.x contract, so it is a literal and schema drift
+    fails loudly instead of moving it (#1609)."""
+    assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
+    assert sum(f.width for f in ml_env.OBS_FIELDS) == ml_env.OBS_SIZE
+    drifted = tuple(ml_env.OBS_FIELDS) + (ml_env.ObsField("drift", 1),)
+    try:
+        ml_env.assert_obs_size(drifted)
+    except RuntimeError as exc:
+        assert "229" in str(exc) and "228" in str(exc), exc
+    else:
+        raise AssertionError("observation drift was accepted")
+    # Building an env with a drifted schema is refused, not trained on.
+    original = ml_env.OBS_FIELDS
+    ml_env.OBS_FIELDS = drifted
+    try:
+        try:
+            TextMMOEnv("Drift")
+        except RuntimeError as exc:
+            assert "229" in str(exc), exc
+        else:
+            raise AssertionError("env accepted a drifted observation schema")
+    finally:
+        ml_env.OBS_FIELDS = original
+    print("OBS_SIZE_FROZEN_OK")
+
+
 test_reader_survives_recursion_error()
 test_guild_mirror_ignores_non_guild_text()
 test_huge_market_prices_stay_finite()
+test_market_cancel_is_not_a_sale()
+test_detect_fill_at_inventory_cap()
+test_obs_size_is_frozen()
 test_arena_room_uses_guild_hall_bucket()
 test_readme_ml_dimensions_match_env()
 test_discounted_commission_parses()

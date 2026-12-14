@@ -355,6 +355,18 @@ assert pbt3._members["gx"]["fitness"] == 7.5
 pbt3.report("ghost", 9.0, episodes=1, vector=v)  # unknown id: safe no-op
 print("PBT_RAW_FITNESS_OK")
 
+# --- #1607: a member is ranked by its mean, not its last episode ---
+reg7 = Registry(os.path.join(tmpdir, "reg7"), max_agents=10)
+pbt7 = PBTManager(reg7, None, min_episodes=1)
+pbt7.register("m", {"lr": 0.01})
+pbt7.report("m", 10.0)
+pbt7.report("m", -10.0)
+assert pbt7._members["m"]["fitness"] == 0.0, pbt7._members["m"]
+assert pbt7._members["m"]["episodes"] == 2, pbt7._members["m"]
+pbt7.report("m", 10.0, episodes=2)
+assert abs(pbt7._members["m"]["fitness"] - 5.0) < 1e-9, pbt7._members["m"]
+print("PBT_MEAN_FITNESS_OK")
+
 # --- #1226: docs advertise opt-in PBT; the default soak stays a no-op ---
 import re  # noqa: E402
 from pathlib import Path  # noqa: E402
