@@ -75,11 +75,21 @@ class RedisRegistry(RegistryBackend):
     processes. Disk files remain a per-process snapshot and lineage copy.
     """
 
-    def __init__(self, base_dir, max_agents=50, url=None, client=None, prefix=None):
+    def __init__(
+        self,
+        base_dir,
+        max_agents=50,
+        url=None,
+        client=None,
+        prefix=None,
+        allow_external_checkpoints=False,
+    ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.max_agents = max_agents
-        self._store = RegistryStore(self.base_dir)
+        self._store = RegistryStore(
+            self.base_dir, allow_external_checkpoints=allow_external_checkpoints
+        )
         if client is None:
             import redis
 
@@ -175,13 +185,21 @@ class RedisRegistry(RegistryBackend):
                     return name
             return None
 
+    def _contained_entry(self, entry):
+        """Apply the checkpoint containment policy to a decoded row (#1742)."""
+        if entry is None:
+            return None
+        return _registry._drop_escaping_checkpoint(
+            self._store, entry, self._store.base_dir.name or "registry"
+        )
+
     def get(self, agent_id):
-        return _safe_entry(self._row_or_none(agent_id))
+        return self._contained_entry(_safe_entry(self._row_or_none(agent_id)))
 
     def alive_agents(self, agent_type=None, branch=None):
         agents = []
         for row in self._rows().values():
-            entry = _safe_entry(row)
+            entry = self._contained_entry(_safe_entry(row))
             if entry is None or not entry.alive:
                 continue
             if agent_type and entry.agent_type != agent_type:

@@ -51,7 +51,7 @@ class Mixer:
         run at the next rebalance: drop it here (#1707)."""
         try:
             value = float(reward)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
         if not math.isfinite(value):
             return

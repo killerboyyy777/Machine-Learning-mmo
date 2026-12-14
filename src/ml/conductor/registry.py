@@ -220,10 +220,12 @@ class Registry(RegistryBackend):
     one JSON file. The conductor stack only depends on the backend contract.
     """
 
-    def __init__(self, base_dir, max_agents=50):
+    def __init__(self, base_dir, max_agents=50, allow_external_checkpoints=False):
         self.base_dir = Path(base_dir)
         self.max_agents = max_agents
-        self._store = RegistryStore(self.base_dir)
+        self._store = RegistryStore(
+            self.base_dir, allow_external_checkpoints=allow_external_checkpoints
+        )
         self._agents = {}  # agent_id -> AgentEntry
         self._history = deque(maxlen=REGISTRY_HISTORY_CAP)
         self._lineages = deque(maxlen=REGISTRY_HISTORY_CAP)

@@ -790,7 +790,10 @@ class Supervisor:
             # A task cancelled before its first step never runs its own
             # teardown, so the mixer drop there would be skipped and a floor
             # would keep an id with no task behind it (#1743).
-            self._mixer.remove_agent(at.agent_id)
+            try:
+                self._mixer.remove_agent(at.agent_id)
+            except Exception:
+                pass
 
     async def stop_agent(self, agent_id):
         async with self._lock:

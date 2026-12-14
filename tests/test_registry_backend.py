@@ -284,6 +284,27 @@ def test_redis_backend_with_fake(tmp):
     assert p2.get("s2").character == "role_1"
     assert len(p2.alive_agents()) == 2
 
+    # #1742: a crafted row already in Redis never steers a write outside
+    # the registry root, and the explicit opt-in keeps an external path.
+    victim = os.path.join(tmp, "victim.txt")
+    with open(victim, "w") as f:
+        f.write("keep me")
+    row = p2._row_or_none("s2")
+    row["checkpoint"] = victim
+    p2._put("s2", row)
+    assert p2.get("s2").checkpoint_path is None
+    assert all(
+        e.checkpoint_path is None for e in p2.alive_agents() if e.agent_id == "s2"
+    )
+    opted = RedisRegistry(
+        os.path.join(tmp, "redis-opt"),
+        max_agents=2,
+        client=FakeRedis(),
+        allow_external_checkpoints=True,
+    )
+    opted.register("o1", "linear", checkpoint=victim)
+    assert opted.get("o1").checkpoint_path == victim
+
     removed = backend.remove("a3")
     assert removed is not None and removed.alive is False
     assert backend.get("a3") is None
