@@ -482,6 +482,19 @@ if HAVE_TORCH:
         )
         print("COMPATIBILITY_MATRIX_OK")
 
+    def test_legacy_json_resume_with_torch(tmp):
+        """#1649: a .json checkpoint still resumes through the .pt default."""
+        agent = TorchDQNAgent(rnd_lambda=0.1)
+        agent.t_step = 42
+        legacy = os.path.join(tmp, "legacy_farm.json")
+        checkpoint.save(agent, legacy)
+        checkpoint.write_farm_state(legacy, 55)
+        fresh = TorchDQNAgent(rnd_lambda=0.1)
+        assert checkpoint.load(fresh, legacy[:-5] + ".pt")
+        assert fresh.t_step == 42, fresh.t_step
+        assert checkpoint.read_farm_state(legacy[:-5] + ".pt", 54, 4) == (55, 55)
+        print("LEGACY_JSON_TORCH_OK")
+
     def test_failed_load_leaves_agent_untouched(tmp):
         path = os.path.join(tmp, "good.pt")
         checkpoint.save(TorchDQNAgent(), path)
@@ -517,5 +530,6 @@ with tempfile.TemporaryDirectory() as folder:
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
         test_compatibility_matrix(folder)
+        test_legacy_json_resume_with_torch(folder)
         test_failed_load_leaves_agent_untouched(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
