@@ -14,7 +14,6 @@ import copy
 import json
 import math
 import os
-from pathlib import Path
 
 WEIGHTS_NAME = "ml_weights.json"
 FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
@@ -23,8 +22,15 @@ SIDECAR_SUFFIX = ".farm.json"
 
 
 def default_weights_path():
-    """Where a single agent saves when the caller names no path."""
-    return str(Path(__file__).with_name(WEIGHTS_NAME))
+    """Where a single agent saves when the caller names no path.
+
+    Beside the server's mutable data files, never inside the installed
+    package: a read-only install fails the first save and a pip upgrade
+    deletes the weights (#1614).
+    """
+    from server import DATA_DIR
+
+    return os.path.join(DATA_DIR, WEIGHTS_NAME)
 
 
 def sidecar_path(weights):
@@ -443,7 +449,8 @@ def read_farm_state(weights, model_steps, window):
             if int(saved_model) == int(model_steps) and saved >= int(model_steps):
                 return saved, int(state.get("last_save_step", -1))
             return None
-        if 0 <= saved - int(model_steps) <= max(1, int(window)):
+        # A zero window is zero tolerance (an exact match), not one step.
+        if 0 <= saved - int(model_steps) <= max(0, int(window)):
             return saved, int(state.get("last_save_step", -1))
     except (ValueError, TypeError, AttributeError):
         pass

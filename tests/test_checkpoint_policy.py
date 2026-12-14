@@ -9,6 +9,7 @@ once, through the checkpoint module's interface.
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -62,8 +63,9 @@ def test_sidecar_window(tmp):
     assert checkpoint.read_farm_state(weights, 100, 3) is None
     # A sidecar behind the model cannot lower the lifetime count.
     assert checkpoint.read_farm_state(weights, 105, 4) is None
-    # A zero window still tolerates one step.
-    assert checkpoint.read_farm_state(weights, 103, 0) == (104, 104)
+    # A zero window is zero tolerance: only an exact match is accepted.
+    assert checkpoint.read_farm_state(weights, 104, 0) == (104, 104)
+    assert checkpoint.read_farm_state(weights, 103, 0) is None
     # Foreign or torn sidecars are ignored, not raised.
     for payload in ("[1]", "{", '{"steps": "x"}'):
         with open(checkpoint.sidecar_path(weights), "w") as handle:
@@ -514,10 +516,38 @@ if HAVE_TORCH:
         print("FAILED_LOAD_ROLLBACK_OK")
 
 
+def test_default_weights_path_is_not_in_the_package(tmp):
+    """#1614: a pip install must not write its weights into site-packages.
+    Mutable state follows the server's data dir (TEXTMMO_DATA_DIR or cwd)."""
+    env = dict(os.environ)
+    data_dir = os.path.join(tmp, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    # cwd and the env var differ, so the probe pins DATA_DIR, not cwd.
+    env["TEXTMMO_DATA_DIR"] = data_dir
+    env["PYTHONPATH"] = os.pathsep.join(
+        [ROOT, os.path.join(ROOT, "ml"), os.path.join(ROOT, "torch_agents")]
+    )
+    code = "import checkpoint; print(checkpoint.default_weights_path())"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    path = proc.stdout.strip().splitlines()[-1]
+    assert os.path.dirname(path) == os.path.abspath(data_dir), path
+    package = os.path.abspath(os.path.join(ROOT, "torch_agents"))
+    assert not os.path.abspath(path).startswith(package + os.sep), path
+    print("DEFAULT_WEIGHTS_OUTSIDE_PACKAGE_OK")
+
+
 with tempfile.TemporaryDirectory() as folder:
     test_device_policy()
     test_device_policy_without_torch()
     test_sidecar_window(folder)
+    test_default_weights_path_is_not_in_the_package(folder)
     test_rnd_stats_reconcile_once()
     test_frozen_dims()
     test_unversioned_is_format_one()

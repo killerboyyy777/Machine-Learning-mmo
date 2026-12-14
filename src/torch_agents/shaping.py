@@ -56,6 +56,7 @@ class TransitionShaper:
         The agent supplies the intrinsic weights and the RND bonus, so the
         farm and the single-agent loop score a transition with one policy.
         """
+        info = info or {}
         gold = float(next_obs.get("gold_raw", self.prev_gold))
         gold_delta = gold - self.prev_gold
         self.prev_gold = gold
@@ -70,7 +71,7 @@ class TransitionShaper:
         # flows through the quest head and the real reward.
         cur_inv = set(next_obs.get("inv_names", []) or [])
         new_items = cur_inv - self.prev_inventory
-        qinfo = (info or {}).get("quest") or {}
+        qinfo = info.get("quest") or {}
         if qinfo.get("crafted_charm"):
             loot_delta = float(quest_charm_net())
         else:
@@ -85,7 +86,7 @@ class TransitionShaper:
         # - our listing filled by someone else: exact after-tax net, credited
         #   only out of gold the purse actually received, so a cancel or
         #   expiry is not booked as a sale (#1421).
-        fill = (info or {}).get("market_fill") or {}
+        fill = info.get("market_fill") or {}
         buy_cost = 0.0
         if fill.get("side") == "buy" and fill.get("cost", 0.0) > 0:
             buy_cost = float(fill["cost"])
