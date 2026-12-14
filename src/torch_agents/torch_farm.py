@@ -142,8 +142,8 @@ class TorchFarm:
         # The broadcast above is rank 0's resume view, so every rank reads
         # the sidecar from it: one rank's failed read must not change the
         # shared step budget.
-        if (not loaded_best or self.dist.config.is_distributed) and os.path.exists(
-            args.weights
+        if (not loaded_best or self.dist.config.is_distributed) and (
+            checkpoint.weights_present(args.weights)
         ):
             resumed = checkpoint.read_farm_state(
                 args.weights, self.agent.t_step, getattr(args, "agents", 0)
@@ -770,12 +770,12 @@ def parse_args():
     args.weights = (
         os.path.abspath(args.weights)
         if args.weights
-        else os.path.join(here, "ml_farm_weights.json")
+        else os.path.join(here, checkpoint.FARM_WEIGHTS_NAME)
     )
     args.best_weights = (
         os.path.abspath(args.best_weights)
         if args.best_weights
-        else os.path.join(here, "ml_farm_best.json")
+        else os.path.join(here, checkpoint.FARM_BEST_NAME)
     )
     # Seed before any network is built: torch_farm constructs the shared DQN
     # from args, so seeding after main_async would be one init too late.

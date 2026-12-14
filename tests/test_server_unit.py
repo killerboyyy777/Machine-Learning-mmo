@@ -686,14 +686,14 @@ def training_launch_check(folder):
     assert argv[argv.index("--steps") + 1] == "0"
     # A resolved checkpoint is absolute, and build_argv must not re-root it.
     weights = argv[argv.index("--weights") + 1]
-    assert os.path.isabs(weights) and weights.endswith("ml_farm_weights.json"), weights
+    assert os.path.isabs(weights) and weights.endswith("ml_farm_weights.pt"), weights
     # The default names match torch_farm.py's own fallback (ml_farm_*), so a
     # dashboard fleet and a CLI fleet resume each other instead of diverging.
     assert values["weights"].endswith(
-        os.path.join("torch_agents", "ml_farm_weights.json")
+        os.path.join("torch_agents", "ml_farm_weights.pt")
     )
     assert values["best_weights"].endswith(
-        os.path.join("torch_agents", "ml_farm_best.json")
+        os.path.join("torch_agents", "ml_farm_best.pt")
     )
     # No --url unless the caller supplies one; then exactly one.
     assert "--url" not in argv
@@ -766,7 +766,7 @@ def training_launch_check(folder):
 
     # A label is shown on a LAN dashboard, so it may never carry a host path.
     label = launcher.label(argv)
-    assert ROOT not in label and "ml_farm_weights.json" in label, label
+    assert ROOT not in label and "ml_farm_weights.pt" in label, label
 
     # --- the server-side service -------------------------------------------
     status = srv._train_payload()
