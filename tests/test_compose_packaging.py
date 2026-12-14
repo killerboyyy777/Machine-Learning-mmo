@@ -168,4 +168,30 @@ for relative in ("harness/bridge.py", "ml/plugins/scripted.py"):
     assert (ROOT / "src" / relative).is_file(), f"{relative} missing from repo"
 print("DOCKERFILE_HARNESS_PLUGINS_OK")
 
+# #1638: the image build is reproducible. The base image is pinned by
+# digest, and pip installs the hashed lock instead of resolving at build time.
+assert re.search(
+    r"^FROM \S+@sha256:[0-9a-f]{64}$", DOCKERFILE, re.M
+), "Dockerfile base image is not digest-pinned"
+assert (
+    "RUN pip install --no-cache-dir --require-hashes -r requirements-docker.txt"
+    in DOCKERFILE
+), "Dockerfile no longer installs the hashed lock"
+LOCK = (ROOT / "requirements-docker.txt").read_text(encoding="utf-8")
+REQUIREMENTS = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+lock_entries = re.findall(
+    r"^([A-Za-z0-9_.-]+)==(\S+) \\\n((?:    --hash=sha256:[0-9a-f]{64}(?: \\)?\n)+)",
+    LOCK,
+    re.M,
+)
+locked = {name: version for name, version, _ in lock_entries}
+assert len(lock_entries) == len(locked), "duplicate package in the docker lock"
+hashes = sum(block.count("--hash=sha256:") for _, _, block in lock_entries)
+assert hashes == LOCK.count("--hash=sha256:"), "unparsed lock entry"
+for name, version in re.findall(r"^([A-Za-z0-9_.-]+)==(\S+)", REQUIREMENTS, re.M):
+    assert (
+        locked.get(name) == version
+    ), f"{name} drifted: requirements.txt has {version}, lock has {locked.get(name)}"
+print("DOCKER_LOCK_OK")
+
 print("ALL_COMPOSE_PACKAGING_OK")
