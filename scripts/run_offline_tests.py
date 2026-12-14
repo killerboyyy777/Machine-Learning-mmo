@@ -16,6 +16,7 @@ Usage:
 
 import argparse
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -26,8 +27,11 @@ RUN_STEP = re.compile(r"^      - run: (python tests/\S+)$", re.MULTILINE)
 
 
 def offline_commands(text):
-    offline = text.split("  offline:", 1)[1].split("\n  live:", 1)[0]
-    return RUN_STEP.findall(offline)
+    start = text.find("  offline:")
+    end = text.find("\n  live:", start + 1)
+    if start < 0 or end < 0:
+        return []
+    return RUN_STEP.findall(text[start:end])
 
 
 def main(argv=None):
@@ -39,15 +43,21 @@ def main(argv=None):
     parser.add_argument("filters", nargs="*", help="only commands containing a filter")
     args = parser.parse_args(argv)
     commands = offline_commands(WORKFLOW.read_text(encoding="utf-8"))
+    if not commands:
+        print("no offline commands found in " + str(WORKFLOW))
+        return 1
     if args.filters:
         commands = [c for c in commands if any(f in c for f in args.filters)]
+        if not commands:
+            print("no offline command matches: " + " ".join(args.filters))
+            return 1
     if args.list:
         print("\n".join(commands))
         return 0
     failed = []
     for command in commands:
         print("+ " + command, flush=True)
-        code = subprocess.call(command, cwd=ROOT, shell=True)
+        code = subprocess.call(shlex.split(command), cwd=ROOT)
         if code:
             failed.append(command)
             if not args.keep_going:

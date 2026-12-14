@@ -276,8 +276,8 @@ def test_every_test_script_is_wired():
     assert not missing_node, "node tests without a CI step: " + ", ".join(missing_node)
 
     # Helper modules are wired under another command (torchrun) or imported
-    # by a test suite, so match the bare module name anywhere in tests.yml or
-    # in a test module instead of requiring a `python tests/<name>` step.
+    # by a test suite. Match whole tokens, and imports only, so a name that
+    # merely appears inside another filename or a comment does not count.
     helpers = {
         p.name for p in (ROOT / "tests").glob("*.py") if not p.name.startswith("test_")
     }
@@ -287,8 +287,8 @@ def test_every_test_script_is_wired():
     unwired = sorted(
         name
         for name in helpers
-        if name not in workflow
-        and not re.search(r"\b" + re.escape(name[:-3]) + r"\b", sources)
+        if not re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", workflow)
+        and not re.search(r"(?:from|import)\s+" + re.escape(name[:-3]) + r"\b", sources)
     )
     assert not unwired, "helper scripts never run or imported: " + ", ".join(unwired)
     print("TEST_SCRIPT_COVERAGE_OK")
@@ -302,10 +302,22 @@ def test_offline_runner_matches_workflow():
     finally:
         sys.path.pop(0)
     workflow = _workflow("tests.yml")
-    offline = workflow.split("  offline:", 1)[1].split("\n  live:", 1)[0]
+    parts = workflow.split("  offline:", 1)
+    assert len(parts) == 2, "tests.yml has no offline job"
+    offline = parts[1].split("\n  live:", 1)[0]
     expected = re.findall(r"^      - run: (python tests/\S+)$", offline, re.MULTILINE)
     assert expected, "the offline job runs no test commands"
     assert run_offline_tests.offline_commands(workflow) == expected
+    # Every other run step is setup (dependency install or a prepared temp
+    # dir); anything else would silently not run locally.
+    setup = [
+        line
+        for line in re.findall(r"^      - run: (.+)$", offline, re.MULTILINE)
+        if line not in expected
+    ]
+    assert all(
+        line.startswith("pip install") or line.startswith("mkdir ") for line in setup
+    ), setup
     print("OFFLINE_RUNNER_OK")
 
 
