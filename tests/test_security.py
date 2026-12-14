@@ -175,11 +175,11 @@ async def main():
     srv.send = fake_send
     try:
         # --- 1. claimed name cannot be taken over without a token -----------
-        # Owner took a token-less first login on an open server, served the
-        # starting purse, then went away. Attacker relogs with the same name and
-        # no token: the login must be rejected, not treated as unowned.
+        # Owner claimed the name with a token, served the starting purse, then
+        # went away. Attacker relogs with the same name and no token: the login
+        # must be rejected, not treated as unowned.
         victim = srv.Player(ws=FakeWS(), id=92001, name="", logged_in=False)
-        await srv.cmd_login(victim, {"name": "TakeoverVictim"})
+        await srv.cmd_login(victim, {"name": "TakeoverVictim", "token": "owner-secret"})
         assert (
             srv.get_score_entry("TakeoverVictim").get("starting_purse_claimed") is True
         )
@@ -196,6 +196,41 @@ async def main():
         assert "protected by a token" in texts()[-1], texts()
         unplayer(attacker)
         drop_entry("TakeoverVictim")
+
+        # --- 1b. an unproved server-issued token is reclaimable (#1687) -----
+        # The welcome may never reach the client, so the issued token is only
+        # pending until a login proves it. A tokenless relogin replaces it;
+        # once a client proves one, the name is protected again.
+        lost = srv.Player(ws=FakeWS(), id=92101, name="", logged_in=False)
+        await srv.cmd_login(lost, {"name": "WelcomeLost"})
+        lost_entry = srv.get_score_entry("WelcomeLost")
+        assert lost_entry.get("auth_token_unconfirmed") is True, lost_entry
+        unplayer(lost)
+        srv.name_owners.pop("welcomelost", None)
+
+        INBOX.clear()
+        retry = srv.Player(ws=FakeWS(), id=92102, name="", logged_in=False)
+        await srv.cmd_login(retry, {"name": "WelcomeLost"})
+        assert retry.logged_in, "an unproved token must not lock the account"
+        fresh = next(m for m in INBOX if m.get("type") == "welcome").get("auth_token")
+        assert fresh, INBOX
+        unplayer(retry)
+        srv.name_owners.pop("welcomelost", None)
+
+        prove = srv.Player(ws=FakeWS(), id=92103, name="", logged_in=False)
+        await srv.cmd_login(prove, {"name": "WelcomeLost", "token": fresh})
+        assert prove.logged_in, "the delivered token must work"
+        assert not lost_entry.get("auth_token_unconfirmed"), lost_entry
+        unplayer(prove)
+        srv.name_owners.pop("welcomelost", None)
+
+        INBOX.clear()
+        blocked = srv.Player(ws=FakeWS(), id=92104, name="", logged_in=False)
+        await srv.cmd_login(blocked, {"name": "WelcomeLost"})
+        assert not blocked.logged_in, "a proved token must protect the name"
+        assert "protected by a token" in texts()[-1], texts()
+        unplayer(blocked)
+        drop_entry("WelcomeLost")
 
         # --- 2. tokened owner relog and wrong-token probe -------------------
         owner = srv.Player(ws=FakeWS(), id=92003, name="", logged_in=False)
