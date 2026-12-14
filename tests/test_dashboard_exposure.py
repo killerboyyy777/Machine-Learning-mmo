@@ -6,8 +6,10 @@ test compiles the stream method out of server.py with a gated queue.
 """
 
 import ast
+import http.client
 import io
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -215,8 +217,187 @@ def test_exposure_wiring():
     print("EXPOSURE_WIRING_OK")
 
 
+def test_gate_helpers():
+    # #1581: the dashboard compares the Origin port; the GM stream keeps
+    # accepting any loopback port so an SSH tunnel on another port still works.
+    assert srv._loopback_origin("http://127.0.0.1:8766", 8766)
+    assert not srv._loopback_origin("http://127.0.0.1:9999", 8766)
+    assert srv._loopback_origin("http://127.0.0.1:9999")
+    assert srv._loopback_origin("http://localhost:8766", 8766)
+    assert not srv._loopback_origin("http://evil.com:8766", 8766)
+    # #1585: the Host rule only applies to a loopback bind.
+    assert srv._loopback_host("evil.com", "0.0.0.0")
+    assert not srv._loopback_host("evil.com", "127.0.0.1")
+    assert srv._loopback_host("localhost:8766", "127.0.0.1")
+    print("DASHBOARD_GATE_HELPERS_OK")
+
+
+def _free_port():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def _http(port, method, path, headers=None, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        conn.close()
+
+
+def _raw_exchange(port, payload, wait=2.0):
+    conn = socket.create_connection(("127.0.0.1", port), timeout=wait)
+    try:
+        conn.sendall(payload)
+        conn.settimeout(wait)
+        data = b""
+        try:
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+        return data
+    finally:
+        conn.close()
+
+
+def _with_dashboard(probe):
+    """Run probe(port) against a real dashboard on a scratch port.
+
+    These are wire-level gates (#1579-#1585), so the request has to travel
+    through the handler. The socket timeout is lowered to 1 s for the test.
+    """
+    port = _free_port()
+    saved = (
+        srv.HTTP_HOST,
+        srv.HTTP_PORT,
+        getattr(srv, "DASHBOARD_REQUEST_TIMEOUT", 10),
+    )
+    srv.HTTP_HOST, srv.HTTP_PORT = "127.0.0.1", port
+    srv.DASHBOARD_REQUEST_TIMEOUT = 1
+    srv.start_dashboard()
+    try:
+        probe(port)
+    finally:
+        srv.HTTP_HOST, srv.HTTP_PORT, srv.DASHBOARD_REQUEST_TIMEOUT = saved
+
+
+def test_dashboard_framing_host_origin():
+    def probe(port):
+        # #1579: no framing, on JSON and on the HTML page.
+        status, headers, _ = _http(port, "GET", "/health")
+        assert status == 200, status
+        assert headers.get("X-Frame-Options") == "DENY", headers
+        assert "frame-ancestors 'none'" in headers.get(
+            "Content-Security-Policy", ""
+        ), headers
+        status, headers, _ = _http(port, "GET", "/")
+        assert status == 200 and headers.get("X-Frame-Options") == "DENY", headers
+
+        # #1585: a loopback bind refuses a rebinding Host, keeps real ones.
+        status, _, body = _http(port, "GET", "/api/state", headers={"Host": "evil.com"})
+        assert status == 403, (status, body)
+        status, _, _ = _http(
+            port, "GET", "/health", headers={"Host": f"localhost:{port}"}
+        )
+        assert status == 200, status
+        status, _, _ = _http(port, "GET", "/health", headers={"Host": "127.0.0.1"})
+        assert status == 200, status
+
+        # #1581: the Origin port is part of the identity.
+        status, _, body = _http(
+            port,
+            "POST",
+            "/api/config",
+            headers={
+                "Origin": f"http://127.0.0.1:{port + 1}",
+                "Content-Type": "application/json",
+            },
+            body=b"{}",
+        )
+        assert status == 403, (status, body)
+        status, _, _ = _http(
+            port,
+            "POST",
+            "/api/config",
+            headers={
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "text/plain",
+            },
+            body=b"{}",
+        )
+        assert status == 415, status
+
+    _with_dashboard(probe)
+    print("DASHBOARD_FRAMING_HOST_ORIGIN_OK")
+
+
+def test_dashboard_unread_body_closes():
+    def probe(port):
+        # #1580: a refused POST with a body closes instead of parsing the body
+        # as the next request. Without the fix this answers 415 then 200 with
+        # the health body on the same connection.
+        smuggled = (
+            b"POST /api/config HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Content-Length: 33\r\n"
+            b"\r\n"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, smuggled)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+        assert b'"status": "ok"' not in data, data
+
+        # The same for a chunked body: refused outright, never framed onward.
+        chunked = (
+            b"POST /api/config HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"\r\n"
+            b"0\r\n\r\n"
+        )
+        data = _raw_exchange(port, chunked)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+        assert b"chunked bodies are not supported" in data, data
+
+    _with_dashboard(probe)
+    print("DASHBOARD_UNREAD_BODY_OK")
+
+
+def test_dashboard_slow_request_timeout():
+    def probe(port):
+        # #1582: a half-sent request line is dropped by the socket timeout
+        # (lowered to 1 s for the test) instead of pinning a thread forever.
+        conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            conn.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n")
+            conn.settimeout(5)
+            started = time.monotonic()
+            assert conn.recv(1024) == b"", "half request was not dropped"
+            assert time.monotonic() - started < 4, "timeout was not applied"
+        finally:
+            conn.close()
+
+    _with_dashboard(probe)
+    print("DASHBOARD_SLOW_REQUEST_OK")
+
+
 if __name__ == "__main__":
     test_bind_defaults()
     test_activity_stream_per_client_quota()
     test_exposure_wiring()
+    test_gate_helpers()
+    test_dashboard_framing_host_origin()
+    test_dashboard_unread_body_closes()
+    test_dashboard_slow_request_timeout()
     print("DASHBOARD_EXPOSURE_OK")
