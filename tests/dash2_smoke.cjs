@@ -253,6 +253,23 @@ vm.runInContext("renderMarket", sandbox)(live.market);
 const oDesc = els["orders"]._html;
 if (!oDesc.includes(">9<") || !oDesc.includes(">12<") ||
     oDesc.indexOf(">9<") < oDesc.indexOf(">12<")) { failed++; console.error("FAIL orders flip not price-desc"); }
+// Posted cells show an age, not raw epoch seconds; ts stays the sort key (#1723).
+const nowSec = Math.floor(Date.now() / 1000);
+vm.runInContext("renderMarket", sandbox)({
+  treasury: 0, history: [],
+  orders: [{ id: 7, item: "Herb", price: 3, seller: "S", ts: nowSec - 120 }],
+  bids: [{ id: 8, item: "Herb", price: 2, buyer: "B", ts: nowSec - 3600 }],
+});
+if (!els["orders"]._html.includes("2m ago") ||
+    els["orders"]._html.includes(String(nowSec - 120))) {
+  failed++; console.error("FAIL order posted not an age: " + els["orders"]._html);
+}
+if (!els["bidOrders"]._html.includes("1h ago") ||
+    els["bidOrders"]._html.includes(String(nowSec - 3600))) {
+  failed++; console.error("FAIL bid posted not an age: " + els["bidOrders"]._html);
+}
+vm.runInContext('delete sortState["orders"]', sandbox);
+vm.runInContext("renderMarket", sandbox)(live.market);
 // Tournament view (#1322): bracket, standings and closed seasons render from
 // the arena snapshot, and the legend names the season.
 const bracketHtml = els["arenaBrackets"]._html;
@@ -588,6 +605,15 @@ const escNote = vm.runInContext("bestRunNote", sandbox)(
   "score", true);
 if (escNote.includes("&amp;") || escNote.includes("&lt;")) {
   failed++; console.error("FAIL bestRunNote double-escapes: " + escNote);
+}
+// A tie at the top counts only the runs sharing the top value (#1722).
+const tieNote = vm.runInContext("bestRunNote", sandbox)(
+  [{ run_id: "a", metrics: { score: 10 } },
+   { run_id: "b", metrics: { score: 10 } },
+   { run_id: "c", metrics: { score: 5 } }],
+  "score", true);
+if (tieNote !== "a ties 1 other run on score at 10") {
+  failed++; console.error("FAIL bestRunNote tie count: " + tieNote);
 }
 // ...and switching to a loss metric must flip it, not keep crowning the same
 // run, since the direction comes from the server rather than the column name.
