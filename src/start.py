@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -478,7 +479,11 @@ def _torch_done_code(path):
 def cmd_torch_batch_loop(args):
     steps = args.steps if args.steps >= 1 else 2000
     rounds = max(args.rounds, 0)
-    run_dir = tempfile.mkdtemp(prefix="textmmo_torch_batch_")
+    # One stable root, wiped per run: mkdtemp left a directory behind after
+    # every run, including a clean one (#1622).
+    run_dir = os.path.join(tempfile.gettempdir(), "textmmo_torch_batch")
+    shutil.rmtree(run_dir, ignore_errors=True)
+    os.makedirs(run_dir, exist_ok=True)
     print("=" * 60)
     print(" Torch Agent Batch Loop")
     print("=" * 60)
