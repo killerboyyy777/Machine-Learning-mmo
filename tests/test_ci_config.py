@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -523,6 +524,8 @@ def test_docs_guard_rejects_disabled_checks(root=None):
     with tempfile.TemporaryDirectory() as tmp:
         for sub in (".github", "tests", "scripts"):
             shutil.copytree(base / sub, Path(tmp) / sub)
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            shutil.copy2(base / name, Path(tmp) / name)
         proc = subprocess.run(
             [sys.executable, "tests/test_ci_config.py"],
             cwd=tmp,
@@ -535,6 +538,8 @@ def test_docs_guard_rejects_disabled_checks(root=None):
         with tempfile.TemporaryDirectory() as tmp:
             for sub in (".github", "tests", "scripts"):
                 shutil.copytree(base / sub, Path(tmp) / sub)
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                shutil.copy2(base / name, Path(tmp) / name)
             workflow = Path(tmp) / ".github" / "workflows" / "docs.yml"
             text = workflow.read_text(encoding="utf-8")
             changed = text.replace(old, new)
@@ -688,6 +693,28 @@ def test_bundle_target_architecture():
     print("BUNDLE_TARGET_ARCH_OK")
 
 
+def test_bundle_ships_license():
+    """#1629: the binary bundle carries the license and third-party notices."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_bundle
+    finally:
+        sys.path.pop(0)
+    with tempfile.TemporaryDirectory() as tmp:
+        dist = Path(tmp)
+        exe = dist / "small-text-mmo"
+        exe.write_bytes(b"exe")
+        with patch.object(build_bundle, "DIST", dist):
+            build_bundle.package(exe, "test-target", "0.0.0")
+        zip_path = dist / "small-text-mmo-0.0.0-test-target.zip"
+        with zipfile.ZipFile(zip_path) as archive:
+            names = set(archive.namelist())
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                assert name in names, (name, names)
+                assert archive.read(name) == (ROOT / name).read_bytes(), name
+    print("BUNDLE_NOTICES_OK")
+
+
 def test_protection_script_resolves_ruleset():
     """#1345: the ruleset is found by name, then updated or created."""
     text = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
@@ -728,5 +755,6 @@ if __name__ == "__main__":
     test_release_bundle_assets()
     test_release_preflight_gates_publications()
     test_bundle_target_architecture()
+    test_bundle_ships_license()
     test_protection_script_resolves_ruleset()
     print("CI_CONFIG_OK")

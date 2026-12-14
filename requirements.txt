@@ -11,8 +11,10 @@
 websockets==17.4
 
 # Rich - only for `src/tui/`, the ssh terminal UI that reads the same
-# `/api/state` snapshot the browser dashboard polls. Not imported by
-# src/server.py, src/ml/, src/torch_agents/ or the tests that don't touch the TUI:
+# `/api/state` snapshot the browser dashboard polls. The package declares it
+# as the optional `tui` extra (`pip install small-text-mmo-engine[tui]`), and
+# it is not imported by src/server.py, src/ml/, src/torch_agents/ or the tests
+# that don't touch the TUI:
 #     pip install -r requirements.txt
 # is the only install step for `python -m tui`.
 rich==15.0.0
