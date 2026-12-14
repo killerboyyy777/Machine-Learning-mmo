@@ -262,14 +262,15 @@ def step_cost_known(manifest, input_tokens, output_tokens):
     """(cost, priced): priced is False when a nonzero price has no token count.
 
     A missing count cannot be treated as free: the spend would be unknown and
-    the cap unenforceable, so a recording must stop instead.
+    the cap unenforceable, so a recording must stop instead. The cost still
+    includes whatever side is known, so an unpriced step is a floor, not zero.
     """
     prices = manifest["unit_prices"]
-    if prices["input_per_mtok_usd"] > 0 and input_tokens is None:
-        return 0.0, False
-    if prices["output_per_mtok_usd"] > 0 and output_tokens is None:
-        return 0.0, False
-    return step_cost(manifest, input_tokens, output_tokens), True
+    priced = not (
+        (prices["input_per_mtok_usd"] > 0 and input_tokens is None)
+        or (prices["output_per_mtok_usd"] > 0 and output_tokens is None)
+    )
+    return step_cost(manifest, input_tokens, output_tokens), priced
 
 
 def _same_action(left, right):
@@ -328,11 +329,12 @@ def _candidate_report(name, actions, stats, prefix, manifest):
             matched += 1
             matched_reward += step.get("reward") or 0.0
         used_in, used_out = usage_tokens(row)
-        if used_in is None and used_out is None:
+        step_usd, priced = step_cost_known(manifest, used_in, used_out)
+        if not priced:
             usage_missing += 1
         input_tokens += used_in or 0
         output_tokens += used_out or 0
-        cost += step_cost(manifest, used_in, used_out)
+        cost += step_usd
     steps = len(prefix)
     return {
         "name": name,
@@ -346,6 +348,9 @@ def _candidate_report(name, actions, stats, prefix, manifest):
         "output_tokens": output_tokens,
         "usage_missing": usage_missing,
         "cost_usd": _round(cost),
+        # Missing usage counts as zero in the sum, so the figure is a floor
+        # when any step could not be priced, never an exact cost.
+        "cost_is_lower_bound": usage_missing > 0,
         "cost_cap_usd": manifest["max_cost_usd"],
         "over_cap": cost > manifest["max_cost_usd"],
         "cost_per_matched_step": _round(cost / matched) if matched else None,
@@ -392,6 +397,11 @@ def compare(trace_steps, candidates, manifest, budget_s=DEFAULT_BUDGET_S):
             notes.append(
                 f"candidate {report['name']} has no action for "
                 f"{report['steps'] - report['covered']} step(s)"
+            )
+        if report["cost_is_lower_bound"]:
+            notes.append(
+                f"candidate {report['name']} cost is a lower bound: "
+                f"{report['usage_missing']} step(s) have no token usage"
             )
     return {
         "schema": REPORT_SCHEMA,
