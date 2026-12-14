@@ -45,9 +45,9 @@ class FakePopen:
         return self
 
 
-def _run_loop(rounds, on_sleep):
+def _run_loop(rounds, on_sleep, url="ws://127.0.0.1:1"):
     """Drive cmd_torch_batch_loop with scripted workers and sleep."""
-    args = types.SimpleNamespace(url="ws://127.0.0.1:1", steps=1, rounds=rounds)
+    args = types.SimpleNamespace(url=url, steps=1, rounds=rounds)
     created = []
     killed = []
 
@@ -180,6 +180,40 @@ def test_ctrl_c_stops_live_workers():
     assert len(created) == 4 and len(killed) == 4, (created, killed)
     assert "Stopping loop and current agents" in out, out
     print("CTRL_C_OK")
+
+
+def test_banners_report_configured_url_and_agents():
+    """#1619: banners must not hardcode the default endpoint or agent count."""
+    captured = []
+
+    def fake_run_child(script, args, env_extra=None, banner_lines=()):
+        captured.append("\n".join(banner_lines))
+        return 0
+
+    with patch.object(start, "run_child", fake_run_child):
+        for extra in (["--agents", "7"], ["--agents=3"]):
+            code = start.cmd_torch_farm(
+                types.SimpleNamespace(url="ws://127.0.0.1:9999", extra=extra)
+            )
+            assert code == 0, code
+    assert "ws://127.0.0.1:9999" in captured[0], captured[0]
+    assert "Agents: 7" in captured[0], captured[0]
+    assert "Agents: 3" in captured[1], captured[1]
+    assert "Four agents" not in captured[0], captured[0]
+
+    def on_sleep(created, seconds):
+        for _name, proc, done, _log in created:
+            with open(done, "w") as marker:
+                marker.write("0")
+            proc.returncode = 0
+
+    code, _created, _killed, out, err = _run_loop(
+        1, on_sleep, url="ws://127.0.0.1:9999"
+    )
+    assert code == 0, (code, err)
+    assert "ws://127.0.0.1:9999" in out, out
+    assert "ws://localhost:8765" not in out, out
+    print("BANNERS_OK")
 
 
 def test_spawn_dqn_child_records_pid_and_env():
@@ -345,6 +379,7 @@ if __name__ == "__main__":
     test_all_zero_markers_advance()
     test_exited_worker_without_marker_fails_batch()
     test_ctrl_c_stops_live_workers()
+    test_banners_report_configured_url_and_agents()
     test_spawn_dqn_child_records_pid_and_env()
     test_worker_owns_dqn_child()
     test_log_root_is_stable_across_runs()

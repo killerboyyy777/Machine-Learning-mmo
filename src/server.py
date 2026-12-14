@@ -1,4 +1,4 @@
-"""Small Text MMO Engine 0.5 — instanced party dungeons, parties, player
+"""Small Text MMO Engine 0.5 - instanced party dungeons, parties, player
 market with GM treasury, leveling, repeatable quests, gathering nodes,
 crafted buffs, ammo variants, and escrowed player commissions.
 
@@ -352,7 +352,7 @@ DUNGEON_ATK_GROWTH = 0.5
 # stairs simply crumble; guards already outscale players well before it.
 DUNGEON_MAX_FLOOR = 50
 # The last floor is home to a fixed boss instead of formula guards. Its
-# stats are deliberately off-formula (the ×1.35/×1.5 curve would be absurd
+# stats are deliberately off-formula (the x1.35/x1.5 curve would be absurd
 # at floor 50) and it respawns slowly so its trophy stays prestigious.
 WARDEN_HP = 350
 WARDEN_ATK = 28
@@ -8656,14 +8656,14 @@ async def cmd_take(player, msg):
 
 
 async def cmd_drop(player, msg):
-    """Shed load onto the ground — but only when the pack is actually full.
+    """Shed load onto the ground - but only when the pack is actually full.
     Drop exists solely to make room, so below the cap it refuses."""
     if not _pack_full(player):
         await send(
             player,
             {
                 "type": "error",
-                "text": f"Your pack isn't full — drop is only for making room ({_inventory_units(player)}/{_inventory_cap(player)} units).",
+                "text": f"Your pack isn't full - drop is only for making room ({_inventory_units(player)}/{_inventory_cap(player)} units).",
             },
         )
         return
@@ -14248,7 +14248,7 @@ async def cmd_quest(player, msg):
             else:
                 state = "available"
             lines.append(
-                f"{qid}: {q['giver_name']} in {ROOMS[q['room']]['name']} — "
+                f"{qid}: {q['giver_name']} in {ROOMS[q['room']]['name']} - "
                 f"{q.get('brief', q['objective'])} "
                 f"(reward {q['reward_xp']} XP + {q['reward_gold']} gold) [{state}]"
             )
@@ -18823,7 +18823,7 @@ def start_dashboard():
 
 
 # ---------------------------------------------------------------------------
-# Standing guild bounties (#337) — world-state-posted commissions from the
+# Standing guild bounties (#337) - world-state-posted commissions from the
 # Adventurers Guild, funded by earmarked treasury gold. One open bounty per
 # family; expiry refunds the escrow to the treasury. Runs on the npc_ai_loop
 # tick with its own 60s throttle. Payouts are priced NET of death drain:
@@ -18881,7 +18881,7 @@ def tick_standing_bounties(now):
         if c.get("status") == "open" and c.get("standing")
     ]
     have = {c.get("standing") for c in live}
-    # FAMILY 1: overpopulation — a hostile template with >= threshold alive.
+    # FAMILY 1: overpopulation - a hostile template with >= threshold alive.
     if BOUNTY_OVERPOP_ENABLED:
         counts = {}
         names = {}
@@ -18907,7 +18907,7 @@ def tick_standing_bounties(now):
                     BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_XP,
                     now,
                 )
-    # FAMILY 2: price spikes — a resting ask >= MULT x merchant price points
+    # FAMILY 2: price spikes - a resting ask >= MULT x merchant price points
     # at its loot-source mob.
     if BOUNTY_PRICESPIKE_ENABLED:
         merchant = {}
@@ -18953,7 +18953,7 @@ def tick_standing_bounties(now):
                     BOUNTY_PRICESPIKE_KILLS * BOUNTY_PRICESPIKE_PAYOUT_XP,
                     now,
                 )
-    # FAMILY 3: undelved floors — a live dungeon with uncleared floors.
+    # FAMILY 3: undelved floors - a live dungeon with uncleared floors.
     if BOUNTY_UNDELVED_ENABLED:
         key = "undelved"
         undelved = any(
@@ -18981,7 +18981,7 @@ def tick_standing_bounties(now):
 LEASH_RANGE = 5
 AGGRO_RANGE = 1
 
-# NPC AI loop — runs independently of any player connection
+# NPC AI loop - runs independently of any player connection
 # ---------------------------------------------------------------------------
 
 
@@ -19558,7 +19558,7 @@ async def _run_resilient(task_name, coro_factory):
             raise
         except Exception as e:
             print(
-                f"[{task_name}] crashed with {type(e).__name__}: {e} — "
+                f"[{task_name}] crashed with {type(e).__name__}: {e} - "
                 f"restarting in {TASK_RESTART_DELAY}s",
                 flush=True,
             )

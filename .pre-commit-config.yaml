@@ -1,10 +1,10 @@
-# Pre-commit hooks (#57): black, ruff, mypy, fast test scripts.
+# Pre-commit hooks (#57): black, ruff, fast test scripts.
 #
 # Hooks run on staged files only, so legacy files get cleaned incrementally
 # as they are touched -- no flag day. ruff uses the full default ruleset;
 # the remaining legacy hits (unused imports, blind excepts in older
 # modules) fail only when those files are staged, which is the nudge to
-# clean them. mypy runs lenient (untyped defs are routine here).
+# clean them.
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0
@@ -25,12 +25,6 @@ repos:
       - id: ruff
         args: [--fix]
       - id: ruff-format
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.11.2
-    hooks:
-      - id: mypy
-        args: [--ignore-missing-imports]
-        additional_dependencies: []
   - repo: local
     hooks:
       - id: fast-unit

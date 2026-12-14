@@ -45,6 +45,12 @@ def action_histogram(rows, agent_id=None, episode=None, incarnation=None):
         action = _action_key(row)
         if action is None:
             continue
+        try:
+            hash(action)
+        except TypeError:
+            # Transcript rows are written unvalidated, so a list action is
+            # skipped the same way a non-dict row is (#1617).
+            continue
         counts[action] = counts.get(action, 0) + 1
     return counts
 

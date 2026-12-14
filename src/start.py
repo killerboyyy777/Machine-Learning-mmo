@@ -279,7 +279,17 @@ def cmd_torch_bot(args):
     )
 
 
+def _extra_option(extra, name, default):
+    for index, token in enumerate(extra):
+        if token == name and index + 1 < len(extra):
+            return extra[index + 1]
+        if token.startswith(name + "="):
+            return token.split("=", 1)[1]
+    return default
+
+
 def cmd_torch_farm(args):
+    agents = _extra_option(args.extra, "--agents", "4")
     return run_child(
         os.path.join(HERE, "torch_agents", "torch_farm.py"),
         ["--url", args.url] + args.extra,
@@ -287,8 +297,8 @@ def cmd_torch_farm(args):
             "=" * 60,
             " Shared Torch DQN Farm",
             "=" * 60,
-            " Four agents share one policy and one checkpoint writer.",
-            " Server: ws://localhost:8765 (must be running first)",
+            f" Agents: {agents} (one policy, one checkpoint writer).",
+            f" Server: {args.url} (must be running first)",
             "",
         ),
     )
@@ -478,7 +488,7 @@ def cmd_torch_batch_loop(args):
     print(" Torch Agent Batch Loop")
     print("=" * 60)
     print()
-    print(" Server:       ws://localhost:8765 (must be running first)")
+    print(f" Server:       {args.url} (must be running first)")
     print(" Batch size:   4 concurrent agents")
     print(f" Steps/agent:  {steps}")
     print(f" Rounds:       {rounds} (0 = forever)")

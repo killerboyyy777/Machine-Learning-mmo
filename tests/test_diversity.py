@@ -108,6 +108,9 @@ def test_empty_and_edges():
     assert blank["n_steps"] == 0 and blank["mode_collapse"] is False
     assert blank["histogram"] == []
     assert summarize([{"action": None}, "garbage"])["n_steps"] == 0
+    # #1617: an unhashable action is skipped, not raised.
+    assert action_histogram([{"action": ["a"]}]) == {}
+    assert summarize([{"action": ["a"]}])["n_steps"] == 0
     print("DIVERSITY_EDGES_OK")
 
 

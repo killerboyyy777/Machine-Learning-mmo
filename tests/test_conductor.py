@@ -166,6 +166,8 @@ assert all(i >= 0 for i in intervals)
 assert 0.3 < sum(intervals) / len(intervals) < 2.0
 lifetimes = [geometric_lifetime(50) for _ in range(200)]
 assert all(lifetime >= 1 for lifetime in lifetimes)
+# #1615: a zero mean used to divide by zero at the first spawn.
+assert geometric_lifetime(0) >= 1
 assert 30 < sum(lifetimes) / len(lifetimes) < 80
 delays = list(wave_startup(25, 10, 5.0))
 assert len(delays) == 25
