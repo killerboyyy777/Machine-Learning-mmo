@@ -142,6 +142,28 @@ for phrase in (
 assert "- run: python tests/test_compose_packaging.py" in WORKFLOW, "not in CI"
 print("COMPOSE_COMMAND_OK")
 
+# #1724: the documented lock regeneration must fetch a wheel for every
+# platform docker-publish.yml builds, or the other architecture's hash is
+# silently dropped and the arm64 image fails --require-hashes.
+LOCK = (ROOT / "requirements-docker.txt").read_text(encoding="utf-8")
+PUBLISH = (ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(
+    encoding="utf-8"
+)
+platforms = re.search(r"platforms:\s*(\S+)", PUBLISH).group(1).split(",")
+arch_of = {"amd64": "x86_64", "arm64": "aarch64"}
+documented = LOCK.split("#     pip download", 1)[1].split("#     pip hash", 1)[0]
+assert "amd64 and arm64" in LOCK, "lock no longer names the published arches"
+tags = set(re.findall(r"--platform (manylinux\S+)", documented))
+for platform in platforms:
+    arch = arch_of[platform.split("/")[1]]
+    assert any(tag.endswith("_" + arch) for tag in tags), (platform, tags)
+# Both arches must list the same platform families, or one silently keeps
+# fewer wheel hashes than the other.
+x86 = {tag[: -len("_x86_64")] for tag in tags if tag.endswith("_x86_64")}
+arm = {tag[: -len("_aarch64")] for tag in tags if tag.endswith("_aarch64")}
+assert x86 == arm and x86, (sorted(x86), sorted(arm))
+print("DOCKER_LOCK_PLATFORMS_OK")
+
 # #816: the image must ship the top-level trees imported by probes, the
 # conductor and the botfarm entry point.
 assert "COPY src/ ./src/" in docker_lines, "Dockerfile lost COPY src/"

@@ -6,11 +6,14 @@
 # fails when the two disagree.
 #
 # Regenerate after changing requirements.txt, on the image platform (Linux,
-# CPython 3.14). docker-publish.yml builds amd64 and arm64, so keep the wheel
-# hash of both architectures:
+# CPython 3.14). docker-publish.yml builds amd64 and arm64, so the lock must
+# cover every platform that workflow builds, and the download must name all
+# of them or the other architecture's hash is silently dropped:
 #     pip download -r requirements.txt --only-binary :all: \
 #         --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 \
-#         --platform manylinux_2_28_x86_64 --python-version 3.14 \
+#         --platform manylinux_2_28_x86_64 \
+#         --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 \
+#         --platform manylinux_2_28_aarch64 --python-version 3.14 \
 #         --implementation cp --abi cp314 -d wheels
 #     pip hash wheels/*  # one --hash line per pin below
 markdown-it-py==4.3.0 \
