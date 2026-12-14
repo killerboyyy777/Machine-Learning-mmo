@@ -12,6 +12,8 @@ Real defects break a boundary the design assumes:
 - A way to reach GM control on port 8767 from a non-loopback peer. The GM handler closes every non-loopback connection regardless of the bind address.
 - A way to make the server leak resources behind `TEXTMMO_MAX_CONNECTIONS`. That is a hard cap on concurrent players, not a rate limit, and it has no per-IP or handshake throttle.
 
+The write gates trust the TCP peer address, so the dashboard must never be proxied. A reverse proxy or TCP forwarder on the same host makes every remote request look loopback and removes the only write gate. For remote access use an SSH tunnel or a VPN, which authenticate the user before the traffic reaches loopback. `TEXTMMO_HTTP_HOST` is for read-only LAN exposure, not for putting the write routes behind a proxy.
+
 Use **Security > Report a vulnerability** for those. Game balance problems, such as a profitable loop or a mob that cannot lose, are ordinary issues with reproduction steps, not security defects.
 
 ## What is not a defect

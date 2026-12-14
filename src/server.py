@@ -18385,6 +18385,11 @@ def _config_path(file_id):
     return _ML_CONFIG_FILE
 
 
+# Seconds a dashboard connection may sit idle or half-sent before its thread
+# is released (#1582).
+DASHBOARD_REQUEST_TIMEOUT = 10
+
+
 def _loopback_peer(host):
     """Loopback-only allowlist, same one the GM stream uses.
 
@@ -18405,12 +18410,17 @@ def _loopback_peer(host):
     return text.startswith("127.") and text.count(".") == 3
 
 
-def _loopback_origin(origin):
+def _loopback_origin(origin, port=None):
     """True when a browser Origin names this machine's own dashboard.
 
     A cross-origin page POSTing to the dashboard sends its own Origin and
     cannot forge it, so refusing everything else is what stops a page the
     operator happens to be browsing from rewriting their config.
+
+    port is the one the caller serves on (#1581), so a loopback Origin from
+    some other local service is refused. None skips that check for a caller
+    that takes any loopback page, such as the GM stream, whose console only
+    needs the host to be local.
     """
     from urllib.parse import urlsplit
 
@@ -18418,12 +18428,42 @@ def _loopback_origin(origin):
         parts = urlsplit(origin)
     except ValueError:
         return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    if port is not None:
+        try:
+            got = parts.port
+        except ValueError:
+            return False
+        if got is None:
+            got = 80 if parts.scheme == "http" else 443
+        if got != port:
+            return False
     host = parts.hostname or ""
     # The GM gate matches IPs only because remote_address is an IP tuple. An
     # Origin carries a hostname, so "localhost" has to be accepted here or the
     # operator's own dashboard refuses its own writes in the common case.
-    local = host == "localhost" or _loopback_peer(host)
-    return parts.scheme in ("http", "https") and local
+    return host == "localhost" or _loopback_peer(host)
+
+
+def _loopback_host(host_header, bind_host):
+    """True when a Host header cannot be a DNS-rebinding name (#1585).
+
+    A page at evil.com that rebinds the name to 127.0.0.1 reaches the
+    dashboard with `Host: evil.com`; reads need no auth, so the Host check is
+    the only thing that stops it reading player and market state. Enforced
+    only for a loopback bind: a wildcard bind is an explicit exposure
+    decision where any Host is legitimate.
+    """
+    if not _loopback_peer(bind_host) or not host_header:
+        return True
+    from urllib.parse import urlsplit
+
+    try:
+        name = urlsplit("//" + host_header).hostname or ""
+    except ValueError:
+        return False
+    return name == "localhost" or _loopback_peer(name)
 
 
 def _config_read(path):
@@ -18983,6 +19023,10 @@ def start_dashboard():
         # HTTP/1.1 keep-alive for everything (Content-Length is already
         # sent on all routes) + required framing for the SSE stream below.
         protocol_version = "HTTP/1.1"
+        # A peer that sends half a request line and stops must not pin its
+        # thread forever (#1582). StreamRequestHandler applies this to the
+        # socket, and handle_one_request drops the connection on timeout.
+        timeout = DASHBOARD_REQUEST_TIMEOUT
 
         def log_message(self, fmt, *args):
             if VERBOSE:
@@ -18993,6 +19037,11 @@ def start_dashboard():
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            # The dashboard is a control surface, not embeddable content
+            # (#1579): a framed copy lets a hostile page overlay its own
+            # controls on the Train and Save buttons.
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -19005,11 +19054,17 @@ def start_dashboard():
             Content-Length decides before a byte is read, so an enormous
             declared length costs nothing; refusing an oversized body closes
             the connection because the unread bytes would otherwise be parsed
-            as the next keep-alive request.
+            as the next keep-alive request (#1580).
             """
+            if self.headers.get("Transfer-Encoding"):
+                # Chunked framing is never read here, so the chunks would be
+                # parsed as the next request.
+                self.close_connection = True
+                return None, "chunked bodies are not supported"
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except (TypeError, ValueError):
+                self.close_connection = True
                 return None, "bad Content-Length"
             if length <= 0:
                 return None, "empty body"
@@ -19019,6 +19074,17 @@ def start_dashboard():
             return self.rfile.read(length), ""
 
         def do_GET(self):
+            if not _loopback_host(self.headers.get("Host"), HTTP_HOST):
+                self.close_connection = True
+                self.send_error(403)
+                return
+            if self.headers.get("Content-Length") not in (
+                None,
+                "0",
+            ) or self.headers.get("Transfer-Encoding"):
+                # No GET route reads a body; leaving one in rfile would let it
+                # be parsed as the next request (#1580).
+                self.close_connection = True
             path = self.path.split("?")[0]
             if path == "/api/state":
                 state = world_snapshot_json if world_snapshot_json is not None else "{}"
@@ -19106,7 +19172,7 @@ def start_dashboard():
                 peer = self.client_address[0] if self.client_address else ""
                 origin = self.headers.get("Origin")
                 if not _loopback_peer(peer) or (
-                    origin and not _loopback_origin(origin)
+                    origin and not _loopback_origin(origin, HTTP_PORT)
                 ):
                     self.send_error(403)
                 else:
@@ -19123,6 +19189,10 @@ def start_dashboard():
             # Config writes (#63) and training launches (#64). The first POST
             # routes in the repo: every other mutating path goes over the GM
             # WebSocket.
+            if not _loopback_host(self.headers.get("Host"), HTTP_HOST):
+                self.close_connection = True
+                self.send_error(403)
+                return
             path = self.path.split("?")[0]
             if path not in (
                 "/api/config",
@@ -19131,14 +19201,19 @@ def start_dashboard():
                 "/api/agents/start",
                 "/api/agents/stop",
             ):
+                # The body is unread, so the connection cannot be reused.
+                self.close_connection = True
                 self.send_error(404)
                 return
             launching = path.startswith("/api/train")
             agents = path.startswith("/api/agents")
             # Keep the #63 /api/config error strings byte-for-byte: external
             # clients match on them. Each launcher gets its own wording.
+            # Every refusal before _read_body closes the connection, or the
+            # unread body becomes the next request (#1580).
             peer = self.client_address[0] if self.client_address else ""
             if not _loopback_peer(peer):
+                self.close_connection = True
                 self._send_json(
                     {
                         "ok": False,
@@ -19156,7 +19231,8 @@ def start_dashboard():
                 )
                 return
             origin = self.headers.get("Origin")
-            if origin and not _loopback_origin(origin):
+            if origin and not _loopback_origin(origin, HTTP_PORT):
+                self.close_connection = True
                 self._send_json(
                     {
                         "ok": False,
@@ -19181,6 +19257,7 @@ def start_dashboard():
                 (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             )
             if ctype != "application/json":
+                self.close_connection = True
                 self._send_json(
                     {"ok": False, "error": "Content-Type must be application/json"}, 415
                 )
@@ -19326,7 +19403,45 @@ def start_dashboard():
         refresh_snapshot_json()
         from http.server import ThreadingHTTPServer
 
-        httpd = ThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler)
+        class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+            """ThreadingHTTPServer with a hard cap on concurrent request threads.
+
+            ThreadingHTTPServer starts one thread per connection with no limit,
+            so slow or idle peers could hold threads and memory without bound
+            (#1582). A connection over the cap is answered 503 and closed
+            instead of being queued forever.
+            """
+
+            max_workers = 32
+
+            def __init__(self, *args, **kwargs):
+                self._slots = threading.BoundedSemaphore(self.max_workers)
+                super().__init__(*args, **kwargs)
+
+            def process_request(self, request, client_address):
+                if not self._slots.acquire(blocking=False):
+                    try:
+                        request.sendall(
+                            b"HTTP/1.1 503 Service Unavailable\r\n"
+                            b"Connection: close\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    except OSError:
+                        pass
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except Exception:
+                    self._slots.release()
+                    raise
+
+            def process_request_thread(self, request, client_address):
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    self._slots.release()
+
+        httpd = BoundedThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         print(f"Live dashboard: http://localhost:{HTTP_PORT}/")
     except OSError as e:
