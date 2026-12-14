@@ -714,4 +714,21 @@ if HAVE_TORCH:
     assert _group_args.her is True and _group_args.her_social is True
     print("TORCH_NUMERIC_CLI_GUARDS_OK")
 
+# --- #1735: eval.py's usage block must name a command that runs from root ---
+_eval_path = os.path.join(ROOT, "torch_agents", "eval.py")
+with open(_eval_path, encoding="utf-8") as _fh:
+    _eval_doc = _fh.read().split('"""')[1]
+_eval_examples = [
+    _line.strip()
+    for _line in _eval_doc.splitlines()
+    if _line.strip().startswith("python ") and "eval" in _line
+]
+assert _eval_examples, "eval.py documents no command"
+for _example in _eval_examples:
+    assert _example.startswith("python src/torch_agents/eval.py "), _example
+    assert os.path.exists(
+        os.path.join(os.path.dirname(ROOT), "src", "torch_agents", "eval.py")
+    )
+print("EVAL_DOC_COMMAND_OK")
+
 print("ALL_ML_CLI_GUARDS_OK")

@@ -150,6 +150,12 @@ class TorchFarm:
             )
             if resumed is not None:
                 self.steps, self.last_save_step = resumed
+        # Only rank 0 can read the sidecar, so its counters are shared like
+        # the rest of the resume view: a rank with a smaller budget stops
+        # first and leaves the peer blocked in the next collective (#1732).
+        self.steps, self.last_save_step = self.dist.broadcast_counters(
+            self.steps, self.last_save_step
+        )
         # Spawn spread (#417): round-robin over the safe room pool so the
         # farm does not train 16 identical first observations. Computed once
         # (world.json is static for a process) and reported in the banner.
@@ -244,6 +250,7 @@ class TorchFarm:
         if not _dist(self).should_write_checkpoints:
             return
         saved_steps = self.steps
+        saved_model_steps = getattr(self.agent, "t_step", None)
         self.agent.save_weights(self.args.weights)
         self.last_save_step = saved_steps
 
@@ -252,7 +259,9 @@ class TorchFarm:
         # is captured before the await: runners keep advancing self.steps
         # while this thread runs, but the file describes saved weights.
         def _write_state():
-            checkpoint.write_farm_state(self.args.weights, saved_steps)
+            checkpoint.write_farm_state(
+                self.args.weights, saved_steps, saved_model_steps
+            )
             self._sample_run(saved_steps)
 
         await asyncio.to_thread(_write_state)

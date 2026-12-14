@@ -137,6 +137,9 @@ class ProcessGroup:
     def broadcast_state(self, agent):
         pass
 
+    def broadcast_counters(self, steps, last_save_step):
+        return steps, last_save_step
+
     def all_reduce_grads(self, parameters, best=None):
         return best
 
@@ -212,6 +215,21 @@ class TorchProcessGroup(ProcessGroup):
         agent.t_step = state["t_step"]
         agent.learn_step = state["learn_step"]
 
+    def broadcast_counters(self, steps, last_save_step):
+        """Share the resume counters rank 0 read from the sidecar.
+
+        The sidecar lives beside the weights, which only rank 0 may be able
+        to see. A rank that resumes a different budget stops reserving first
+        and deadlocks the peer's next collective (#1732).
+        """
+        if self.config.is_primary:
+            state = [int(steps), int(last_save_step)]
+        else:
+            state = None
+        objects = [state]
+        self._dist.broadcast_object_list(objects, src=0)
+        return tuple(objects[0])
+
     def all_reduce_grads(self, parameters, best=None):
         import torch
 
@@ -286,6 +304,11 @@ class DistributedContext:
     def broadcast_model(self, agent):
         if self.config.is_distributed:
             self.pg.broadcast_state(agent)
+
+    def broadcast_counters(self, steps, last_save_step):
+        if not self.config.is_distributed:
+            return steps, last_save_step
+        return self.pg.broadcast_counters(steps, last_save_step)
 
     def sync_q_gradients(self, q_module, best=None):
         if self.config.is_distributed:

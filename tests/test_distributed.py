@@ -74,6 +74,9 @@ class FakeProcessGroup:
     def broadcast_state(self, agent):
         self.broadcast_calls += 1
 
+    def broadcast_counters(self, steps, last_save_step):
+        return steps, last_save_step
+
     def all_reduce_grads(self, parameters, best=None):
         self.grad_calls += 1
         self.grad_params = list(parameters)
@@ -1073,6 +1076,15 @@ if HAVE_TORCH:
                 agent.t_step = self.hub["t_step"]
                 agent.learn_step = self.hub["learn_step"]
 
+        def broadcast_counters(self, steps, last_save_step):
+            if self.rank == 0:
+                self.hub["steps"] = steps
+                self.hub["last_save_step"] = last_save_step
+            return (
+                self.hub.get("steps", steps),
+                self.hub.get("last_save_step", last_save_step),
+            )
+
     def test_asymmetric_resume_seeds_one_step_budget():
         # A rank that cannot read the checkpoint still runs rank 0's budget:
         # otherwise the resumed rank stops first and leaves the collective.
@@ -1101,6 +1113,39 @@ if HAVE_TORCH:
                 farm.steps for farm in farms
             ]
         print("ASYMMETRIC_RESUME_BUDGET_OK")
+
+    def test_sidecar_ahead_by_lost_steps_resumes_one_budget():
+        # Lost-connection steps reserve but never advance t_step, so the
+        # sidecar can run ahead of the model by more than the agent count.
+        # Every rank must adopt rank 0's counters anyway (#1734/#1732).
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            seed = TorchFarm(_torch_args(weights, best))
+            seed.agent.t_step = 100
+            seed.steps = 110
+            asyncio.run(seed.checkpoint(force=True))
+            hub = {}
+            farms = []
+            for rank in (0, 1):
+                path = weights if rank == 0 else os.path.join(tmp, "missing.pt")
+                context = DistributedContext(
+                    DistributedConfig(True, rank, 2), _SharingPG(rank, 2, hub)
+                )
+                farms.append(
+                    TorchFarm(
+                        _torch_args(path, os.path.join(tmp, f"b{rank}.pt")),
+                        dist_context=context,
+                    )
+                )
+            assert [farm.steps for farm in farms] == [110, 110], [
+                farm.steps for farm in farms
+            ]
+            assert [farm.last_save_step for farm in farms] == [110, 110], [
+                farm.last_save_step for farm in farms
+            ]
+        print("SIDECAR_AHEAD_ONE_BUDGET_OK")
 
     def test_small_step_budgets_stop_instead_of_running_forever():
         for total in (1, 2, 3):
@@ -1605,6 +1650,7 @@ def main():
         test_broadcast_carries_resume_counters()
         test_skipped_learn_keeps_refresh_cadence_aligned()
         test_asymmetric_resume_seeds_one_step_budget()
+        test_sidecar_ahead_by_lost_steps_resumes_one_budget()
         test_small_step_budgets_stop_instead_of_running_forever()
         test_small_distributed_steps_rejected_by_cli()
         test_non_primary_best_score_is_saved_by_rank_zero()

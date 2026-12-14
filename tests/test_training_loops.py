@@ -576,4 +576,50 @@ if HAVE_TORCH:
         assert _ckpt.read_best_score(best) == 500.0
     print("TRAIN_BEST_PEAK_OK")
 
+    # --- #1733: a peak between save boundaries is still the saved best ---
+    class _SeqScoringEnv:
+        def __init__(self, scores):
+            self.scores = list(scores)
+
+        def valid_action_mask(self):
+            return [True] * N_ACTIONS
+
+        async def step(self, action):
+            score = self.scores.pop(0)
+            return (
+                {"score_raw": score, "gold_raw": 0.0, "inv_names": []},
+                0.0,
+                False,
+                {},
+            )
+
+        async def close(self):
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        best = os.path.join(tmp, "ml_best.json")
+        agent = TorchDQNAgent(replay_size=8, batch_size=4)
+        agent.act = lambda feats, eps, mask: 0
+        env = _SeqScoringEnv([100.0, 3.0])
+
+        async def _seq_reset(env):
+            return {"score_raw": 0.0, "gold_raw": 0.0, "inv_names": []}
+
+        agent.reset_env = _seq_reset
+        _real_save = agent.save_weights
+
+        def _redirected(path=None):
+            return _real_save(path or os.path.join(tmp, "w.json"))
+
+        agent.save_weights = _redirected
+        with (
+            _patch.object(_dqn_mod, "BEST_WEIGHTS", best),
+            _patch.object(_dqn_mod, "TextMMOEnv", lambda *a, **k: env),
+            _patch.object(_dqn_mod, "flatten_obs", lambda obs: [0.0] * OBS_SIZE),
+        ):
+            _asyncio.run(agent.train(total_steps=2, save_every=2))
+        assert agent.best_score == 100.0, agent.best_score
+        assert _ckpt.read_best_score(best) == 100.0
+    print("TRAIN_BEST_BETWEEN_BOUNDARIES_OK")
+
 print("ALL_TRAINING_LOOPS_OK")

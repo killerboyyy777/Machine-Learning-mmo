@@ -177,7 +177,30 @@ if HAVE_TORCH:
             assert TorchFarm(_torch_args(w, b)).agent.best_score == 500.0
             print("TORCHFARM_BEST_PEAK_OK")
 
+    def test_torchfarm_keeps_sidecar_ahead_by_lost_steps():
+        # Lost-connection steps reserve without advancing t_step, so a
+        # sidecar can legitimately lead the model by more than the agent
+        # count; a sidecar that names another model is still stale (#1734).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            farm = TorchFarm(_torch_args(w, b))
+            farm.agent.t_step = 100
+            farm.steps = 110
+            asyncio.run(farm.checkpoint(force=True))
+            resumed = TorchFarm(_torch_args(w, b))
+            assert resumed.steps == 110, resumed.steps
+            assert resumed.last_save_step == 110, resumed.last_save_step
+            with open(w + ".farm.json", "w") as f:
+                json.dump(
+                    {"steps": 1_000, "last_save_step": 1_000, "model_steps": 50}, f
+                )
+            stale = TorchFarm(_torch_args(w, b))
+            assert stale.steps == 100, stale.steps
+            print("TORCHFARM_RESERVED_AHEAD_OK")
+
     test_torchfarm_resume()
+    test_torchfarm_keeps_sidecar_ahead_by_lost_steps()
     test_torchfarm_ignores_sidecar_without_weights()
     test_torchfarm_model_lifetime_is_a_floor()
     test_torchfarm_resume_keeps_best_peak()
