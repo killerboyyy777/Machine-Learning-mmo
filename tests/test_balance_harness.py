@@ -513,7 +513,8 @@ def test_evaluate_pass_and_schema():
     for expected in (
         "conservation.items_drift",
         "treasury.convergence",
-        "treasury.end_equals_reserve",
+        "treasury.reserve_floor",
+        "treasury.reserve_ceiling",
         "combat.civ_deaths_per_hour",
         "combat.civ_death_share",
         "combat.wild_deaths_per_hour",
@@ -565,8 +566,13 @@ def test_evaluate_fail_paths():
     assert {
         "combat.civ_death_share",
         "market.median_spread",
-        "treasury.end_equals_reserve",
     } <= failing, failing
+    # The treasury reserve is wrong but the run is too short to prove it
+    # never converges, so the band is inconclusive rather than a failure.
+    rows = {row["id"]: row for row in report["checks"]}
+    assert rows["treasury.convergence"]["status"] == "skip", rows[
+        "treasury.convergence"
+    ]
     assert report["summary"]["fail"] == len(failing)
     print("EVALUATE_FAIL_OK")
 
@@ -611,7 +617,8 @@ def test_horizon_band_boundary():
     rows = {row["id"]: row for row in short["checks"]}
     for check_id in (
         "treasury.convergence",
-        "treasury.end_equals_reserve",
+        "treasury.reserve_floor",
+        "treasury.reserve_ceiling",
         "treasury.sink_grew",
         "treasury.not_monotonic",
     ):
@@ -627,7 +634,8 @@ def test_horizon_band_boundary():
     rows = {row["id"]: row for row in long["checks"]}
     for check_id in (
         "treasury.convergence",
-        "treasury.end_equals_reserve",
+        "treasury.reserve_floor",
+        "treasury.reserve_ceiling",
         "treasury.sink_grew",
         "treasury.not_monotonic",
     ):
@@ -752,7 +760,11 @@ def test_mixed_horizons_keep_a_long_run_failure():
     short["meta"]["duration_s"] = 600
     long = make_measurements(profile="gate", alive=16)
     long["meta"]["duration_s"] = 14400
-    long["derived"]["treasury"]["reserve"] = 1000.0
+    # The long seed never converges: its own end is past the time limit.
+    long["derived"]["treasury"]["series"] = [
+        {"t": 0.0, "value": 400.0},
+        {"t": 14400.0, "value": 440.0},
+    ]
     report = bal.evaluate_profile(
         [
             {"seed": 700, "measurements": short},
@@ -762,7 +774,7 @@ def test_mixed_horizons_keep_a_long_run_failure():
         "gate",
     )
     rows = {row["id"]: row for row in report["checks"]}
-    median = rows["treasury.end_equals_reserve.median"]
+    median = rows["treasury.convergence.median"]
     assert median["status"] == "fail", median
     assert median["blocking"] is True, median
     assert report["summary"]["verdict"] == "FAIL", report["summary"]
@@ -1844,6 +1856,16 @@ def test_matrix_catalog():
     assert thresholds["combat"]["companion_damage_share_residual_max"] == 9.0
     assert thresholds["combat"]["companion_damage_share_pct_max"] == 50.0
     assert thresholds["treasury"]["max_t10_s"] == 10800.0
+    assert thresholds["treasury"]["band_pct_of_reserve"] == 10.0
+    assert thresholds["bank"]["max_treasury_delta_excess"] == 0
+    check_ids = {check[0] for check in bal.CHECKS}
+    assert {
+        "treasury.reserve_floor",
+        "treasury.reserve_ceiling",
+        "bank.treasury_no_mint",
+    } <= check_ids
+    assert "treasury.end_equals_reserve" not in check_ids
+    assert ("economy", "treasury.end_value") in bal.OBSERVATIONS
     assert "combat.deaths_per_hour" not in {check[0] for check in bal.CHECKS}
     assert ("combat", "combat.deaths_per_hour") in bal.OBSERVATIONS
     assert ("economy", "treasury.band_pct") in bal.OBSERVATIONS
@@ -1982,6 +2004,7 @@ BANK_BAND_IDS = (
     "bank.cap_excess",
     "bank.treasury_negative",
     "bank.treasury_gap",
+    "bank.treasury_no_mint",
 )
 
 
@@ -2241,6 +2264,38 @@ def test_bank_treasury_identity():
     )
     assert _rows(report)["bank.treasury_gap"]["status"] == "pass", _rows(report)[
         "bank.treasury_gap"
+    ]
+
+    # Treasury grew without any banked inflow: an unexplained mint.
+    minted = bank_measurements(
+        [
+            dict(
+                t=0.0,
+                total=1000,
+                treasury=500.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+            ),
+            dict(
+                t=43200.0,
+                total=1000,
+                treasury=600.0,
+                funding="treasury",
+                ticks=0,
+                paid=0,
+                paid_treasury=0,
+                paid_mint=0,
+            ),
+        ]
+    )
+    report = bal.evaluate_run(
+        minted, bal.load_thresholds(profile="gate-12h"), "gate-12h", 700
+    )
+    assert _rows(report)["bank.treasury_no_mint"]["status"] == "fail", _rows(report)[
+        "bank.treasury_no_mint"
     ]
     print("BANK_TREASURY_IDENTITY_OK")
 
@@ -2574,7 +2629,7 @@ def test_civ_death_share_limit_is_fifty():
     print("CIV_DEATH_SHARE_OK")
 
 
-def _treasury_measurements(series, reserve=500.0):
+def _treasury_measurements(series, reserve=500.0, interest=None):
     measurements = make_measurements(profile="gate", alive=16)
     measurements["meta"]["duration_s"] = 14400
     measurements["derived"]["treasury"].update(
@@ -2583,11 +2638,19 @@ def _treasury_measurements(series, reserve=500.0):
         end_value=series[-1]["value"],
         end_equals_reserve=series[-1]["value"] == reserve,
     )
+    if interest is not None:
+        measurements["derived"]["bank"]["paid"] = interest
     return measurements
 
 
-def test_treasury_convergence_replaces_the_instant_reading():
-    thresholds = bal.load_thresholds(profile="gate")
+def _treasury_rows(measurements, thresholds=None):
+    report = bal.evaluate_run(
+        measurements, thresholds or bal.load_thresholds(profile="gate"), "gate", 700
+    )
+    return {row["id"]: row for row in report["checks"]}, report
+
+
+def test_treasury_reserve_band_replaces_the_instant_reading():
     fast = _treasury_measurements(
         [
             {"t": 0.0, "value": 400.0},
@@ -2595,29 +2658,80 @@ def test_treasury_convergence_replaces_the_instant_reading():
             {"t": 10000.0, "value": 500.0},
         ]
     )
-    report = bal.evaluate_run(fast, thresholds, "gate", 700)
-    rows = {row["id"]: row for row in report["checks"]}
+    rows, report = _treasury_rows(fast)
     assert rows["treasury.convergence"]["status"] == "pass", rows[
         "treasury.convergence"
     ]
     assert rows["treasury.convergence"]["value"] == 9000.0
-    assert rows["treasury.end_equals_reserve"]["status"] == "pass"
+    assert rows["treasury.reserve_floor"]["status"] == "pass", rows[
+        "treasury.reserve_floor"
+    ]
+    assert rows["treasury.reserve_ceiling"]["status"] == "pass"
     assert report["verdict"] == "PASS", report["summary"]
-    # The old reading at 1800s would have seen nothing yet.
+
+    # The 14 stored 4h runs oscillate 24 gold below the reserve (4.8 percent).
+    oscillating = _treasury_measurements(
+        [
+            {"t": 0.0, "value": 500.0},
+            {"t": 5000.0, "value": 476.0},
+            {"t": 9000.0, "value": 500.0},
+        ]
+    )
+    rows, _ = _treasury_rows(oscillating)
+    assert rows["treasury.reserve_floor"]["status"] == "pass", rows[
+        "treasury.reserve_floor"
+    ]
+
+    # A 12h seed dips to 401 after paying 147 interest: the floor is the band
+    # plus what was paid, so the dip is explained.
+    interest = _treasury_measurements(
+        [
+            {"t": 0.0, "value": 500.0},
+            {"t": 5000.0, "value": 401.0},
+            {"t": 9000.0, "value": 425.0},
+        ],
+        interest=147.0,
+    )
+    rows, _ = _treasury_rows(interest)
+    assert rows["treasury.reserve_floor"]["status"] == "pass", rows[
+        "treasury.reserve_floor"
+    ]
+    # The same dip without the interest debit is a real loss.
+    uncredited = copy.deepcopy(interest)
+    uncredited["derived"]["bank"]["paid"] = 0.0
+    rows, _ = _treasury_rows(uncredited)
+    assert rows["treasury.reserve_floor"]["status"] == "fail", rows[
+        "treasury.reserve_floor"
+    ]
+
+    # A balance that climbs above the band after convergence is a mint.
+    minted = _treasury_measurements(
+        [{"t": 0.0, "value": 500.0}, {"t": 9000.0, "value": 560.0}]
+    )
+    rows, _ = _treasury_rows(minted)
+    assert rows["treasury.reserve_ceiling"]["status"] == "fail", rows[
+        "treasury.reserve_ceiling"
+    ]
+
+    # Late convergence past the limit fails.
     slow = _treasury_measurements(
         [{"t": 0.0, "value": 400.0}, {"t": 11000.0, "value": 460.0}]
     )
-    report = bal.evaluate_run(slow, thresholds, "gate", 700)
-    rows = {row["id"]: row for row in report["checks"]}
+    rows, _ = _treasury_rows(slow)
     assert rows["treasury.convergence"]["status"] == "fail"
+
+    # Never converges: the time band fails at the run's own end instead of
+    # skipping, and the reserve band has no window to score.
     never = _treasury_measurements(
         [{"t": 0.0, "value": 400.0}, {"t": 14400.0, "value": 440.0}]
     )
-    report = bal.evaluate_run(never, thresholds, "gate", 700)
-    rows = {row["id"]: row for row in report["checks"]}
-    assert rows["treasury.convergence"]["status"] == "skip"
-    assert rows["treasury.end_equals_reserve"]["status"] == "fail"
-    print("TREASURY_CONVERGENCE_OK")
+    rows, _ = _treasury_rows(never)
+    assert rows["treasury.convergence"]["status"] == "fail", rows[
+        "treasury.convergence"
+    ]
+    assert rows["treasury.convergence"]["value"] == 14400.0
+    assert rows["treasury.reserve_floor"]["status"] == "skip"
+    print("TREASURY_RESERVE_BAND_OK")
 
 
 def test_stability_slopes_are_a_floor_decided_on_the_median():
@@ -2828,7 +2942,7 @@ def main():
     test_companion_damage_band_is_horizon_aware()
     test_companion_damage_hourly_bins()
     test_civ_death_share_limit_is_fifty()
-    test_treasury_convergence_replaces_the_instant_reading()
+    test_treasury_reserve_band_replaces_the_instant_reading()
     test_stability_slopes_are_a_floor_decided_on_the_median()
     test_craft_ledger_identity_and_restart_segment()
     test_guild_probe_completed_is_the_blocking_row()
