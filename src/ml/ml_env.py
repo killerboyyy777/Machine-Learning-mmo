@@ -254,6 +254,24 @@ def _parse_commissions(text):
     return economy_rules.parse_commission_list(text)
 
 
+def _kicked_from_guild(text, guild):
+    """True for the server's "{actor} removes you from {guild}." line.
+
+    Chat is "Speaker: text" and an emote is "Speaker text", so both leave a
+    space or colon in the actor segment; a real line names one actor. Prose
+    must not clear the guild mirror (#1729).
+    """
+    actor, marker, tail = text.partition(" removes you from ")
+    return (
+        bool(marker)
+        and bool(guild)
+        and tail == f"{guild}."
+        and bool(actor)
+        and " " not in actor
+        and ":" not in actor
+    )
+
+
 # Market tax terms, read from the engine at import so the env (and any
 # importer) computes exactly what a trade nets; the formula lives in
 # economy_rules. The getattr fallbacks keep this file importable even if the
@@ -434,6 +452,19 @@ def market_net(price):
     return price - market_tax(price)
 
 
+def _price_float(price):
+    """A market number as a finite float, or None past the float range.
+
+    A price that large cannot be paid, so its order is never a sale to
+    attribute; dropping it keeps the step math finite (#1727).
+    """
+    try:
+        value = float(price or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def attribute_market_pnl(
     prev_orders, cur_orders, gold_delta, pending_gold=0.0, inv_names=()
 ):
@@ -452,12 +483,14 @@ def attribute_market_pnl(
     """
     prev = {o.get("id"): o for o in (prev_orders or [])}
     cur = {o.get("id"): o for o in (cur_orders or [])}
-    nets = {
-        o.get("id"): market_net(float(o.get("price", 0) or 0))
-        for o in list(prev.values()) + list(cur.values())
-    }
+    nets = {}
+    for order in list(prev.values()) + list(cur.values()):
+        price = _price_float(order.get("price"))
+        if price is not None:
+            nets[order.get("id")] = market_net(price)
     pool = min(
-        max(0.0, float(pending_gold)) + max(0.0, float(gold_delta)),
+        max(0.0, _price_float(pending_gold) or 0.0)
+        + max(0.0, _price_float(gold_delta) or 0.0),
         sum(nets.values()),
     )
     returned = list(inv_names or ())
@@ -474,7 +507,11 @@ def attribute_market_pnl(
         credited += net
     # Gold beyond the value of what is still listed cannot be sale proceeds;
     # drop it so a much later cancel cannot spend an old kill's gold.
-    outstanding = sum(market_net(float(o.get("price", 0) or 0)) for o in cur.values())
+    outstanding = 0.0
+    for order in cur.values():
+        price = _price_float(order.get("price"))
+        if price is not None:
+            outstanding += market_net(price)
     return credited, min(pool, outstanding)
 
 
@@ -1599,7 +1636,7 @@ class TextMMOEnv:
                     text.startswith(f"{guild} ")
                     and text.endswith((" is disbanded.", " is dissolved."))
                 )
-                or text.endswith(f" removes you from {guild}.")
+                or _kicked_from_guild(text, guild)
             ):
                 # Anchored on the mirrored guild name: "You leave the party."
                 # and chat prose like "Wolf: Foo is disbanded." are not guild
@@ -1613,14 +1650,12 @@ class TextMMOEnv:
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
                 except (IndexError, ValueError):
                     pass
-            elif (
+            elif text.startswith(("You deposit ", "You withdraw ")) and (
                 " The vault holds " in text
-                and ":" not in text.split(" The vault holds ", 1)[0]
             ):
                 # The server confirms a deposit or withdraw with
-                # "You deposit N gold. The vault holds M gold."; chat carries a
-                # "Speaker: " prefix, so a colon before the sentence means it
-                # is prose, not a guild reply (#1729).
+                # "You deposit N gold. The vault holds M gold."; anchoring on
+                # "You " keeps chat and emote prose out of the mirror (#1729).
                 try:
                     rest = text.split(" The vault holds ", 1)[1]
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])

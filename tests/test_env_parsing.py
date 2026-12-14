@@ -1026,36 +1026,48 @@ def test_reader_survives_recursion_error():
 
 
 def test_guild_mirror_ignores_non_guild_text():
-    # #1729: party, arena-queue and chat prose used to wipe the guild mirror.
-    env = TextMMOEnv("GuildProbe")
-    env._apply_event(
-        {
-            "type": "guild",
-            "name": "Keepers",
-            "members": [],
-            "member_count": 3,
-            "vault_gold": 500,
-            "leader": "GuildProbe",
-        }
-    )
+    # #1729: party, arena-queue and prose used to wipe the guild mirror.
+
+    def fresh():
+        env = TextMMOEnv("GuildProbe")
+        env._apply_event(
+            {
+                "type": "guild",
+                "name": "Keepers",
+                "members": [],
+                "member_count": 3,
+                "vault_gold": 500,
+                "leader": "GuildProbe",
+            }
+        )
+        return env
+
+    env = fresh()
     for text in (
         "You leave the party.",
         "You leave the arena queue.",
         "Wolf: Keepers is disbanded.",
         "Wolf: vault: 999999",
+        "Wolf Bob removes you from Keepers.",  # emote, not a server reply
+        "Wolf You deposit 50 gold. The vault holds 9999 gold.",  # emote
     ):
         env._apply_event({"type": "message", "text": text})
         assert env._state["guild_name"] == "Keepers", text
         assert env._state["guild_members"] == 3, text
         assert env._state["guild_vault_gold"] == 500, text
+    # Genuine server replies still update the mirror.
     env._apply_event({"type": "message", "text": "Keepers vault: 750 gold, 2 item(s)."})
     assert env._state["guild_vault_gold"] == 750, env._state["guild_vault_gold"]
     env._apply_event(
         {"type": "message", "text": "You deposit 50 gold. The vault holds 800 gold."}
     )
     assert env._state["guild_vault_gold"] == 800, env._state["guild_vault_gold"]
-    env._apply_event({"type": "message", "text": "Keepers is disbanded."})
+    env._apply_event({"type": "message", "text": "WolfPaw removes you from Keepers."})
     assert env._state["guild_name"] == "", env._state
+    for text in ("You leave Keepers.", "Keepers is disbanded."):
+        ended = fresh()
+        ended._apply_event({"type": "message", "text": text})
+        assert ended._state["guild_name"] == "", text
     print("GUILD_MIRROR_ANCHORED_OK")
 
 
@@ -1063,12 +1075,21 @@ def test_huge_market_prices_stay_finite():
     # #1727: a 10**309 listing price used to raise OverflowError from the
     # float conversion in the tax and broker-fee math.
     huge = 10**309
-    assert ml_env.market_tax(huge) == huge - 1
+    assert ml_env.market_tax(huge) == 10**308, ml_env.market_tax(huge)
     assert isinstance(ml_env.broker_fee(huge), int)
     iid = srv.find_item_by_name(list(srv.ITEM_DEFS), "Healing Herb")
     orders = [{"item": "Healing Herb", "seller": "Other", "price": huge}]
     margin = flip_margin(iid, orders, exclude_seller="Probe")
     assert isinstance(margin, int), margin
+    # The pnl attribution converts server prices too.
+    pnl, pending = ml_env.attribute_market_pnl(
+        [{"id": 1, "price": huge, "item": "Healing Herb"}], [], 0.0
+    )
+    assert (pnl, pending) == (0.0, 0.0), (pnl, pending)
+    pnl, pending = ml_env.attribute_market_pnl(
+        [{"id": 2, "price": 10.0, "item": "Healing Herb"}], [], 9.0
+    )
+    assert (pnl, pending) == (9.0, 0.0), (pnl, pending)
     print("HUGE_MARKET_PRICE_OK")
 
 

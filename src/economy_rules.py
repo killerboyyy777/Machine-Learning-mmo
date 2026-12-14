@@ -31,9 +31,9 @@ def market_tax(price, rate=TAX_RATE, minimum=TAX_MINIMUM):
         try:
             tax = int(price * rate + 0.5)
         except OverflowError:
-            # Past the float range the share dwarfs price - 1, so the cap
-            # decides the answer; a non-positive rate still pays the floor.
-            tax = price - 1 if rate > 0 else 0
+            # Past the float range: the same rounding in exact decimal math,
+            # so the 10% share stays 10% instead of collapsing to price - 1.
+            tax = int(Decimal(price) * Decimal(str(rate)) + Decimal("0.5"))
         return min(price - 1, max(minimum, tax))
     return 0
 
