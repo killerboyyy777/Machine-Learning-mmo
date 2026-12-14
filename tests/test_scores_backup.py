@@ -124,14 +124,17 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES.update(saved_scores)
         srv._last_scores_backup_rotation = saved_rotation
 
-# --- #1777: a failed save must not advance the backup rotation window.
+# --- #1777: a failed save must not rotate the backups again, and a
+# recovered primary suppresses rotation until a save lands.
 with tempfile.TemporaryDirectory() as tmp:
     db = os.path.join(tmp, "scores.json")
     old_file = srv.SCORES_FILE
     saved_scores = copy.deepcopy(srv.SCORES)
     saved_rotation = srv._last_scores_backup_rotation
+    saved_rotation_at = srv._scores_rotation_at
     saved_blocked = srv.SCORES_FILE_BLOCKED
     saved_dirty = srv._scores_dirty
+    saved_recovered = srv._SCORES_RECOVERED_FROM_BACKUP
     srv.SCORES_FILE = db
     srv.SCORES = {}
     srv.SCORES_FILE_BLOCKED = False
@@ -156,6 +159,12 @@ with tempfile.TemporaryDirectory() as tmp:
             for index in range(3):
                 srv.SCORES[f"new{index}"] = {"level": index}
                 assert srv.save_scores() is False
+            # The primary is still corrupt, so later windows must not rotate
+            # the recovered copy out either.
+            for index in range(3):
+                srv._last_scores_backup_rotation -= srv.SCORES_BACKUP_ROTATE_SECONDS
+                srv.SCORES[f"late{index}"] = {"level": index}
+                assert srv.save_scores() is False
         finally:
             srv.os.replace = real_replace
         srv.SCORES = {}
@@ -168,8 +177,10 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES.clear()
         srv.SCORES.update(saved_scores)
         srv._last_scores_backup_rotation = saved_rotation
+        srv._scores_rotation_at = saved_rotation_at
         srv.SCORES_FILE_BLOCKED = saved_blocked
         srv._scores_dirty = saved_dirty
+        srv._SCORES_RECOVERED_FROM_BACKUP = saved_recovered
 
 # --- #1590: the claim list trim keeps anything a recovery sidecar still owes.
 # Dropping such a claim lets the sidecar pay it again on the next start.

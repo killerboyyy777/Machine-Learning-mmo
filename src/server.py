@@ -1848,6 +1848,7 @@ def _room_is_risk(room_id):
 
 SCORES_VERSION = 1
 SCORES_FILE_BLOCKED = False
+_SCORES_RECOVERED_FROM_BACKUP = False
 SCORES_BLOCKED_WARNING_SECONDS = 3600
 _scores_blocked_warning_at = 0.0
 # Backups rotate on an interval, not on every save: a burst of failed writes
@@ -2433,6 +2434,11 @@ def _set_scores_blocked(value):
     SCORES_FILE_BLOCKED = value
 
 
+def _set_scores_recovered(value):
+    global _SCORES_RECOVERED_FROM_BACKUP
+    _SCORES_RECOVERED_FROM_BACKUP = value
+
+
 def _set_scores_dirty(value):
     global _scores_dirty
     _scores_dirty = value
@@ -2460,6 +2466,11 @@ _scores_rotation_at = 0.0
 
 def _scores_backup_generations():
     global _last_scores_backup_rotation, _scores_rotation_at
+    if _SCORES_RECOVERED_FROM_BACKUP:
+        # The primary is still corrupt after a backup recovery. Rotating it
+        # into .1 would destroy the only readable copy before the new primary
+        # lands.
+        return 0
     now = time.time()
     if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
         # The rotation runs before the final replace, so consume the window
@@ -2488,8 +2499,12 @@ _SCORES_STORE = DURABLE.register(
         read_generations=lambda: SCORES_BACKUP_GENERATIONS,
         quiet_read_errors=True,
         blocked=durable_state.Ref(lambda: SCORES_FILE_BLOCKED, _set_scores_blocked),
+        recovered=durable_state.Ref(
+            lambda: _SCORES_RECOVERED_FROM_BACKUP, _set_scores_recovered
+        ),
         dirty=durable_state.Ref(lambda: _scores_dirty, _set_scores_dirty),
         clear_blocked_on_open=True,
+        reset_recovered_on_open=True,
         generations=_scores_backup_generations,
         rotation_committed=_scores_backup_rotated,
         write=_store_json_write,
