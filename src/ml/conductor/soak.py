@@ -4,8 +4,10 @@ Builds a Conductor from --slot specs (default: one linear slot using
 ml_best.json when present, fresh weights otherwise; repeat a slot to
 weight it), runs it, then writes soak_report.json (server table sizes
 via gm_tables, treasury values, log error counts, per-type rewards) and
-applies the pass/fail gate: alive >= --min-agents at the end. Prints a
-verdict line for CI logs and exits nonzero on failure.
+applies the pass/fail gate: alive >= --min-agents, at least one step ran,
+the tables snapshot answered, the server log has no errors, and the
+supervisor was running. Prints a verdict line for CI logs and exits
+nonzero on failure.
 
 Smoke test (needs the server)::
 
@@ -359,8 +361,8 @@ async def status_logger(cond, path, interval, run=None):
 
 async def gm_tables_snapshot(gm_url, timeout=10.0):
     """One gm_tables reply from the loopback GM stream; {"error": ...} when
-    the server is gone or silent (report records it, verdict ignores it --
-    the snapshot is observability, not a gate)."""
+    the server is gone or silent (the report records it and the gate fails
+    on it: a run with no server is not a passing soak)."""
     try:
         import websockets
 
@@ -418,6 +420,32 @@ def count_metric_events(base_dir, names, session_id):
     except OSError:
         pass
     return counts
+
+
+def gate_failures(report, min_agents):
+    """Reasons the soak verdict fails; an empty list is a PASS.
+
+    Liveness alone cannot tell a working fleet from one stuck in reconnect
+    backoff (#1603): the report already records whether any step ran, whether
+    the tables snapshot answered, what the server log held, and what the
+    supervisor looked like before teardown. A run that did nothing must not
+    pass on a registry count.
+    """
+    fails = []
+    if report["alive"] < min_agents:
+        fails.append(f"alive {report['alive']} < min {min_agents}")
+    if report.get("steps", 0) == 0:
+        fails.append("no steps taken")
+    tables = report.get("tables") or {}
+    if isinstance(tables, dict) and "error" in tables:
+        fails.append(f"tables snapshot failed: {tables['error']}")
+    errors = report.get("server_log_errors") or {}
+    bad = errors.get("handler_errors", 0) + errors.get("tracebacks", 0)
+    if bad:
+        fails.append(f"server log has {bad} error(s)")
+    if report["alive"] > 0 and report.get("supervisor_running", 0) == 0:
+        fails.append("supervisor not running with agents alive")
+    return fails
 
 
 async def main():
@@ -553,8 +581,15 @@ async def main():
             cond.stop()
         st = cond.status()
         alive = st["registry"]["alive"]
-        running = st["supervisor"]["running"]
-        print(f"[soak] end: alive={alive}/{args.agents} running={running}")
+        # status() after run() is post-teardown: stop_all emptied the
+        # supervisor and every count reads 0. The snapshot Conductor kept
+        # just before it is the last real state (#1604).
+        end = st.get("supervisor_at_end") or st["supervisor"]
+        running = end.get("running", 0)
+        steps = sum(a.get("steps", 0) for a in (end.get("agents") or {}).values())
+        print(
+            f"[soak] end: alive={alive}/{args.agents} running={running} steps={steps}"
+        )
         if structured_log is not None:
             structured_log.log(
                 "run_complete",
@@ -594,6 +629,7 @@ async def main():
             "agents": args.agents,
             "alive": alive,
             "supervisor_running": running,
+            "steps": steps,
             "episodes": sum(c.get("episodes", 0) for c in by_type.values()),
             "by_type": {
                 k: {
@@ -629,6 +665,7 @@ async def main():
         with open(report_path, "w") as f:
             json.dump(report, f, indent=2)
         print(f"[soak] report: {report_path}", flush=True)
+        fails = gate_failures(report, args.min_agents)
         if telemetry is not None:
             raw_path = telemetry.flush()
             telemetry_report = telemetry.write_report(
@@ -638,7 +675,7 @@ async def main():
         if run is not None:
             # Recorded before the verdict so a FAIL still leaves a comparable row.
             run.finish(
-                "failed" if alive < args.min_agents else "finished",
+                "failed" if fails else "finished",
                 episodes=report["episodes"],
                 mean_reward=(
                     round(
@@ -655,8 +692,8 @@ async def main():
                 report=report_path,
             )
             print(f"[soak] run {run.run_id} -> {run.manifest['status']}", flush=True)
-    if alive < args.min_agents:
-        print(f"[soak] FAIL: alive {alive} < min {args.min_agents}")
+    if fails:
+        print(f"[soak] FAIL: {'; '.join(fails)}")
         return 1
     print("[soak] PASS")
     return 0

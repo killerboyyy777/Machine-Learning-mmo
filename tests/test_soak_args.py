@@ -5,7 +5,9 @@ Invalid settings must end in argparse with a clear message before any RNG
 seeding or conductor construction.
 """
 
+import asyncio
 import contextlib
+import faulthandler
 import io
 import json
 import os
@@ -173,6 +175,84 @@ def test_setup_file_logging_mirrors_the_console():
     print("SOAK_LOGGING_MIRROR_OK")
 
 
+def test_gate_reads_the_report_evidence():
+    """Each piece of evidence in the report can fail the verdict (#1603)."""
+    healthy = {
+        "alive": 2,
+        "steps": 10,
+        "supervisor_running": 2,
+        "tables": {"type": "tables"},
+        "server_log_errors": {"handler_errors": 0, "tracebacks": 0},
+    }
+    assert soak.gate_failures(healthy, 1) == []
+    cases = (
+        ({**healthy, "alive": 0}, "alive 0 < min 1"),
+        ({**healthy, "steps": 0}, "no steps taken"),
+        ({**healthy, "tables": {"error": "OSError: refused"}}, "tables snapshot"),
+        (
+            {**healthy, "server_log_errors": {"handler_errors": 2, "tracebacks": 1}},
+            "3 error",
+        ),
+        ({**healthy, "supervisor_running": 0}, "supervisor not running"),
+    )
+    for broken, fragment in cases:
+        fails = soak.gate_failures(broken, 1)
+        assert any(fragment in f for f in fails), (broken, fails)
+    print("SOAK_GATE_EVIDENCE_OK")
+
+
+def test_refused_port_exits_nonzero():
+    """A run that cannot reach the server must not pass (#1603), and the
+    report's supervisor count must be the pre-teardown one (#1604)."""
+    base = tempfile.mkdtemp()
+    old_argv = sys.argv
+    real_out, real_err, real_hook = sys.stdout, sys.stderr, sys.excepthook
+    sys.argv = [
+        "soak.py",
+        "--agents",
+        "1",
+        "--duration",
+        "2",
+        "--min-agents",
+        "0",
+        "--url",
+        "ws://127.0.0.1:9",
+        "--gm-url",
+        "ws://127.0.0.1:9",
+        "--base-dir",
+        base,
+        "--status-every",
+        "0",
+        "--no-run-record",
+        "--seed",
+        "1",
+    ]
+    try:
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = asyncio.run(soak.main())
+    finally:
+        sys.argv = old_argv
+        tee = sys.stdout
+        sys.stdout, sys.stderr, sys.excepthook = real_out, real_err, real_hook
+        faulthandler.cancel_dump_traceback_later()
+        faulthandler.disable()
+        logf = getattr(tee, "_logf", None)
+        if logf is not None:
+            logf.close()
+    assert code == 1, code
+    with open(os.path.join(base, "soak_report.json")) as f:
+        report = json.load(f)
+    assert report["steps"] == 0, report
+    assert "error" in report["tables"], report["tables"]
+    # One agent is registered and its supervisor task is alive: the count is
+    # captured before teardown, so it is 1 and not the post-stop 0.
+    assert report["supervisor_running"] == 1, report["supervisor_running"]
+    print("SOAK_REFUSED_PORT_OK")
+
+
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
@@ -180,4 +260,6 @@ if __name__ == "__main__":
     test_pbt_event_counts_are_session_scoped()
     test_help_documents_opt_in_pbt()
     test_setup_file_logging_mirrors_the_console()
+    test_gate_reads_the_report_evidence()
+    test_refused_port_exits_nonzero()
     print("ALL_SOAK_ARGS_OK")
