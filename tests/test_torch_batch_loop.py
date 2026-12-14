@@ -242,6 +242,31 @@ def test_worker_owns_dqn_child():
     print("WORKER_CHILD_OK")
 
 
+def test_log_root_is_stable_across_runs():
+    """#1622: a run reuses one wiped log root instead of leaking a temp dir."""
+
+    def on_sleep(created, seconds):
+        for _name, proc, done, _log in created:
+            with open(done, "w") as marker:
+                marker.write("0")
+            proc.returncode = 0
+
+    def log_root(output):
+        prefix = "Logs/markers: "
+        return next(
+            line.strip()[len(prefix) :]
+            for line in output.splitlines()
+            if line.strip().startswith(prefix)
+        )
+
+    first = log_root(_run_loop(1, on_sleep)[3])
+    second = log_root(_run_loop(1, on_sleep)[3])
+    assert first == second, (first, second)
+    assert os.path.dirname(first) == tempfile.gettempdir(), first
+    assert os.path.isdir(first), first
+    print("STABLE_LOG_ROOT_OK")
+
+
 def _wait_for_pid(path, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -322,5 +347,6 @@ if __name__ == "__main__":
     test_ctrl_c_stops_live_workers()
     test_spawn_dqn_child_records_pid_and_env()
     test_worker_owns_dqn_child()
+    test_log_root_is_stable_across_runs()
     test_kill_process_tree_reaps_descendant()
     print("ALL_TORCH_BATCH_LOOP_OK")
