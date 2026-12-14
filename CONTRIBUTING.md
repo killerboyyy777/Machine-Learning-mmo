@@ -21,7 +21,7 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
    If you touched the protocol or the economy, also run the live suite against a fresh server. Clear `scores.json` with `echo '{}' > scores.json`, start the server with `TEXTMMO_GM_SEED=700`, then run `python tests/test_live.py && python tests/test_env.py`.
 4. **Keep the protocol stable.** The WebSocket JSON protocol is the contract between the server, dashboard, bots, and agents. If you change a command, event, or observation shape, say so in the PR and update the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki), `src/dashboard.html`, and the ML env in the same change.
 5. **Ship docs with the change.** Every PR updates the docs it affects. Do not open a "docs later" PR. `README.md` is the landing page; the quick starts, guides, reference and deep dives live in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki), which is pushed directly. Anything user-visible goes in the PR body, which release notes are written from; docstrings cover new modules and functions; and `.github/` docs cover workflow changes. A PR with stale docs is not done.
-6. **Install the pre-commit hooks once.** Run `pip install pre-commit && pre-commit install`. Black, ruff, mypy, and a fast test subset then run on every commit. See `.pre-commit-config.yaml`.
+6. **Install the pre-commit hooks once.** Run `pip install pre-commit && pre-commit install`. Black, ruff, and a fast test subset then run on every commit. See `.pre-commit-config.yaml`.
 
 ## Lane 1: non-coders (config, dashboard, balance)
 
