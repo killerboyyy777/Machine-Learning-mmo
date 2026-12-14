@@ -20,7 +20,7 @@ sys.path.insert(0, str(REPO))
 
 import harness.bridge as bridge_module  # noqa: E402
 import harness.mcp_stdio as mcp_stdio  # noqa: E402
-from harness.__main__ import _run  # noqa: E402
+from harness.__main__ import _parser, _run, _validate_url  # noqa: E402
 from harness.bridge import (  # noqa: E402
     DRAIN_FRAME_LIMIT,
     RECONNECT_ATTEMPTS,
@@ -621,7 +621,8 @@ async def test_mcp_stdio_batch_and_resource_errors():
     assert empty["error"]["code"] == -32600, empty
 
     # #1624: only string, number or null ids are valid JSON-RPC ids.
-    for bad_id in ({"nested": True}, [1], True):
+    # #1721: a float id that overflowed to infinity is not JSON either.
+    for bad_id in ({"nested": True}, [1], True, float("inf"), float("nan")):
         reply = await server._handle({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
         assert reply == {
             "jsonrpc": "2.0",
@@ -742,6 +743,20 @@ async def test_mcp_stdio_shutdown_does_not_wait_for_stdin():
     print("HARNESS_STDIO_SHUTDOWN_OK")
 
 
+def test_url_validation_errors():
+    """#1711: a structurally bad --url is a usage error, not a traceback."""
+    parser = _parser()
+    for bad in ("ws://127.0.0.1:99999", "ws://127.0.0.1:-1", "ws://[::1"):
+        try:
+            _validate_url(parser, bad, False)
+        except SystemExit as exc:
+            assert exc.code == 2, (bad, exc.code)
+        else:
+            raise AssertionError(f"{bad} accepted")
+    _validate_url(parser, "ws://127.0.0.1:8765", False)
+    print("HARNESS_URL_VALIDATION_OK")
+
+
 async def main():
     await test_bridge_recursion_frame()
     await test_bridge_backlog()
@@ -750,6 +765,7 @@ async def main():
     await test_bridge_reconnect_bounded()
     await test_bridge_keeps_issued_token()
     test_bridge_protocol_version_is_shared()
+    test_url_validation_errors()
     test_bridge_import_has_no_server_side_effects()
     await test_bridge_protocol_mismatch_warns()
     await test_run_reports_issued_token_on_failed_login()

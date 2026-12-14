@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import sys
 import threading
@@ -433,6 +434,9 @@ class McpServer:
         if has_id and (
             isinstance(request_id, bool)
             or not isinstance(request_id, (str, int, float, type(None)))
+            # A float id that overflowed to infinity is echoed verbatim and
+            # is not JSON, so a strict client cannot parse the response.
+            or (isinstance(request_id, float) and not math.isfinite(request_id))
         ):
             return _error(None, -32600, "invalid request")
         # A message that cannot be parsed as a Request object gets the
