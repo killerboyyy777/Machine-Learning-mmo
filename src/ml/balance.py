@@ -113,7 +113,7 @@ DEFAULT_THRESHOLDS = {
         "band_pct_of_reserve": 10.0,
         "max_t10_s": 10800.0,
         "steady_after_s": 1800.0,
-        # Non-blocking end-balance probe: twice the 10 percent band, so a
+        # Non-blocking end-balance probe: 2.5 times the 10 percent band, so a
         # normal interest dip is recorded as evidence without gating, while
         # a collapse stays visible in the report.
         "end_probe_pct": 25.0,

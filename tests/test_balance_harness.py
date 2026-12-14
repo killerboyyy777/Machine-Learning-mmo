@@ -2269,15 +2269,16 @@ def test_bank_treasury_identity():
         "bank.treasury_gap"
     ]
 
-    # Treasury grew by half a gold with nothing banked: the one-gold margin
-    # lets treasury_gap pass, so only the no-mint identity catches it.
+    # Treasury grew by half a gold with a one-gold bank payment that went to
+    # the bank, not the treasury: the one-gold margin lets treasury_gap pass
+    # (0.5), so only the no-mint identity catches the growth.
     minted = bank_measurements(
         [
             dict(
                 t=0.0,
                 total=1000,
                 treasury=500.0,
-                funding="treasury",
+                funding="mint",
                 ticks=0,
                 paid=0,
                 paid_treasury=0,
@@ -2287,11 +2288,11 @@ def test_bank_treasury_identity():
                 t=43200.0,
                 total=1000,
                 treasury=500.5,
-                funding="treasury",
-                ticks=0,
-                paid=0,
+                funding="mint",
+                ticks=1,
+                paid=1,
                 paid_treasury=0,
-                paid_mint=0,
+                paid_mint=1,
             ),
         ]
     )
