@@ -2459,10 +2459,14 @@ _scores_rotation_at = 0.0
 
 
 def _scores_backup_generations():
-    global _scores_rotation_at
+    global _last_scores_backup_rotation, _scores_rotation_at
     now = time.time()
     if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
+        # The rotation runs before the final replace, so consume the window
+        # when it is handed out: a failed save must not rotate the surviving
+        # backups again on retry (#1777).
         _scores_rotation_at = now
+        _last_scores_backup_rotation = now
         return SCORES_BACKUP_GENERATIONS
     return 0
 

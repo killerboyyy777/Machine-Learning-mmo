@@ -124,6 +124,53 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES.update(saved_scores)
         srv._last_scores_backup_rotation = saved_rotation
 
+# --- #1777: a failed save must not advance the backup rotation window.
+with tempfile.TemporaryDirectory() as tmp:
+    db = os.path.join(tmp, "scores.json")
+    old_file = srv.SCORES_FILE
+    saved_scores = copy.deepcopy(srv.SCORES)
+    saved_rotation = srv._last_scores_backup_rotation
+    saved_blocked = srv.SCORES_FILE_BLOCKED
+    saved_dirty = srv._scores_dirty
+    srv.SCORES_FILE = db
+    srv.SCORES = {}
+    srv.SCORES_FILE_BLOCKED = False
+    srv._scores_dirty = False
+    srv._last_scores_backup_rotation = 0.0
+    try:
+        good = {"version": srv.SCORES_VERSION, "scores": {"keeper": {"level": 4}}}
+        with open(db + ".1", "w") as f:
+            json.dump(good, f)
+        with open(db, "w") as f:
+            f.write("{corrupt primary")
+        assert srv.load_scores() == good["scores"]
+        real_replace = os.replace
+
+        def fail_live_replace(src, dst):
+            if dst == db:
+                raise OSError("simulated replace failure")
+            return real_replace(src, dst)
+
+        srv.os.replace = fail_live_replace
+        try:
+            for index in range(3):
+                srv.SCORES[f"new{index}"] = {"level": index}
+                assert srv.save_scores() is False
+        finally:
+            srv.os.replace = real_replace
+        srv.SCORES = {}
+        assert (
+            srv.load_scores() == good["scores"]
+        ), "failed saves rotated the last good backup out"
+        print("FAILED_SAVE_KEEPS_BACKUP_OK")
+    finally:
+        srv.SCORES_FILE = old_file
+        srv.SCORES.clear()
+        srv.SCORES.update(saved_scores)
+        srv._last_scores_backup_rotation = saved_rotation
+        srv.SCORES_FILE_BLOCKED = saved_blocked
+        srv._scores_dirty = saved_dirty
+
 # --- #1590: the claim list trim keeps anything a recovery sidecar still owes.
 # Dropping such a claim lets the sidecar pay it again on the next start.
 saved_applied = dict(srv._RECOVERY_APPLIED)
