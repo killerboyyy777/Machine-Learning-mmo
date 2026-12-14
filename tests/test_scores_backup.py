@@ -28,6 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
     old_file = srv.SCORES_FILE
     saved_scores = copy.deepcopy(srv.SCORES)
     saved_rotation = getattr(srv, "_last_scores_backup_rotation", 0.0)
+    saved_recovered = srv._SCORES_RECOVERED_FROM_BACKUP
     # Fresh dict, not the live one: mutating module state would leak test
     # keys into the real table under any in-process runner.
     srv.SCORES_FILE = db
@@ -123,6 +124,7 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES.clear()
         srv.SCORES.update(saved_scores)
         srv._last_scores_backup_rotation = saved_rotation
+        srv._SCORES_RECOVERED_FROM_BACKUP = saved_recovered
 
 # --- #1777: a failed save must not rotate the backups again, and a
 # recovered primary suppresses rotation until a save lands.
@@ -139,28 +141,44 @@ with tempfile.TemporaryDirectory() as tmp:
     srv.SCORES = {}
     srv.SCORES_FILE_BLOCKED = False
     srv._scores_dirty = False
+    srv._SCORES_RECOVERED_FROM_BACKUP = False
     srv._last_scores_backup_rotation = 0.0
+    real_replace = os.replace
+
+    def fail_live_replace(src, dst):
+        if dst == db:
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
     try:
+        # A failed save consumes the window, so retries do not rotate again.
+        backup = {"version": srv.SCORES_VERSION, "scores": {"old": {"level": 1}}}
+        with open(db + ".1", "w") as f:
+            json.dump(backup, f)
+        with open(db, "w") as f:
+            json.dump({"version": srv.SCORES_VERSION, "scores": {}}, f)
+        srv.os.replace = fail_live_replace
+        try:
+            for index in range(3):
+                srv.SCORES[f"new{index}"] = {"level": index}
+                assert srv.save_scores() is False
+        finally:
+            srv.os.replace = real_replace
+        assert not os.path.exists(db + ".3"), "failed saves kept rotating"
+        assert _read(db + ".2") == backup
+        print("FAILED_SAVE_WINDOW_ONCE_OK")
+
+        # A recovered primary suppresses rotation until a save lands.
+        srv.SCORES = {}
+        srv._last_scores_backup_rotation = 0.0
         good = {"version": srv.SCORES_VERSION, "scores": {"keeper": {"level": 4}}}
         with open(db + ".1", "w") as f:
             json.dump(good, f)
         with open(db, "w") as f:
             f.write("{corrupt primary")
         assert srv.load_scores() == good["scores"]
-        real_replace = os.replace
-
-        def fail_live_replace(src, dst):
-            if dst == db:
-                raise OSError("simulated replace failure")
-            return real_replace(src, dst)
-
         srv.os.replace = fail_live_replace
         try:
-            for index in range(3):
-                srv.SCORES[f"new{index}"] = {"level": index}
-                assert srv.save_scores() is False
-            # The primary is still corrupt, so later windows must not rotate
-            # the recovered copy out either.
             for index in range(3):
                 srv._last_scores_backup_rotation -= srv.SCORES_BACKUP_ROTATE_SECONDS
                 srv.SCORES[f"late{index}"] = {"level": index}
@@ -171,7 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (
             srv.load_scores() == good["scores"]
         ), "failed saves rotated the last good backup out"
-        print("FAILED_SAVE_KEEPS_BACKUP_OK")
+        print("RECOVERED_PRIMARY_KEEPS_BACKUP_OK")
     finally:
         srv.SCORES_FILE = old_file
         srv.SCORES.clear()
