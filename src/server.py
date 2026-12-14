@@ -18485,6 +18485,10 @@ def start_dashboard():
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            # Another page must not frame the dashboard and overlay its own
+            # controls on Train and Save (#1579). XFO covers old browsers.
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 

@@ -1,4 +1,4 @@
-"""Dashboard exposure tests (#1146): loopback bind and subscriber quota.
+"""Dashboard exposure tests (#1146, #1579): loopback bind, subscriber quota, framing.
 
 Run from the repo root:  python tests/test_dashboard_exposure.py
 The test needs no live server. A child interpreter probes the bind flags. The
@@ -197,6 +197,57 @@ def test_activity_stream_per_client_quota():
     print("ACTIVITY_PEER_QUOTA_OK")
 
 
+class HeaderStub:
+    def __init__(self):
+        self.headers = {}
+        self.wfile = io.BytesIO()
+
+    def send_response(self, code):
+        self.status = code
+
+    def send_header(self, key, value):
+        self.headers[key] = value
+
+    def end_headers(self):
+        pass
+
+
+def handler_method(name):
+    with open(SRC, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    start = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "start_dashboard"
+    )
+    handler = next(
+        n for n in start.body if isinstance(n, ast.ClassDef) and n.name == "Handler"
+    )
+    method = next(
+        n for n in handler.body if isinstance(n, ast.FunctionDef) and n.name == name
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
+    ns = dict(srv.__dict__)
+    exec(compile(module, SRC, "exec"), ns)
+    return ns[name]
+
+
+def test_responses_refuse_framing():
+    send = handler_method("_send")
+    for body, content_type in (
+        (b"<html></html>", "text/html; charset=utf-8"),
+        (b"{}", "application/json"),
+    ):
+        stub = HeaderStub()
+        send(stub, body, content_type)
+        assert stub.headers.get("X-Frame-Options") == "DENY", stub.headers
+        assert (
+            stub.headers.get("Content-Security-Policy") == "frame-ancestors 'none'"
+        ), stub.headers
+        assert stub.wfile.getvalue() == body
+    print("DASHBOARD_FRAMING_OK")
+
+
 def test_exposure_wiring():
     with open(SRC, encoding="utf-8") as fh:
         src = fh.read()
@@ -218,5 +269,6 @@ def test_exposure_wiring():
 if __name__ == "__main__":
     test_bind_defaults()
     test_activity_stream_per_client_quota()
+    test_responses_refuse_framing()
     test_exposure_wiring()
     print("DASHBOARD_EXPOSURE_OK")
