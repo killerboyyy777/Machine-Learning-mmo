@@ -1285,6 +1285,26 @@ async def main():
         await srv.regen_players(now)
         assert regen_player.hp == 20, regen_player.hp
         assert len(regen_sent) == 1, regen_sent
+
+        # Damage from the NPC tick opens the same window as a player's attack
+        # (#1831): without the stamp the victim heals while a mob hits them.
+        regen_player.hp = 20
+        regen_player.last_regen_ts = now - srv.HP_REGEN_SECONDS - 1
+        regen_player.last_damage_ts = now - srv.HP_REGEN_DAMAGE_WINDOW - 1
+        npc = {"id": 990001, "name": "Probe Rat", "room": regen_player.room}
+        intent = {
+            "kind": "attack",
+            "target": regen_player.id,
+            "dmg": 2,
+            "companion": None,
+        }
+        await srv.npc_apply(
+            npc, intent, {"targets": [regen_player], "companions": []}, now
+        )
+        assert regen_player.hp == 18, regen_player.hp
+        assert regen_player.last_damage_ts == now, regen_player.last_damage_ts
+        await srv.regen_players(now + 1)
+        assert regen_player.hp == 18, "regen healed through an NPC hit"
     finally:
         srv.send = saved_send
         srv.players.clear()
