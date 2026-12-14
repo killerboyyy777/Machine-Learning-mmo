@@ -56,12 +56,27 @@ class RegistryStore:
             return None
         return target
 
+    def contained_checkpoint(self, checkpoint_path):
+        """Resolve a checkpoint path inside the registry root, or None.
+
+        Every write path for a row's checkpoint asks this first: a corrupt
+        or crafted persisted row must not reach a file outside the root.
+        """
+        return self._contained_checkpoint(checkpoint_path)
+
     def registry_path(self, path=None):
         return path or str(self.base_dir / "registry.json")
 
     def write_snapshot(self, snapshot, path=None):
-        """Write the snapshot atomically: a crash never leaves a torn file."""
+        """Write the snapshot atomically: a crash never leaves a torn file.
+
+        The directory is recreated first: a reset can delete the registry
+        root, and teardown still has to save (and flush its metrics) after
+        it (#1744)."""
         path = self.registry_path(path)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         tmp = f"{path}.tmp"
         with open(tmp, "w") as f:
             json.dump(snapshot, f, indent=2)

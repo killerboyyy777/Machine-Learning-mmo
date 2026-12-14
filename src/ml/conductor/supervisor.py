@@ -281,6 +281,15 @@ class AgentTask:
                         # next episode retries the same wedged call.
                         self.last_error = str(exc)
                         raise PolicyFailure(self.last_error) from None
+                    except SystemExit as exc:
+                        # A plugin calling sys.exit() is a policy fault, not
+                        # an order to end the conductor; KeyboardInterrupt
+                        # stays an interrupt (#1706).
+                        self.last_error = (
+                            f"plugin exited {exc.code!r} "
+                            f"(episode {self.episodes + 1})"
+                        )
+                        raise PolicyFailure(self.last_error) from None
                     except Exception as exc:
                         # The plugin raised inside act(). Retrying in place
                         # would raise again, so this ends the task too - but
@@ -777,6 +786,11 @@ class Supervisor:
     async def _shutdown(self, at):
         """Cancel a task and close its env (bounded, idempotent, no raise)."""
         await self._lifecycle.shutdown(at)
+        if at is not None and self._mixer is not None:
+            # A task cancelled before its first step never runs its own
+            # teardown, so the mixer drop there would be skipped and a floor
+            # would keep an id with no task behind it (#1743).
+            self._mixer.remove_agent(at.agent_id)
 
     async def stop_agent(self, agent_id):
         async with self._lock:

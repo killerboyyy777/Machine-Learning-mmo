@@ -292,6 +292,9 @@ class RedisRegistry(RegistryBackend):
                         f"agent entry ({e})"
                     )
                     continue
+                entry = _registry._drop_escaping_checkpoint(
+                    self._store, entry, os.path.basename(path)
+                )
                 agent_id = entry.agent_id
                 if agent_id in rows:
                     continue

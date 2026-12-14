@@ -264,6 +264,16 @@ async def _conductor_cancel_saves(tmpdir):
     print("CONDUCTOR_CANCEL_OK")
 
 
+async def _conductor_reset_all_teardown(tmpdir):
+    # #1744: reset="all" deletes the registry root, and teardown still has to
+    # save and flush. It used to raise, skip the flush and stay STOPPING.
+    base = os.path.join(tmpdir, "reset-all")
+    cond = Conductor(base, max_agents=0, reset="all", resume=False)
+    await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    assert os.path.isdir(os.path.join(base, "registry")), "registry root not restored"
+
+
 async def _conductor_resume(tmpdir):
     d = os.path.join(tmpdir, "resume")
     c1 = Conductor(d, max_agents=3)
@@ -400,6 +410,7 @@ async def main():
     await _replacement_task_survives_teardown(tmpdir)
     await _conductor_run(tmpdir)
     await _conductor_cancel_saves(tmpdir)
+    await _conductor_reset_all_teardown(tmpdir)
     await _conductor_resume(tmpdir)
     # A geometric draw can be tiny even with a huge mean; pin it so the
     # population in this regression cannot expire mid-run on CI.

@@ -1000,6 +1000,25 @@ asyncio.run(_sup_mixer())
 print("MIXER_AUTO_OK")
 
 
+# --- #1743: a task cancelled before its first step still leaves the mixer ---
+async def _sup_cancel_before_first_step():
+    r = Registry(os.path.join(tmpdir, "ghost_task"), max_agents=4)
+    r.register("g1", "linear")
+    mx = Mixer(r, ["f1"])
+    sup = Supervisor(r, mixer=mx)
+    mx.assign_one("g1")
+    at = AgentTask("g1", _FakeEnv(), lambda obs, aid: 0)
+    sup._lifecycle.install("g1", None, at)
+    at.task = asyncio.ensure_future(sup._run_with_recovery(at))
+    at.task.cancel()  # no event loop turn: the task's teardown never runs
+    await sup._shutdown(at)
+    assert mx._floor_agents == {"f1": []}, mx._floor_agents
+
+
+asyncio.run(_sup_cancel_before_first_step())
+print("MIXER_CANCEL_BEFORE_STEP_OK")
+
+
 # --- #210: completed episodes land in metrics.jsonl via the supervisor ---
 async def _sup_episodes():
     mpath = os.path.join(tmpdir, "episodes.jsonl")
