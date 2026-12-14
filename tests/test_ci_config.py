@@ -735,6 +735,7 @@ def _job_display_names(text):
     jobs = {}
     job = None
     started = False
+    in_matrix = False
     for line in text.splitlines():
         if line == "jobs:":
             started = True
@@ -744,24 +745,42 @@ def _job_display_names(text):
         header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
         if header:
             job = header.group(1)
-            jobs[job] = {"name": None, "matrix": []}
+            jobs[job] = {"name": None, "matrix": {}}
+            in_matrix = False
             continue
         if job is None:
             continue
+        if re.match(r"^      matrix:\s*$", line):
+            in_matrix = True
+            continue
+        if in_matrix:
+            entry = re.match(r"^        ([A-Za-z0-9_-]+):\s*(.*)$", line)
+            if entry:
+                key, value = entry.group(1), entry.group(2).strip()
+                if value.startswith("[") and value.endswith("]"):
+                    jobs[job]["matrix"][key] = [
+                        item.strip().strip("'\"")
+                        for item in value[1:-1].split(",")
+                        if item.strip()
+                    ]
+                else:
+                    jobs[job]["matrix"][key] = [value]
+                continue
+            if line.strip() and not line.startswith("      "):
+                in_matrix = False
         name = re.match(r"^    name:\s*(.+)$", line)
         if name:
             jobs[job]["name"] = name.group(1).strip()
-        version = re.match(r"^        python-version:\s*\[(.+)\]\s*$", line)
-        if version:
-            jobs[job]["matrix"] = [
-                item.strip().strip("'\"") for item in version.group(1).split(",")
-            ]
     expanded = set()
     for job, entry in jobs.items():
         name = entry["name"] or job
-        if "${{ matrix.python-version }}" in name:
-            assert entry["matrix"], job
-            for version in entry["matrix"]:
+        for key in entry["matrix"]:
+            assert "${{ matrix." + key + " }}" in name, (
+                job + ": matrix key " + key + " missing from the job name, so "
+                "GitHub appends its values to the check name"
+            )
+        if "python-version" in entry["matrix"]:
+            for version in entry["matrix"]["python-version"]:
                 expanded.add(name.replace("${{ matrix.python-version }}", version))
         else:
             expanded.add(name)
