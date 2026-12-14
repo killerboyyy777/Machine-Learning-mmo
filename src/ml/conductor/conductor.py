@@ -177,6 +177,8 @@ class Conductor:
             structured_log=structured_log,
             lifecycle=self.lifecycle,
         )
+        # Last live supervisor status, captured before teardown (#1604).
+        self.supervisor_at_end = None
         self._agent_saves = {}
         # Slots (#152): weighted round-robin over agent kinds. `runners`
         # is a list of slot specs (plugin or raw); legacy `runner` is one
@@ -528,6 +530,10 @@ class Conductor:
             # path. stop() keeps the first reason, so an interrupt is not
             # overwritten by this teardown request.
             self.lifecycle.stop("run ended")
+            # Capture the supervisor's last live state before stop_all empties
+            # it: after teardown every status reads running=0, which is true but
+            # useless for a report (#1604).
+            self.supervisor_at_end = self.supervisor.status()
             try:
                 await self.supervisor.stop_all()
             finally:
@@ -732,6 +738,7 @@ class Conductor:
             "registry": snap,
             "by_type": by_type,
             "supervisor": self.supervisor.status(),
+            "supervisor_at_end": self.supervisor_at_end,
             "mixer": self.mixer.snapshot(),
             "pbt": self.pbt.snapshot() if self.pbt is not None else None,
         }

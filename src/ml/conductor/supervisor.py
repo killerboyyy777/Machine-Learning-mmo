@@ -956,7 +956,11 @@ class Supervisor:
         return {
             "running": len(self._tasks),
             "agents": {
-                aid: {"episodes": at.episodes, "reward": round(at.total_reward, 2)}
+                aid: {
+                    "episodes": at.episodes,
+                    "steps": at.steps,
+                    "reward": round(at.total_reward, 2),
+                }
                 for aid, at in self._tasks.items()
             },
         }
