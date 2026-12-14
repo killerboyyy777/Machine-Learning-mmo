@@ -267,6 +267,31 @@ async def main():
             assert bob.gold == gold_before
             print("QUERY_OK")
 
+            # Reads are guild-scoped like the send gate (#1602): a guildless
+            # session is refused, another guild's rows are hidden, and a row
+            # from before the guild field stays readable.
+            dana = mkplayer("Dana", 62704, "deep_forest", gold=0)
+            players.append(dana)
+            try:
+                inbox.clear()
+                await srv.cmd_claim(dana, {"action": "query", "room": "deep_forest"})
+                assert texts(inbox) == [srv.CLAIM_NO_GUILD], texts(inbox)
+                base = next(r for r in srv.CLAIM_ROWS if r["room"] == "deep_forest")
+                other = dict(base, id=srv.CLAIM_SEQ + 1, guild=2)
+                legacy = dict(base, id=srv.CLAIM_SEQ + 2, guild=None)
+                srv.CLAIM_ROWS.extend([other, legacy])
+                try:
+                    inbox.clear()
+                    await srv.cmd_claim(bob, {"action": "query", "room": "deep_forest"})
+                    ids = [row["id"] for row in inbox[-1]["rows"]]
+                    assert other["id"] not in ids, ids
+                    assert legacy["id"] in ids, ids
+                finally:
+                    del srv.CLAIM_ROWS[-2:]
+            finally:
+                unplayer(dana)
+            print("QUERY_GUILD_SCOPE_OK")
+
             # Receiver trust is keyed by receiver and source, never global.
             srv._trust_update("aria", "bob", True)
             assert srv._trust_score("aria", "bob") == 1.0

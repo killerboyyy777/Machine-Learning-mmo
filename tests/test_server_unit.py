@@ -5402,11 +5402,28 @@ async def main():
         else:
             raise AssertionError("test server did not boot")
         arena_saves.clear()
-        main_task.cancel()
+        late_banked = []
+
+        async def _late_bank():
+            await asyncio.sleep(0.2)
+            srv.SCORES["latebanker"] = {"gold_bank": 7}
+            late_banked.append(1)
+
+        late = asyncio.create_task(_late_bank())
+        srv._connection_tasks.add(late)
         try:
-            await main_task
-        except asyncio.CancelledError:
-            pass
+            main_task.cancel()
+            try:
+                await main_task
+            except asyncio.CancelledError:
+                pass
+            assert late_banked == [1], "shutdown saved before connection banking"
+            with open(srv.SCORES_FILE, encoding="utf-8") as _fh:
+                _saved = json.load(_fh)
+            assert _saved["scores"].get("latebanker", {}).get("gold_bank") == 7, _saved
+        finally:
+            srv._connection_tasks.discard(late)
+            srv.SCORES.pop("latebanker", None)
         lingering = [
             t
             for t in asyncio.all_tasks()
