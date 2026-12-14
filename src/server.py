@@ -2834,6 +2834,10 @@ def _load_breeding_journal():
         entry
         for entry in raw
         if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        # Settlement calls get_score_entry on both names, which needs a
+        # string; a malformed row must not abort startup (#1832).
+        and isinstance(entry.get("sender"), str)
+        and isinstance(entry.get("target"), str)
     ]
 
 
