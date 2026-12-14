@@ -42,10 +42,15 @@ def _parser():
 
 
 def _validate_url(parser, url, allow_remote):
-    parsed = urlparse(url)
-    if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        _ = parsed.port  # a malformed port raises here, not at connect time
+    except ValueError as exc:
+        parser.error(f"--url {url!r}: {exc}")
+    if parsed.scheme not in ("ws", "wss") or not host:
         parser.error("--url must be ws:// or wss:// with a host")
-    if not allow_remote and not _is_loopback(parsed.hostname):
+    if not allow_remote and not _is_loopback(host):
         parser.error(
             f"{parsed.hostname} is not loopback; the game speaks plaintext ws://. "
             "Pass --allow-remote to accept the risk."
