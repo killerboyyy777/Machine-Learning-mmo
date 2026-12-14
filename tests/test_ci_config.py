@@ -264,12 +264,49 @@ def test_persistence_runs_torch_halves():
 
 
 def test_every_test_script_is_wired():
-    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
     workflow = _workflow("tests.yml")
+    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
     wired = set(re.findall(r"python tests/(test_[\w]+\.py)", workflow))
     missing = sorted(scripts - wired)
     assert not missing, "test scripts without a CI step: " + ", ".join(missing)
+
+    node_scripts = {p.name for p in (ROOT / "tests").glob("*.cjs")}
+    node_wired = set(re.findall(r"node tests/([\w.-]+\.cjs)", workflow))
+    missing_node = sorted(node_scripts - node_wired)
+    assert not missing_node, "node tests without a CI step: " + ", ".join(missing_node)
+
+    # Helper modules are wired under another command (torchrun) or imported
+    # by a test suite, so match the bare module name anywhere in tests.yml or
+    # in a test module instead of requiring a `python tests/<name>` step.
+    helpers = {
+        p.name for p in (ROOT / "tests").glob("*.py") if not p.name.startswith("test_")
+    }
+    sources = "\n".join(
+        p.read_text(encoding="utf-8") for p in (ROOT / "tests").glob("test_*.py")
+    )
+    unwired = sorted(
+        name
+        for name in helpers
+        if name not in workflow
+        and not re.search(r"\b" + re.escape(name[:-3]) + r"\b", sources)
+    )
+    assert not unwired, "helper scripts never run or imported: " + ", ".join(unwired)
     print("TEST_SCRIPT_COVERAGE_OK")
+
+
+def test_offline_runner_matches_workflow():
+    """#1636: the local offline runner reads the same list as CI."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import run_offline_tests
+    finally:
+        sys.path.pop(0)
+    workflow = _workflow("tests.yml")
+    offline = workflow.split("  offline:", 1)[1].split("\n  live:", 1)[0]
+    expected = re.findall(r"^      - run: (python tests/\S+)$", offline, re.MULTILINE)
+    assert expected, "the offline job runs no test commands"
+    assert run_offline_tests.offline_commands(workflow) == expected
+    print("OFFLINE_RUNNER_OK")
 
 
 def test_docs_check_names_and_pins():
@@ -835,6 +872,7 @@ if __name__ == "__main__":
     test_offline_covers_policy_budget_and_wheel()
     test_persistence_runs_torch_halves()
     test_every_test_script_is_wired()
+    test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()

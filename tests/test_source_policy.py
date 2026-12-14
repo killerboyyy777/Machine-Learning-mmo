@@ -19,14 +19,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CODE_EXTENSIONS = {"py", "js", "cjs", "html", "css", "yml", "yaml", "sh", "toml"}
 
-# These files pre-date the rule and are documented exceptions.
-ASCII_ALLOWLIST = {
-    ".github/labeler.yml",
-    "src/dashboard.html",
-    "src/server.py",
-    "tests/dash2_smoke.cjs",
-}
-
 BUY_TOKENS = (
     "cmd_market_buy_order",
     "cmd_market_buy_modify",
@@ -108,8 +100,6 @@ def read_text(path):
 
 def check_ascii(failures):
     for path in code_files():
-        if path in ASCII_ALLOWLIST:
-            continue
         if any(ord(c) > 127 for c in read_text(path)):
             failures.append("non-ASCII source: " + path)
 

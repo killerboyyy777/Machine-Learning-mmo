@@ -1,0 +1,65 @@
+"""Run the offline CI suite locally.
+
+The command list is read from the offline job in .github/workflows/tests.yml,
+so a local run covers exactly what CI covers and cannot drift. Install the
+job's dependencies first:
+
+    pip install -r requirements.txt
+    pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
+
+Usage:
+    python scripts/run_offline_tests.py              # every offline suite
+    python scripts/run_offline_tests.py --list       # print the commands
+    python scripts/run_offline_tests.py market       # only matching suites
+    python scripts/run_offline_tests.py --keep-going # do not stop on failure
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
+RUN_STEP = re.compile(r"^      - run: (python tests/\S+)$", re.MULTILINE)
+
+
+def offline_commands(text):
+    offline = text.split("  offline:", 1)[1].split("\n  live:", 1)[0]
+    return RUN_STEP.findall(offline)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--list", action="store_true", help="print commands and exit")
+    parser.add_argument(
+        "--keep-going", action="store_true", help="run the rest after a failure"
+    )
+    parser.add_argument("filters", nargs="*", help="only commands containing a filter")
+    args = parser.parse_args(argv)
+    commands = offline_commands(WORKFLOW.read_text(encoding="utf-8"))
+    if args.filters:
+        commands = [c for c in commands if any(f in c for f in args.filters)]
+    if args.list:
+        print("\n".join(commands))
+        return 0
+    failed = []
+    for command in commands:
+        print("+ " + command, flush=True)
+        code = subprocess.call(command, cwd=ROOT, shell=True)
+        if code:
+            failed.append(command)
+            if not args.keep_going:
+                break
+    if failed:
+        print("\nFAILED:")
+        for command in failed:
+            print("  " + command)
+        return 1
+    print("\nOFFLINE_SUITE_OK (%d commands)" % len(commands))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
