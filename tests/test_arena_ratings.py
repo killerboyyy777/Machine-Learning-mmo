@@ -638,6 +638,38 @@ async def main():
         ], frame["ladder"]
         print("STANDING_OK")
 
+        # --- The cap keeps the row a match just wrote ----------------------
+        # A newcomer has the fewest matches, so a matches-based trim evicted
+        # them on the same match that wrote the row.
+        saved_max = srv.ARENA_RATINGS_MAX
+        try:
+            srv.ARENA_RATINGS.clear()
+            srv.ARENA_RATINGS_MAX = 3
+            for i in range(3):
+                srv.ARENA_RATINGS[f"vet{i}"] = {
+                    "name": f"Vet{i}",
+                    "rating": 1000.0 + i,
+                    "peak": 1000.0 + i,
+                    "wins": 5,
+                    "losses": 0,
+                    "draws": 0,
+                    "matches": 5,
+                    "last_played": 100.0,
+                }
+            for _ in range(2):
+                srv._arena_apply_rating("Newcomer", 16.0, "win")
+                # _arena_rate_match trims once after every participant write.
+                srv._arena_trim_ratings()
+                assert "newcomer" in srv.ARENA_RATINGS, srv.ARENA_RATINGS
+            # An idle row is still the one evicted, and the table stays capped.
+            assert len(srv.ARENA_RATINGS) == 3, srv.ARENA_RATINGS
+            assert (
+                sum(1 for key in srv.ARENA_RATINGS if key.startswith("vet")) == 2
+            ), srv.ARENA_RATINGS
+            print("CAP_KEEPS_NEWCOMER_OK")
+        finally:
+            srv.ARENA_RATINGS_MAX = saved_max
+
         print("ARENA_RATINGS_OK")
     finally:
         srv.send = saved_send

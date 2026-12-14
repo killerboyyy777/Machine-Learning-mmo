@@ -75,6 +75,11 @@ SEASON = None
 # versioned files like the vault does.
 MARKET_FILE = join(DATA_DIR, "market.json")
 COMMISSIONS_FILE = join(DATA_DIR, "commissions.json")
+# The bank interest clock and per-account payout stamps survive a restart:
+# resetting the clock on every boot would pay interest early, and a thin
+# treasury must rotate between savers instead of paying by insertion order.
+BANK_FILE = join(DATA_DIR, "bank.json")
+BANK_VERSION = 1
 MARKET_VERSION = 1
 COMMISSIONS_VERSION = 1
 
@@ -5905,7 +5910,73 @@ if WORLD_SEED is None:
 tax_treasury = float(WORLD_SEED)
 tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
-_last_bank_interest_ts = time.time()
+BANK_SAVE_SECONDS = 30.0
+_BANK_FILE_BLOCKED = False
+_bank_dirty = False
+
+
+def mark_bank_dirty():
+    DURABLE.mark_dirty("bank")
+
+
+def _set_bank_blocked(value):
+    global _BANK_FILE_BLOCKED
+    _BANK_FILE_BLOCKED = value
+
+
+def _set_bank_dirty(value):
+    global _bank_dirty
+    _bank_dirty = value
+
+
+def _decode_bank(data, source, path):
+    saved = _finite_number(data.get("last_interest_ts"))
+    return (saved if saved is not None and saved > 0 else 0.0), None
+
+
+_BANK_STORE = DURABLE.register(
+    durable_state.Adapter(
+        name="bank",
+        path=lambda: BANK_FILE,
+        decode=_decode_bank,
+        encode=lambda: {
+            "version": BANK_VERSION,
+            "last_interest_ts": round(_last_bank_interest_ts, 3),
+        },
+        empty=lambda: 0.0,
+        versions=(BANK_VERSION,),
+        blocked=durable_state.Ref(lambda: _BANK_FILE_BLOCKED, _set_bank_blocked),
+        dirty=durable_state.Ref(lambda: _bank_dirty, _set_bank_dirty),
+        clear_dirty_on_save=True,
+    )
+)
+
+
+def load_bank(path=None):
+    return _BANK_STORE.open(path).state
+
+
+def save_bank(path=None):
+    return _BANK_STORE.save(path)
+
+
+async def bank_save_loop():
+    await DURABLE.save_loop("bank", BANK_SAVE_SECONDS)
+
+
+# A saved clock in the future would lock interest out until it passed, so a
+# clock that moved backwards caps at now. A missing file starts the clock now,
+# exactly like a fresh server.
+_saved_bank_ts = load_bank()
+
+
+def _bank_clock(saved, now=None):
+    """The interest clock to start from: never ahead of the wall clock."""
+    now = time.time() if now is None else now
+    return min(saved, now) if saved > 0 else now
+
+
+_last_bank_interest_ts = _bank_clock(_saved_bank_ts)
 # Lifetime interest accounting since process start (#1489). A sampled bank
 # balance cannot tell interest from a deposit or any other bank credit, so the
 # tick records what it paid and which source funded it.
@@ -7641,7 +7712,13 @@ def _bank_snapshot():
 
 
 async def tick_bank_interest(now=None, force=False):
-    """Pay one interest tick from the configured source; return the payments."""
+    """Pay one interest tick from the configured source; return the payments.
+
+    Accounts are paid oldest-paid first, so a treasury that runs short
+    rotates between savers instead of paying whichever account SCORES
+    happened to hold first. The payout stamp is part of the score entry, so
+    the order survives a restart with scores.json.
+    """
     global _last_bank_interest_ts, tax_treasury
     global _bank_interest_ticks, _bank_interest_paid
     global _bank_interest_paid_treasury, _bank_interest_paid_mint
@@ -7649,10 +7726,16 @@ async def tick_bank_interest(now=None, force=False):
     if not force and now - _last_bank_interest_ts < BANK_INTEREST_SECONDS:
         return []
     _last_bank_interest_ts = now
+    mark_bank_dirty()
     _bank_interest_ticks += 1
     payments = []
     funding = "treasury" if BANK_INTEREST_SOURCE == 0 else "mint"
-    for key, entry in list(SCORES.items()):
+
+    def payout_order(item):
+        stamp = _finite_number(item[1].get("bank_interest_ts", 0))
+        return (stamp if stamp is not None else 0.0, item[0])
+
+    for key, entry in sorted(SCORES.items(), key=payout_order):
         balance = entry.get("gold_bank", 0)
         if not isinstance(balance, int) or isinstance(balance, bool) or balance <= 0:
             continue
@@ -7667,6 +7750,7 @@ async def tick_bank_interest(now=None, force=False):
         if paid <= 0:
             continue
         entry["gold_bank"] = balance + paid
+        entry["bank_interest_ts"] = now
         _bank_interest_paid += paid
         if BANK_INTEREST_SOURCE == 0:
             _bank_interest_paid_treasury += paid
@@ -15744,6 +15828,7 @@ def _normalize_rating_row(key, rec):
         "losses": _arena_count(rec.get("losses")),
         "draws": _arena_count(rec.get("draws")),
         "matches": _arena_count(rec.get("matches")),
+        "last_played": max(0.0, _arena_num(rec.get("last_played"), 0.0)),
     }
 
 
@@ -15844,13 +15929,23 @@ def _arena_side_mean(names):
 
 
 def _arena_trim_ratings():
-    """Keep the file bounded: the least-played, lowest-rated rows go first."""
+    """Keep the file bounded: the least recently played rows go first.
+
+    A newcomer has the fewest matches, so ranking by matches evicted the row
+    a match had just written. Last-played is the fair order: an idle row is
+    the one worth dropping, and a player who just finished a match keeps
+    their rating.
+    """
     excess = len(ARENA_RATINGS) - ARENA_RATINGS_MAX
     if excess <= 0:
         return
     ranked = sorted(
         ARENA_RATINGS.items(),
-        key=lambda item: (item[1].get("matches", 0), item[1].get("rating", 0.0)),
+        key=lambda item: (
+            item[1].get("last_played", 0.0),
+            item[1].get("matches", 0),
+            item[1].get("rating", 0.0),
+        ),
     )
     for key, _ in ranked[:excess]:
         ARENA_RATINGS.pop(key, None)
@@ -15890,8 +15985,8 @@ def _arena_apply_rating(name, delta, outcome):
     row["matches"] = row.get("matches", 0) + 1
     row["rating"] = round(after, 2)
     row["peak"] = round(max(row.get("peak", row["rating"]), row["rating"]), 2)
+    row["last_played"] = round(time.time(), 3)
     ARENA_RATINGS[key] = row
-    _arena_trim_ratings()
     return round(row["rating"] - before, 2)
 
 
@@ -15927,6 +16022,9 @@ def _arena_rate_match(match, winner_team):
         deltas[name] = _arena_apply_rating(name, delta1, outcome1)
     for name in sides[2]:
         deltas[name] = _arena_apply_rating(name, -delta1, outcome2)
+    # Trim once, after every participant is written: trimming inside each
+    # write could evict a player whose match is still being rated.
+    _arena_trim_ratings()
     ARENA_HISTORY.append(
         {
             "ts": round(time.time(), 3),
@@ -19529,6 +19627,7 @@ async def main():
             [
                 asyncio.create_task(_run_resilient("npc_ai", npc_ai_loop)),
                 asyncio.create_task(_run_resilient("scores_save", scores_save_loop)),
+                asyncio.create_task(_run_resilient("bank_save", bank_save_loop)),
                 asyncio.create_task(
                     _run_resilient("companions_save", companions_save_loop)
                 ),
@@ -19571,6 +19670,7 @@ async def main():
     finally:
         if served:
             save_scores()
+            save_bank()
             save_companions()
             save_guilds()
             save_market()
