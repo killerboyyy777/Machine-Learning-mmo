@@ -241,6 +241,13 @@ for evil in (
     except RewardFormulaError:
         pass
 
+# --- a deeply nested formula fails as a formula error, not a crash ---
+try:
+    compile_formula("(" * 3000 + "1" + ")" * 3000)
+    raise SystemExit("FAIL: a 3000-deep formula was accepted")
+except RewardFormulaError as e:
+    assert "nest" in str(e), e  # #1616
+
 # --- arithmetic and functions, incl. precedence and parens ---
 _cases = [
     ("1 + 2 * 3", {}, 7.0),
