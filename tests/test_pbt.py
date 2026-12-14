@@ -32,9 +32,17 @@ for i in range(4):
     reg.register(aid, "torch")
     ids.append(aid)
 
-pbt = PBTManager(reg, mlog, min_episodes=5, min_delta=0.01)
+pbt = PBTManager(
+    reg,
+    mlog,
+    min_episodes=5,
+    min_delta=0.01,
+    # Bounds are what let a numeric key mutate without an allowlist; a key
+    # with neither never moves (#1647).
+    bounds={"lr": (0.0001, 0.01), "batch": (1, 256)},
+)
 for aid in ids:
-    pbt.register(aid, {"lr": 0.001, "batch": 32, "tag": "fixed"})
+    pbt.register(aid, {"lr": 0.001, "batch": 32, "tag": "fixed", "warmup": 50})
 
 # --- min_episodes gating: nobody trained yet -> no ops ---
 assert pbt.step() == []
@@ -60,6 +68,7 @@ with open(lentry.checkpoint_path) as f:
     assert f.read() == "winner-weights"
 lh = pbt._members[loser]["hparams"]
 assert lh["tag"] == "fixed"  # non-numeric preserved
+assert lh["warmup"] == 50  # no bound and not allowlisted: never moves
 assert 0.0008 <= lh["lr"] <= 0.0012  # mutated around winner lr
 assert 25 <= lh["batch"] <= 39  # int hparam mutated, stays int
 assert pbt._members[loser]["episodes"] == 0  # must re-prove
@@ -68,6 +77,39 @@ with open(os.path.join(tmpdir, "m.jsonl")) as f:
     evs = [json.loads(line) for line in f]
 assert any(e["event"] == "pbt_exploit" for e in evs)
 print("PBT_EXPLOIT_OK")
+
+# --- bounds clamp the multiplicative step into the declared range (#1647) ---
+pbt_bounds = PBTManager(
+    None, None, perturb=(0.1, 10.0), bounds={"gamma": (0.0, 0.999), "batch": (1, 8)}
+)
+for _ in range(200):
+    moved = pbt_bounds.mutate({"gamma": 0.99, "batch": 8, "momentum": 0.9})
+    assert 0.0 <= moved["gamma"] <= 0.999, moved
+    assert 1 <= moved["batch"] <= 8 and isinstance(moved["batch"], int), moved
+    assert moved["momentum"] == 0.9, moved
+# The shipped plugin keys are bounded without any caller config.
+defaults = PBTManager(None, None, perturb=(0.1, 10.0))
+original = {"gamma": 0.99, "epsilon": 0.5, "learn_every": 4}
+moved_keys = set()
+for _ in range(200):
+    moved = defaults.mutate(original)
+    assert 0.0 <= moved["gamma"] <= 0.999, moved
+    assert 0.0 <= moved["epsilon"] <= 1.0, moved
+    assert 1 <= moved["learn_every"] <= 1024, moved
+    moved_keys.update(k for k, v in moved.items() if v != original[k])
+assert moved_keys == set(original), moved_keys
+# A fractional low bound on an int key still leaves the value inside it.
+fractional = PBTManager(None, None, perturb=(0.1, 0.1), bounds={"batch": (2.5, 8)})
+assert fractional.mutate({"batch": 1})["batch"] >= 3
+# Inverted or non-finite bounds are a config error, not a silent clamp.
+for bad in ({"batch": (8, 1)}, {"gamma": (0.0, float("nan"))}):
+    try:
+        PBTManager(None, None, bounds=bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"bounds {bad!r} must be refused")
+print("PBT_BOUNDS_OK")
 
 # --- no-op when the gap is within noise (tied pair skips exploit) ---
 pbt2 = PBTManager(reg, None, min_episodes=1, min_delta=0.5)
@@ -115,7 +157,9 @@ with open(null_path, "w") as f:
     json.dump(null_rows, f)
 reg_null = Registry(os.path.join(tmpdir, "reg-null"), max_agents=4)
 reg_null.load()
-pbt_null = PBTManager(reg_null, None, min_episodes=1, min_delta=0.01)
+pbt_null = PBTManager(
+    reg_null, None, min_episodes=1, min_delta=0.01, mutate_keys={"lr"}
+)
 pbt_null.register("wn", {"lr": 0.01})
 pbt_null.register("ln", {"lr": 0.01})
 pbt_null.report("wn", 10.0)
