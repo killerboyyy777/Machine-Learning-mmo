@@ -23,7 +23,7 @@ import server as srv  # noqa: E402
 ATTACK = ACTIONS.index("attack")
 
 
-def _attack_allowed(room, npc_names, level, max_hp=None):
+def _attack_allowed(room, npc_names, level, max_hp=None, players=(), arena=None):
     """True when the env mask offers attack for one full-HP player alone."""
     env = TextMMOEnv("MaskProbe")
     max_hp = max_hp or (20 + srv.LEVEL_HP_PER_LEVEL * (level - 1))
@@ -40,8 +40,9 @@ def _attack_allowed(room, npc_names, level, max_hp=None):
             "inv_names": [],
             "item_names": [],
             "npc_names": list(npc_names),
-            "player_names": [],
-            "other_players": 0,
+            "player_names": list(players),
+            "arena": dict(arena or {}),
+            "other_players": max(0, len(players) - 1),
             "buff_attack_amount": 0,
             "buff_damage_reduction_amount": 0,
         }
@@ -79,5 +80,28 @@ print("DUNGEON_STACK_BLOCKS_OK")
 # offers no attack target at all.
 assert not _attack_allowed("market", ["Sister Maren"], 20)
 print("NON_HOSTILE_IGNORED_OK")
+
+# In a pit the opponent is a player: the arena teams and live hp must make
+# attack available, or the arena role can never fight (#1730).
+pit = {
+    "state": "fighting",
+    "teams": {"team1": ["MaskProbe"], "team2": ["Foe"]},
+    "hp": {"MaskProbe": 100, "Foe": 90},
+}
+assert _attack_allowed("a_9001", [], 20, players=["Foe"], arena=pit)
+# A teammate is not a target, and a dead opponent is not either.
+team_pit = dict(pit, teams={"team1": ["MaskProbe", "Ally"], "team2": ["Foe"]})
+assert not _attack_allowed(
+    "a_9001",
+    [],
+    20,
+    players=["Ally", "Foe"],
+    arena=dict(team_pit, hp={"MaskProbe": 100, "Ally": 100, "Foe": 0}),
+)
+# Outside a fighting round there is no target.
+assert not _attack_allowed(
+    "a_9001", [], 20, players=["Foe"], arena=dict(pit, state="countdown")
+)
+print("ARENA_PLAYER_TARGET_OK")
 
 print("ATTACK_MASK_WHOLE_ROOM_OK")
