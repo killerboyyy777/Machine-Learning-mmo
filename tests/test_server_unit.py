@@ -1130,7 +1130,10 @@ async def main():
         }
         for ammo_id in srv.AMMO_BONUS
     ]
-    expected_buffs = {"attack": {"amount": 2, "remaining": 4}}
+    expected_buffs = {
+        "attack": {"amount": 2, "remaining": 4},
+        "damage_reduction": {"amount": 1, "remaining": 0},
+    }
     assert stats["ammo"] == expected_ammo, stats["ammo"]
     assert stats["buffs"] == expected_buffs, stats["buffs"]
     assert dashboard_row["ammo"] == stats["ammo"]
@@ -1267,6 +1270,18 @@ async def main():
     assert "sharpening_oil" not in crafter.inventory
     print("CRAFTED_BUFF_OK")
 
+    # A duration-N buff covers N accepted commands and expires on the next
+    # tick (#1597): the command that takes remaining to 0 still benefits.
+    for _ in range(10):
+        srv._tick_player_buffs(crafter)
+    assert crafter.active_buffs["attack"]["remaining"] == 0
+    # The last action still applies; removal waits for the next tick.
+    assert srv._player_buff_amount(crafter, "attack") == 2
+    assert crafter.attack == base_attack + 2
+    srv._tick_player_buffs(crafter)
+    assert "attack" not in crafter.active_buffs
+    print("BUFF_COVERS_DURATION_OK")
+
     # --- Consumable healing respects the full-HP guard (#864) ---
     healer_p = srv.Player(ws=FakeWS(), id=10100, name="HealTester", logged_in=True)
     srv.add_member(healer_p)
@@ -1335,6 +1350,18 @@ async def main():
             m.get("type") == "message" and "recover" in m.get("text", "")
             for m in inbox[before:]
         ), inbox[before:]
+
+        # The sheep bonus is rounded once into an int duration (#1601).
+        saved_heal_mult = srv._companion_heal_mult
+        srv._companion_heal_mult = lambda player: 1.2
+        try:
+            healer_p.inventory = ["test_heal_elixir"]
+            await srv.cmd_use(healer_p, {"item": "test heal elixir"})
+            remaining = healer_p.active_buffs["attack"]["remaining"]
+            assert isinstance(remaining, int), remaining
+            assert remaining == round(7 * 1.2), remaining
+        finally:
+            srv._companion_heal_mult = saved_heal_mult
     finally:
         srv.ITEM_DEFS.pop("test_heal_elixir", None)
     print("FULL_HP_BUFF_HEAL_APPLIES_OK")
@@ -1390,6 +1417,37 @@ async def main():
     assert srv.npcs["ammo_dummy"]["hp"] == hp_after_shot  # no shot fired
     del srv.npcs["ammo_dummy"]
     print("AMMO_FAMILY_OK")
+
+    # --- Retaliation floor: a landed mob hit is never zero (#1598) ---
+    tank = srv.Player(ws=FakeWS(), id=10005, name="Retaliator", logged_in=True)
+    tank.armor, tank.offhand = "iron_plate", "deep_bulwark"
+    srv.add_member(tank)
+    srv.npcs["retaliator_dummy"] = {
+        "id": "retaliator_dummy",
+        "name": "Retaliator Dummy",
+        "room": tank.room,
+        "hp": 1000,
+        "max_hp": 1000,
+        "attack": 2,
+        "hostile": True,
+        "behavior": "idle",
+        "loot": [],
+        "gold": 0,
+        "respawn_seconds": 60,
+        "alive": True,
+        "respawn_at": None,
+        "contributors": {},
+    }
+    original_randint = srv.random.randint
+    srv.random.randint = lambda lo, hi: lo
+    try:
+        before_hp = tank.hp
+        await srv.cmd_attack(tank, {"target": "retaliator dummy"})
+    finally:
+        srv.random.randint = original_randint
+        del srv.npcs["retaliator_dummy"]
+    assert tank.hp == before_hp - 1, tank.hp
+    print("RETALIATION_FLOOR_OK")
 
     # --- Effect ammo: blood heals the shooter, fire burns over time ---
     effecter = srv.Player(
@@ -1553,9 +1611,12 @@ async def main():
     await srv.cmd_use(juicer, {"item": "greater sharpening oil"})
     assert juicer.active_buffs["attack"]["amount"] == 4
     assert juicer.active_buffs["attack"]["remaining"] == 20
-    for _ in range(19):
+    # A 20-action buff covers 20 commands: the command that takes remaining
+    # to 0 still benefits, and the buff goes on the next tick (#1597).
+    for _ in range(20):
         srv._tick_player_buffs(juicer)
-    assert juicer.active_buffs["attack"]["remaining"] == 1
+    assert juicer.active_buffs["attack"]["remaining"] == 0
+    assert srv._player_buff_amount(juicer, "attack") == 4
     srv._tick_player_buffs(juicer)
     assert "attack" not in juicer.active_buffs
     assert srv._player_buff_amount(juicer, "attack") == 0

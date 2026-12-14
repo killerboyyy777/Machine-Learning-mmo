@@ -4900,7 +4900,9 @@ async def award_xp(name, amount, reason):
 
 def _player_buff_amount(player, category):
     value = player.active_buffs.get(category, {})
-    return int(value.get("amount", 0)) if value.get("remaining", 0) > 0 else 0
+    # remaining == 0 is the buff's last action: the tick runs before the
+    # handler, so the command that reaches 0 still applies it (#1597).
+    return int(value.get("amount", 0)) if value.get("remaining", 0) >= 0 else 0
 
 
 def _command_ticks_buffs(cmd, msg):
@@ -4913,11 +4915,15 @@ def _command_ticks_buffs(cmd, msg):
 
 
 def _tick_player_buffs(player):
-    """Advance action-based crafted buffs once for an accepted command."""
+    """Advance action-based crafted buffs once for an accepted command.
+
+    A buff covers the command that takes remaining to 0 and is removed on the
+    next one, so duration N covers N commands (#1597).
+    """
     expired = []
     for category, value in player.active_buffs.items():
-        value["remaining"] = max(0, int(value.get("remaining", 0)) - 1)
-        if value["remaining"] == 0:
+        value["remaining"] = int(value.get("remaining", 0)) - 1
+        if value["remaining"] < 0:
             expired.append(category)
     for category in expired:
         del player.active_buffs[category]
@@ -5063,6 +5069,16 @@ def adaptive_score(player):
 def _player_damage_reduction(player):
     """Total incoming-damage reduction: worn gear plus active buffs."""
     return _player_defense(player) + _player_buff_amount(player, "damage_reduction")
+
+
+def _incoming_damage(roll, victim):
+    """One landed hit after gear and buffs, never zero.
+
+    A hit that lands always costs something: a starter mob rolling 1-3 into
+    3-4 defense made every level-1 agent unkillable outside the frontier
+    (#590). Every hostile path shares this floor (#1598, #1600).
+    """
+    return max(1, roll - _player_damage_reduction(victim))
 
 
 @dataclass
@@ -7524,7 +7540,7 @@ def _player_status_view(player):
         "buffs": {
             category: {"amount": value["amount"], "remaining": value["remaining"]}
             for category, value in player.active_buffs.items()
-            if value.get("remaining", 0) > 0
+            if value.get("remaining", 0) >= 0
         },
         "ammo": [
             {
@@ -8723,6 +8739,9 @@ async def cmd_attack(player, msg):
                     "text": f"Your {_iname(best)} restores {healed} HP.",
                 },
             )
+    # The assist leaves the killing blow to the owner: _companion_attack_npc
+    # caps at hp - 1 (#590), so a target at 1 HP has nothing the pet may take
+    # (#1594).
     if npc.get("hp", 0) > 1 and player.name.lower() in COMPANION_SUMMONED:
         rec = _companion_active(player.name)
         if rec is not None and not _companion_is_downed(rec):
@@ -8891,7 +8910,7 @@ async def cmd_attack(player, msg):
         attack = _npc_attack(npc)
         if attack > 0:
             retaliation = random.randint(1, attack)
-            retaliation = max(0, retaliation - _player_damage_reduction(player))
+            retaliation = _incoming_damage(retaliation, player)
             retaliation = _training_damage(retaliation)
             LAST_HIT[player.id] = (
                 npc["name"],
@@ -9116,8 +9135,15 @@ async def cmd_use(player, msg):
         category = effect["category"]
         player.active_buffs[category] = {
             "amount": int(effect.get("amount", 0)),
-            "remaining": int(effect.get("duration_actions", 1))
-            * _companion_heal_mult(player),
+            # Round once here: the tick applies an int, so a stored float
+            # truncated the sheep bonus for most durations (#1601).
+            "remaining": max(
+                1,
+                round(
+                    int(effect.get("duration_actions", 1))
+                    * _companion_heal_mult(player)
+                ),
+            ),
         }
         await send(
             player,
@@ -19915,11 +19941,8 @@ def _npc_swing(npc, victim, state, event=None):
         # raising randint(1, 0) and killing the whole tick loop (#1716).
         return None
     dmg = random.randint(1, attack)
-    # A landed hit is never free. Gear (plus buffs) could absorb the whole
-    # roll from a starter mob -- 3-4 defense against atk 2-3 -- and that
-    # made every level-1 agent unkillable outside the frontier, which is
-    # why the gate's death floors read 0.35-0.43 (#590).
-    dmg = max(1, dmg - _player_damage_reduction(victim))
+    # A landed hit is never free (#590); the floor lives in _incoming_damage.
+    dmg = _incoming_damage(dmg, victim)
     dmg = _training_damage(dmg)
     intent = {
         "kind": "attack",
@@ -20098,7 +20121,7 @@ def npc_think(npc, ctx, now):
         return None
     victim = random.choice(targets)
     dmg = random.randint(1, attack)
-    dmg = max(0, dmg - _player_damage_reduction(victim))
+    dmg = _incoming_damage(dmg, victim)
     dmg = _training_damage(dmg)
     return {"kind": "attack", "target": victim.id, "dmg": dmg, "companion": None}
 
