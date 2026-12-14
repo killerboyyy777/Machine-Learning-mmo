@@ -22,12 +22,17 @@ jobs:
     name: Unit, grind, conductor (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Suite temp files stay in the workspace so the failure upload at the
+      # end of the job can collect them; the runner discards /tmp with the job.
+      TMPDIR: ${{ github.workspace }}/test-tmp
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: mkdir -p "$TMPDIR"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -162,6 +167,16 @@ jobs:
       - run: python tests/test_loader_robustness.py
       - run: python tests/test_loader_new_state_defects.py
       - run: python tests/test_writer_failure.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: offline-failure-logs-py${{ matrix.python-version }}
+          path: |
+            test-tmp/**
+            scores.json*
+            *.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   live:
     name: Live protocol + ML env (py${{ matrix.python-version }})
@@ -246,7 +261,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pip-audit
+      - run: pip install -r requirements.txt pip-audit==2.10.1
       - run: pip-audit -r requirements.txt
 
   lint:
@@ -268,6 +283,9 @@ jobs:
     name: Dashboard smoke (node stub + headless Firefox)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # One pin feeds both the install and the browser cache key below.
+      PLAYWRIGHT_VERSION: "1.66.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -276,7 +294,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
-      - run: pip install websockets==17.4 playwright
+      - run: pip install websockets==17.4 playwright==$PLAYWRIGHT_VERSION
       - run: node --version
       # install-deps shells out to apt; the EC2 mirror can stall mid-download
       # without failing, and interrupting apt then leaves the dpkg frontend lock
@@ -287,7 +305,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-firefox-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}
+          key: playwright-firefox-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}-${{ hashFiles('.github/workflows/tests.yml') }}
       - name: Pin apt mirror to Azure
         run: |
           printf 'http://azure.archive.ubuntu.com/ubuntu/\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
