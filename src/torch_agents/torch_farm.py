@@ -250,7 +250,7 @@ class TorchFarm:
         if not _dist(self).should_write_checkpoints:
             return
         saved_steps = self.steps
-        saved_model_steps = self.agent.t_step
+        saved_model_steps = getattr(self.agent, "t_step", None)
         self.agent.save_weights(self.args.weights)
         self.last_save_step = saved_steps
 
