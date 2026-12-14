@@ -408,9 +408,12 @@ def read_farm_state(weights, model_steps, window):
 
     Persisted counters survive restarts: --steps is a lifetime total, so
     resume continues the count instead of restarting it. The sidecar can
-    outlive the weights it described, and a few reserved steps in flight at
-    save time are normal. Beyond that window the model's own lifetime is the
-    only honest count, and the stale save mark would suppress the next
+    outlive the weights it described, so one that names another model step is
+    stale. A sidecar from this model may lead it by any number of reserved
+    attempts: in-flight steps plus steps lost to a dropped connection never
+    advance t_step. Legacy sidecars without a model step keep the old window
+    rule, where a lead past the window means the model's own lifetime is the
+    only honest count and the stale save mark would suppress the next
     checkpoint.
     """
     try:

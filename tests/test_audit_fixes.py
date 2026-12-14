@@ -106,6 +106,8 @@ def test_checkpoint_sidecar_step():
     fake_module.TorchDQNAgent = object
 
     class _Recorder:
+        t_step = 100
+
         def save_weights(self, path):
             self.saved_at = farm.steps
 
@@ -149,7 +151,11 @@ def test_checkpoint_sidecar_step():
         with open(farm._farm_state_path) as handle:
             state = json.load(handle)
         assert farm.agent.saved_at == 100
-        assert state == {"steps": 100, "last_save_step": 100}, state
+        assert state == {
+            "steps": 100,
+            "last_save_step": 100,
+            "model_steps": 100,
+        }, state
         assert farm.sampled == 100, farm.sampled
         assert farm.steps == 200
         print("CHECKPOINT_SIDECAR_OK")
