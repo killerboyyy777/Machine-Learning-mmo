@@ -494,6 +494,9 @@ def paired_seed_summary(champion, baseline):
     Both sequences are aligned by seed index so the comparison is paired:
     each seed is its own control, which is how the plan keeps variance down
     on deterministic seeds. Scores are 1 (win), 0 (loss) or 0.5 (draw).
+    std_diff is the population standard deviation (divide by n), not the
+    sample estimator: it describes these seeds rather than estimating a wider
+    population.
     """
     champion = [float(x) for x in champion]
     baseline = [float(x) for x in baseline]
