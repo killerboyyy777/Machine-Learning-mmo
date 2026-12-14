@@ -1249,7 +1249,9 @@ function renderWorldMap(rooms) {
 }
 
 function renderRooms(rooms) {
-  setHTML("rooms", rooms.map(r => `
+  setHTML("rooms", rooms.map(r => {
+    const exits = exitEntries(r);
+    return `
     <div class="room">
       <h3>${esc(r.name)}</h3>
       ${(r.players || []).length ? (r.players || []).map(p => {
@@ -1261,9 +1263,11 @@ function renderRooms(rooms) {
           ${n.alive ? (n.max_hp ? ` (${n.hp}/${n.max_hp})` : "") : " (dead)"}</span>`).join(""))}
       ${((r.items || []).map(i => `<span class="tag itemtag">${esc(i)}</span>`).join(""))}
       ${(r.gold > 0) ? `<span class="tag itemtag">${esc(r.gold)} gold (death drop)</span>` : ""}
-      ${exitEntries(r).map(e => `<span class="tag exittag">${esc(e[0])} -> ${esc(e[2])}</span>`).join("")}
-      ${(!(r.players || []).length && !(r.npcs || []).length && !(r.items || []).length) ? `<span class="empty">empty</span>` : ""}
-    </div>`).join(""));
+      ${exits.map(e => `<span class="tag exittag">${esc(e[0])} -> ${esc(e[2])}</span>`).join("")}
+      ${(!(r.players || []).length && !(r.npcs || []).length && !(r.items || []).length
+        && !(r.gold > 0) && !exits.length) ? `<span class="empty">empty</span>` : ""}
+    </div>`;
+  }).join(""));
 }
 
 const PLAYER_COLS = [
@@ -1612,11 +1616,24 @@ function renderActivity(activity) {
 }
 
 let actSource = null;
+function actStreamAllowed() {
+  // The activity stream answers loopback peers only (#1580-#1585). An
+  // off-box browser gets a permanent 403, which EventSource cannot tell
+  // apart from the retryable 503, so it would rebuild the stream on every
+  // poll tick forever (#1793). The snapshot poll still fills the panel.
+  const host = location.hostname;
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]"
+  );
+}
 function actStream() {
   // Live activity rows via SSE (split-lane): rows arrive as they happen
   // instead of riding the 2s snapshot poll. The snapshot render stays as
   // the resync source; EventSource auto-reconnects with Last-Event-ID.
-  if (typeof EventSource === "undefined") return;
+  if (typeof EventSource === "undefined" || !actStreamAllowed()) return;
   try {
     if (actSource) actSource.close();
     const src = (actSource = new EventSource(
@@ -2085,7 +2102,7 @@ function renderCommissions(commissions) {
         <td>${esc(c.poster || "")}</td>
         <td>${open ? `<span class="tag alive">open</span>` : `<span class="dim">${esc(c.status || "")}</span>`}</td>
         <td>${esc(c.filled_by || "-")}</td>
-        <td>${fmtAge(c.created_ts)} ago</td></tr>`; }).join(""));
+        <td>${fmtPosted(c.created_ts)}</td></tr>`; }).join(""));
   $("noCommissions").style.display = rows.length ? "none" : "";
 }
 
@@ -3177,7 +3194,14 @@ function renderTrainForm() {
 function renderTrainStatus() {
   const s = trainStatusData || {};
   trainRunning = !!s.running;
-  const editable = !!(trainData && trainData.editable);
+  // A failed /api/trainers load still reports editable, but the form has no
+  // fields: Start would POST {} and the server would launch defaults (#1794).
+  const editable = !!(
+    trainData &&
+    trainData.editable &&
+    !trainData.error &&
+    (trainData.fields || []).length
+  );
   $("trainStart").disabled = !editable || trainBusy || trainRunning;
   $("trainStop").disabled = !editable || trainBusy || !trainRunning;
   const state = $("trainState");
@@ -3243,7 +3267,15 @@ async function pollTrainOnce() {
 }
 
 async function startTraining() {
-  if (!trainData || trainBusy || trainRunning) return;
+  if (
+    !trainData ||
+    trainData.error ||
+    !(trainData.fields || []).length ||
+    trainBusy ||
+    trainRunning
+  ) {
+    return;
+  }
   trainBusy = true;
   renderTrainStatus();
   trainMsg("starting...");

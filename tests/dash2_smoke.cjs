@@ -78,6 +78,7 @@ const sandbox = {
     addEventListener(t, fn) { (docHandlers[t] ||= []).push(fn); },
   },
   window: { devicePixelRatio: 1, addEventListener() {} },
+  location: { hostname: "127.0.0.1" },
   uPlot: class {
     constructor(o, d) { this.opts = o; this.data = d; this.constructor.created++; }
     setData(d) { this.data = d; this.constructor.updated++; }
@@ -1137,7 +1138,78 @@ function activityStreamRestartCase() {
   console.log("ACTIVITY_SSE_RESTART_OK");
 }
 
-configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(tabCase).then(activityStreamRestartCase).then(() => {
+function auditRenderCase() {
+  // #1795: a commission row without a timestamp renders "-", not "- ago".
+  vm.runInContext("renderCommissions", sandbox)([
+    { id: 9, target: "wolf", required_kills: 1, reward_gold: 1, reward_xp: 1,
+      poster: "P", status: "open", created_ts: 0 },
+  ]);
+  const cHtml = els["commissions"]._html;
+  if (cHtml.includes("- ago")) {
+    failed++; console.error("FAIL commission without a timestamp: " + cHtml);
+  }
+  if (!cHtml.includes("<td>-</td>")) {
+    failed++; console.error("FAIL commission timestamp cell: " + cHtml);
+  }
+  // #1796: the empty marker only when nothing else is rendered.
+  vm.runInContext("renderRooms", sandbox)([
+    { id: "a", name: "Gold Room", players: [], npcs: [], items: [], gold: 5, exits: [] },
+    { id: "b", name: "Exit Room", players: [], npcs: [], items: [], gold: 0,
+      exits: [{ dir: "north", to: "x", to_name: "X" }] },
+    { id: "c", name: "Empty Room", players: [], npcs: [], items: [], gold: 0, exits: [] },
+  ]);
+  const rHtml = els["rooms"]._html;
+  const empties = (rHtml.match(/class="empty"/g) || []).length;
+  if (empties !== 1) {
+    failed++; console.error("FAIL empty markers=" + empties);
+  }
+  if (!rHtml.includes("5 gold (death drop)") || !rHtml.includes("north -> X")) {
+    failed++; console.error("FAIL room tags missing");
+  }
+  // #1794: a failed trainers load leaves an empty form; Start stays disabled
+  // and a click posts nothing.
+  vm.runInContext(
+    "trainData = {editable: true, ws_url: 'ws://x', error: 'launcher unavailable'};" +
+      "trainStatusData = {running: false}; renderTrainStatus()",
+    sandbox
+  );
+  if (els["trainStart"].disabled !== true) {
+    failed++; console.error("FAIL Start enabled after a failed trainers load");
+  }
+  const posted = [];
+  sandbox.fetch = async url => {
+    posted.push(String(url));
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  vm.runInContext("startTraining()", sandbox);
+  if (posted.some(url => url.includes("/api/train/start"))) {
+    failed++; console.error("FAIL Start posted after a failed trainers load");
+  }
+  // #1793: the loopback-only activity stream is never opened off-box, where
+  // its 403 is permanent and indistinguishable from the retryable 503.
+  const sources = [];
+  sandbox.EventSource = function (url) {
+    this.url = url;
+    this.readyState = 1;
+    this.close = () => {};
+    sources.push(this);
+  };
+  sandbox.EventSource.CLOSED = 2;
+  vm.runInContext("actSource = null", sandbox);
+  sandbox.location.hostname = "192.168.1.20";
+  vm.runInContext("actStream()", sandbox);
+  if (sources.length !== 0) {
+    failed++; console.error("FAIL off-box activity stream opened");
+  }
+  sandbox.location.hostname = "127.0.0.1";
+  vm.runInContext("actStream()", sandbox);
+  if (sources.length !== 1) {
+    failed++; console.error("FAIL loopback activity stream missing");
+  }
+  console.log("AUDIT_RENDER_OK");
+}
+
+configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(tabCase).then(activityStreamRestartCase).then(auditRenderCase).then(() => {
   if (failed) {
     console.error("PROVE_FAIL (" + failed + ")");
     process.exitCode = 1;
