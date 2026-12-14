@@ -59,6 +59,24 @@ import os
 import sys
 
 data = os.environ["PROBE_DATA"]
+want = os.path.join(os.path.abspath(data), "server_config.json")
+calls = []
+_real_fsync, _real_replace = os.fsync, os.replace
+
+
+def _spy_fsync(fd):
+    calls.append("fsync")
+    return _real_fsync(fd)
+
+
+def _spy_replace(src, dst):
+    if dst == want:
+        calls.append("replace")
+    return _real_replace(src, dst)
+
+
+os.fsync = _spy_fsync
+os.replace = _spy_replace
 os.makedirs(data, exist_ok=True)
 sys.frozen = True
 import server as srv
@@ -69,6 +87,9 @@ ml_config = os.path.join(srv.DATA_DIR, "ml", "ml_config.json")
 assert srv.CONFIG_FILE == config, srv.CONFIG_FILE
 assert srv._ML_CONFIG_FILE == ml_config, srv._ML_CONFIG_FILE
 assert os.path.isfile(config) and os.path.isfile(ml_config)
+if os.environ["PROBE_PHASE"] == "edit":
+    # The bundled config is fsynced before it is moved into the data dir.
+    assert calls[:2] == ["fsync", "replace"], calls
 import ml.ml_env as ml_env
 
 assert ml_env._ML_CONFIG_FILE == ml_config, ml_env._ML_CONFIG_FILE

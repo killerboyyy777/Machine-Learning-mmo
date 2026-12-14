@@ -690,6 +690,8 @@ def _config_file(relative):
         tmp = persistent + ".tmp"
         with open(bundled, "rb") as source, open(tmp, "wb") as target:
             target.write(source.read())
+            target.flush()
+            os.fsync(target.fileno())
         os.replace(tmp, persistent)
     return persistent
 
@@ -1860,6 +1862,13 @@ def _atomic_json_write(path, payload, generations=1):
     return durable_state.atomic_write(path, payload, generations)
 
 
+def _store_json_write(path, payload, generations, json_kwargs=None):
+    """Adapter writer that keeps the _atomic_json_write seam patchable."""
+    if json_kwargs:
+        return durable_state.atomic_write(path, payload, generations, json_kwargs)
+    return _atomic_json_write(path, payload, generations)
+
+
 # A decoder that rejects rows cleans them from the source file before their
 # escrow is paid into SCORES. A crash in between used to lose the payout: the
 # row was gone and the in-memory credit never reached scores.json (#1485).
@@ -1874,6 +1883,9 @@ RECOVERY_CLAIMS_MAX = 32
 # Batch claim -> (sidecar path, row claims) for settlements waiting on the
 # next scores save.
 _RECOVERY_APPLIED = {}
+# Row claims of a batch being settled right now, before _RECOVERY_APPLIED has
+# its entry. A trim must treat them as pending too (#1590).
+_RECOVERY_SETTLING = set()
 
 
 def _recovery_sidecar(path, claim):
@@ -1979,14 +1991,44 @@ def _recovery_claimed(entry, claim):
     return isinstance(claims, list) and claim in claims
 
 
+def _recovery_pending():
+    """Row claims whose journal sidecar has not been cleared yet.
+
+    _RECOVERY_SETTLING holds the claims of a batch being paid right now: its
+    sidecar exists on disk but the batch is registered in _RECOVERY_APPLIED
+    only after settle returns (#1590).
+    """
+    pending = set(_RECOVERY_SETTLING)
+    for _sidecar, claims in _RECOVERY_APPLIED.values():
+        pending.update(claims)
+    return pending
+
+
+def _recovery_settle_begin(claims):
+    _RECOVERY_SETTLING.update(claims)
+
+
+def _recovery_settle_end(claims):
+    _RECOVERY_SETTLING.difference_update(claims)
+
+
 def _recovery_record(entry, claim):
     claims = entry.get(RECOVERY_CLAIMS_KEY)
     if not isinstance(claims, list):
         claims = entry[RECOVERY_CLAIMS_KEY] = []
-    if claim not in claims:
-        claims.append(claim)
-        if len(claims) > RECOVERY_CLAIMS_MAX:
-            del claims[0]
+    if claim in claims:
+        return
+    claims.append(claim)
+    while len(claims) > RECOVERY_CLAIMS_MAX:
+        pending = _recovery_pending()
+        for index, old in enumerate(claims[:-1]):
+            if old not in pending:
+                del claims[index]
+                break
+        else:
+            # Every recorded claim still waits on a scores save. Dropping one
+            # would let its sidecar pay it again on the next start (#1590).
+            break
 
 
 def _recovery_unclaimed(entries, claim):
@@ -2027,7 +2069,12 @@ def _journaled_recovery(store, path, payload, rows, settle, write=None):
         return _atomic_json_write(path, payload, generations=0)
 
     def pay():
-        _recovery_mark_applied(claim, sidecar, settle(claims))
+        _recovery_settle_begin(claims)
+        try:
+            satisfied = settle(claims)
+        finally:
+            _recovery_settle_end(claims)
+        _recovery_mark_applied(claim, sidecar, satisfied)
 
     return durable_state.Recovery(path=path, write=clean, settle=pay)
 
@@ -2333,6 +2380,23 @@ def _normalize_score_entry(entry):
     return norm
 
 
+def _torn_collection(data, key, kind, source):
+    """True when a versioned envelope carries key with the wrong type (#1587).
+
+    A missing key is a legacy file and stays empty. A present null or wrong
+    type is a torn write: decoding it as empty would let the next save copy
+    the damage over the readable backup. Scores already did this with RETRY
+    (#1385, #1525); every store follows the same rule now.
+    """
+    if "version" not in data or key not in data or isinstance(data.get(key), kind):
+        return False
+    print(
+        f"Warning: {os.path.basename(source)} {key} has the wrong type; "
+        "trying backup"
+    )
+    return True
+
+
 def _decode_scores(data, source, path):
     entries = data.get("scores")
     if entries is None and "version" not in data:
@@ -2421,6 +2485,7 @@ _SCORES_STORE = DURABLE.register(
         clear_blocked_on_open=True,
         generations=_scores_backup_generations,
         rotation_committed=_scores_backup_rotated,
+        write=_store_json_write,
         on_opened=_reset_scores_warning,
         on_blocked_save=_warn_scores_blocked,
         on_saved=_recovery_after_scores_save,
@@ -2577,6 +2642,8 @@ _COMPANIONS_RECOVERED_FROM_BACKUP = False
 
 def _decode_companions(data, source, path):
     raw_players = data.get("players")
+    if _torn_collection(data, "players", dict, source):
+        return durable_state.RETRY
     if not isinstance(raw_players, dict):
         return {}, None
     loaded = {}
@@ -2664,6 +2731,7 @@ _COMPANIONS_STORE = DURABLE.register(
         open_blocks_default_path_only=True,
         blocked_save_scope="default",
         generations=_companion_generations,
+        write=_store_json_write,
     )
 )
 
@@ -3094,30 +3162,30 @@ def commit_breeding_journal(entry_id, order=None):
     order = order or entry.get("order") or "scores_first"
     scores_payload = {"version": SCORES_VERSION, "scores": SCORES}
     companions_payload = {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}
+    # A blocked file keeps its on-disk bytes. The pending entry waits for a
+    # restart that can read the blocked version.
     if SCORES_FILE_BLOCKED or COMPANION_FILE_BLOCKED:
         print(
             "Warning: a breeding state file is blocked by an unsupported "
             "version; its journal entry stays pending",
             flush=True,
         )
-    # A blocked file keeps its on-disk bytes. The pending entry waits for a
-    # restart that can read the blocked version.
-    scores_ok = not SCORES_FILE_BLOCKED
-    companions_ok = not COMPANION_FILE_BLOCKED
+
+    def write_scores():
+        return _SCORES_STORE.save(payload=scores_payload)
+
+    def write_companions():
+        return _COMPANIONS_STORE.save(payload=companions_payload)
+
+    # The stores run the same generation, block and on_saved steps as every
+    # other save, so a breed cannot rotate the scores backup at breed speed,
+    # skip the recovery cleanup, or leave the dirty flags behind (#1586).
     if order == "companions_first":
-        if companions_ok:
-            companions_ok = _atomic_json_write(
-                COMPANIONS_FILE, companions_payload, generations=0
-            )
-        if scores_ok:
-            scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
+        companions_ok = write_companions()
+        scores_ok = write_scores()
     else:
-        if scores_ok:
-            scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
-        if companions_ok:
-            companions_ok = _atomic_json_write(
-                COMPANIONS_FILE, companions_payload, generations=0
-            )
+        scores_ok = write_scores()
+        companions_ok = write_companions()
     return scores_ok and companions_ok
 
 
@@ -3603,6 +3671,10 @@ def _settle_freight_rows(rows, claims=None):
 
 def _decode_freight(data, source, path):
     global _freight_counter, FREIGHT_DUPLICATE_IDS
+    # Check before stats: a torn envelope must not leak counters from a file
+    # that is never loaded (#1587).
+    if _torn_collection(data, "contracts", list, source):
+        return durable_state.RETRY
     stats = data.get("stats")
     if isinstance(stats, dict):
         for key in FREIGHT_STAT_KEYS:
@@ -3615,7 +3687,17 @@ def _decode_freight(data, source, path):
     loaded = {}
     rejected = []
     duplicates = []
-    for row in raw[-FREIGHT_MAX_CONTRACTS:]:
+    # Rows past the cap are dropped from memory, but they still hold goods and
+    # escrow. They go through the same journal as rejected rows instead of
+    # vanishing (#1713).
+    kept_start = max(0, len(raw) - FREIGHT_MAX_CONTRACTS)
+    over_cap = raw[:kept_start]
+    if over_cap:
+        print(
+            f"Warning: {os.path.basename(source)} has more than "
+            f"{FREIGHT_MAX_CONTRACTS} freight contracts; recovering the oldest"
+        )
+    for row in raw[kept_start:]:
         rec = _normalize_freight_record(row)
         if rec is None:
             rejected.append(row)
@@ -3639,9 +3721,20 @@ def _decode_freight(data, source, path):
             f"contract ids; keeping the first row and recovering the rest"
         )
     recovery = None
-    if rejected or duplicates:
+    if rejected or duplicates or over_cap:
         rows = list(rejected)
-        rows.extend(_distinct_recovery(duplicates, loaded))
+        # A dropped row whose id is still live is a stale copy of the kept
+        # property, so it is discarded instead of refunded (#1713). The id can
+        # be raw garbage here, which has no kept row and stays journaled.
+        dropped = []
+        for row in over_cap:
+            try:
+                retained = isinstance(row, dict) and row.get("id") in loaded
+            except TypeError:
+                retained = False
+            if not retained:
+                dropped.append(row)
+        rows.extend(_distinct_recovery(dropped + duplicates, loaded))
         clean_rows = list(loaded.values())
         clean_stats = dict(FREIGHT_STATS)
         # The rejected rows are journaled before they leave disk and their
@@ -3835,6 +3928,8 @@ def _reset_guild_transfers():
 def _decode_guilds(data, source, path):
     global GUILD_ID_COLLISIONS, _guild_transfer_ids
     global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
+    if _torn_collection(data, "guilds", dict, source):
+        return durable_state.RETRY
     guilds = {}
     duplicates = []
     raw_guilds = data.get("guilds")
@@ -5424,6 +5519,8 @@ def _decode_claims(data, source, path):
     rows = []
     seen = set()
     raw = data.get("claims")
+    if _torn_collection(data, "claims", list, source):
+        return durable_state.RETRY
     if isinstance(raw, list):
         for row in raw:
             if not _valid_claim_row(row, seen):
@@ -5513,6 +5610,8 @@ def _valid_reported_outcomes(raw):
 
 def _decode_trust(data, source, path):
     raw = data.get("receivers")
+    if _torn_collection(data, "receivers", dict, source):
+        return durable_state.RETRY
     if not isinstance(raw, dict):
         return {}, None
     loaded = {}
@@ -5691,6 +5790,8 @@ def _decode_market(data, source, path):
         ("bids", "buyer", bids),
     ):
         rows = data.get(key)
+        if _torn_collection(data, key, list, source):
+            return durable_state.RETRY
         if not isinstance(rows, list):
             continue
         for row in rows:
@@ -5885,6 +5986,8 @@ def _reset_commission_counter():
 def _decode_commissions(data, source, path):
     global _commission_counter
     rows = data.get("commissions")
+    if _torn_collection(data, "commissions", list, source):
+        return durable_state.RETRY
     if not isinstance(rows, list):
         return {}, None
     loaded = {}
@@ -14337,18 +14440,24 @@ _refresh_quests()
 
 def _settle_recovery_rows(store, rows, claims):
     """Replay one journaled settlement; returns how many rows it paid."""
-    if store == "freight":
-        return _settle_freight_rows(rows, claims)
-    if store == "guilds":
-        return _settle_guild_rows(rows, claims)
-    if store == "market":
-        pairs = [
-            (row.get("row"), row.get("owner")) for row in rows if isinstance(row, dict)
-        ]
-        return _settle_market_rows(pairs, claims)
-    if store == "commissions":
-        return _settle_commission_rows(rows, claims)
-    return 0
+    _recovery_settle_begin(claims)
+    try:
+        if store == "freight":
+            return _settle_freight_rows(rows, claims)
+        if store == "guilds":
+            return _settle_guild_rows(rows, claims)
+        if store == "market":
+            pairs = [
+                (row.get("row"), row.get("owner"))
+                for row in rows
+                if isinstance(row, dict)
+            ]
+            return _settle_market_rows(pairs, claims)
+        if store == "commissions":
+            return _settle_commission_rows(rows, claims)
+        return 0
+    finally:
+        _recovery_settle_end(claims)
 
 
 def _read_recovery_sidecar(path, sidecar):
@@ -15267,8 +15376,12 @@ async def _market_fill_refund(journal):
     claim = journal["claims"]["refund"]
     if _recovery_claimed(entry, claim):
         return
-    await credit_gold(journal["buyer"], refund)
-    _recovery_record(entry, claim)
+    _recovery_settle_begin((claim,))
+    try:
+        await credit_gold(journal["buyer"], refund)
+        _recovery_record(entry, claim)
+    finally:
+        _recovery_settle_end((claim,))
 
 
 def _market_fill_finish(journal):
@@ -15345,6 +15458,15 @@ def _market_drop_row(row, rows):
 
 def _replay_market_fill(path, entry):
     """Finish a fill a crash interrupted before its payout was flushed."""
+    held = set(entry["claims"].values())
+    _recovery_settle_begin(held)
+    try:
+        return _replay_market_fill_rows(path, entry)
+    finally:
+        _recovery_settle_end(held)
+
+
+def _replay_market_fill_rows(path, entry):
     _market_drop_row(entry.get("bid"), market_bids)
     _market_drop_row(entry.get("order"), market_orders)
     buyer = get_score_entry(entry["buyer"])
@@ -15418,7 +15540,11 @@ async def _settle_market_fill(
         # A live purse is session state, so a claim there would outlive its
         # payout after a crash. The bank is durable and takes the claim.
         if seller_claim is not None and _online_player(seller_name) is None:
-            _recovery_record(seller_entry, seller_claim)
+            _recovery_settle_begin((seller_claim,))
+            try:
+                _recovery_record(seller_entry, seller_claim)
+            finally:
+                _recovery_settle_end((seller_claim,))
     delivered = False
     if buyer is not None and not _pack_full(buyer):
         buyer.inventory.append(iid)
@@ -15428,7 +15554,12 @@ async def _settle_market_fill(
         # over at login (escrow already covered the price).
         buyer_entry.setdefault("item_bank", []).append(iid)
         if journal is not None:
-            _recovery_record(buyer_entry, journal["claims"]["delivered"])
+            delivered_claim = journal["claims"]["delivered"]
+            _recovery_settle_begin((delivered_claim,))
+            try:
+                _recovery_record(buyer_entry, delivered_claim)
+            finally:
+                _recovery_settle_end((delivered_claim,))
     market_history.append(
         {
             "time": time.strftime("%H:%M:%S"),
@@ -16353,6 +16484,8 @@ def _normalize_rating_row(key, rec):
 def _decode_arena(data, source, path):
     ratings = {}
     raw_ratings = data.get("ratings")
+    if _torn_collection(data, "ratings", dict, source):
+        return durable_state.RETRY
     if isinstance(raw_ratings, dict):
         for key, rec in raw_ratings.items():
             row = _normalize_rating_row(key, rec)

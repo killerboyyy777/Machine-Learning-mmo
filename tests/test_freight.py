@@ -793,7 +793,9 @@ def _loader_keeps_newest_rows():
         cap = srv.FREIGHT_MAX_CONTRACTS
         rows = [dict(template, id=row_id) for row_id in range(1, cap + 2)]
         loaded, recovery = srv._decode_freight({"contracts": rows}, "trim-test", None)
-        assert recovery is None, recovery
+        # The trimmed row still holds escrow, so it is journaled rather than
+        # silently discarded (#1713); the payload keeps the newest rows.
+        assert isinstance(recovery, srv.durable_state.Recovery), recovery
         assert len(loaded) == cap, len(loaded)
         assert 1 not in loaded, min(loaded)  # the oldest row is trimmed
         assert cap + 1 in loaded, loaded.get(cap + 1)  # the newest row stays
