@@ -131,6 +131,7 @@ async def test_non_string_args():
         "sell": "item",
         "market_post": "item",
         "party_invite": "target",
+        "craft": "recipe",
     }
     numeric = [
         {"cmd": "take", "item": "gold", "amount": 5},
