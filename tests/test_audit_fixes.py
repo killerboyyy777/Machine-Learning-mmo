@@ -359,9 +359,23 @@ def test_failed_move_rolls_back():
     print("FAILED_MOVE_ROLLBACK_OK")
 
 
+def test_rebalance_survives_non_finite_reward():
+    # #1707: one NaN/inf episode reward used to end the run at the next
+    # rebalance, because int(nan) raises inside the target math.
+    mx = Mixer(Registry(_tmp("nonfinite"), max_agents=20), ["f1", "f2"])
+    mx.assign_initial(["a0", "a1"])
+    mx.record_reward("f1", "a0", float("nan"))
+    mx.record_reward("f2", "a1", float("inf"))
+    assert mx._floor_rewards == {"f1": [], "f2": []}, mx._floor_rewards
+    assert mx.rebalance() == [], "no allocation change from a dropped reward"
+    assert mx.snapshot()["f1"]["mean_reward"] == 0.0, mx.snapshot()
+    print("REBALANCE_NON_FINITE_OK")
+
+
 if __name__ == "__main__":
     test_floor_keys_match_supervisor()
     test_rebalance_sign_and_mixed_control()
+    test_rebalance_survives_non_finite_reward()
     test_checkpoint_sidecar_step()
     test_learn_hooks_receive_next_mask()
     test_torch_mask_batch_compat()

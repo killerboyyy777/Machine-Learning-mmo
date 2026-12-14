@@ -170,6 +170,40 @@ assert null_ops[0]["weights_copied"] is False, null_ops
 assert pbt_null._members["ln"]["hparams"]["lr"] != 0.01
 print("PBT_NULL_CHECKPOINT_OK")
 
+# --- #1742: a row checkpoint outside the registry root is never written ---
+reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
+we = reg_escape.register("we", "torch")
+reg_escape.register("le", "torch")
+os.makedirs(os.path.dirname(we.checkpoint_path) or ".", exist_ok=True)
+with open(we.checkpoint_path, "w") as f:
+    f.write("winner-weights")
+victim = os.path.join(tmpdir, "victim.txt")
+with open(victim, "w") as f:
+    f.write("keep me")
+reg_escape.save()
+escape_path = os.path.join(tmpdir, "reg-escape", "registry.json")
+with open(escape_path) as f:
+    escape_rows = json.load(f)
+for row in escape_rows["agents"]:
+    if row["agent_id"] == "le":
+        row["checkpoint"] = victim
+with open(escape_path, "w") as f:
+    json.dump(escape_rows, f)
+reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
+reg_escape.load()
+assert reg_escape.get("le").checkpoint_path is None, reg_escape.get("le")
+pbt_escape = PBTManager(reg_escape, None, min_episodes=1, min_delta=0.01)
+pbt_escape.register("we", {"lr": 0.01})
+pbt_escape.register("le", {"lr": 0.01})
+pbt_escape.report("we", 10.0)
+pbt_escape.report("le", 1.0)
+escape_ops = pbt_escape.step()
+assert len(escape_ops) == 1 and escape_ops[0]["loser"] == "le", escape_ops
+assert escape_ops[0]["weights_copied"] is False, escape_ops
+with open(victim) as f:
+    assert f.read() == "keep me"
+print("PBT_CHECKPOINT_CONTAINED_OK")
+
 
 # --- #1355: faults of a PBT-rebuilt policy retire the slot ---
 def _slot_retirement_regression():
