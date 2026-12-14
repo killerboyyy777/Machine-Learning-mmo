@@ -54,7 +54,7 @@ def _derived():
             "wild_deaths_per_hour": 1.0,
             "civ_deaths_per_hour": 1.0,
             "civ_death_share_pct": 50.0,
-            "companion_damage_share_pct": 30.0,
+            "companion_damage_share_pct": 33.0,
         },
         "craft": {
             "completions": 1,
@@ -129,9 +129,12 @@ def _zero_guilds():
     }
 
 
-def _measurement(derived):
+def _measurement(derived, duration=None):
+    meta = {"profile": "smoke", "seed": 700}
+    if duration is not None:
+        meta["duration_s"] = duration
     return {
-        "meta": {"profile": "smoke", "seed": 700},
+        "meta": meta,
         "samples": [],
         "derived": derived,
     }
@@ -262,8 +265,8 @@ def test_declared_scenario_without_data_fails_coverage():
 
 def test_every_profile_scores_only_declared_scenarios():
     assert {check[1] for check in bal.CHECKS} <= set(bal.SCENARIOS)
-    measurements = _measurement(_derived())
     for profile, spec in bal.PROFILES.items():
+        measurements = _measurement(_derived(), spec["duration_s"])
         assert set(spec["coverage"]) <= set(spec["scenarios"]), profile
         thresholds = bal.load_thresholds(profile=profile)
         report = bal.evaluate_run(measurements, thresholds, profile, 700)
