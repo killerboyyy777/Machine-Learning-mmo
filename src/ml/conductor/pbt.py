@@ -67,14 +67,27 @@ class PBTManager:
         self._members = (
             {}
         )  # agent_id -> {"hparams": dict, "fitness": float, "episodes": int}
+        # Losers whose checkpoint holds a winner's copied weights but whose
+        # restart has not consumed them yet. Their old task keeps training,
+        # and its per-episode save must not overwrite the copy (#1808).
+        self._pending = set()
 
     def register(self, agent_id, hparams=None):
         """Enroll a registered agent in the population."""
+        self._pending.discard(agent_id)
         self._members[agent_id] = {
             "hparams": dict(hparams or {}),
             "fitness": float("-inf"),
             "episodes": 0,
         }
+
+    def is_pending_exploit(self, agent_id):
+        """True while a loser's copied weights await its restart (#1808)."""
+        return agent_id in self._pending
+
+    def exploit_done(self, agent_id):
+        """The loser restarted: its checkpoint may be saved by the new task."""
+        self._pending.discard(agent_id)
 
     def report(self, agent_id, fitness, episodes=1, vector=None):
         """Record an evaluation result (fitness = higher is better).
@@ -95,12 +108,20 @@ class PBTManager:
         # A member is ranked by its mean over every reported episode, not by
         # the last sample: one lucky or unlucky episode must not decide an
         # exploit round, and min_delta is a margin on the mean (#1607).
+        # A non-finite sample is environment output, not a reason to poison
+        # the mean for the rest of the run (#1768): drop it, like the mixer.
         value = float(fitness)
+        if not math.isfinite(value):
+            return
         done = m["episodes"]
         if done <= 0:
             m["fitness"] = value
         else:
-            m["fitness"] = (m["fitness"] * done + value * episodes) / (done + episodes)
+            # Incremental mean: the running total never multiplies a large
+            # mean by a large count, so it cannot overflow to inf.
+            mean = m["fitness"] + (value - m["fitness"]) * episodes / (done + episodes)
+            if math.isfinite(mean):
+                m["fitness"] = mean
         m["episodes"] = done + episodes
 
     def prune(self, alive_ids):
@@ -113,6 +134,7 @@ class PBTManager:
         dropped = [aid for aid in self._members if aid not in alive]
         for aid in dropped:
             del self._members[aid]
+            self._pending.discard(aid)
         if dropped and self.metrics is not None:
             self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
         return dropped
@@ -150,6 +172,11 @@ class PBTManager:
                 low, high = self.bounds[k]
                 if isinstance(v, int):
                     low, high = math.ceil(low), math.floor(high)
+                    if low > high:
+                        # The declared range holds no integer, so any clamp
+                        # lands outside it (floor(high) is below low, #1812).
+                        # Leave the key alone instead of violating the bound.
+                        continue
                 value = type(v)(min(max(value, low), high))
             out[k] = value
         return out
@@ -215,6 +242,9 @@ class PBTManager:
                 "weights_copied": copied,
             }
             ops.append(op)
+            # Freeze this loser's checkpoint saves until its restart: the
+            # copy above is the weights it must come back with.
+            self._pending.add(loser_id)
         if ops and self.metrics is not None:
             self.metrics.log("pbt_exploit", ops=ops, session_id=self.session_id)
         return ops
