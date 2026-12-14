@@ -304,6 +304,9 @@ ALLOW_LEGACY_TOKEN_CLAIM = str(
 ).strip().lower() in ("1", "true", "yes", "on")
 SNAPSHOT_REFRESH_SECONDS = 1.0
 TASK_RESTART_DELAY = 2.0
+# How long shutdown waits for connection handlers to finish banking before
+# the final save (#1588).
+SHUTDOWN_CONNECTION_TIMEOUT = 5.0
 
 # One untrusted frame can overflow the C decoder's recursion limit, exceed
 # the int-string digit limit, or carry NaN/Infinity that would reach handlers
@@ -5139,6 +5142,9 @@ players = {}
 name_owners = {}  # lower name -> pid
 room_members = {}  # room_id -> set of pid
 players_by_name = {}  # lower name -> list of Player
+# Live handle_connection tasks, joined at shutdown before the final save so a
+# disconnect's bank deposit is not lost (#1588).
+_connection_tasks = set()
 
 
 def add_member(player):
@@ -12809,6 +12815,13 @@ async def _claim_send(player, msg):
 
 
 async def _claim_query(player, msg):
+    # Reads follow the send gate (#1602): a claim is guild intel, so a
+    # guildless session gets nothing back.
+    record = _guild_for_member(player.name)
+    if record is None:
+        await _claim_refuse(player, CLAIM_NO_GUILD)
+        return
+    guild_id = record.get("id")
     room = str(msg.get("room") or "").strip() or player.room
     kind = str(msg.get("kind") or "").strip().lower() or None
     subject = str(msg.get("subject") or "").strip().lower() or None
@@ -12821,6 +12834,8 @@ async def _claim_query(player, msg):
         r
         for r in CLAIM_ROWS
         if r["room"] == room
+        # A row from before the guild field existed stays readable.
+        and r.get("guild") in (None, guild_id)
         and (kind is None or r["kind"] == kind)
         and (subject is None or r["subject"] == subject)
         and now - r["ts"] <= CLAIM_TTL_SECONDS
@@ -20339,6 +20354,9 @@ async def handle_connection(ws):
     player = Player(ws=ws, id=pid)
     player.outbound_event = asyncio.Event()
     players[pid] = player
+    task = asyncio.current_task()
+    if task is not None:
+        _connection_tasks.add(task)
     writer_task = asyncio.create_task(_outbound_writer(player))
     vlog(f"connection {pid} opened from {getattr(ws, 'remote_address', '?')}")
     try:
@@ -20390,6 +20408,28 @@ async def handle_connection(ws):
         finally:
             LAST_HIT.pop(pid, None)
             players.pop(pid, None)
+            _connection_tasks.discard(asyncio.current_task())
+
+
+async def _drain_connection_tasks(timeout=SHUTDOWN_CONNECTION_TIMEOUT):
+    """Wait for connection handlers to finish their disconnect banking.
+
+    main() closes every player socket, and websockets' wait_closed() normally
+    joins the handlers too, but a cancellation during that wait can leave them
+    running. The handler's finally banks carried gold into the score entry, so
+    saving without this join can persist before that credit (#1588).
+    """
+    pending = [
+        t for t in _connection_tasks if t is not asyncio.current_task() and not t.done()
+    ]
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=timeout)
+        if pending:
+            print(
+                f"Warning: {len(pending)} connection handler(s) still running at "
+                "shutdown; saving anyway",
+                flush=True,
+            )
 
 
 async def _run_resilient(task_name, coro_factory):
@@ -20518,6 +20558,8 @@ async def main():
                         await ws.close()
                     except Exception:
                         pass
+            # Give the handlers time to bank carried gold (#1588).
+            await _drain_connection_tasks()
             for t in bg_tasks:
                 t.cancel()
             for t in bg_tasks:
