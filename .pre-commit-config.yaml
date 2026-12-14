@@ -24,7 +24,8 @@ repos:
     hooks:
       - id: ruff
         args: [--fix]
-      - id: ruff-format
+      # No ruff-format: black above is the formatter of record, and the two
+      # disagree on black-clean files (parenthesized asserts, comment placement).
   - repo: local
     hooks:
       - id: fast-unit
