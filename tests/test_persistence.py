@@ -93,6 +93,16 @@ def linear_format_version_check(folder):
     loaded = LinearQAgent(OBS_SIZE, N_ACTIONS)
     assert loaded.load(path) and loaded.training_steps == 5
 
+    # On the next schema bump the unversioned payload is refused instead of
+    # being read as current, while an explicit current-format payload loads.
+    from unittest.mock import patch
+
+    with patch("ml_client.CHECKPOINT_FORMAT_VERSION", 2):
+        assert not LinearQAgent(OBS_SIZE, N_ACTIONS).load(path)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(dict(saved, format_version=2), fh)
+        assert LinearQAgent(OBS_SIZE, N_ACTIONS).load(path)
+
     # A newer or malformed format is refused and leaves the live weights alone.
     for bad in (2, "x", 0, None, True, 1.5):
         with open(path, "w", encoding="utf-8") as fh:
