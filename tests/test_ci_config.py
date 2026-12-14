@@ -688,6 +688,35 @@ def test_bundle_target_architecture():
     print("BUNDLE_TARGET_ARCH_OK")
 
 
+def test_bundle_ships_license_notices():
+    """#1629: the binary bundle ships the license and third-party notices."""
+    import zipfile
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_bundle
+    finally:
+        sys.path.pop(0)
+    with tempfile.TemporaryDirectory() as folder:
+        dist = Path(folder)
+        for name in build_bundle.NOTICES:
+            (dist / name).write_text(name + "\n", encoding="ascii")
+        exe = dist / "small-text-mmo"
+        exe.write_bytes(b"exe")
+        # ROOT is patched so the check also holds in the docs-guard copy,
+        # which carries only .github, tests and scripts.
+        with (
+            patch.object(build_bundle, "DIST", dist),
+            patch.object(build_bundle, "ROOT", dist),
+        ):
+            build_bundle.package(exe, "linux-x86_64", "0.0.0")
+        archive = dist / "small-text-mmo-0.0.0-linux-x86_64.zip"
+        with zipfile.ZipFile(archive) as bundle:
+            names = set(bundle.namelist())
+    assert {"LICENSE", "THIRD_PARTY_NOTICES.md"} <= names, names
+    print("BUNDLE_LICENSE_OK")
+
+
 def test_protection_script_resolves_ruleset():
     """#1345: the ruleset is found by name, then updated or created."""
     text = (ROOT / "scripts" / "enable-protection.sh").read_text(encoding="utf-8")
@@ -728,5 +757,6 @@ if __name__ == "__main__":
     test_release_bundle_assets()
     test_release_preflight_gates_publications()
     test_bundle_target_architecture()
+    test_bundle_ships_license_notices()
     test_protection_script_resolves_ruleset()
     print("CI_CONFIG_OK")

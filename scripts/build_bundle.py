@@ -34,6 +34,10 @@ ASSETS = (
     ("ml/ml_config.json", "ml"),
 )
 
+# Section 4 of the Apache license needs a copy with every binary
+# distribution, so the zip carries the same notices as the Docker image.
+NOTICES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+
 EXPECTED_SYSTEM = {
     "linux-x86_64": "Linux",
     "windows-x86_64": "Windows",
@@ -121,6 +125,8 @@ def package(exe, target, version):
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     shutil.copy2(exe, folder / exe.name)
+    for name in NOTICES:
+        shutil.copy2(ROOT / name, folder / name)
     (folder / "README.txt").write_text(
         "Small text MMO standalone server\n\n"
         "Run the executable in this folder, then open http://localhost:8766/.\n"
@@ -150,6 +156,9 @@ def main():
     for rel, _ in ASSETS:
         if not (SRC / rel).is_file():
             raise SystemExit(f"missing bundle asset: {rel}")
+    for name in NOTICES:
+        if not (ROOT / name).is_file():
+            raise SystemExit(f"missing bundle notice: {name}")
     exe = build_exe()
     package(exe, args.target, resolve_version())
 
