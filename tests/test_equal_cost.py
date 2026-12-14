@@ -253,6 +253,31 @@ def test_compare_is_deterministic_and_informational():
     assert by_name["same"]["cost_is_lower_bound"] is True
     assert by_name["same"]["usage_missing"] == 10
     assert any("lower bound" in note for note in report["notes"])
+
+    # A partial count still costs the known side: the floor is not zero.
+    partial_usage = [
+        row(index, index % 3, usage={"input_tokens": 100}) for index in range(10)
+    ]
+    partial_report = compare(
+        trace,
+        {"partial": index_actions(partial_usage)},
+        manifest(),
+        budget_s=60.0,
+    )
+    partial_cost = partial_report["candidates"][0]
+    assert partial_cost["cost_is_lower_bound"] is True
+    assert partial_cost["usage_missing"] == 10
+    # 10 steps x 100 input at 3/Mtok, with the output side unknown.
+    assert partial_cost["cost_usd"] == 0.003, partial_cost
+
+    # A zero price makes a missing count exact: no lower-bound note.
+    free_manifest = manifest(
+        unit_prices={"input_per_mtok_usd": 0.0, "output_per_mtok_usd": 0.0}
+    )
+    free_report = compare(
+        trace, {"same": index_actions(same)}, free_manifest, budget_s=60.0
+    )
+    assert free_report["candidates"][0]["cost_is_lower_bound"] is False
     assert by_name["other"]["cost_per_matched_step"] is None
     assert by_name["other"]["over_cap"] is False
 

@@ -42,7 +42,7 @@ pbt = PBTManager(
     bounds={"lr": (0.0001, 0.01), "batch": (1, 256)},
 )
 for aid in ids:
-    pbt.register(aid, {"lr": 0.001, "batch": 32, "tag": "fixed", "gamma": 0.99})
+    pbt.register(aid, {"lr": 0.001, "batch": 32, "tag": "fixed", "warmup": 50})
 
 # --- min_episodes gating: nobody trained yet -> no ops ---
 assert pbt.step() == []
@@ -68,7 +68,7 @@ with open(lentry.checkpoint_path) as f:
     assert f.read() == "winner-weights"
 lh = pbt._members[loser]["hparams"]
 assert lh["tag"] == "fixed"  # non-numeric preserved
-assert lh["gamma"] == 0.99  # unbounded and not allowlisted: never moves
+assert lh["warmup"] == 50  # no bound and not allowlisted: never moves
 assert 0.0008 <= lh["lr"] <= 0.0012  # mutated around winner lr
 assert 25 <= lh["batch"] <= 39  # int hparam mutated, stays int
 assert pbt._members[loser]["episodes"] == 0  # must re-prove
@@ -83,10 +83,20 @@ pbt_bounds = PBTManager(
     None, None, perturb=(0.1, 10.0), bounds={"gamma": (0.0, 0.999), "batch": (1, 8)}
 )
 for _ in range(200):
-    moved = pbt_bounds.mutate({"gamma": 0.99, "batch": 8, "lr": 0.01})
+    moved = pbt_bounds.mutate({"gamma": 0.99, "batch": 8, "momentum": 0.9})
     assert 0.0 <= moved["gamma"] <= 0.999, moved
     assert 1 <= moved["batch"] <= 8 and isinstance(moved["batch"], int), moved
-    assert moved["lr"] == 0.01, moved
+    assert moved["momentum"] == 0.9, moved
+# The shipped plugin keys are bounded without any caller config.
+defaults = PBTManager(None, None, perturb=(0.1, 10.0))
+for _ in range(200):
+    moved = defaults.mutate({"gamma": 0.99, "epsilon": 0.5, "learn_every": 4})
+    assert 0.0 <= moved["gamma"] <= 0.999, moved
+    assert 0.0 <= moved["epsilon"] <= 1.0, moved
+    assert 1 <= moved["learn_every"] <= 1024, moved
+# A fractional low bound on an int key still leaves the value inside it.
+fractional = PBTManager(None, None, perturb=(0.1, 0.1), bounds={"batch": (2.5, 8)})
+assert fractional.mutate({"batch": 1})["batch"] >= 3
 print("PBT_BOUNDS_OK")
 
 # --- no-op when the gap is within noise (tied pair skips exploit) ---

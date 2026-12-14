@@ -262,14 +262,15 @@ def step_cost_known(manifest, input_tokens, output_tokens):
     """(cost, priced): priced is False when a nonzero price has no token count.
 
     A missing count cannot be treated as free: the spend would be unknown and
-    the cap unenforceable, so a recording must stop instead.
+    the cap unenforceable, so a recording must stop instead. The cost still
+    includes whatever side is known, so an unpriced step is a floor, not zero.
     """
     prices = manifest["unit_prices"]
-    if prices["input_per_mtok_usd"] > 0 and input_tokens is None:
-        return 0.0, False
-    if prices["output_per_mtok_usd"] > 0 and output_tokens is None:
-        return 0.0, False
-    return step_cost(manifest, input_tokens, output_tokens), True
+    priced = not (
+        (prices["input_per_mtok_usd"] > 0 and input_tokens is None)
+        or (prices["output_per_mtok_usd"] > 0 and output_tokens is None)
+    )
+    return step_cost(manifest, input_tokens, output_tokens), priced
 
 
 def _same_action(left, right):

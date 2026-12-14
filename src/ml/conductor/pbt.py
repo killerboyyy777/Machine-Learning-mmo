@@ -4,20 +4,33 @@ Sits on top of the conductor's registry: each member is a registered agent
 with a hyperparameter dict and a tracked fitness. Periodically (see
 PBTManager.step), the bottom exploit_frac of sufficiently-trained members
 copies the top member's checkpoint weights, adopts its hyperparameters,
-and perturbs the numeric ones -- the classic PBT loop. Winners are never
-touched; exploit only fires when the winner beats the loser by min_delta,
-so noise doesn't churn the population.
+and perturbs the numeric ones within their bounds -- the classic PBT loop.
+Winners are never touched; exploit only fires when the winner beats the
+loser by min_delta, so noise doesn't churn the population.
 
 Checkpoint copy goes winner.checkpoint_path -> loser.checkpoint_path via
 the registry (files may not exist yet for fresh members -- then only the
 hyperparameters transfer, which is still a valid exploit step).
 """
 
+import math
 import os
 import random
 import shutil
 
 from ml.ml_env import goal_reward
+
+# Hyperparameters the shipped plugins and trainers expose, with the range
+# that keeps them meaningful. A blind multiplicative step is how gamma=0.99
+# became 1.19; a key outside this table needs an explicit allowlist or a
+# caller-supplied bound before PBT will touch it.
+DEFAULT_BOUNDS = {
+    "epsilon": (0.0, 1.0),
+    "lr": (1e-6, 1.0),
+    "gamma": (0.0, 0.999),
+    "batch": (1, 4096),
+    "learn_every": (1, 1024),
+}
 
 
 class PBTManager:
@@ -42,12 +55,12 @@ class PBTManager:
         self.min_episodes = min_episodes
         self.min_delta = min_delta
         self.perturb = perturb
-        self.mutate_keys = mutate_keys  # None = every bounded numeric hparam
-        # key -> (low, high), inclusive. A key with a bound may mutate even
-        # without an allowlist; an allowlisted key mutates unbounded.
-        self.bounds = {
-            k: (float(lo), float(hi)) for k, (lo, hi) in (bounds or {}).items()
-        }
+        self.mutate_keys = mutate_keys  # None = every key with a bound
+        # key -> (low, high), inclusive. The known plugin keys are bounded by
+        # default; a caller can tighten or extend the table.
+        merged = dict(DEFAULT_BOUNDS)
+        merged.update(bounds or {})
+        self.bounds = {k: (float(lo), float(hi)) for k, (lo, hi) in merged.items()}
         self._members = (
             {}
         )  # agent_id -> {"hparams": dict, "fitness": float, "episodes": int}
@@ -103,9 +116,9 @@ class PBTManager:
     def mutate(self, hparams):
         """Perturb numeric hyperparameters by a uniform factor in range.
 
-        A key moves only when it is allowlisted in mutate_keys or has an
-        entry in bounds; a bounded key is clamped back into its range. Blind
-        scaling of every number is how gamma=0.99 became 1.19.
+        mutate_keys wins when it is set: only those keys move, bounded or not.
+        Without it, only a key with a bound moves. A bounded key is clamped
+        back into its range, so a declared range is never exceeded.
         """
         out = dict(hparams)
         lo, hi = self.perturb
@@ -124,6 +137,8 @@ class PBTManager:
                 continue
             if k in self.bounds:
                 low, high = self.bounds[k]
+                if isinstance(v, int):
+                    low, high = math.ceil(low), math.floor(high)
                 value = type(v)(min(max(value, low), high))
             out[k] = value
         return out
