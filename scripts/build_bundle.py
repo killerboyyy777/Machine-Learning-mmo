@@ -34,6 +34,9 @@ ASSETS = (
     ("ml/ml_config.json", "ml"),
 )
 
+# Apache-2.0 section 4 requires these with any binary distribution (#1629).
+NOTICE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+
 EXPECTED_SYSTEM = {
     "linux-x86_64": "Linux",
     "windows-x86_64": "Windows",
@@ -121,6 +124,8 @@ def package(exe, target, version):
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     shutil.copy2(exe, folder / exe.name)
+    for name in NOTICE_FILES:
+        shutil.copy2(ROOT / name, folder / name)
     (folder / "README.txt").write_text(
         "Small text MMO standalone server\n\n"
         "Run the executable in this folder, then open http://localhost:8766/.\n"
@@ -150,6 +155,9 @@ def main():
     for rel, _ in ASSETS:
         if not (SRC / rel).is_file():
             raise SystemExit(f"missing bundle asset: {rel}")
+    for name in NOTICE_FILES:
+        if not (ROOT / name).is_file():
+            raise SystemExit(f"missing bundle notice: {name}")
     exe = build_exe()
     package(exe, args.target, resolve_version())
 
