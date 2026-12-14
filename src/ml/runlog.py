@@ -21,6 +21,7 @@ both trainers can import it without torch.
 """
 
 import json
+import math
 import os
 import random
 import re
@@ -101,12 +102,29 @@ def _utc(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch)) if epoch else ""
 
 
+def _finite(value):
+    """Replace non-finite floats with None, recursively.
+
+    NaN and Infinity are Python json extensions: the writer emits them and
+    the browser's JSON.parse rejects the whole document, so one bad metric
+    hid every run from the Runs tab (#1702). The sample log keeps the raw
+    value for the loss gate; only the manifest is sanitized.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
+
+
 def _atomic_write_json(path, obj):
     # Same tmp+os.replace dance as scores.json and the DQN checkpoint: a
     # dashboard read must never catch a half-written manifest.
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, indent=2, sort_keys=True)
+        json.dump(_finite(obj), fh, indent=2, sort_keys=True, allow_nan=False)
     os.replace(tmp, path)
 
 
@@ -361,7 +379,9 @@ def read_run(root, run_id):
         return None
     try:
         with open(os.path.join(root, run_id, MANIFEST_NAME), encoding="utf-8") as fh:
-            return json.load(fh)
+            # A manifest written before #1702 may still hold NaN/Infinity;
+            # sanitize on read so one old file cannot break the Runs tab.
+            return _finite(json.load(fh))
     except (OSError, ValueError):
         return None
 

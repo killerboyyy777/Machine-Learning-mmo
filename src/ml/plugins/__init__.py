@@ -33,7 +33,9 @@ by :func:`discover`::
             ...
 """
 
+import hashlib
 import importlib
+import importlib.util
 import os
 import pkgutil
 import string
@@ -175,12 +177,16 @@ class AgentPlugin:
         return lambda obs, aid, mask=None: self.act(obs, aid, mask)
 
 
+class DuplicatePluginError(ValueError):
+    """A drop-in registered a name the registry already holds."""
+
+
 def register(plugin_cls):
     """Class decorator enrolling a plugin under its ``name``."""
     if not plugin_cls.name or plugin_cls.name == "base":
         raise ValueError(f"plugin {plugin_cls} needs a unique name")
     if plugin_cls.name in REGISTRY:
-        raise ValueError(f"duplicate plugin name: {plugin_cls.name!r}")
+        raise DuplicatePluginError(f"duplicate plugin name: {plugin_cls.name!r}")
     REGISTRY[plugin_cls.name] = plugin_cls
     return plugin_cls
 
@@ -195,6 +201,33 @@ def _import_builtins():
             # optional dependency (e.g. torch) missing
 
 
+_DROPIN_PREFIX = "_ml_dropin_"
+
+
+def _dropin_module_name(plugin_dir, mod_name):
+    """Private module name for one drop-in file.
+
+    A bare name resolves to whatever the process already imported, so a
+    drop-in called ``json.py`` used to load the stdlib module and register
+    nothing (#1703). The directory digest keeps same-named files from
+    different plugin directories apart.
+    """
+    digest = hashlib.sha1(os.path.abspath(plugin_dir).encode("utf-8")).hexdigest()[:8]
+    return f"{_DROPIN_PREFIX}{digest}_{mod_name}"
+
+
+def _import_dropin(path, name):
+    """Import one drop-in file under its private module name."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+
+
 def discover(plugin_dir=None):
     """Import built-ins plus every ``*.py`` in ``plugin_dir``.
 
@@ -202,9 +235,13 @@ def discover(plugin_dir=None):
     (a broken plugin should fail loudly, not vanish silently)."""
     _import_builtins()
     if plugin_dir:
-        sys.path.insert(0, os.path.abspath(plugin_dir))
-        for mod in pkgutil.iter_modules([os.path.abspath(plugin_dir)]):
-            importlib.import_module(mod.name)
+        plugin_dir = os.path.abspath(plugin_dir)
+        sys.path.insert(0, plugin_dir)
+        for mod in pkgutil.iter_modules([plugin_dir]):
+            _import_dropin(
+                os.path.join(plugin_dir, f"{mod.name}.py"),
+                _dropin_module_name(plugin_dir, mod.name),
+            )
     return REGISTRY
 
 
@@ -250,7 +287,7 @@ def probe_import(path, timeout=None, plugin_dir=None):
         plugin_dir = os.path.dirname(path)
     # Same module name the real loader uses, so a file that introspects itself
     # is probed under the name it will actually have.
-    name = os.path.splitext(os.path.basename(path))[0]
+    name = _dropin_module_name(plugin_dir, os.path.splitext(os.path.basename(path))[0])
     try:
         proc = subprocess.run(
             [sys.executable, "-c", _PROBE_SOURCE, _ROOT, plugin_dir, path, name],
@@ -389,13 +426,18 @@ def load_plugins(plugin_dir=None):
     if probe_dir:
         sys.path.insert(0, probe_dir)
         for mod in sorted(pkgutil.iter_modules([probe_dir]), key=lambda m: m.name):
-            why = probe_import(
-                os.path.join(probe_dir, f"{mod.name}.py"), plugin_dir=probe_dir
-            )
+            path = os.path.join(probe_dir, f"{mod.name}.py")
+            why = probe_import(path, plugin_dir=probe_dir)
             if why:
                 rejected.append((mod.name, why))
                 continue
-            importlib.import_module(mod.name)
+            seen = set(REGISTRY)
+            try:
+                _import_dropin(path, _dropin_module_name(probe_dir, mod.name))
+            except DuplicatePluginError as exc:
+                for added in [n for n in REGISTRY if n not in seen]:
+                    REGISTRY.pop(added, None)
+                rejected.append((mod.name, str(exc)))
     admitted = []
     for name in [n for n in REGISTRY if n not in before]:
         problems = manifest_problems(REGISTRY[name])

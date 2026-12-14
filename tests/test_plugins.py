@@ -1046,5 +1046,50 @@ def _api_version_1487():
     print("PLUGIN_API_VERSION_GATE_OK")
 
 
+def _dropin_namespace_and_duplicates():
+    """#1703/#1705: every drop-in is admitted or rejected, never silently lost."""
+    from ml.plugins import load_plugins
+
+    body = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class {cls}(AgentPlugin):\n"
+        "    name = '{name}'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        # A file named after an already-imported module must still load.
+        with open(os.path.join(tmp, "json.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="ShadowJson", name="shadow_json"))
+        admitted, rejected = load_plugins(tmp)
+        assert "shadow_json" in admitted, (admitted, rejected)
+        assert instantiate("shadow_json").act(None, "x") == 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A duplicate registration is a rejection, not the end of the run.
+        with open(os.path.join(tmp, "mine.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="DupMine", name="linear"))
+        with open(os.path.join(tmp, "partial.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="PartialNew", name="partial_new"))
+            fh.write(body.format(cls="PartialDup", name="linear"))
+        with open(os.path.join(tmp, "good.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="GoodNext", name="good_next"))
+        admitted, rejected = load_plugins(tmp)
+        assert "good_next" in admitted, (admitted, rejected)
+        reasons = dict(rejected)
+        assert "duplicate plugin name" in reasons["mine"], reasons
+        assert "duplicate plugin name" in reasons["partial"], reasons
+        assert "partial_new" not in REGISTRY, "a failed import must roll back"
+        assert REGISTRY["linear"].__name__ != "DupMine", REGISTRY["linear"]
+    for name in ("shadow_json", "good_next"):
+        REGISTRY.pop(name, None)
+    print("PLUGIN_DROPIN_NAMESPACE_OK")
+
+
 _api_version_1487()
+_dropin_namespace_and_duplicates()
 print("ALL_PLUGINS_OK")

@@ -597,7 +597,7 @@ class Supervisor:
         learn_hook=None,
         reward_hook=None,
         episode_offset=0,
-        transcript_incarnation=0,
+        transcript_incarnation=None,
         transcript_started=None,
         telemetry=None,
         fault_policy_fn=None,

@@ -12,12 +12,46 @@ handed to the agent, and a transcript failure never disturbs the run.
 """
 
 import json
+import math
 import os
 import time
 
 
 def _json_line(obj):
     return json.dumps(obj, sort_keys=True, default=str) + "\n"
+
+
+def _last_row(path, chunk=65536):
+    """Last readable JSON object in a JSONL file, or None.
+
+    Reads backwards in chunks so a large transcript costs one tail read,
+    not a full parse just to learn its clock.
+    """
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            tail = b""
+            while size > 0:
+                step = min(chunk, size)
+                size -= step
+                fh.seek(size)
+                tail = fh.read(step) + tail
+                lines = tail.split(b"\n")
+                # The first line of a chunk can start mid-row; only a chunk
+                # that begins at the file start has all lines complete.
+                for line in reversed(lines if size == 0 else lines[1:]):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(row, dict):
+                        return row
+    except OSError:
+        return None
+    return None
 
 
 class TranscriptWriter:
@@ -27,13 +61,27 @@ class TranscriptWriter:
     was otherwise healthy. The parent directory is created on first write.
     """
 
-    def __init__(self, path, incarnation=0, started=None):
+    def __init__(self, path, incarnation=None, started=None):
         self.path = os.path.abspath(path)
         # A PBT restart reuses the agent's file. The incarnation marks each
         # generation and the carried start keeps elapsed_s monotonic, so a
         # consumer can key on (incarnation, episode, step) and read one
-        # timeline instead of two overlapping ones (#703 review).
-        self.incarnation = incarnation
+        # timeline instead of two overlapping ones (#703 review). A process
+        # that resumes a run has neither value at hand, so it continues the
+        # last row's instead of restarting both at zero (#1737).
+        last = _last_row(self.path) if os.path.exists(self.path) else None
+        if last is not None:
+            if incarnation is None:
+                incarnation = last.get("incarnation")
+            if started is None:
+                elapsed = last.get("elapsed_s")
+                if (
+                    isinstance(elapsed, (int, float))
+                    and not isinstance(elapsed, bool)
+                    and math.isfinite(elapsed)
+                ):
+                    started = time.time() - elapsed
+        self.incarnation = 0 if incarnation is None else incarnation
         self.started = time.time() if started is None else started
 
     def record(self, **fields):
