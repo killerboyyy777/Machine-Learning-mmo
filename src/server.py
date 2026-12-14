@@ -2082,6 +2082,7 @@ SCORE_BOOL_FIELDS = (
     "quest_remedy_active",
     "quest_tonic_active",
     "starting_purse_claimed",
+    "auth_token_unconfirmed",
 )
 SCORE_STRING_FIELDS = ("display_name", "auth_token")
 SCORE_STRING_LIST_FIELDS = (
@@ -7242,10 +7243,14 @@ def find_player_in_room(room_id, name_fragment):
     frag = (name_fragment or "").lower()
     if not frag:
         return None
+    partial = None
     for p in players_in_room(room_id):
-        if frag in p.name.lower():
+        folded = p.name.lower()
+        if folded == frag:
             return p
-    return None
+        if partial is None and frag in folded:
+            partial = p
+    return partial
 
 
 def find_player_anywhere(name_fragment):
@@ -8164,9 +8169,22 @@ async def cmd_login(player, msg):
     entry = SCORES.get(name.lower(), {})
     stored = entry.get("auth_token")
     has_progress = bool(entry.get("starting_purse_claimed"))
+    token_ok = False
+    reclaim = False
     if stored:
         candidate = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
-        if not hmac.compare_digest(candidate, stored):
+        token_ok = hmac.compare_digest(candidate, stored)
+        # A token this server issued on a first tokenless login is unconfirmed
+        # until a client proves it has it. If the welcome never reached the
+        # client, nothing does, so a tokenless login may replace it (#1687).
+        # The server-wide token gate stays authoritative.
+        reclaim = (
+            not token_ok
+            and not token
+            and bool(entry.get("auth_token_unconfirmed"))
+            and not AUTH_TOKEN_REQUIRED
+        )
+        if not token_ok and not reclaim:
             await send(
                 player,
                 {
@@ -8212,7 +8230,17 @@ async def cmd_login(player, msg):
     # account record and claim a first-time token.
     entry = get_score_entry(name)
     issued_token = None
-    if not stored and token:
+    if stored and token_ok:
+        if entry.pop("auth_token_unconfirmed", None) is not None:
+            mark_scores_dirty()
+    elif stored and reclaim:
+        # The unconfirmed token never reached a client: replace it with a
+        # fresh one and deliver that instead.
+        issued_token = secrets.token_urlsafe(24)
+        entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
+        entry["auth_token_unconfirmed"] = True
+        mark_scores_dirty()
+    elif not stored and token:
         token_hash = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
         entry["auth_token"] = token_hash
         mark_scores_dirty()
@@ -8222,6 +8250,7 @@ async def cmd_login(player, msg):
         # and hand the plaintext back so the client can persist it (#956).
         issued_token = secrets.token_urlsafe(24)
         entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
+        entry["auth_token_unconfirmed"] = True
         mark_scores_dirty()
     banked = list(entry.get("item_bank") or [])
     if not entry.get("starting_purse_claimed"):
@@ -12771,7 +12800,9 @@ def prune_freight(now=None):
                 rec["refund"] = rec["fee"] + int(rec.get("bonus") or 0)
             FREIGHT_STATS["expired"] += 1
         else:
-            hauler = find_player_anywhere(rec.get("hauler"))
+            # The stored hauler is an exact lowercased name; a substring
+            # lookup would hand the package to a lookalike (#1717).
+            hauler = find_player_exact(rec.get("hauler"))
             room_id = hauler.room if hauler else rec["destination"]
             items = rec.pop("items", [])
             rec["items"] = []

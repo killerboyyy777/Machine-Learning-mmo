@@ -1771,6 +1771,25 @@ async def main():
         srv.remove_member(pl)
         srv.players.pop(pl.id, None)
 
+    # --- #1689: an exact name beats a longer name that contains it ---
+    bob = srv.Player(ws=FakeWS(), id=60250, name="Bob", logged_in=True)
+    bobby = srv.Player(ws=FakeWS(), id=60251, name="Bobby", logged_in=True)
+    real_players_in_room = srv.players_in_room
+    try:
+        # The room's id set has no order, so both orders must agree.
+        for order in ((bob, bobby), (bobby, bob)):
+
+            def fake_players_in_room(room_id, _order=order):
+                return list(_order)
+
+            srv.players_in_room = fake_players_in_room
+            assert srv.find_player_in_room("town_square", "bob") is bob
+            assert srv.find_player_in_room("town_square", "bobby") is bobby
+            assert srv.find_player_in_room("town_square", "obb") is not None
+    finally:
+        srv.players_in_room = real_players_in_room
+    print("NAME_FRAGMENT_EXACT_OK")
+
     # --- Craft jobs (#501): opt-in queue, escrow, cap, refund, resume ---
     def drop_job_entry(name, pl):
         unplayer(pl)
@@ -7048,11 +7067,11 @@ async def main():
     unplayer(_first)
     srv.name_owners.pop(_token_name.lower(), None)
 
-    # the claimed name still needs a token, and the issued one restores it
+    # a wrong token is rejected, and the issued one restores the name
     _anon = srv.Player(ws=FakeWS(), id=78002, name="", logged_in=False)
     srv.players[_anon.id] = _anon
     inbox.clear()
-    await srv.cmd_login(_anon, {"name": _token_name})
+    await srv.cmd_login(_anon, {"name": _token_name, "token": "not-the-issued-token"})
     assert not _anon.logged_in, _anon.logged_in
     assert any("protected by a token" in m.get("text", "") for m in inbox), inbox
     unplayer(_anon)
@@ -7063,6 +7082,7 @@ async def main():
     await srv.cmd_login(_relog, {"name": _token_name, "token": _issued})
     assert _relog.logged_in, "issued token must allow relogin"
     assert _relog.gold == 0, _relog.gold
+    assert not _tentry.get("auth_token_unconfirmed"), _tentry
     unplayer(_relog)
     srv.name_owners.pop(_token_name.lower(), None)
     srv.SCORES.pop(_token_name.lower(), None)

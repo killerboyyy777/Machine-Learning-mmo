@@ -443,6 +443,35 @@ assert ITEM in real.inventory, real.inventory
 assert real.gold == 100, real.gold
 print("PLAYER_NAMESAKE_CANCEL_OK")
 
+# --- #1717: an expired carried contract goes to the real hauler, not a namesake
+_reset()
+poster = _player("Poster", ORIGIN, 100, [ITEM], pid=914)
+lookalike = _player("Malice", ORIGIN, 50, [], pid=915)
+hauler = _player("Alice", ORIGIN, 50, [], pid=916)
+for p in (poster, lookalike, hauler):
+    srv.players[p.id] = p
+    srv.add_member(p)
+try:
+    _run(poster, action="post", destination=DEST, fee=10, items=[ITEM])
+    rec = _only_contract()
+    _run(hauler, action="accept", id=rec["id"])
+    assert rec["state"] == "carried", rec["state"]
+    hauler.room = DEST
+    for rid in (ORIGIN, DEST):
+        for iid in list(srv._ground_items(rid)):
+            srv._remove_ground(rid, iid)
+    rec["expires_at"] = time.time() - 1
+    srv._freight_station_at = time.time()
+    srv.prune_freight(time.time())
+    assert rec["state"] == "lost", rec["state"]
+    assert ITEM not in srv._ground_items(ORIGIN), srv._ground_items(ORIGIN)
+    assert ITEM in srv._ground_items(DEST), srv._ground_items(DEST)
+finally:
+    for p in (poster, lookalike, hauler):
+        srv.remove_member(p)
+        srv.players.pop(p.id, None)
+print("CARRIED_EXPIRY_EXACT_HAULER_OK")
+
 # --- expired contracts are refused until the prune settles them ---------------
 # #906: accept and deliver checked only state, so a contract past its expiry
 # could still be acted on during the prune window.
