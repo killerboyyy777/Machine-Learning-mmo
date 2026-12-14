@@ -364,7 +364,7 @@ def test_paired_seed_summary():
     assert abs(result["baseline_win_rate"] - 0.375) < 1e-12
     assert abs(result["mean_diff"] - 0.25) < 1e-12
     assert result["seeds_won"] == 2
-    assert result["std_diff"] > 0
+    assert abs(result["std_diff"] - 0.6875**0.5) < 1e-12
     empty = paired_seed_summary([], [])
     assert empty["n"] == 0 and empty["mean_diff"] == 0.0
     try:
