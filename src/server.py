@@ -18562,8 +18562,10 @@ def start_dashboard():
                     self._send(f.read(), "application/javascript")
             elif path == "/api/config":
                 # Editor schema + current values (#63). `editable` is decided
-                # per request, not here: the dashboard binds 0.0.0.0, so an
-                # off-box viewer gets the same fields with writes disabled.
+                # per request, not here: the dashboard binds loopback by
+                # default, and TEXTMMO_HTTP_HOST or --http-host opts into LAN
+                # exposure, where an off-box viewer gets the same fields with
+                # writes disabled.
                 payload = _config_payload()
                 peer = self.client_address[0] if self.client_address else ""
                 payload["editable"] = bool(payload.get("editable")) and _loopback_peer(
