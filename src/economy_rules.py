@@ -11,6 +11,7 @@ change lands in one place instead of drifting between copies.
 """
 
 import re
+from decimal import Decimal
 
 # --- Market tax -----------------------------------------------------------
 
@@ -27,7 +28,13 @@ def market_tax(price, rate=TAX_RATE, minimum=TAX_MINIMUM):
     price: a 1g trade pays out in full with no tax.
     """
     if price > 1:
-        return min(price - 1, max(minimum, int(price * rate + 0.5)))
+        try:
+            tax = int(price * rate + 0.5)
+        except OverflowError:
+            # Past the float range the share dwarfs price - 1, so the cap
+            # decides the answer; a non-positive rate still pays the floor.
+            tax = price - 1 if rate > 0 else 0
+        return min(price - 1, max(minimum, tax))
     return 0
 
 
@@ -56,7 +63,13 @@ RELIST_FEE_PCT = 5.0
 
 def broker_fee(value, pct=BROKER_FEE_PCT):
     """Sunk bid-management fee: percent of value, at least 1 gold."""
-    return max(1, int(value * pct / 100 + 0.5))
+    try:
+        return max(1, int(value * pct / 100 + 0.5))
+    except OverflowError:
+        # A price past the float range: the same percent in exact decimal
+        # arithmetic, so a hostile listing cannot crash the caller (#1727).
+        exact = Decimal(value) * Decimal(str(pct)) / 100 + Decimal("0.5")
+        return max(1, int(exact))
 
 
 # --- Stall slots ----------------------------------------------------------
