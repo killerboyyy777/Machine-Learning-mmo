@@ -24,10 +24,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
 # One run step as YAML executes it: a single-line python tests command
-# without shell syntax. An env prefix or a pipeline cannot be replayed
-# locally, so it stays unmatched and the wiring guard fails loudly (#1788).
+# without shell syntax. An env prefix, a pipeline or an expression cannot
+# be replayed locally, so it stays unmatched and the wiring guard fails
+# loudly (#1788).
 RUN_STEP = re.compile(
-    r"^      - run: (python tests/[^\s&|;<>()$#]+(?: [^\s&|;<>()$#]+)*)$",
+    r"^      - run: (python tests/[^\s&|;<>()$#`{}]+(?: [^\s&|;<>()$#`{}]+)*)$",
     re.MULTILINE,
 )
 

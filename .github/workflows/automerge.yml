@@ -51,6 +51,11 @@ jobs:
             echo "#$PR moved past the tested commit; the next run decides"
             exit 0
           fi
+          state=$(gh pr view "$url" --json state --jq .state)
+          if [ "$state" != "OPEN" ]; then
+            echo "#$PR is $state; nothing to do"
+            exit 0
+          fi
           # Only Dependabot's own commits: a human push to the branch makes
           # the update type and the diff someone else's to judge.
           others=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
