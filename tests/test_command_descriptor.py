@@ -55,6 +55,15 @@ def main():
     assert (
         srv._command_ticks_buffs("guild", {"action": "vault", "op": "deposit"}) is True
     )
+    # Read-only subcommands never spend a crafted buff (#1800).
+    assert srv._command_ticks_buffs("arena", {"action": "status"}) is False
+    assert srv._command_ticks_buffs("arena", {"action": "ladder"}) is False
+    assert srv._command_ticks_buffs("arena", {"action": "enter"}) is True
+    assert srv._command_ticks_buffs("freight", {"action": "list"}) is False
+    assert srv._command_ticks_buffs("freight", {"action": "quote"}) is False
+    assert srv._command_ticks_buffs("freight", {"action": "post"}) is True
+    assert srv._command_ticks_buffs("companion", {"action": "status"}) is False
+    assert srv._command_ticks_buffs("companion", {"action": "adopt"}) is True
     print("COMMAND_DESCRIPTOR_POLICY_OK")
 
     assert srv.bad_string_arg("move", {"dir": 3}) == "dir"

@@ -1448,6 +1448,14 @@ async def main():
             remaining = healer_p.active_buffs["attack"]["remaining"]
             assert isinstance(remaining, int), remaining
             assert remaining == round(7 * 1.2), remaining
+            # The healed HP is rounded too, so the fraction never rides in
+            # stats frames, the dashboard or ML observations (#1834).
+            healer_p.inventory = ["test_heal_elixir"]
+            healer_p.max_hp = 100
+            healer_p.hp = 10
+            await srv.cmd_use(healer_p, {"item": "test heal elixir"})
+            assert healer_p.hp == 22, healer_p.hp
+            assert isinstance(healer_p.hp, int), healer_p.hp
         finally:
             srv._companion_heal_mult = saved_heal_mult
     finally:
