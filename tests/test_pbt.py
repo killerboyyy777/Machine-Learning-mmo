@@ -284,6 +284,13 @@ def _pbt_checkpoint_format_guard():
     torch.save({"weights": 1}, wf.checkpoint_path)
     write(lf.checkpoint_path, False, 100)
     assert pbt_fmt.step() == []
+    pbt_fmt.exploit_done("torch_plain")
+    pbt_fmt.report("torch_plain", 1.0)
+    # The reverse direction stays conservative: a current winner with HER on
+    # is not imposed on a legacy loser whose contract is unknown (#2052).
+    torch.save({"format_version": 1, "her": True}, wf.checkpoint_path)
+    torch.save({"weights": 1}, lf.checkpoint_path)
+    assert pbt_fmt.step() == []
     print("PBT_CHECKPOINT_FORMAT_OK")
 
 

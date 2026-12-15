@@ -2314,6 +2314,90 @@ def test_startup_defers_a_busy_registry_lock(tmp):
     print("STARTUP_BUSY_DEFERRED_OK")
 
 
+def test_startup_replay_does_not_repeat_a_reset(tmp):
+    """#2143: a replay resumes at the refused step, not at the reset."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    class CountingRegistry(RedisRegistry):
+        resets = 0
+        retires = 0
+
+        def reset_state(self, mode="none"):
+            type(self).resets += 1
+            return super().reset_state(mode)
+
+        def retire_orphans(self):
+            type(self).retires += 1
+            return super().retire_orphans()
+
+    client = FakeRedis()
+    base = os.path.join(tmp, "startup-replay")
+    backend = CountingRegistry(
+        os.path.join(base, "shared"), max_agents=2, client=client
+    )
+    lock = LimitedLock(limit=1)  # the reset gets the lock, retire_orphans does not
+    client.locks[backend._lock_name] = lock
+    cond = Conductor(
+        base, max_agents=2, registry_backend=backend, resume=False, reset="all"
+    )
+    assert CountingRegistry.resets == 1
+    assert CountingRegistry.retires == 1
+    assert cond._startup_registry_pending is True
+    lock.limit = 100
+    asyncio.run(cond.run(duration_seconds=0))
+    assert CountingRegistry.resets == 1, "the replay repeated the reset"
+    assert CountingRegistry.retires == 2
+    print("STARTUP_REPLAY_RESUMES_OK")
+
+
+def test_deferred_restart_failure_is_retried(tmp):
+    """#2139: a failed resume restart with a busy retire is retried, not hidden."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        regdir = os.path.join(tmp, "restart-defer")
+        backend = RedisRegistry(regdir, max_agents=4, client=client)
+        os.makedirs(regdir, exist_ok=True)
+        ckpt = os.path.join(regdir, "a.pt")
+        with open(ckpt, "w") as f:
+            f.write("weights")
+        backend.register("a", "linear", checkpoint=ckpt)
+        cond = Conductor(
+            tmp,
+            max_agents=4,
+            arrivals_per_minute=0,
+            runners=[_runner()],
+            registry_backend=backend,
+            url="ws://localhost:9",
+        )
+        calls = {"restart": 0}
+        real_restart = cond.supervisor.restart_agent
+
+        async def failing_once(agent_id, *args, **kwargs):
+            calls["restart"] += 1
+            if calls["restart"] == 1:
+                return False
+            return await real_restart(agent_id, *args, **kwargs)
+
+        cond.supervisor.restart_agent = failing_once
+        lock = LimitedLock(limit=2)  # claim and set_agent_type pass, mark_dead does not
+        client.locks[backend._lock_name] = lock
+        await cond._resume_live_entries()
+        assert "a" in cond._deferred_starts
+        # The stopped task's slot must not hide the queued row.
+        assert "a" not in cond._agent_slots
+        lock.limit = 100
+        await cond._retry_unclaimed()
+        assert "a" not in cond._deferred_starts
+        assert cond.supervisor.has_agent("a")
+        assert calls["restart"] == 2, calls
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("DEFERRED_RESTART_RETRY_OK")
+
+
 def test_startup_wave_stops_at_a_full_shared_registry(tmp):
     """#2035: a peer filling the registry must not end the other's run."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -2583,6 +2667,8 @@ if __name__ == "__main__":
     test_failed_start_retries_a_busy_retire(tempfile.mkdtemp())
     test_deferred_resume_keeps_offset_and_checkpoint(tempfile.mkdtemp())
     test_startup_defers_a_busy_registry_lock(tempfile.mkdtemp())
+    test_startup_replay_does_not_repeat_a_reset(tempfile.mkdtemp())
+    test_deferred_restart_failure_is_retried(tempfile.mkdtemp())
     test_deferred_dead_row_is_not_restarted(tempfile.mkdtemp())
     test_startup_wave_stops_at_a_full_shared_registry(tempfile.mkdtemp())
     test_windows_device_names_are_rejected(tempfile.mkdtemp())

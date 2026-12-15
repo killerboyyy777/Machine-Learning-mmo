@@ -165,6 +165,7 @@ class Conductor:
         self._resume_requested = resume
         self._reset_requested = reset
         self._startup_registry_pending = False
+        self._startup_done = 0
         self._resume_baseline = {}
         self._run_registry_startup()
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
@@ -225,34 +226,43 @@ class Conductor:
 
         self._start_time = None
 
+    def _registry_startup_steps(self):
+        """The init-time registry work, in order, as replayable calls."""
+        steps = []
+        if self._resume_requested:
+            # Resume-by-default (#293, slice 4/6): pick up the previous
+            # run's population (entries, goals, parents) instead of
+            # starting empty. Missing registry.json (first run) is a
+            # no-op; pass resume=False for a guaranteed-fresh population.
+            steps.append(self.registry.load)
+        if self._reset_requested != "none":
+            # Reset ladder (#290, slice 6/6): wipe persisted state after
+            # load, so "cell" can see (and delete) the loaded checkpoint
+            # files; reset_state("all") clears memory too. On the Redis
+            # backend the rows exist regardless, and this keeps both
+            # backends behaving the same.
+            steps.append(lambda: self.registry.reset_state(self._reset_requested))
+        if not self._resume_requested:
+            # A fresh population must not inherit rows the shared backend
+            # keeps across processes: they hold cap slots and the retry
+            # scan would adopt them anyway (#1874). Rows under a live peer
+            # lease stay, since a peer runs them.
+            steps.append(self.registry.retire_orphans)
+        return steps
+
     def _run_registry_startup(self):
         """Load, reset and retire rows before the first run; False while busy.
 
         Lock contention is transient here as it is in the run loop: a peer's
         save can hold the registry lock during construction, and raising
-        would end startup before it could retry (#2143). The run loop replays
-        this before any agent starts, when a reset is still safe.
+        would end startup before it could retry (#2143). A replay resumes at
+        the step that was refused, so a completed reset never runs twice.
         """
+        steps = self._registry_startup_steps()
         try:
-            if self._resume_requested:
-                # Resume-by-default (#293, slice 4/6): pick up the previous
-                # run's population (entries, goals, parents) instead of
-                # starting empty. Missing registry.json (first run) is a
-                # no-op; pass resume=False for a guaranteed-fresh population.
-                self.registry.load()
-            if self._reset_requested != "none":
-                # Reset ladder (#290, slice 6/6): wipe persisted state after
-                # load, so "cell" can see (and delete) the loaded checkpoint
-                # files; reset_state("all") clears memory too. On the Redis
-                # backend the rows exist regardless, and this keeps both
-                # backends behaving the same.
-                self.registry.reset_state(self._reset_requested)
-            if not self._resume_requested:
-                # A fresh population must not inherit rows the shared backend
-                # keeps across processes: they hold cap slots and the retry
-                # scan would adopt them anyway (#1874). Rows under a live peer
-                # lease stay, since a peer runs them.
-                self.registry.retire_orphans()
+            while self._startup_done < len(steps):
+                steps[self._startup_done]()
+                self._startup_done += 1
         except RegistryBusy as error:
             print(f"[conductor] registry startup deferred: {error}")
             self._startup_registry_pending = True
@@ -658,6 +668,10 @@ class Conductor:
             self._retire_or_defer(agent_id, entry.episodes)
             await self.supervisor.stop_agent(agent_id)
             self.mixer.remove_agent(agent_id)
+            # The task is gone, so its slot must not hide the deferred row
+            # from the retry pass (#2139).
+            self._agent_slots.pop(agent_id, None)
+            self._agent_saves.pop(agent_id, None)
 
     async def _retry_unclaimed(self):
         """Retry peer-owned rows; a lapsed or released lease frees them.
@@ -930,18 +944,20 @@ class Conductor:
             self.structured_log.log("startup", target=target, wave_size=wave_size)
         if self._startup_registry_pending:
             # A peer held the lock at construction (#2143). Nothing has
-            # started yet, so replaying the sequence here is safe, and this
-            # is the last point where a reset cannot wipe live rows.
-            deadline = time.time() + 60.0
+            # started yet, so replaying the remaining steps here is safe,
+            # and this is the last point where a reset cannot wipe live
+            # rows. Like the run loop, keep retrying while the lock is
+            # transiently held.
+            waited = 0.0
             while not self._run_registry_startup():
-                if time.time() >= deadline:
-                    print(
-                        "[conductor] registry startup still locked; "
-                        "continuing without it"
-                    )
-                    self._startup_registry_pending = False
+                if self.lifecycle.stopping:
                     break
                 await asyncio.sleep(1.0)
+                waited += 1.0
+                if int(waited) % 30 == 0:
+                    print(
+                        f"[conductor] registry startup still locked " f"({waited:.0f}s)"
+                    )
         await self._resume_live_entries()
         # A resumed task may already be finished (a short lifetime, a
         # one-step episode): reap before the wave counts capacity, or a

@@ -246,15 +246,15 @@ class PBTManager:
     def _same_checkpoint_format(self, winner_id, loser_id):
         """False when both checkpoints are readable and their formats differ.
 
-        A PBT copy replaces the loser's file, so a winner saved under
-        another contract (HER on, another obs width) would leave the loser
-        unable to rebuild from what is now its own checkpoint (#2052). An
-        unreadable file is no evidence of a mismatch and keeps the copy.
-<<<<<<< HEAD
-        A metadata value with no single truth value, such as a multi-element
-        tensor, is a mismatch: the copy cannot be verified (#2174). A field a
-        legacy file lacks is unknown, not incompatible: the loser's loader
-        accepts it, so the pair still copies (#2138).
+                A PBT copy replaces the loser's file, so a winner saved under
+                another contract (HER on, another obs width) would leave the loser
+                unable to rebuild from what is now its own checkpoint (#2052). An
+                unreadable file is no evidence of a mismatch and keeps the copy.
+        <<<<<<< HEAD
+                A metadata value with no single truth value, such as a multi-element
+                tensor, is a mismatch: the copy cannot be verified (#2174). A field a
+                legacy file lacks is unknown, not incompatible: the loser's loader
+                accepts it, so the pair still copies (#2138).
         """
         winner = self.registry.get(winner_id)
         loser = self.registry.get(loser_id)
