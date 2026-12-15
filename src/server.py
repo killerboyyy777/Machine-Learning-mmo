@@ -17572,6 +17572,11 @@ async def _arena_restore(player, rec):
     player.hp = min(player.max_hp, max(1, rec.get("entry_hp") or player.max_hp))
     remove_member(player)
     room = rec.get("entry_room")
+    dungeon = dungeon_for_room(room)
+    if dungeon is not None and dungeon.party_id != player.party_id:
+        # A party switch during the match leaves the fighter in the old
+        # party's dungeon, which can be deleted under them (#1978).
+        room = DUNGEON_ENTRANCE_ROOM
     player.room = _room_with_space(room if mode_room_ok(room) else START_ROOM)
     add_member(player)
     await send(player, room_view(player.room))
@@ -17783,7 +17788,7 @@ async def arena_attack(player, target_name):
             player, {"type": "error", "text": f"{target.name} is your team-mate."}
         )
         return True
-    dmg = max(1, random.randint(1, player.attack) - _player_defense(target))
+    dmg = _incoming_damage(random.randint(1, player.attack), target)
     # Clamp before the stats frame goes out: a killing blow used to put a
     # negative HP on the wire before the correction (#1701).
     target.hp = max(0, target.hp - dmg)
