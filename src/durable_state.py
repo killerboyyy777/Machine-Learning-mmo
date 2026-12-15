@@ -396,6 +396,17 @@ class Store:
             self._set_blocked(True)
         return False
 
+    def purge_backup(self):
+        """Overwrite the rotated copy with the current payload.
+
+        A save rotates the pre-save file into .1, so a deletion that only
+        reaches the primary comes back when open() recovers from that backup.
+        Call this after the clean primary has landed.
+        """
+        adapter = self.adapter
+        write = adapter.write or atomic_write
+        return write(f"{self._path(None)}.1", adapter.encode(), 0, adapter.json_kwargs)
+
     def settle_recovery(self, recovery):
         """Clean a journaled file and pay it, retrying on the next save.
 

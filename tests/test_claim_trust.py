@@ -310,6 +310,12 @@ async def main():
                 assert not [
                     row for row in srv.CLAIM_ROWS if row.get("guild") == dead_id
                 ], srv.CLAIM_ROWS
+                # The rotated copy must not bring them back (#1886).
+                assert not [
+                    row
+                    for row in read_json(db + ".1")["claims"]
+                    if row.get("guild") == dead_id
+                ], read_json(db + ".1")
                 successor = srv.new_guild_record(
                     dead_id, "Second Charter", "Eve", time.time()
                 )
