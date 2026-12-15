@@ -376,6 +376,24 @@ def runlog_check(folder):
     # A directory with no manifest is skipped, not allowed to break the tab.
     os.makedirs(os.path.join(root, "20260101-999999", "junk"), exist_ok=True)
     assert len(runlog.list_runs(root)) == len(ids)
+
+    # One deeply nested file is skipped like a torn line, not allowed to blank
+    # the whole Runs tab (#2042).
+    deep_id = "20260101-000000"
+    deep_root = os.path.join(root, deep_id)
+    os.makedirs(deep_root, exist_ok=True)
+    nested = "[" * 100000 + "]" * 100000
+    with open(os.path.join(deep_root, "run.json"), "w", encoding="utf-8") as fh:
+        fh.write(nested)
+    assert runlog.read_run(root, deep_id) is None
+    with open(os.path.join(deep_root, "metrics.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(nested + "\n")
+    assert runlog.read_samples(root, deep_id) == []
+    # json accepts deeper nesting than the sanitizer walks: that one line is
+    # dropped and the rest of the series survives (#2042).
+    with open(os.path.join(root, rid, "metrics.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write("[" * 5000 + "]" * 5000 + "\n")
+    assert len(runlog.runs_payload(root=root, ids=[rid])["series"][rid]) == 2
     print("RUNLOG_OK")
 
 
