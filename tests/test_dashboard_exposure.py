@@ -53,6 +53,10 @@ def test_bind_defaults():
     assert flag == "0.0.0.0"
     _, _, from_env, _, _ = bind_probe({"TEXTMMO_HTTP_HOST": "0.0.0.0"})
     assert from_env == "0.0.0.0"
+    # An empty value is the shell idiom for unset and must not mean "bind
+    # every interface" (#1804).
+    _, _, empty_env, _, _ = bind_probe({"TEXTMMO_HTTP_HOST": ""})
+    assert empty_env == "127.0.0.1"
     print("DASHBOARD_BIND_OK")
 
 
@@ -202,9 +206,11 @@ def test_activity_stream_per_client_quota():
 def test_exposure_wiring():
     with open(SRC, encoding="utf-8") as fh:
         src = fh.read()
-    assert 'os.environ.get("TEXTMMO_HTTP_HOST", "127.0.0.1")' in src
+    assert 'os.environ.get("TEXTMMO_HTTP_HOST") or "127.0.0.1"' in src
     assert '"--http-host"' in src
-    assert "HTTP_HOST, HTTP_PORT = _args.http_host, _args.http_port" in src
+    assert (
+        'HTTP_HOST, HTTP_PORT = _args.http_host or "127.0.0.1", _args.http_port' in src
+    )
     assert 'elif path == "/metrics" and METRICS_ENABLED:' in src
     for rel, token in (
         ("README.md", "TEXTMMO_HTTP_HOST"),
@@ -375,6 +381,22 @@ def test_dashboard_unread_body_closes():
         assert data.count(b"HTTP/1.1 ") == 1, data
         assert b"chunked bodies are not supported" in data, data
 
+        # #1802: a zero or negative declared length is refused the same way,
+        # so the bytes a disagreeing intermediary thinks are a body are never
+        # parsed as the next request.
+        for length in (b"0", b"-1"):
+            refused = (
+                b"POST /api/config HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: " + length + b"\r\n"
+                b"\r\n"
+                b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+            )
+            data = _raw_exchange(port, refused)
+            assert data.count(b"HTTP/1.1 ") == 1, (length, data)
+            assert b'"status": "ok"' not in data, (length, data)
+
     _with_dashboard(probe)
     print("DASHBOARD_UNREAD_BODY_OK")
 
@@ -392,6 +414,37 @@ def test_dashboard_slow_request_timeout():
             assert time.monotonic() - started < 4, "timeout was not applied"
         finally:
             conn.close()
+
+        # #1801: the limit is for the whole request, so a peer that trickles
+        # one byte at a time is dropped at the same point instead of getting
+        # a fresh timeout on every read.
+        conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+        started = time.monotonic()
+        dropped = False
+        try:
+            conn.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: ")
+            for _ in range(16):
+                time.sleep(0.2)
+                try:
+                    conn.sendall(b"a")
+                except OSError:
+                    dropped = True
+                    break
+                conn.settimeout(0.02)
+                try:
+                    if conn.recv(1) == b"":
+                        dropped = True
+                        break
+                except socket.timeout:
+                    pass
+                except OSError:
+                    dropped = True
+                    break
+        finally:
+            conn.close()
+        elapsed = time.monotonic() - started
+        assert dropped, "trickling request was never dropped"
+        assert elapsed < 4, elapsed
 
     _with_dashboard(probe)
     print("DASHBOARD_SLOW_REQUEST_OK")

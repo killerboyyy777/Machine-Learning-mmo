@@ -18020,8 +18020,9 @@ def bad_string_arg(cmd, msg):
 
 # The dashboard has no auth, so it binds loopback unless the operator opts
 # into LAN exposure with TEXTMMO_HTTP_HOST or --http-host (#1146). The game
-# and GM listeners keep their own bind settings.
-HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST", "127.0.0.1")
+# and GM listeners keep their own bind settings. An empty value is the shell
+# idiom for unset, and it would bind every interface (#1804).
+HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST") or "127.0.0.1"
 HTTP_PORT = 8766
 ACTIVITY_LOG_SIZE = 100
 TRACK_LOG_SIZE = 30
@@ -19208,7 +19209,9 @@ def _agents_start(body):
     try:
         agents = int(body.get("agents", 5))
         duration = float(body.get("duration", 300))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 1e400 parses to inf and a 400-digit int is too big for float; both
+        # are valid JSON numbers and must answer 400, not a traceback (#1803).
         return 400, {"ok": False, "error": "agents and duration must be numbers"}
     if not 1 <= agents <= _AGENT_MAX_AGENTS:
         return 400, {
@@ -19341,6 +19344,50 @@ def start_dashboard():
         # socket, and handle_one_request drops the connection on timeout.
         timeout = DASHBOARD_REQUEST_TIMEOUT
 
+        def setup(self):
+            import io
+
+            super().setup()
+            self._request_started = time.monotonic()
+            sock = self.connection
+            handler = self
+
+            class DeadlineRaw(io.RawIOBase):
+                """Arms the request deadline before every socket read (#1801).
+
+                The handler timeout is per recv, so a peer that trickles one
+                byte at a time never trips it and keeps its thread and
+                semaphore slot forever. The buffered reader keeps partial
+                lines, and an expired deadline raises TimeoutError, which
+                handle_one_request treats as a dropped connection.
+                """
+
+                def readable(self):
+                    return True
+
+                def readinto(self, buffer):
+                    left = DASHBOARD_REQUEST_TIMEOUT - (
+                        time.monotonic() - handler._request_started
+                    )
+                    if left <= 0:
+                        raise TimeoutError("dashboard request timed out")
+                    sock.settimeout(left)
+                    return sock.recv_into(buffer)
+
+            # Detach the plain socket reader so only the deadline-aware one
+            # is left on this socket.
+            self.rfile.detach()
+            self.rfile = io.BufferedReader(
+                DeadlineRaw(),
+                io.DEFAULT_BUFFER_SIZE if self.rbufsize < 0 else self.rbufsize,
+            )
+
+        def handle_one_request(self):
+            # A keep-alive connection starts a fresh request here, so the
+            # deadline resets per request rather than per connection.
+            self._request_started = time.monotonic()
+            super().handle_one_request()
+
         def log_message(self, fmt, *args):
             if VERBOSE:
                 print(f"[http] {self.address_string()}: {fmt % args}")
@@ -19380,6 +19427,9 @@ def start_dashboard():
                 self.close_connection = True
                 return None, "bad Content-Length"
             if length <= 0:
+                # The request is refused, and a zero or negative length is
+                # exactly how a disagreeing intermediary hides a body (#1802).
+                self.close_connection = True
                 return None, "empty body"
             if length > cap:
                 self.close_connection = True
@@ -20746,7 +20796,7 @@ def parse_args(argv=None):
 if __name__ == "__main__":
     _args = parse_args()
     HOST, PORT = _args.host, _args.port
-    HTTP_HOST, HTTP_PORT = _args.http_host, _args.http_port
+    HTTP_HOST, HTTP_PORT = _args.http_host or "127.0.0.1", _args.http_port
     GM_PORT = _args.gm_port
     METRICS_ENABLED = _args.metrics
     if _args.migrate_config:

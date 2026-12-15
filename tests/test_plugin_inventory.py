@@ -101,6 +101,9 @@ cases = (
     ({"plugin": "linear", "agents": 201}, "between 1 and"),
     ({"plugin": "linear", "duration": -1}, "between 0 and"),
     ({"plugin": "linear", "duration": 86401}, "between 0 and"),
+    # Valid JSON numbers that overflow int()/float() must answer 400 too.
+    ({"plugin": "linear", "duration": 10**400}, "must be numbers"),
+    ({"plugin": "linear", "agents": float("inf")}, "must be numbers"),
     ({"plugin": "linear", "config": [1, 2]}, "config must be a JSON object"),
     ({"plugin": "not-a-plugin"}, "is not admitted"),
 )
