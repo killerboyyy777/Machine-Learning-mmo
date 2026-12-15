@@ -5725,6 +5725,19 @@ def _valid_reported_outcomes(raw):
     return loaded
 
 
+def _prune_reported_outcomes():
+    """Drop reports for claims that no longer exist; claim ids never reuse.
+
+    The set is persisted in trust.json, so a pair whose claim was evicted or
+    dissolved could never be reported again and would grow the file forever
+    (#1887).
+    """
+    live = {row.get("id") for row in CLAIM_ROWS if isinstance(row, dict)}
+    stale = {key for key in _REPORTED_OUTCOMES if key[1] not in live}
+    _REPORTED_OUTCOMES.difference_update(stale)
+    return len(stale)
+
+
 def _decode_trust(data, source, path):
     raw = data.get("receivers")
     if _torn_collection(data, "receivers", dict, source):
@@ -5795,6 +5808,7 @@ def load_trust(path=None):
 
 
 def save_trust(path=None):
+    _prune_reported_outcomes()
     return _TRUST_STORE.save(path)
 
 
@@ -13112,6 +13126,7 @@ async def _claim_outcome(player, msg):
     if source != sender:
         await _claim_refuse(player, f"Claim {cid} was not sent by {source}.")
         return
+    _prune_reported_outcomes()
     key = (str(player.name).strip().lower(), cid)
     if key in _REPORTED_OUTCOMES:
         await _claim_refuse(player, f"You already reported claim {cid}.")
