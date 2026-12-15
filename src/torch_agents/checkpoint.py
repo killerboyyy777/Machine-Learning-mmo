@@ -244,6 +244,29 @@ def _restore(agent, snapshot):
     agent.best_score = snapshot["best_score"]
 
 
+def _usable_saved_value(saved, live):
+    """Whether a saved hyperparameter has the shape the live one needs.
+
+    A scalar where Adam unpacks a pair (``betas=0.9``) raises on the first
+    update, and a string where it divides (``lr="0.001"``) is no better. The
+    live group's own value says which shape is usable (#2036, #2136).
+    """
+    if saved is None:
+        return False
+    if isinstance(live, (tuple, list)):
+        return (
+            isinstance(saved, (tuple, list))
+            and len(saved) == len(live)
+            and all(
+                _usable_saved_value(value, default)
+                for value, default in zip(saved, live, strict=True)
+            )
+        )
+    if isinstance(live, (int, float)) and not isinstance(live, bool):
+        return isinstance(saved, (int, float)) and not isinstance(saved, bool)
+    return True
+
+
 def _reconcile_optimizer_state(optimizer, state):
     """Fill keys a saved param group omits or leaves unusable.
 
@@ -251,8 +274,9 @@ def _reconcile_optimizer_state(optimizer, state):
     only re-points ``params``, so a group saved without e.g. ``lr``, or with
     ``lr=None``, leaves Adam.step() reading None and crashing on the first
     update after a load that looked successful (#1980, #2036). Missing keys
-    and None values, including a None inside a tuple such as ``betas``, take
-    the live value. A tuple ``param_groups`` is reconciled as a list.
+    and values whose type or shape cannot serve the live one, including a
+    None inside a tuple such as ``betas``, take the live value (#2136). A
+    tuple ``param_groups`` is reconciled as a list.
     """
     if not isinstance(state, dict):
         return state
@@ -268,10 +292,7 @@ def _reconcile_optimizer_state(optimizer, state):
         for key, value in live[index].items():
             if key == "params":
                 continue
-            saved = group.get(key)
-            if saved is None or (
-                isinstance(saved, (tuple, list)) and any(v is None for v in saved)
-            ):
+            if not _usable_saved_value(group.get(key), value):
                 group[key] = value
     return state
 

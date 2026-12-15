@@ -786,6 +786,15 @@ class TorchDQNAgent:
     def save_weights(self, path: str | None = None) -> None:
         checkpoint.save(self, path)
 
+    def _save_or_skip(self, path=None, label="checkpoint") -> bool:
+        """Save unless a reader holds the file open, as the farm does (#2017, #2137)."""
+        try:
+            self.save_weights(path)
+        except PermissionError as e:
+            print(f"[torch] {label} skipped: {e}", flush=True)
+            return False
+        return True
+
     def load_weights(self, path: str | None = None) -> bool:
         return checkpoint.load(self, path)
 
@@ -958,13 +967,13 @@ class TorchDQNAgent:
                     # a best between boundaries was lost, and the boundary's
                     # own (possibly worse) score could replace it (#1733).
                     self.best_score = obs["score_raw"]
-                    self.save_weights(BEST_WEIGHTS)
-                    print(
-                        f"\nNew best score {self.best_score:.2f} -> saved {BEST_WEIGHTS}"
-                    )
+                    if self._save_or_skip(BEST_WEIGHTS, "best checkpoint"):
+                        print(
+                            f"\nNew best score {self.best_score:.2f} -> saved {BEST_WEIGHTS}"
+                        )
 
                 if self.t_step % save_every == 0:
-                    self.save_weights()
+                    self._save_or_skip()
 
                 if done:
                     obs = await self.reset_env(env)
