@@ -6110,6 +6110,7 @@ def _save_market_rows(path, orders, bids):
 
 
 def _settle_market_rows(recovery_rows, claims=None, banked=None):
+    _market_backup_stale()
     satisfied = set()
     for index, (row, owner_key) in enumerate(recovery_rows):
         claim = claims[index] if claims is not None else None
@@ -6122,6 +6123,7 @@ def _settle_market_rows(recovery_rows, claims=None, banked=None):
 
 def _settle_bid_rows(rows, claims=None):
     """Refund bid escrow once, to the purse when the buyer is online (#1829)."""
+    _market_backup_stale()
     satisfied = set()
     for index, row in enumerate(rows):
         bid = row.get("row") if isinstance(row, dict) else None
@@ -6276,6 +6278,26 @@ def _market_generations():
     return 0 if _MARKET_RECOVERED_FROM_BACKUP else 1
 
 
+_MARKET_BACKUP_PURGE = False
+
+
+def _market_backup_stale():
+    """Mark the rotated copy stale after a market row was settled.
+
+    A sold ask or refunded bid leaves the primary, but the previous
+    generation still holds it, and a recovery from that backup would pay
+    the row a second time (#2163).
+    """
+    global _MARKET_BACKUP_PURGE
+    _MARKET_BACKUP_PURGE = True
+
+
+def _market_saved():
+    global _MARKET_BACKUP_PURGE
+    if _MARKET_BACKUP_PURGE and _MARKET_STORE.purge_backup():
+        _MARKET_BACKUP_PURGE = False
+
+
 _MARKET_STORE = DURABLE.register(
     durable_state.Adapter(
         name="market",
@@ -6291,6 +6313,7 @@ _MARKET_STORE = DURABLE.register(
         shape_falls_back=True,
         dirty=durable_state.Ref(lambda: _market_dirty, _set_market_dirty),
         pending=durable_state.Ref(lambda: _MARKET_PENDING_CLEANUP, _set_market_pending),
+        on_saved=_market_saved,
         recovered=durable_state.Ref(
             lambda: _MARKET_RECOVERED_FROM_BACKUP, _set_market_recovered
         ),
@@ -6413,6 +6436,7 @@ def _save_commission_rows(path, rows):
 
 
 def _settle_commission_rows(recovery_rows, claims=None):
+    _commissions_backup_stale()
     satisfied = set()
     for index, row in enumerate(recovery_rows):
         claim = claims[index] if claims is not None else None
@@ -6499,6 +6523,26 @@ def _commissions_generations():
     return 0 if _COMMISSIONS_RECOVERED_FROM_BACKUP else 1
 
 
+_COMMISSIONS_BACKUP_PURGE = False
+
+
+def _commissions_backup_stale():
+    """Mark the rotated copy stale after a commission paid out.
+
+    The previous generation can still hold an open row that was filled,
+    cancelled or expired, and a recovery from that backup would pay its
+    escrow again (#2164).
+    """
+    global _COMMISSIONS_BACKUP_PURGE
+    _COMMISSIONS_BACKUP_PURGE = True
+
+
+def _commissions_saved():
+    global _COMMISSIONS_BACKUP_PURGE
+    if _COMMISSIONS_BACKUP_PURGE and _COMMISSIONS_STORE.purge_backup():
+        _COMMISSIONS_BACKUP_PURGE = False
+
+
 _COMMISSIONS_STORE = DURABLE.register(
     durable_state.Adapter(
         name="commissions",
@@ -6511,6 +6555,7 @@ _COMMISSIONS_STORE = DURABLE.register(
         empty=dict,
         versions=(COMMISSIONS_VERSION,),
         shape_falls_back=True,
+        on_saved=_commissions_saved,
         dirty=durable_state.Ref(lambda: _commissions_dirty, _set_commissions_dirty),
         pending=durable_state.Ref(
             lambda: _COMMISSIONS_PENDING_CLEANUP, _set_commissions_pending
@@ -6549,11 +6594,22 @@ def mark_commissions_dirty():
 
 
 async def market_save_loop():
-    await DURABLE.save_loop("market", MARKET_SAVE_SECONDS)
+    def retry_purge():
+        # A failed backup purge must not wait for unrelated market activity:
+        # a save rotates the settled rows out of .1 anyway.
+        if _MARKET_BACKUP_PURGE:
+            mark_market_dirty()
+
+    await DURABLE.save_loop("market", MARKET_SAVE_SECONDS, retry_purge)
 
 
 async def commissions_save_loop():
-    await DURABLE.save_loop("commissions", COMMISSIONS_SAVE_SECONDS)
+    def retry_purge():
+        # Same retry as the market: a failed purge leaves the flag set.
+        if _COMMISSIONS_BACKUP_PURGE:
+            mark_commissions_dirty()
+
+    await DURABLE.save_loop("commissions", COMMISSIONS_SAVE_SECONDS, retry_purge)
 
 
 # Commissions load after the config pass at the module bottom: the loader
@@ -10968,6 +11024,7 @@ async def cmd_commission_fill(player, msg):
     commission["escrow"] = 0
     if remainder:
         _treasury_credit(remainder)
+    _commissions_backup_stale()
     # Status already terminal (claimed pre-await above); progress clears here.
     # Terminal rows keep no live counters: progress served its display
     # purpose, and stale counts would over-read on any later view.
@@ -11099,6 +11156,7 @@ async def cmd_commission_cancel(player, msg):
         _treasury_credit(forfeit)
     await credit_gold(commission["poster"], refund)
     mark_scores_dirty()
+    _commissions_backup_stale()
     await send(
         player,
         {
@@ -15744,14 +15802,6 @@ async def cmd_market_post(player, msg):
         )
         return
     gathered = int(_gather_credits(player.name).get(iid, 0) or 0) > 0
-    player.inventory.remove(iid)
-    _spend_gathered(player, iid)
-    if player.equipped == iid and iid not in player.inventory:
-        player.equipped = None
-    if player.armor == iid and iid not in player.inventory:
-        player.armor = None
-    if player.offhand == iid and iid not in player.inventory:
-        player.offhand = None
     oid = next(_id_counter)
     ask = {
         "id": oid,
@@ -15761,15 +15811,15 @@ async def cmd_market_post(player, msg):
         "ts": time.time(),
         "gathered": gathered,
     }
-    market_orders.append(ask)
-    mark_scores_dirty()
-    mark_market_dirty()
     # Standing-bid sweep (#158): a new ask lifts the best resting bid at or
     # above its price (wash-proof: own bids never match). The resting bid
     # set the price, so the fill books at the BID price; the bidder prepaid
     # exactly that, so there is no refund.
     bid = _best_bid_for_ask(iid, player.name, price)
+    journal = None
     if bid is not None:
+        # Journal before the item leaves the pack: a failed write must leave
+        # the ask unposted and the item in hand (#2109).
         journal = _market_fill_begin(
             bid["buyer"], player.name, iid, bid["price"], order=ask, bid=bid
         )
@@ -15778,6 +15828,18 @@ async def cmd_market_post(player, msg):
                 player, {"type": "error", "text": "The market is busy; try again."}
             )
             return
+    player.inventory.remove(iid)
+    _spend_gathered(player, iid)
+    if player.equipped == iid and iid not in player.inventory:
+        player.equipped = None
+    if player.armor == iid and iid not in player.inventory:
+        player.armor = None
+    if player.offhand == iid and iid not in player.inventory:
+        player.offhand = None
+    market_orders.append(ask)
+    mark_scores_dirty()
+    mark_market_dirty()
+    if journal is not None:
         market_orders.remove(ask)
         market_bids.remove(bid)
         buyer_obj = _online_player(bid["buyer"])
@@ -16104,6 +16166,7 @@ def _replay_market_fill(path, entry):
 
 
 def _replay_market_fill_rows(path, entry):
+    _market_backup_stale()
     _market_drop_row(entry.get("bid"), market_bids)
     _market_drop_row(entry.get("order"), market_orders)
     buyer = get_score_entry(entry["buyer"])
@@ -16212,6 +16275,7 @@ async def _settle_market_fill(
     (buyers pay now, bid escrow was prepaid); this handles tax, seller
     payout, buyer delivery (item_bank when the buyer is offline or pack-full),
     history, and both sides' trade score."""
+    _market_backup_stale()
     # Commercial rounding, documented (#195.8): half away from zero, not
     # Python's banker's half-even (round(2.5) == 2 surprises sellers), and
     # the tax never eats the whole price -- 1g trades used to pay the
@@ -16390,8 +16454,6 @@ async def cmd_market_buy_order(player, msg):
             },
         )
         return
-    player.gold -= price + fee
-    _treasury_credit(fee)
     oid = next(_id_counter)
     bid = {
         "id": oid,
@@ -16400,15 +16462,15 @@ async def cmd_market_buy_order(player, msg):
         "price": price,
         "ts": time.time(),
     }
-    market_bids.append(bid)
-    mark_scores_dirty()
-    mark_market_dirty()
     # Creation sweep (#158): a new bid lifts the cheapest resting ask at or
     # below its price (wash-proof: own asks never match). The resting ask
     # set the price, so the fill books at the ASK price and the bidder is
     # refunded the difference from prepaid escrow.
     ask = _best_ask_for_bid(bid["item"], bid["buyer"], price)
+    journal = None
     if ask is not None:
+        # Journal before the purse is charged: a failed write must leave the
+        # gold and the stall untouched (#2109).
         journal = _market_fill_begin(
             player.name,
             ask["seller"],
@@ -16423,6 +16485,12 @@ async def cmd_market_buy_order(player, msg):
                 player, {"type": "error", "text": "The market is busy; try again."}
             )
             return
+    player.gold -= price + fee
+    _treasury_credit(fee)
+    market_bids.append(bid)
+    mark_scores_dirty()
+    mark_market_dirty()
+    if journal is not None:
         market_bids.remove(bid)
         market_orders.remove(ask)
         await _market_fill_refund(journal)
@@ -16487,9 +16555,7 @@ async def cmd_market_buy_modify(player, msg):
         new_price = item_suggested_price(bid["item"])
     fee = _broker_fee(new_price, RELIST_FEE_PCT)
     old_price = bid["price"]
-    player.gold += old_price
-    if player.gold < new_price + fee:
-        player.gold -= old_price
+    if player.gold + old_price < new_price + fee:
         await send(
             player,
             {
@@ -16498,14 +16564,13 @@ async def cmd_market_buy_modify(player, msg):
             },
         )
         return
-    player.gold -= new_price + fee
-    _treasury_credit(fee)
-    bid["price"] = new_price
-    mark_scores_dirty()
-    mark_market_dirty()
     # Modify keeps id and queue position; sweep once like a new bid.
     ask = _best_ask_for_bid(bid["item"], bid["buyer"], new_price)
+    journal = None
     if ask is not None:
+        # Journal before the escrow and the fee move: a failed write must
+        # leave the bid and the purse untouched (#2109). The row is matched
+        # by id, item, ts and owner, not price, so the old price is fine.
         journal = _market_fill_begin(
             player.name,
             ask["seller"],
@@ -16520,6 +16585,12 @@ async def cmd_market_buy_modify(player, msg):
                 player, {"type": "error", "text": "The market is busy; try again."}
             )
             return
+    player.gold += old_price - new_price - fee
+    _treasury_credit(fee)
+    bid["price"] = new_price
+    mark_scores_dirty()
+    mark_market_dirty()
+    if journal is not None:
         market_bids.remove(bid)
         market_orders.remove(ask)
         await _market_fill_refund(journal)
@@ -20652,6 +20723,7 @@ def _standing_expire(commission, now):
     commission["status"] = "expired"
     _treasury_refund(commission.get("escrow", 0))
     commission["escrow"] = 0
+    _commissions_backup_stale()
     mark_scores_dirty()
     mark_commissions_dirty()
 

@@ -1796,6 +1796,266 @@ def terminal_commission_escrow_refunded():
             srv._RECOVERY_APPLIED.update(saved_applied)
 
 
+def market_busy_leaves_no_trace():
+    """A failed fill journal must leave the order, purse and fee untouched."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._market_dirty,
+            srv._id_counter,
+            srv._market_fill_begin,
+        )
+        saved_scores = dict(srv.SCORES)
+        saved_treasury = srv.tax_treasury
+        item = _item()
+        name = srv.ITEM_DEFS[item]["name"]
+        sent = []
+
+        async def _send(player, payload):
+            sent.append(payload)
+
+        saved_send = srv.send
+        try:
+            srv.MARKET_FILE = path
+            srv.send = _send
+            srv.market_orders = []
+            srv.market_bids = []
+            srv._market_dirty = False
+            srv._market_fill_begin = lambda *args, **kwargs: None
+            player = srv.Player(
+                ws=None,
+                id=9905,
+                name="BusyProbe",
+                logged_in=True,
+                room="market",
+                gold=100,
+            )
+            srv.players[player.id] = player
+            player.inventory.append(item)
+            resting_bid = {
+                "id": 901,
+                "buyer": "OtherBuyer",
+                "item": item,
+                "price": 9,
+                "ts": 999.0,
+            }
+            srv.market_bids.append(resting_bid)
+
+            asyncio.run(srv.cmd_market_post(player, {"item": name, "price": 5}))
+            assert sent[-1]["text"] == "The market is busy; try again.", sent[-1]
+            assert item in player.inventory, player.inventory
+            assert srv.market_orders == [], srv.market_orders
+            assert srv.market_bids == [resting_bid]
+
+            resting_ask = {
+                "id": 902,
+                "seller": "OtherSeller",
+                "item": item,
+                "price": 3,
+                "ts": 1000.0,
+            }
+            srv.market_orders.append(resting_ask)
+            gold, treasury = player.gold, srv.tax_treasury
+            asyncio.run(srv.cmd_market_buy_order(player, {"item": name, "price": 10}))
+            assert sent[-1]["text"] == "The market is busy; try again.", sent[-1]
+            assert player.gold == gold
+            assert srv.tax_treasury == treasury
+            assert srv.market_bids == [resting_bid]
+
+            own_bid = {
+                "id": 903,
+                "buyer": player.name,
+                "item": item,
+                "price": 8,
+                "ts": 1001.0,
+            }
+            srv.market_bids.append(own_bid)
+            gold, treasury = player.gold, srv.tax_treasury
+            asyncio.run(srv.cmd_market_buy_modify(player, {"id": 903, "price": 20}))
+            assert sent[-1]["text"] == "The market is busy; try again.", sent[-1]
+            assert own_bid["price"] == 8
+            assert player.gold == gold
+            assert srv.tax_treasury == treasury
+            print("MARKET_BUSY_ROLLBACK_OK")
+        finally:
+            srv.send = saved_send
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._market_dirty,
+                srv._id_counter,
+                srv._market_fill_begin,
+            ) = saved
+            srv.tax_treasury = saved_treasury
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv.players.pop(9905, None)
+
+
+def market_recovery_keeps_newer_backup():
+    """A recovery's clean write must not rotate over a newer backup (#2168)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._market_dirty,
+            srv._MARKET_BACKUP_PURGE,
+        )
+        saved_scores = dict(srv.SCORES)
+        try:
+            srv.MARKET_FILE = path
+            srv._MARKET_BACKUP_PURGE = False
+            bad = {
+                "id": 1,
+                "seller": "NewerSeller",
+                "item": _item(),
+                "price": 0,
+                "ts": 1.0,
+            }
+            _write(path, {"version": srv.MARKET_VERSION, "orders": [bad], "bids": []})
+            future = {"version": srv.MARKET_VERSION + 1, "orders": [], "bids": []}
+            _write(path + ".1", future)
+            assert srv.load_market(path) == ([], [])
+            assert _read(path + ".1") == future, _read(path + ".1")
+            print("MARKET_RECOVERY_KEEPS_NEWER_OK")
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._market_dirty,
+                srv._MARKET_BACKUP_PURGE,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+
+
+def settled_market_ask_does_not_return():
+    """A sold ask must not come back from the rotated backup (#2163)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._market_dirty,
+            srv._MARKET_BACKUP_PURGE,
+            srv._MARKET_RECOVERED_FROM_BACKUP,
+        )
+        saved_scores = dict(srv.SCORES)
+        item = _item()
+        try:
+            srv.MARKET_FILE = path
+            srv.market_orders = []
+            srv.market_bids = []
+            srv._market_dirty = False
+            srv._MARKET_BACKUP_PURGE = False
+            ask = {
+                "id": 701,
+                "seller": "BackupSeller",
+                "item": item,
+                "price": 10,
+                "ts": 1000.0,
+            }
+            srv.market_orders.append(ask)
+            assert srv.save_market(path) is True
+            buyer = srv.Player(
+                ws=None,
+                id=9906,
+                name="BackupBuyer",
+                logged_in=True,
+                room="market",
+                gold=100,
+            )
+            srv.players[buyer.id] = buyer
+            asyncio.run(srv.cmd_market_buy(buyer, {"id": 701}))
+            assert srv.market_orders == [], srv.market_orders
+            assert srv.save_market(path) is True
+            # The rotated copy must no longer hold the settled ask.
+            assert _read(path + ".1")["orders"] == [], _read(path + ".1")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            orders, _bids = srv.load_market(path)
+            assert orders == [], orders
+            print("MARKET_SOLD_ASK_BACKUP_OK")
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._market_dirty,
+                srv._MARKET_BACKUP_PURGE,
+                srv._MARKET_RECOVERED_FROM_BACKUP,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv.players.pop(9906, None)
+
+
+def cancelled_commission_does_not_return():
+    """A cancelled bounty must not come back from its backup (#2164)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "commissions.json")
+        saved = (
+            srv.COMMISSIONS_FILE,
+            srv._commissions,
+            srv._commissions_dirty,
+            srv._commission_counter,
+            srv._COMMISSIONS_BACKUP_PURGE,
+            srv._COMMISSIONS_RECOVERED_FROM_BACKUP,
+        )
+        saved_scores = dict(srv.SCORES)
+        try:
+            srv.COMMISSIONS_FILE = path
+            srv._COMMISSIONS_BACKUP_PURGE = False
+            srv.SCORES.pop("backupposter", None)
+            row = {
+                "id": 77,
+                "poster": "BackupPoster",
+                "target": "rat",
+                "required_kills": 1,
+                "reward_gold": 100,
+                "reward_xp": 0,
+                "escrow": 100,
+                "status": "open",
+                "created_ts": time.time(),
+            }
+            srv._commissions = {77: row}
+            assert srv.save_commissions(path) is True
+            poster = srv.Player(ws=None, id=9907, name="BackupPoster", logged_in=True)
+            asyncio.run(srv.cmd_commission_cancel(poster, {"commission_id": 77}))
+            bank = srv.get_score_entry("BackupPoster")["gold_bank"]
+            assert bank == 50, bank
+            assert srv.save_commissions(path) is True
+            backup = _read(path + ".1")["commissions"]
+            assert backup and backup[0]["status"] == "cancelled", backup
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            loaded = srv.load_commissions(path)
+            assert loaded[77]["status"] == "cancelled", loaded
+            # A second cancel pays nothing.
+            asyncio.run(srv.cmd_commission_cancel(poster, {"commission_id": 77}))
+            assert srv.get_score_entry("BackupPoster")["gold_bank"] == 50
+            print("COMMISSION_CANCEL_BACKUP_OK")
+        finally:
+            (
+                srv.COMMISSIONS_FILE,
+                srv._commissions,
+                srv._commissions_dirty,
+                srv._commission_counter,
+                srv._COMMISSIONS_BACKUP_PURGE,
+                srv._COMMISSIONS_RECOVERED_FROM_BACKUP,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+
+
 if __name__ == "__main__":
     market_fill_journal()
     market_fill_kept_until_market_save()
@@ -1808,9 +2068,13 @@ if __name__ == "__main__":
     market_version_and_backup()
     market_wrong_shape_primary_recovers_backup()
     market_cleanup_failure_blocks_save()
+    market_busy_leaves_no_trace()
+    market_recovery_keeps_newer_backup()
+    settled_market_ask_does_not_return()
     commission_round_trip()
     commission_invalid_and_version()
     commission_cleanup_failure_blocks_save()
+    cancelled_commission_does_not_return()
     guild_transfer_round_trip()
     no_double_refund_after_crash()
     expired_bid_refunded_once()

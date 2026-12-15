@@ -188,6 +188,35 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def _newer_than_payload(path, payload):
+    """True when the JSON at path carries a version past the payload's.
+
+    Rotation copies the live file over the backup, so a backup written by a
+    newer build would lose its only copy (#2168). Versions are monotonic
+    integers per file, so the comparison needs no per-file table.
+    """
+    if not isinstance(payload, dict):
+        return False
+    want = payload.get("version")
+    if isinstance(want, bool) or not isinstance(want, int):
+        return False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+    ):
+        return False
+    have = data.get("version") if isinstance(data, dict) else None
+    if isinstance(have, bool) or not isinstance(have, int):
+        return False
+    return have > want
+
+
 def atomic_write(path, payload, generations=0, json_kwargs=None):
     """Write one payload through tmp+fsync, rotate copies, then replace.
 
@@ -204,7 +233,7 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
         for index in range(generations, 0, -1):
             src = path if index == 1 else f"{path}.{index - 1}"
             dst = f"{path}.{index}"
-            if os.path.exists(src):
+            if os.path.exists(src) and not _newer_than_payload(dst, payload):
                 backup_tmp = dst + ".tmp"
                 try:
                     # Copy aside first: a torn copy over dst would destroy
@@ -445,11 +474,16 @@ class Store:
 
         A save rotates the pre-save file into .1, so a deletion that only
         reaches the primary comes back when open() recovers from that backup.
-        Call this after the clean primary has landed.
+        Call this after the clean primary has landed. True when the backup is
+        no longer stale: purged, or left alone because it is newer.
         """
         adapter = self.adapter
+        path = self._path(None)
+        if _newer_than_payload(f"{path}.1", adapter.encode()):
+            # A newer backup is the only copy of that state; never purge it.
+            return True
         write = adapter.write or atomic_write
-        return write(f"{self._path(None)}.1", adapter.encode(), 0, adapter.json_kwargs)
+        return write(f"{path}.1", adapter.encode(), 0, adapter.json_kwargs)
 
     def settle_recovery(self, recovery):
         """Clean a journaled file and pay it, retrying on the next save.
@@ -478,6 +512,10 @@ class Store:
                 adapter.on_blocked_save()
             return False
         generations = adapter.generations()
+        if generations and self._newer_on_disk(f"{path}.1") is not None:
+            # The rotated copy holds a version this build cannot write. It is
+            # the only copy of that newer state, so skip the rotation (#2168).
+            generations = 0
         if payload is None:
             payload = adapter.encode()
         write = adapter.write or atomic_write
