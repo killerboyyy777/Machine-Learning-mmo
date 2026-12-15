@@ -250,6 +250,8 @@ class PBTManager:
         another contract (HER on, another obs width) would leave the loser
         unable to rebuild from what is now its own checkpoint (#2052). An
         unreadable file is no evidence of a mismatch and keeps the copy.
+        A metadata value with no single truth value, such as a multi-element
+        tensor, is a mismatch: the copy cannot be verified (#2174).
         """
         winner = self.registry.get(winner_id)
         loser = self.registry.get(loser_id)
@@ -260,7 +262,19 @@ class PBTManager:
             return True
         src_meta = read_format_metadata(src)
         dst_meta = read_format_metadata(dst)
-        return src_meta is None or dst_meta is None or src_meta == dst_meta
+        if src_meta is None or dst_meta is None:
+            return True
+        if set(src_meta) != set(dst_meta):
+            return False
+        for key, value in src_meta.items():
+            try:
+                same = bool(value == dst_meta[key])
+            except (RuntimeError, ValueError):
+                # "==" answered with a tensor or array, not a bool.
+                return False
+            if not same:
+                return False
+        return True
 
     def step(self):
         """One exploit/explore round. Returns the list of exploit ops:

@@ -254,6 +254,13 @@ def _pbt_checkpoint_format_guard():
     write(wf.checkpoint_path, False, 100)
     ops = pbt_fmt.step()
     assert len(ops) == 1 and ops[0]["weights_copied"] is True, ops
+    # A metadata value that is a multi-element tensor has no single truth
+    # value. The pair is skipped, like a format mismatch, not a crash (#2174).
+    pbt_fmt.exploit_done("torch_plain")
+    pbt_fmt.report("torch_plain", 1.0)
+    pbt_fmt.report("torch_her", 10.0)
+    write(wf.checkpoint_path, torch.tensor([1.0, 2.0]), 100)
+    assert pbt_fmt.step() == []
     print("PBT_CHECKPOINT_FORMAT_OK")
 
 
