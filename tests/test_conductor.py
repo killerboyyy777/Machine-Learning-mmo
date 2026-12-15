@@ -560,9 +560,18 @@ async def _restart_reloads():
     sup = Supervisor(r, max_concurrent=1)
     assert await sup.start_agent("ok", lambda aid: _FakeEnv(), lambda o, a: 0) is True
     old = sup._tasks["ok"]
+    for _ in range(100):
+        if old.steps:
+            break
+        await asyncio.sleep(0.01)
+    assert old.steps > 0, old.steps
+    ran, episodes = old.steps, old.episodes
     assert await sup.restart_agent("ok") is True
     assert sup._tasks["ok"] is not old
     assert old.task.done()
+    # #1881: a restart continues the counts the soak gate reports.
+    assert sup._tasks["ok"].steps >= ran, (sup._tasks["ok"].steps, ran)
+    assert sup._tasks["ok"].episodes >= episodes
     r.mark_dead("ok")
     assert await sup.restart_agent("ok") is False
     assert sup._tasks["ok"].agent_id == "ok"
@@ -1517,5 +1526,69 @@ print("RECONNECT_STAGGER_STABLE_OK")
 # covered above by DEATH_CRASH_OK (re-running _crash_check here would
 # double-count its append-mode jsonl).
 print("DISCONNECT_NOT_DEATH_OK")
+
+
+# --- #1882: a flush that fails midway retries only the unwritten events ---
+def _metrics_partial_flush():
+    path = os.path.join(tmpdir, "partial.jsonl")
+    logger = MetricsLogger(path)
+    for i in range(3):
+        logger.log("episode", n=i)
+    real = logger._write_line
+    writes = {"n": 0}
+
+    def flaky(event):
+        writes["n"] += 1
+        if writes["n"] == 2:
+            raise OSError("disk full")
+        real(event)
+
+    logger._write_line = flaky
+    try:
+        logger.flush()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("flush should have raised")
+    logger._write_line = real
+    logger.flush()
+    with open(path) as f:
+        rows = [json.loads(line) for line in f]
+    assert [row["n"] for row in rows] == [0, 1, 2], rows
+
+
+_metrics_partial_flush()
+print("METRICS_PARTIAL_FLUSH_OK")
+
+
+# --- #1883: an open rotated segment does not escape the rotation ---
+def _metrics_rotation_best_effort():
+    from ml.conductor import metrics as metrics_module
+    from unittest import mock
+
+    path = os.path.join(tmpdir, "rot.jsonl")
+    for i in range(1, 6):
+        with open(f"{path}.{i}", "w") as f:
+            f.write("old\n")
+    with open(path, "w") as f:
+        f.write("x" * 2048)
+    logger = MetricsLogger(path, buffer_size=1, rotate_mb=0.001)
+    real_replace = metrics_module.os.replace
+
+    def picky(src, dst):
+        if str(src).endswith(".1") and str(dst).endswith(".2"):
+            raise PermissionError("segment is open")
+        return real_replace(src, dst)
+
+    with mock.patch.object(metrics_module.os, "replace", picky):
+        logger.log("probe", value=1)  # buffer full -> flush -> rotate
+    with open(f"{path}.1") as f:
+        assert f.read().startswith("x" * 2048)
+    logger.log("probe", value=2)  # logging continues on the fresh file
+    assert os.path.exists(path)
+
+
+_metrics_rotation_best_effort()
+print("METRICS_ROTATION_OK")
 
 print("ALL_CONDUCTOR_OK")

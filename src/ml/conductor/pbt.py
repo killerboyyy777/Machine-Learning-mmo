@@ -105,7 +105,11 @@ class PBTManager:
         goal alignment, not raw scalar reward. Without a vector (or
         without entry goals) the raw fitness is kept, unchanged."""
         m = self._members.get(agent_id)
-        if m is None:
+        if m is None or agent_id in self._pending:
+            # A pending loser's old task still trains, but its episodes ran on
+            # the pre-exploit genes: they must not re-score the copied ones
+            # (#1861). Only the restarted task reports again after
+            # exploit_done().
             return
         if vector is not None:
             entry = self.registry.get(agent_id)
@@ -145,6 +149,16 @@ class PBTManager:
         if dropped and self.metrics is not None:
             self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
         return dropped
+
+    def drop(self, agent_id):
+        """Forget a member this conductor no longer owns (#1862).
+
+        prune() keeps a member while its registry row is alive, but a row a
+        peer conductor reclaimed is alive without being ours; ranking or
+        exploiting it would read and overwrite the peer's checkpoint.
+        """
+        self._members.pop(agent_id, None)
+        self._pending.discard(agent_id)
 
     def hparams_for(self, agent_id):
         """Return a copy of an enrolled member's current hparams, else None."""

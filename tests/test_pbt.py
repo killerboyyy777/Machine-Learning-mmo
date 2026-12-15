@@ -507,7 +507,9 @@ assert pbt3._members["gx"]["fitness"] == 0.0
 ops = pbt3.step()
 assert len(ops) == 1 and ops[0]["winner"] == "gg" and ops[0]["loser"] == "gx", ops
 print("PBT_GOAL_FITNESS_OK")
-# no vector (or no entry goal): raw scalar path unchanged.
+# no vector (or no entry goal): raw scalar path unchanged. The exploit
+# above left gx pending; its restart consumes that first (#1861).
+pbt3.exploit_done("gx")
 pbt3.report("gx", 7.5, episodes=1)
 assert pbt3._members["gx"]["fitness"] == 7.5
 pbt3.report("ghost", 9.0, episodes=1, vector=v)  # unknown id: safe no-op
@@ -1563,6 +1565,45 @@ def _checkpoint_count_regression():
 
 _checkpoint_count_regression()
 print("PBT_CHECKPOINT_COUNT_OK")
+
+
+def test_pending_loser_ignores_old_task_reports():
+    """#1861: only the restarted task scores a pending loser."""
+    reg_p = Registry(os.path.join(tempfile.mkdtemp(), "reg"), max_agents=10)
+    for aid in ("pw", "pl"):
+        reg_p.register(aid, "torch")
+    pbt_p = PBTManager(reg_p, None, min_episodes=1, exploit_frac=0.5, min_delta=0.01)
+    pbt_p.register("pw", {"epsilon": 0.5})
+    pbt_p.register("pl", {"epsilon": 0.1})
+    pbt_p.report("pw", 10.0)
+    pbt_p.report("pl", 1.0)
+    ops = pbt_p.step()
+    assert len(ops) == 1 and ops[0]["loser"] == "pl", ops
+    assert pbt_p.is_pending_exploit("pl")
+    pbt_p.report("pl", 100.0)  # the old task, still running
+    snap = pbt_p.snapshot()["pl"]
+    assert snap["fitness"] == float("-inf") and snap["episodes"] == 0, snap
+    pbt_p.exploit_done("pl")
+    pbt_p.report("pl", 5.0)
+    assert pbt_p.snapshot()["pl"]["episodes"] == 1
+    print("PBT_PENDING_REPORT_OK")
+
+
+def test_drop_forgets_a_reclaimed_member():
+    """#1862: a row this conductor lost leaves the PBT books."""
+    reg_p = Registry(os.path.join(tempfile.mkdtemp(), "reg"), max_agents=10)
+    reg_p.register("gone", "torch")
+    pbt_p = PBTManager(reg_p, None, min_episodes=1)
+    pbt_p.register("gone", {"lr": 0.1})
+    pbt_p.report("gone", 1.0)
+    pbt_p.drop("gone")
+    assert "gone" not in pbt_p.snapshot()
+    assert pbt_p.hparams_for("gone") is None
+    print("PBT_DROP_OK")
+
+
+test_pending_loser_ignores_old_task_reports()
+test_drop_forgets_a_reclaimed_member()
 
 
 def test_pbt_soak_offline():

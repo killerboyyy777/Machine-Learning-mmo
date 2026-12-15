@@ -202,6 +202,14 @@ def test_gate_reads_the_report_evidence():
     for broken, fragment in cases:
         fails = soak.gate_failures(broken, 1)
         assert any(fragment in f for f in fails), (broken, fails)
+    # #1884: a named log that cannot be read fails the gate instead of
+    # looking like "no log given".
+    missing = os.path.join(tempfile.mkdtemp(), "nope.log")
+    errors = soak.count_server_errors(missing)
+    assert errors and errors.get("unreadable") == "nope.log", errors
+    fails = soak.gate_failures({**healthy, "server_log_errors": errors}, 1)
+    assert any("server log unreadable: nope.log" in f for f in fails), fails
+    assert soak.count_server_errors(None) is None
     print("SOAK_GATE_EVIDENCE_OK")
 
 

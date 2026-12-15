@@ -63,20 +63,35 @@ class MetricsLogger:
         for i in range(self.keep_files - 1, 0, -1):
             src = f"{self.path}.{i}"
             if os.path.exists(src):
-                os.replace(src, f"{self.path}.{i + 1}")
+                # Best effort like the final rename below: a reader holding
+                # an old segment open must not end the run (#1883).
+                try:
+                    os.replace(src, f"{self.path}.{i + 1}")
+                except OSError:
+                    continue
         try:
             os.replace(self.path, f"{self.path}.1")
         except OSError:
             pass
         extra = f"{self.path}.{self.keep_files + 1}"
         if os.path.exists(extra):
-            os.remove(extra)
+            try:
+                os.remove(extra)
+            except OSError:
+                pass
 
     def flush(self):
         with self._lock:
-            for event in self._buffer:
-                self._write_line(event)
-            self._buffer.clear()
+            # Drop only the events that reached the file: a write that raises
+            # midway must not leave the earlier ones buffered, or the retry
+            # appends them twice (#1882).
+            written = 0
+            try:
+                for event in self._buffer:
+                    self._write_line(event)
+                    written += 1
+            finally:
+                del self._buffer[:written]
             self._last_flush = time.time()
             self._maybe_rotate()
 
