@@ -19512,9 +19512,11 @@ def _agent_slot(name, config):
     """`name:key=value,...`, the form ml.plugins.parse_slot reads.
 
     Booleans go over as true/false because that is what parse_slot's coerce
-    recognises. Keys and values are escaped so a string config such as
-    "hello, world" stays one parameter instead of becoming a second slot
-    entry; parse_slot unescapes with the mirror of this function.
+    recognises. Strings go over as JSON literals so parse_slot does not
+    re-infer them as numbers or booleans (#1983). Keys and values are
+    escaped so a string config such as "hello, world" stays one parameter
+    instead of becoming a second slot entry; parse_slot unescapes with the
+    mirror of this function.
     """
 
     def escape(text):
@@ -19524,6 +19526,10 @@ def _agent_slot(name, config):
     for key, value in config.items():
         if isinstance(value, bool):
             value = "true" if value else "false"
+        elif isinstance(value, str):
+            # parse_slot re-infers numbers and booleans from bare text; a
+            # JSON literal keeps a dashboard string a string (#1983).
+            value = json.dumps(value)
         parts.append(f"{escape(key)}={escape(value)}")
     return f"{name}:{','.join(parts)}" if parts else name
 

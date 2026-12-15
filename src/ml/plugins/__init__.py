@@ -36,6 +36,7 @@ by :func:`discover`::
 import hashlib
 import importlib
 import importlib.util
+import math
 import os
 import pkgutil
 import string
@@ -81,7 +82,17 @@ def _apply_type(value, kind):
         matched = isinstance(value, kind)
     except TypeError:
         matched = False
-    return value if matched else kind(value)
+    if matched:
+        return value
+    if kind is bool and isinstance(value, str):
+        # A quoted dashboard string keeps its text, but a bool knob still
+        # reads it the way parse_slot's bare true/false did.
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    return kind(value)
 
 
 class AgentPlugin:
@@ -114,12 +125,26 @@ class AgentPlugin:
             value = config.get(key, spec.get("default"))
             coerce = spec.get("type")
             if value is not None and coerce is not None:
+                if isinstance(value, float) and not math.isfinite(value):
+                    # inf and nan must never reach a numeric knob, and the
+                    # int() conversion would raise OverflowError first.
+                    raise ValueError(
+                        f"bad config {key}={value!r} for plugin "
+                        f"{self.name!r}: must be finite"
+                    )
                 try:
                     value = _apply_type(value, coerce)
-                except (TypeError, ValueError) as e:
+                except (TypeError, ValueError, OverflowError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for plugin " f"{self.name!r}: {e}"
                     ) from e
+                if isinstance(value, float) and not math.isfinite(value):
+                    # A converter can still produce nan or inf from a
+                    # finite input; refuse that too (#1983).
+                    raise ValueError(
+                        f"bad config {key}={value!r} for plugin "
+                        f"{self.name!r}: must be finite"
+                    )
             setattr(self, key, value)
 
     def on_episode_end(self, info):
@@ -538,6 +563,19 @@ _TEXT_VALUES = frozenset(
 
 def _coerce_value(text, key=None):
     text = text.strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        # The dashboard sends a typed string as a JSON literal, so a value
+        # such as "true" or "00123" stays that string (#1983). Imported
+        # here: a drop-in named json.py must not shadow it at package import.
+        import json
+
+        try:
+            quoted = json.loads(text)
+        except ValueError:
+            pass
+        else:
+            if isinstance(quoted, str):
+                return quoted
     if key in _TEXT_VALUES:
         # Env keys whose value is text whatever it looks like. Coercing
         # ``env_reward_formula=42`` to int 42 handed compile_formula a
@@ -636,7 +674,9 @@ def parse_slot(spec):
     parentheses do not split params, so an ``env_reward_formula`` may use
     ``clamp(0, 1)``. A backslash escapes ``\\``, ``\,`` and ``\=``, so a
     dashboard config value containing a delimiter survives the round trip.
-    Raises ValueError on bad syntax.
+    A value that is a JSON string literal keeps its text instead of being
+    re-inferred as a number or boolean, which is how the dashboard sends a
+    typed string (#1983). Raises ValueError on bad syntax.
     """
     if ":" in spec:
         name, _, rest = spec.partition(":")
