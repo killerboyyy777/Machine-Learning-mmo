@@ -9,6 +9,7 @@ backend is an adapter over its row source, not a second copy of this code.
 import json
 import os
 import shutil
+import threading
 from pathlib import Path
 
 
@@ -36,6 +37,11 @@ def is_safe_agent_id(agent_id):
         return False
     base = agent_id.split(".")[0].rstrip(" ")
     return base.lower() not in _WINDOWS_DEVICE_NAMES
+
+
+def _tmp_beside(target):
+    """A temp path unique to this writer: concurrent saves must not share one."""
+    return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
 
 
 def lineage_dir(base_dir, agent_id):
@@ -141,11 +147,11 @@ class RegistryStore:
         """
         d = self.lineage_dir(agent_id)
         d.mkdir(parents=True, exist_ok=True)
-        goal_tmp = d / "goal.json.tmp"
+        goal_tmp = _tmp_beside(d / "goal.json")
         with open(goal_tmp, "w") as f:
             json.dump(goal or {}, f, indent=2)
         os.replace(goal_tmp, d / "goal.json")
-        parent_tmp = d / "parent_id.tmp"
+        parent_tmp = _tmp_beside(d / "parent_id")
         with open(parent_tmp, "w") as f:
             f.write(parent_id or "")
         os.replace(parent_tmp, d / "parent_id")
@@ -156,11 +162,19 @@ class RegistryStore:
             try:
                 os.remove(d / "ckpt")
             except OSError:
+                # Locked or already gone: the next save retries the removal.
                 pass
             return
-        ckpt_tmp = d / "ckpt.tmp"
-        shutil.copyfile(ckpt, ckpt_tmp)
-        os.replace(ckpt_tmp, d / "ckpt")
+        ckpt_tmp = _tmp_beside(d / "ckpt")
+        try:
+            shutil.copyfile(ckpt, ckpt_tmp)
+            os.replace(ckpt_tmp, d / "ckpt")
+        except OSError:
+            try:
+                os.remove(ckpt_tmp)
+            except OSError:
+                pass
+            raise
 
     def load_lineage(self, agent_id):
         """Read back a lineage record, or None when there is none."""

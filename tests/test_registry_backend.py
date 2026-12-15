@@ -1082,7 +1082,14 @@ def test_lineage_copy_is_atomic(tmp):
         expect_raises(OSError, reg.save)
     finally:
         store_mod.shutil.copyfile = real_copy
-    assert open(reg.load_lineage("a")["ckpt"], "rb").read() == b"v1-weights"
+    lineage = reg.load_lineage("a")
+    assert open(lineage["ckpt"], "rb").read() == b"v1-weights"
+    leftovers = [
+        name
+        for name in os.listdir(os.path.dirname(lineage["ckpt"]))
+        if name.endswith(".tmp")
+    ]
+    assert leftovers == [], leftovers
 
     os.remove(entry.checkpoint_path)
     reg.save()
@@ -1121,11 +1128,12 @@ def test_windows_device_names_are_rejected(tmp):
         "total_reward": 1.0,
         "alive": True,
     }
+    keeper = dict(row, agent_id="keeper")
     with open(os.path.join(base, "registry.json"), "w") as f:
-        json.dump({"agents": [row]}, f)
+        json.dump({"agents": [row, keeper]}, f)
     reg = Registry(base, max_agents=5)
     reg.load()
-    assert reg.alive_agents() == []
+    assert [entry.agent_id for entry in reg.alive_agents()] == ["keeper"]
     reg.save()
 
     reg2 = Registry(os.path.join(tmp, "alias"), max_agents=5)
