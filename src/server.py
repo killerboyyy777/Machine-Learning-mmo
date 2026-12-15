@@ -14942,7 +14942,11 @@ async def cmd_quest(player, msg):
     quest = QUESTS[qid]
 
     def _giver_present():
-        return find_npc_in_room(player.room, quest["giver_npc"]) is not None
+        # Exact id: find_npc_in_room matches substrings, and a dungeon guard's
+        # name contains "guard", so a dungeon would count as Town Square.
+        return any(
+            npc.get("id") == quest["giver_npc"] for npc in npcs_in_room(player.room)
+        )
 
     def _record_turnin():
         global quest_feed_seq
