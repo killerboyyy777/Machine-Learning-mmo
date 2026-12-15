@@ -12,6 +12,7 @@ when no budget is configured.
 import asyncio
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(
@@ -309,6 +310,117 @@ def test_restart_retires_unused_policy_executors():
     print("POLICY_BUDGET_RESTART_EXECUTORS_OK")
 
 
+def test_timed_out_worker_is_not_replaced():
+    """#1823: a timed-out call keeps its worker until it returns.
+
+    Retiring the worker at zero users started a second thread inside the
+    same shared plugin while the abandoned call was still running.
+    """
+    gate = threading.Event()
+    lock = threading.Lock()
+    calls = []
+    active = [0]
+    peak = [0]
+
+    def shared(obs, agent_id):
+        with lock:
+            calls.append(agent_id)
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        gate.wait(10)
+        with lock:
+            active[0] -= 1
+        return 0
+
+    async def main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=2)
+        assert await sup.start_agent(
+            "wedge-a", lambda aid: FakeEnv(), shared, policy_timeout=0.05
+        )
+        for _ in range(500):
+            if calls or "wedge-a" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["wedge-a"], calls
+        for _ in range(500):
+            if "wedge-a" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert "wedge-a" not in sup._tasks
+        # A long budget: b must queue behind a's abandoned call, not time out.
+        assert await sup.start_agent(
+            "wedge-b", lambda aid: FakeEnv(), shared, policy_timeout=10.0
+        )
+        # The replacement call must queue behind the abandoned one instead
+        # of entering the same plugin on a second thread.
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and len(calls) < 2:
+            await asyncio.sleep(0.01)
+        overlap = list(calls)
+        gate.set()
+        for _ in range(200):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await sup.stop_agent("wedge-b")
+        for _ in range(200):
+            if not sup._policy_executors:
+                break
+            await asyncio.sleep(0.01)
+        executors = dict(sup._policy_executors)
+        await sup.stop_all()
+        return overlap, calls, executors
+
+    overlap, calls, executors = asyncio.run(main())
+    assert overlap == ["wedge-a"], "a second thread entered the shared policy"
+    assert calls[:2] == ["wedge-a", "wedge-b"], calls
+    assert not executors, executors
+    assert peak[0] == 1, peak
+    print("POLICY_BUDGET_TIMEOUT_NO_OVERLAP_OK")
+
+
+def test_timed_out_worker_retires_after_return():
+    """#1823: the kept worker retires once its abandoned call returns."""
+    gate = threading.Event()
+    entered = threading.Event()
+    calls = []
+
+    def shared(obs, agent_id):
+        calls.append(agent_id)
+        entered.set()
+        gate.wait(10)
+        return 0
+
+    async def main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=1)
+        assert await sup.start_agent(
+            "wedge", lambda aid: FakeEnv(), shared, policy_timeout=0.05
+        )
+        for _ in range(500):
+            if entered.is_set() or "wedge" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["wedge"], calls
+        for _ in range(500):
+            if "wedge" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert "wedge" not in sup._tasks
+        assert sup._policy_executors, "worker retired while its call still ran"
+        gate.set()
+        for _ in range(200):
+            if not sup._policy_executors:
+                break
+            await asyncio.sleep(0.01)
+        executors = dict(sup._policy_executors)
+        await sup.stop_all()
+        return executors
+
+    executors = asyncio.run(main())
+    assert not executors, executors
+    print("POLICY_BUDGET_TIMEOUT_RETIRE_OK")
+
+
 def test_unhashable_policy_retires_its_own_executor():
     """An unhashable closure has no shared-worker entry; its own must die."""
 
@@ -508,6 +620,8 @@ test_arity_dispatch_survives_the_thread_hop()
 test_supervisor_carries_the_budget_and_its_specs()
 test_shared_policy_is_called_one_at_a_time()
 test_restart_retires_unused_policy_executors()
+test_timed_out_worker_is_not_replaced()
+test_timed_out_worker_retires_after_return()
 test_unhashable_policy_retires_its_own_executor()
 test_wedged_plugins_do_not_starve_healthy_ones()
 test_policy_raising_timeout_is_not_a_budget_expiry()
