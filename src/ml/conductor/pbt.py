@@ -250,6 +250,17 @@ class PBTManager:
             loser, winner = ranked[i][1], ranked[-1 - i][1]
             if winner["fitness"] <= loser["fitness"] + self.min_delta:
                 continue
+            loser_row = self.registry.get(loser_id)
+            winner_row = self.registry.get(winner_id)
+            if (
+                loser_row is not None
+                and winner_row is not None
+                and loser_row.agent_type != winner_row.agent_type
+            ):
+                # A mixed population ranks across plugins, but copying a
+                # torch checkpoint onto a linear row (or back) corrupts the
+                # loser's file until its next save (#1951).
+                continue
             new_hparams = self.mutate(winner["hparams"])
             copied = self._copy_weights(winner_id, loser_id)
             loser["hparams"] = new_hparams

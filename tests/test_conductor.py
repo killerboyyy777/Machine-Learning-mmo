@@ -214,6 +214,28 @@ assert len(cmt.tick(1.0)) == 1
 assert len(regt.alive_agents()) == 5
 print("CHURN_TOP_UP_OK")
 
+
+# --- #1952: a failed lineage write at spawn is logged, not fatal ---
+def _churn_lineage_failure():
+    from unittest import mock
+
+    reg = Registry(os.path.join(tmpdir, "lineage-fail"), max_agents=3)
+    churn = ChurnManager(reg, arrivals_per_minute=0, top_up_per_tick=1)
+    churn._next_arrival = float("inf")
+    with mock.patch.object(
+        reg, "save_lineage", side_effect=OSError(28, "No space left on device")
+    ):
+        arrived = churn.tick(1.0)
+    assert len(arrived) == 1, arrived
+    entry = reg.get(arrived[0])
+    assert entry is not None and entry.alive, entry
+    # The spawn still got its lifetime, so it ages and dies normally.
+    assert arrived[0] in churn._lifetimes
+    print("CHURN_LINEAGE_FAILURE_OK")
+
+
+_churn_lineage_failure()
+
 # --- #277 _spawn_one is collision-proof under forced id reuse ---
 from unittest import mock as _mock  # noqa: E402
 
@@ -1559,6 +1581,62 @@ def _metrics_partial_flush():
 
 _metrics_partial_flush()
 print("METRICS_PARTIAL_FLUSH_OK")
+
+
+# --- #1955: a half-written line is cut back before the retry ---
+def _metrics_partial_write():
+    import builtins
+
+    path = os.path.join(tmpdir, "partial-write.jsonl")
+    logger = MetricsLogger(path)
+    logger.log("first", n=1)
+    logger.log("second", n=2)
+    real_open = builtins.open
+    state = {"n": 0}
+
+    class HalfWriter:
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, data):
+            self.f.write(data[: len(data) // 2])
+            self.f.flush()
+            raise OSError(28, "No space left on device")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+    def fake_open(file, *args, **kwargs):
+        f = real_open(file, *args, **kwargs)
+        if os.path.abspath(str(file)) == os.path.abspath(path):
+            state["n"] += 1
+            if state["n"] == 1:
+                return HalfWriter(f)
+        return f
+
+    builtins.open = fake_open
+    try:
+        try:
+            logger.flush()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("flush should have raised")
+    finally:
+        builtins.open = real_open
+    # Both events stay buffered: the failed one had no complete line.
+    assert [e["event"] for e in logger._buffer] == ["first", "second"]
+    logger.flush()
+    with real_open(path) as f:
+        rows = [json.loads(line) for line in f]
+    assert [row["n"] for row in rows] == [1, 2], rows
+
+
+_metrics_partial_write()
+print("METRICS_PARTIAL_WRITE_OK")
 
 
 # --- #1883: an open rotated segment does not escape the rotation ---

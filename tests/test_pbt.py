@@ -179,6 +179,27 @@ assert null_ops[0]["weights_copied"] is False, null_ops
 assert pbt_null._members["ln"]["hparams"]["lr"] != 0.01
 print("PBT_NULL_CHECKPOINT_OK")
 
+
+# --- #1951: exploit never copies a checkpoint across agent types ---
+reg_mixed = Registry(os.path.join(tmpdir, "reg-mixed"), max_agents=4)
+wm = reg_mixed.register("torch_win", "torch")
+lm = reg_mixed.register("linear_lose", "linear")
+for entry, payload in ((wm, b"TORCH-PICKLE"), (lm, b'{"weights": []}')):
+    os.makedirs(os.path.dirname(entry.checkpoint_path), exist_ok=True)
+    with open(entry.checkpoint_path, "wb") as f:
+        f.write(payload)
+pbt_mixed = PBTManager(reg_mixed, None, min_episodes=1, min_delta=0.0, exploit_frac=0.5)
+pbt_mixed.register("torch_win", {"lr": 0.01})
+pbt_mixed.register("linear_lose", {"lr": 0.01})
+pbt_mixed.report("torch_win", 10.0)
+pbt_mixed.report("linear_lose", 1.0)
+assert pbt_mixed.step() == []
+with open(lm.checkpoint_path, "rb") as f:
+    assert f.read() == b'{"weights": []}'
+# The pair is skipped whole: no cross-type genes either.
+assert pbt_mixed._members["linear_lose"]["hparams"] == {"lr": 0.01}
+print("PBT_MIXED_TYPE_OK")
+
 # --- #1742: a row checkpoint outside the registry root is never written ---
 reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
 we = reg_escape.register("we", "torch")

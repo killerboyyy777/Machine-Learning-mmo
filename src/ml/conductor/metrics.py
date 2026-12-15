@@ -37,8 +37,19 @@ class MetricsLogger:
     def _write_line(self, event):
         event["_ts"] = time.time()
         line = json.dumps(event, default=str) + "\n"
-        with open(self.path, "a") as f:
-            f.write(line)
+        start = os.path.getsize(self.path) if os.path.exists(self.path) else 0
+        try:
+            with open(self.path, "a") as f:
+                f.write(line)
+        except OSError:
+            # A half-written line would glue the retry to it, losing both
+            # events for JSONL readers; cut back to the last full line (#1955).
+            try:
+                with open(self.path, "r+b") as f:
+                    f.truncate(start)
+            except OSError:
+                pass
+            raise
 
     def log(self, event_type, **kwargs):
         """Log a metric event (auto-flushes on size or every flush_every)."""
