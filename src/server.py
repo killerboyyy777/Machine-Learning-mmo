@@ -2451,23 +2451,51 @@ def _torn_collection(data, key, kind, source):
     return True
 
 
-def _torn_score_entry(entry, source):
+def _score_backup_ready(path):
+    """True when scores.json.1 exists and parses as a scores table."""
+    try:
+        with open(path + ".1", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    entries = data.get("scores")
+    if entries is None and "version" not in data:
+        entries = {k: v for k, v in data.items() if k != "version"}
+    return isinstance(entries, dict)
+
+
+def _torn_score_entry(entry, source, path):
     """True when an entry carries a property field with the wrong type.
 
     Decoding it as empty would let the next save persist the loss: a dropped
     recovery claim lets a fill sidecar pay the delivered item again (#2019).
-    Cosmetic lists still degrade to empty, the way a junk field in one entry
-    never took the whole entry down. A missing field is a legacy entry and
-    stays fine.
+    Only a readable backup makes a retry worth it. Without one the field is
+    dropped and the rest of the entry survives, so a torn entry never costs
+    the whole table.
     """
-    for key in ("item_bank", RECOVERY_CLAIMS_KEY):
-        if key in entry and not isinstance(entry[key], list):
-            print(
-                f"Warning: {os.path.basename(source)} entry {key} has the "
-                "wrong type; trying backup"
-            )
-            return True
-    return False
+    torn = []
+    for key in ("item_bank", RECOVERY_CLAIMS_KEY, "craft_jobs", "craft_pending"):
+        if key not in entry:
+            continue
+        value = entry[key]
+        bad = not isinstance(value, list)
+        if not bad and key in ("item_bank", RECOVERY_CLAIMS_KEY):
+            bad = any(not isinstance(item, str) for item in value)
+        if bad:
+            torn.append(key)
+    if not torn:
+        return False
+    retry = os.path.abspath(source) == os.path.abspath(path) and _score_backup_ready(
+        path
+    )
+    for key in torn:
+        print(
+            f"Warning: {os.path.basename(source)} entry {key} has the wrong "
+            f"type; {'trying backup' if retry else 'dropping it'}"
+        )
+    return retry
 
 
 def _decode_scores(data, source, path):
@@ -2492,7 +2520,7 @@ def _decode_scores(data, source, path):
                 f"Warning: {os.path.basename(source)} duplicate score key "
                 f"{folded!r} from {key!r}; last entry wins"
             )
-        if _torn_score_entry(entry, source):
+        if _torn_score_entry(entry, source, path):
             return durable_state.RETRY
         normal = _normalize_score_entry(entry)
         if normal is not None:
@@ -5274,6 +5302,10 @@ class Player:
     # never enters match.players, so no scoring or seating path can see them.
     arena_watch: int = 0
     arena_spectating: bool = False
+    # Delivered fill claims whose item this session put in the pack (#2012).
+    # The disconnect bank records them even after the item was consumed, but
+    # never one that was not handed over.
+    pack_fill_claims: set = field(default_factory=set)
 
     def __post_init__(self):
         if self.outbound_event is None:
@@ -16031,10 +16063,10 @@ def _bank_fill_claims(entry, player):
     A pack and a purse are session state, so _settle_market_fill records no
     claim for them. The disconnect bank makes them durable, and the claims
     have to become durable with them or a surviving fill sidecar pays them
-    again (#1960). The delivered claim is recorded whether or not the item is
-    still carried: a buyer who consumed or sold it before disconnecting still
-    received the fill, and skipping the claim there let a replay mint a second
-    copy (#2012).
+    again (#1960). The delivered claim follows the pack delivery, not the
+    item: a buyer who consumed or sold it before disconnecting still received
+    the fill, and skipping the claim there let a replay mint a second copy
+    (#2012). player.pack_fill_claims proves the delivery happened.
     """
     pattern = glob.escape(MARKET_FILE) + MARKET_FILL_SUFFIX + ".*"
     recorded = False
@@ -16046,8 +16078,10 @@ def _bank_fill_claims(entry, player):
         if journal["seller"].lower() == player.name.lower():
             claims.append(journal["claims"]["seller"])
         delivered = journal["claims"]["delivered"]
-        if journal["buyer"].lower() == player.name.lower() and not _recovery_claimed(
-            entry, delivered
+        if (
+            journal["buyer"].lower() == player.name.lower()
+            and delivered in player.pack_fill_claims
+            and not _recovery_claimed(entry, delivered)
         ):
             claims.append(delivered)
         for claim in claims:
@@ -16131,6 +16165,10 @@ async def _settle_market_fill(
     if buyer is not None and not _pack_full(buyer):
         buyer.inventory.append(iid)
         delivered = True
+        if journal is not None:
+            # The claim is recorded at disconnect, but only for a delivery
+            # this session actually made (#2012).
+            buyer.pack_fill_claims.add(journal["claims"]["delivered"])
     if not delivered:
         # Offline or pack-full buyer: the item waits in their bank, handed
         # over at login (escrow already covered the price).

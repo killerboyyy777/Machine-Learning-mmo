@@ -1308,7 +1308,10 @@ def market_fill_consumed_not_replayed():
                 srv._recovery_clear = real_clear
             srv._RECOVERY_APPLIED.clear()
             srv.players.clear()
+            sidecars = [name for name in os.listdir(d) if ".fill." in name]
+            assert sidecars, sidecars
             srv._replay_market_fills()
+            assert [name for name in os.listdir(d) if ".fill." in name] == sidecars
             banked = srv.get_score_entry("EatBuyer")["item_bank"]
             assert banked == [], banked
             print("MARKET_FILL_CONSUMED_OK")

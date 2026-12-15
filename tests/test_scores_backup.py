@@ -108,21 +108,49 @@ with tempfile.TemporaryDirectory() as tmp:
         }
         with open(db + ".1", "w") as f:
             json.dump(expected, f)
+        for torn_entry in (
+            {"recovery_claims": None, "item_bank": ["rusty_sword"]},
+            {"recovery_claims": ["claimX"], "item_bank": 5},
+            {"recovery_claims": [7], "item_bank": ["rusty_sword"]},
+        ):
+            with open(db, "w") as f:
+                json.dump(
+                    {
+                        "version": srv.SCORES_VERSION,
+                        "scores": {"claimholder": torn_entry},
+                    },
+                    f,
+                )
+            assert srv.load_scores() == expected["scores"], torn_entry
+        print("TORN_ENTRY_COLLECTION_RETRIES_BACKUP_OK")
+
+        # Without a readable backup a torn field is dropped, never the whole
+        # table (#2019 review).
+        try:
+            os.remove(db + ".1")
+        except OSError:
+            pass
         with open(db, "w") as f:
             json.dump(
                 {
                     "version": srv.SCORES_VERSION,
                     "scores": {
-                        "claimholder": {
+                        "keeper": {
+                            "gold_bank": 500,
+                            "item_bank": ["sword"],
                             "recovery_claims": None,
-                            "item_bank": ["rusty_sword"],
-                        }
+                        },
+                        "other": {"gold_bank": 7},
                     },
                 },
                 f,
             )
-        assert srv.load_scores() == expected["scores"]
-        print("TORN_ENTRY_COLLECTION_RETRIES_BACKUP_OK")
+        salvaged = srv.load_scores()
+        assert salvaged["keeper"]["gold_bank"] == 500, salvaged
+        assert salvaged["keeper"]["item_bank"] == ["sword"], salvaged
+        assert salvaged["keeper"].get("recovery_claims", []) == [], salvaged
+        assert salvaged["other"]["gold_bank"] == 7, salvaged
+        print("TORN_ENTRY_WITHOUT_BACKUP_SALVAGES_OK")
 
         # A failed final replace must not leave the live path absent (#810):
         # backups are copied, never moved, so the old live file survives.
