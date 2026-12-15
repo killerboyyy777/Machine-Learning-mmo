@@ -18020,8 +18020,9 @@ def bad_string_arg(cmd, msg):
 
 # The dashboard has no auth, so it binds loopback unless the operator opts
 # into LAN exposure with TEXTMMO_HTTP_HOST or --http-host (#1146). The game
-# and GM listeners keep their own bind settings.
-HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST", "127.0.0.1")
+# and GM listeners keep their own bind settings. An empty value is the shell
+# idiom for unset, and it would bind every interface (#1804).
+HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST") or "127.0.0.1"
 HTTP_PORT = 8766
 ACTIVITY_LOG_SIZE = 100
 TRACK_LOG_SIZE = 30
@@ -19208,7 +19209,9 @@ def _agents_start(body):
     try:
         agents = int(body.get("agents", 5))
         duration = float(body.get("duration", 300))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 1e400 parses to inf and a 400-digit int is too big for float; both
+        # are valid JSON numbers and must answer 400, not a traceback (#1803).
         return 400, {"ok": False, "error": "agents and duration must be numbers"}
     if not 1 <= agents <= _AGENT_MAX_AGENTS:
         return 400, {
@@ -19341,6 +19344,39 @@ def start_dashboard():
         # socket, and handle_one_request drops the connection on timeout.
         timeout = DASHBOARD_REQUEST_TIMEOUT
 
+        def handle_one_request(self):
+            # The socket timeout is per recv, so a peer that trickles one byte
+            # at a time never trips it and keeps its thread and semaphore slot
+            # forever. The timer closes the read side at the deadline of the
+            # whole request; a normal request cancels it when it ends (#1801).
+            self._request_started = time.monotonic()
+            timer = threading.Timer(
+                DASHBOARD_REQUEST_TIMEOUT,
+                self._expire_request,
+                (self._request_started,),
+            )
+            timer.daemon = True
+            timer.start()
+            try:
+                super().handle_one_request()
+            except ConnectionError:
+                # The deadline shutdown, or a peer that vanished mid-request,
+                # aborts a blocked read on Windows instead of returning EOF.
+                self.close_connection = True
+            finally:
+                timer.cancel()
+
+        def _expire_request(self, started):
+            import socket
+
+            # The previous request's timer must not cut the next one short.
+            if self._request_started != started:
+                return
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
         def log_message(self, fmt, *args):
             if VERBOSE:
                 print(f"[http] {self.address_string()}: {fmt % args}")
@@ -19380,6 +19416,9 @@ def start_dashboard():
                 self.close_connection = True
                 return None, "bad Content-Length"
             if length <= 0:
+                # The request is refused, and a zero or negative length is
+                # exactly how a disagreeing intermediary hides a body (#1802).
+                self.close_connection = True
                 return None, "empty body"
             if length > cap:
                 self.close_connection = True
@@ -20746,7 +20785,7 @@ def parse_args(argv=None):
 if __name__ == "__main__":
     _args = parse_args()
     HOST, PORT = _args.host, _args.port
-    HTTP_HOST, HTTP_PORT = _args.http_host, _args.http_port
+    HTTP_HOST, HTTP_PORT = _args.http_host or "127.0.0.1", _args.http_port
     GM_PORT = _args.gm_port
     METRICS_ENABLED = _args.metrics
     if _args.migrate_config:
