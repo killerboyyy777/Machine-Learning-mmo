@@ -363,11 +363,13 @@ def read_format_metadata(path):
     fields first keeps a winner the loser's plugin would refuse from
     replacing the loser's own weights (#2052).
     """
-    import torch
-
     try:
+        import torch
+
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
     except Exception:
+        # No torch, or bytes that are not a torch checkpoint: the format is
+        # unknown, so the caller keeps the old copy path.
         return None
     if not isinstance(ckpt, dict):
         return None
