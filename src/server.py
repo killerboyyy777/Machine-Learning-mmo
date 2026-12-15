@@ -2452,18 +2452,23 @@ def _torn_collection(data, key, kind, source):
 
 
 def _score_backup_ready(path):
-    """True when scores.json.1 exists and parses as a scores table."""
-    try:
-        with open(path + ".1", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError, RecursionError):
-        return False
-    if not isinstance(data, dict):
-        return False
-    entries = data.get("scores")
-    if entries is None and "version" not in data:
-        entries = {k: v for k, v in data.items() if k != "version"}
-    return isinstance(entries, dict)
+    """True when a newer scores generation exists and parses as a table."""
+    for index in range(1, SCORES_BACKUP_GENERATIONS + 1):
+        try:
+            with open(f"{path}.{index}", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if "version" in data and data["version"] != SCORES_VERSION:
+            continue
+        entries = data.get("scores")
+        if entries is None and "version" not in data:
+            entries = {k: v for k, v in data.items() if k != "version"}
+        if isinstance(entries, dict):
+            return True
+    return False
 
 
 def _torn_score_entry(entry, source, path):

@@ -126,10 +126,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # Without a readable backup a torn field is dropped, never the whole
         # table (#2019 review).
-        try:
-            os.remove(db + ".1")
-        except OSError:
-            pass
+        for name in os.listdir(os.path.dirname(db)):
+            if name.startswith(os.path.basename(db) + "."):
+                os.remove(os.path.join(os.path.dirname(db), name))
         with open(db, "w") as f:
             json.dump(
                 {
