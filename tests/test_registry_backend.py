@@ -418,6 +418,23 @@ def test_backends_share_persistence_policy(tmp):
     print("SHARED_PERSISTENCE_OK")
 
 
+def test_lineage_parent_id_round_trips_unicode(tmp):
+    """#2030: a parent id outside the locale encoding stays exact on disk."""
+    parent = "parent\u4e2d"
+    for backend in _both_backends(tmp):
+        backend.register("a", "linear", parent_id=parent)
+        backend.save()
+        lineage = os.path.join(backend.base_dir, "lineages", "a")
+        with open(os.path.join(lineage, "parent_id"), "rb") as f:
+            assert f.read() == parent.encode("utf-8")
+        assert backend.load_lineage("a")["parent_id"] == parent
+        # A record written in the old locale encoding keeps its bytes.
+        with open(os.path.join(lineage, "parent_id"), "wb") as f:
+            f.write(b"legacy\xe9")
+        assert backend.load_lineage("a")["parent_id"] == "legacy\udce9"
+    print("LINEAGE_PARENT_UTF8_OK")
+
+
 def test_redis_load_validates_rows(tmp):
     """Snapshot load rejects the malformed rows the default backend rejects."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -1898,6 +1915,7 @@ if __name__ == "__main__":
     test_entries_are_read_only(tempfile.mkdtemp())
     test_set_agent_type_is_a_transition(tempfile.mkdtemp())
     test_backends_share_persistence_policy(tempfile.mkdtemp())
+    test_lineage_parent_id_round_trips_unicode(tempfile.mkdtemp())
     test_redis_load_validates_rows(tempfile.mkdtemp())
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
