@@ -45,11 +45,6 @@ class _PolicyExecutor:
         )
         self._thread.start()
 
-    @property
-    def active(self):
-        with self._lock:
-            return self._active
-
     def _work(self):
         while True:
             item = self._queue.get()
