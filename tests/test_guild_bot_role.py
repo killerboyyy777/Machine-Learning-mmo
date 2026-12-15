@@ -175,6 +175,13 @@ assert (
 assert _kicked_from_guild("Foo Bar removes you from Iron Pact.", "Iron Pact")
 assert _kicked_from_guild("Foo:Bar removes you from Iron Pact.", "Iron Pact")
 assert not _kicked_from_guild("Wolf: Bob removes you from Iron Pact.", "Iron Pact")
+# The marker's leading space is consumed by partition, so chat can leave a
+# bare trailing colon in the actor segment (#2048 review).
+assert not _kicked_from_guild("Wolf: removes you from Iron Pact.", "Iron Pact")
+assert (
+    _invited_to_guild("Wolf: invites you to join Fake Pact. Send guild join to accept.")
+    == ""
+)
 print("GUILD_ACTOR_NAMES_OK")
 env._apply_event({"type": "message", "text": "Iron Pact vault: 90 gold, 2 item(s)."})
 assert env._state["guild_vault_gold"] == 90, env._state["guild_vault_gold"]
