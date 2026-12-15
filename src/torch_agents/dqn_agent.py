@@ -110,11 +110,12 @@ def load_startup_weights(agent):
     while train() adopted the best peak, and a later worse score never
     replaced the file (#2016).
     """
+    best = checkpoint.resolve_read_path(BEST_WEIGHTS)
     loaded, from_best = checkpoint.resume(
-        agent, checkpoint.default_weights_path(), BEST_WEIGHTS
+        agent, checkpoint.default_weights_path(), best
     )
     if from_best:
-        print(f"No primary checkpoint; resumed the best policy from {BEST_WEIGHTS}")
+        print(f"No primary checkpoint; resumed the best policy from {best}")
     return loaded
 
 
@@ -959,7 +960,7 @@ class TorchDQNAgent:
                     self.best_score = obs["score_raw"]
                     self.save_weights(BEST_WEIGHTS)
                     print(
-                        f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
+                        f"\nNew best score {self.best_score:.2f} -> saved {BEST_WEIGHTS}"
                     )
 
                 if self.t_step % save_every == 0:

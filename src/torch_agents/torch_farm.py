@@ -180,7 +180,16 @@ class TorchFarm:
             self.last_best_score = reduced
             self.agent.best_score = reduced
             if self.dist.should_write_checkpoints:
-                self.agent.save_weights(self.args.best_weights)
+                try:
+                    self.agent.save_weights(self.args.best_weights)
+                except PermissionError as e:
+                    # A reader holds the file open on Windows. The primary
+                    # checkpoint still carries this state at the next
+                    # boundary, so log and keep training (#2017).
+                    print(
+                        f"[torch-farm] best checkpoint skipped: {e}",
+                        flush=True,
+                    )
 
     def _distributed_sync(self, module, zero=False):
         reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
@@ -459,11 +468,11 @@ class Runner:
                                 self.farm.agent.save_weights(
                                     self.farm.args.best_weights
                                 )
-                            except OSError as e:
+                            except PermissionError as e:
                                 # A reader holds the file open on Windows. The
-                                # last good snapshot stays, and the next peak
-                                # retries; losing this save is not a reason to
-                                # end the farm (#2017).
+                                # primary checkpoint still carries this state
+                                # at the next boundary, so keep training
+                                # (#2017).
                                 print(
                                     f"[torch-farm] {self.name}: best checkpoint "
                                     f"skipped: {e}",
@@ -471,7 +480,7 @@ class Runner:
                                 )
                 try:
                     await self.farm.checkpoint()
-                except OSError as e:
+                except PermissionError as e:
                     # Same open-reader race for the boundary save. The weights
                     # on disk are the last good ones, so skip this boundary
                     # and keep the runners alive (#2017).

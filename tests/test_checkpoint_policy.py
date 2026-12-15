@@ -336,6 +336,29 @@ if HAVE_TORCH:
             os.replace = real_replace
         assert remaining[0] == 0, remaining
         assert checkpoint.load(TorchDQNAgent(rnd_lambda=0.0), path)
+
+        # Exhausted retries surface, and the temp file is still cleaned up.
+        calls = []
+
+        def always_busy(src, dst):
+            calls.append(dst)
+            raise PermissionError(13, "Access is denied")
+
+        real_sleep = checkpoint.time.sleep
+        checkpoint.time.sleep = lambda seconds: None
+        os.replace = always_busy
+        try:
+            try:
+                checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("an exhausted retry must surface")
+        finally:
+            os.replace = real_replace
+            checkpoint.time.sleep = real_sleep
+        assert len(calls) == 10, len(calls)
+        assert not os.path.exists(path + ".tmp"), "orphaned .tmp after exhaustion"
         print("SAVE_RETRY_ON_LOCK_OK")
 
     def test_startup_resume_uses_the_best_file(tmp):
