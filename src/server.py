@@ -1606,41 +1606,34 @@ async def prune_market_orders(now=None):
         return 0
     _last_market_prune = now
     pruned = 0
-    for o in list(market_orders):
-        if now - o.get("ts", now) <= MARKET_ORDER_TTL_SECONDS:
-            continue
-        seller = None
-        for p in players_by_name.get(str(o.get("seller", "")).lower(), ()):
-            if p.logged_in:
-                seller = p
-                break
-        market_orders.remove(o)
-        if seller is not None:
-            in_pack = _deliver_item_or_bank(seller, o["item"])
-            if o.get("gathered"):
-                _credit_gathered(seller.name, o["item"], 1)
-            name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
-            where = (
-                "back in your pack"
-                if in_pack
-                else "waiting in your item bank (pack full)"
-            )
-            await send(
-                seller,
-                {
-                    "type": "message",
-                    "text": f"Your market order #{o['id']} ({name}) expired after a day unfilled; the item is {where}.",
-                },
-            )
-            await send(seller, stats_view(seller))
-        else:
-            owner = str(o.get("seller", ""))
-            entry = get_score_entry(owner)
-            entry.setdefault("item_bank", []).append(o["item"])
-            if o.get("gathered"):
-                _credit_gathered(owner, o["item"], 1)
-        mark_scores_dirty()
-        pruned += 1
+    expired_asks = [
+        o
+        for o in list(market_orders)
+        if now - o.get("ts", now) > MARKET_ORDER_TTL_SECONDS
+    ]
+    if expired_asks:
+        for o in expired_asks:
+            market_orders.remove(o)
+        # A failed journal write stays pending in the store and returns the
+        # items on the next save, so the rows do not come back either way.
+        if _settle_ask_returns(expired_asks):
+            for o in expired_asks:
+                seller = _online_player(o.get("seller", ""))
+                if seller is None:
+                    continue
+                name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
+                await send(
+                    seller,
+                    {
+                        "type": "message",
+                        "text": (
+                            f"Your market order #{o['id']} ({name}) expired "
+                            "after a day unfilled; the item is returned to you."
+                        ),
+                    },
+                )
+                await send(seller, stats_view(seller))
+        pruned += len(expired_asks)
     expired = [
         b
         for b in list(market_bids)
@@ -5873,7 +5866,11 @@ def _refund_market_row(row, owner_key, claim=None):
     if owner_key == "seller":
         iid = row.get("item")
         if isinstance(iid, str) and iid:
-            entry.setdefault("item_bank", []).append(iid)
+            seller = _online_player(owner)
+            if seller is not None:
+                _deliver_item_or_bank(seller, iid)
+            else:
+                entry.setdefault("item_bank", []).append(iid)
             if row.get("gathered"):
                 _credit_gathered(owner, iid, 1)
             mark_scores_dirty()
@@ -5953,6 +5950,27 @@ def _settle_bid_refunds(bids):
         {"version": MARKET_VERSION, "orders": market_orders, "bids": market_bids},
         rows,
         lambda claims: _settle_bid_rows(rows, claims),
+        write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
+    )
+    return _MARKET_STORE.settle_recovery(recovery)
+
+
+def _settle_ask_returns(asks):
+    """Return ask items through the market recovery journal (#1873).
+
+    An ask leaves market.json while its item lands in the seller's pack or
+    item bank, and the two save apart. The return carries a claim recorded in
+    the seller's score entry, and the sidecar stays until that entry is on
+    disk, so a restart cannot return the item twice. False when the journal
+    cannot be written.
+    """
+    rows = [{"row": ask, "owner": "seller"} for ask in asks]
+    recovery = _journaled_recovery(
+        "market",
+        MARKET_FILE,
+        {"version": MARKET_VERSION, "orders": market_orders, "bids": market_bids},
+        rows,
+        lambda claims: _settle_market_rows([(ask, "seller") for ask in asks], claims),
         write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
     )
     return _MARKET_STORE.settle_recovery(recovery)
@@ -15527,17 +15545,17 @@ async def cmd_market_cancel(player, msg):
         # otherwise a variant-case seller's items strand un-cancellable.
         if o["id"] == oid and o["seller"].lower() == player.name.lower():
             market_orders.remove(o)
-            in_pack = _deliver_item_or_bank(player, o["item"])
-            if o.get("gathered"):
-                _credit_gathered(o["seller"], o["item"], 1)
-            mark_scores_dirty()
+            # Same journal as an expiry: the ask leaves market.json while the
+            # item lands in scores.json (#1873). A failed clean write stays
+            # pending and returns the item on the next market save.
+            returned = _settle_ask_returns([o])
             mark_market_dirty()
-            if in_pack:
+            if returned:
                 text = f"Cancelled order #{oid}."
             else:
                 text = (
-                    f"Cancelled order #{oid}; pack full, "
-                    f"{_iname(o['item'])} deposited in your item bank."
+                    f"Cancelled order #{oid}; "
+                    f"{_iname(o['item'])} returns on the next save."
                 )
             await send(player, {"type": "message", "text": text})
             await send(player, stats_view(player))
