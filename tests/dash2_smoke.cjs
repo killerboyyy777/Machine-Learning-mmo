@@ -1079,7 +1079,7 @@ function tabCase() {
   console.log("TAB_KEYS_OK");
 }
 
-function activityStreamRestartCase() {
+async function activityStreamRestartCase() {
   // A restart resets the server's activity_seq while the client still holds
   // a high-water mark: the first post-restart frame has a lower seq and must
   // reset the cursor, not be dropped as a duplicate (#932).
@@ -1126,13 +1126,32 @@ function activityStreamRestartCase() {
       failed++; console.error("FAIL activity stream dropped while reconnecting");
     }
     src.readyState = sandbox.EventSource.CLOSED;
+    sandbox.fetch = async () => ({ status: 200 });
     src.onerror();
     if (vm.runInContext("actSource", sandbox) !== null || !src.closed) {
       failed++; console.error("FAIL dead activity stream not released");
     }
+    // #1898: no rebuild until the probe says the failure was retryable.
+    vm.runInContext("actStream()", sandbox);
+    if (sources.length !== 1) {
+      failed++; console.error("FAIL activity stream reopened before the probe");
+    }
+    await null;
+    await null;
     vm.runInContext("actStream()", sandbox);
     if (sources.length !== 2 || vm.runInContext("actSource", sandbox) !== sources[1]) {
       failed++; console.error("FAIL activity stream did not reconnect");
+    }
+    // A 403 is permanent: the poll must not open another stream.
+    const refused = sources[1];
+    refused.readyState = sandbox.EventSource.CLOSED;
+    sandbox.fetch = async () => ({ status: 403 });
+    refused.onerror();
+    await null;
+    await null;
+    vm.runInContext("actStream()", sandbox);
+    if (sources.length !== 2) {
+      failed++; console.error("FAIL activity stream reopened after a 403");
     }
   }
   console.log("ACTIVITY_SSE_RESTART_OK");
@@ -1202,7 +1221,7 @@ function auditRenderCase() {
     sources.push(this);
   };
   sandbox.EventSource.CLOSED = 2;
-  vm.runInContext("actSource = null", sandbox);
+  vm.runInContext("actSource = null; actStreamBlocked = false", sandbox);
   sandbox.location.hostname = "192.168.1.20";
   vm.runInContext("actStream()", sandbox);
   if (sources.length !== 0) {

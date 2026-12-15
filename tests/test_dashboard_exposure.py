@@ -214,6 +214,7 @@ def test_exposure_wiring():
     assert 'elif path == "/metrics" and METRICS_ENABLED:' in src
     for rel, token in (
         ("README.md", "TEXTMMO_HTTP_HOST"),
+        ("README.md", "--http-host 0.0.0.0"),
         ("SECURITY.md", "--http-host"),
         ("compose.yaml", 'TEXTMMO_HTTP_HOST: "0.0.0.0"'),
         (".github/workflows/docker.yml", "--env TEXTMMO_HTTP_HOST=0.0.0.0"),
@@ -230,11 +231,15 @@ def test_gate_helpers():
     assert not srv._loopback_origin("http://127.0.0.1:9999", 8766)
     assert srv._loopback_origin("http://127.0.0.1:9999")
     assert srv._loopback_origin("http://localhost:8766", 8766)
+    # #1900: the DNS root dot names the same host.
+    assert srv._loopback_origin("http://localhost.:8766", 8766)
     assert not srv._loopback_origin("http://evil.com:8766", 8766)
     # #1585: the Host rule only applies to a loopback bind.
     assert srv._loopback_host("evil.com", "0.0.0.0")
     assert not srv._loopback_host("evil.com", "127.0.0.1")
     assert srv._loopback_host("localhost:8766", "127.0.0.1")
+    assert srv._loopback_host("localhost.:8766", "127.0.0.1")
+    assert not srv._loopback_host("localhost..:8766", "127.0.0.1")
     print("DASHBOARD_GATE_HELPERS_OK")
 
 

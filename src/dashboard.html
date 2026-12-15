@@ -1616,6 +1616,7 @@ function renderActivity(activity) {
 }
 
 let actSource = null;
+let actStreamBlocked = false;
 function actStreamAllowed() {
   // The activity stream answers loopback peers only (#1580-#1585). An
   // off-box browser gets a permanent 403, which EventSource cannot tell
@@ -1636,7 +1637,7 @@ function actStream() {
   // Live activity rows via SSE (split-lane): rows arrive as they happen
   // instead of riding the 2s snapshot poll. The snapshot render stays as
   // the resync source; EventSource auto-reconnects with Last-Event-ID.
-  if (typeof EventSource === "undefined" || !actStreamAllowed()) return;
+  if (typeof EventSource === "undefined" || actStreamBlocked || !actStreamAllowed()) return;
   try {
     if (actSource) actSource.close();
     const src = (actSource = new EventSource(
@@ -1648,6 +1649,13 @@ function actStream() {
       if (src !== actSource || src.readyState !== EventSource.CLOSED) return;
       src.close();
       actSource = null;
+      // EventSource hides the HTTP status: a 403 peer refusal is permanent,
+      // a 503 (subscriber pool full) is not. Ask the server once instead of
+      // rebuilding the stream every poll tick (#1898).
+      actStreamBlocked = true;
+      fetch("/api/activity/stream?probe=1", { cache: "no-store" })
+        .then(res => { actStreamBlocked = res.status === 403; })
+        .catch(() => { actStreamBlocked = false; });
     };
     src.onmessage = ev => {
       let a;

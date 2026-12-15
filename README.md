@@ -56,7 +56,7 @@ docker compose --profile torch up --build    # torch farm (builds CPU torch)
 
 The soak service shares the server's network namespace (`network_mode: service:server`) and snapshots tables over loopback at `ws://127.0.0.1:8767`, which passes the server's loopback-only GM gate. Port 8767 stays unpublished, because GM has no authentication.
 
-The dashboard binds loopback by default. Set `TEXTMMO_HTTP_HOST=0.0.0.0` or pass `--http-host` to expose it, and keep that off a network you do not trust.
+The dashboard binds loopback by default. Set `TEXTMMO_HTTP_HOST=0.0.0.0` or pass `--http-host 0.0.0.0` to expose it, and keep that off a network you do not trust.
 
 Images are published to GitHub Container Registry:
 
