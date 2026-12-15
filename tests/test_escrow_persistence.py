@@ -1070,6 +1070,127 @@ def market_fill_journal():
             srv._RECOVERY_APPLIED.update(saved_applied)
 
 
+def expired_bid_refunded_once():
+    """Expiry refunds a bid once even when the market save is lost (#1829)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_bids,
+            srv.market_orders,
+            srv._last_market_prune,
+            srv._market_dirty,
+        )
+        saved_scores = dict(srv.SCORES)
+        saved_scores_dirty = srv._scores_dirty
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        try:
+            srv.MARKET_FILE = path
+            srv.market_bids = []
+            srv.market_orders = []
+            srv._last_market_prune = 0.0
+            srv._market_dirty = False
+            srv.SCORES.pop("expiredbidder", None)
+            srv._RECOVERY_APPLIED.clear()
+            now = time.time()
+            bid = {
+                "id": 501,
+                "buyer": "ExpiredBidder",
+                "item": _item(),
+                "price": 100,
+                "ts": now - srv.MARKET_ORDER_TTL_SECONDS - 100,
+            }
+            srv.market_bids.append(bid)
+            assert srv.save_market(path) is True
+            with open(path, "rb") as fh:
+                with_bid = fh.read()
+
+            asyncio.run(srv.prune_market_orders(now=now))
+            entry = srv.get_score_entry("ExpiredBidder")
+            assert entry["gold_bank"] == 100, entry
+            assert len(entry.get(srv.RECOVERY_CLAIMS_KEY, [])) == 1, entry
+            assert _read(path)["bids"] == [], _read(path)
+
+            # Crash before the market save: the bid is back on disk while the
+            # refund already sits in the scores.
+            with open(path, "wb") as fh:
+                fh.write(with_bid)
+            srv.market_orders, srv.market_bids = srv.load_market(path)
+            srv._market_dirty = False
+            srv._last_market_prune = 0.0
+            asyncio.run(srv.prune_market_orders(now=now + 1000))
+            assert (
+                srv.get_score_entry("ExpiredBidder")["gold_bank"] == 100
+            ), "paid twice"
+            print("EXPIRED_BID_REFUND_ONCE_OK")
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_bids,
+                srv.market_orders,
+                srv._last_market_prune,
+                srv._market_dirty,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._scores_dirty = saved_scores_dirty
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+
+
+def terminal_commission_escrow_refunded():
+    """Escrow left on a terminal commission is refunded, not pruned (#1830)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "commissions.json")
+        saved = (
+            srv.COMMISSIONS_FILE,
+            srv._commissions,
+            srv._commissions_dirty,
+            srv._commission_counter,
+            srv._last_commission_prune,
+        )
+        saved_scores = dict(srv.SCORES)
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        try:
+            now = time.time()
+            row = {
+                "id": 71,
+                "poster": "EscrowPoster",
+                "target": "rat",
+                "required_kills": 1,
+                "reward_gold": 10,
+                "reward_xp": 0,
+                "escrow": 10,
+                "status": "completed",
+                "created_ts": now,
+                "filled_ts": now,
+            }
+            _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [row]})
+            srv.SCORES.pop("escrowposter", None)
+            srv.SCORES.pop("pruneposter", None)
+            srv._RECOVERY_APPLIED.clear()
+            assert srv.load_commissions(path) == {}
+            assert srv.get_score_entry("EscrowPoster")["gold_bank"] == 10
+            # A terminal row that reaches the prune in memory pays out too.
+            srv._commissions = {72: dict(row, id=72, poster="PrunePoster")}
+            srv._last_commission_prune = 0.0
+            assert srv.prune_commissions(now + srv.COMMISSION_TTL_SECONDS + 120) == 1
+            assert srv.get_score_entry("PrunePoster")["gold_bank"] == 10
+            print("TERMINAL_COMMISSION_ESCROW_OK")
+        finally:
+            (
+                srv.COMMISSIONS_FILE,
+                srv._commissions,
+                srv._commissions_dirty,
+                srv._commission_counter,
+                srv._last_commission_prune,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+
+
 if __name__ == "__main__":
     market_fill_journal()
     market_round_trip()
@@ -1082,6 +1203,8 @@ if __name__ == "__main__":
     commission_cleanup_failure_blocks_save()
     guild_transfer_round_trip()
     no_double_refund_after_crash()
+    expired_bid_refunded_once()
+    terminal_commission_escrow_refunded()
     freight_recovery_survives_crash()
     market_recovery_survives_crash()
     freight_station_recovery_does_not_pin_journal()
