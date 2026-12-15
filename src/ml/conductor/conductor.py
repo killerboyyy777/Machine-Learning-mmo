@@ -353,6 +353,10 @@ class Conductor:
         so alive-without-task ghosts would inflate `alive` forever.
         """
         try:
+            if not self._cycle:
+                # Track-only mode has no task to start, and a refused start
+                # must not retire the row (#1950).
+                return False
             if not self.registry.claim_agent(agent_id, self._owner_id):
                 # A peer conductor runs this row; it is not ours to start.
                 return False
@@ -514,6 +518,11 @@ class Conductor:
         Rows a peer owns stay queued in `_unclaimed`: its lease may lapse or
         be released later in this run (#1807).
         """
+        if not self._slots:
+            # Track-only mode supervises nothing, so the loaded rows keep
+            # their state instead of being retired by a start that cannot run
+            # (#1950).
+            return
         if self._resume_taken:
             # A second run() on this object must restart the live population:
             # the first run consumed the init snapshot and spawned rows it
@@ -749,12 +758,15 @@ class Conductor:
     async def _run_loop(self, duration_seconds, wave_size, wave_delay):
         """Startup waves, then the churn/rebalance/PBT main loop."""
         target = self.registry.max_agents
+        # No slots is track-only mode: nothing is supervised, so the loop
+        # must not spawn agents (#1950).
+        track_only = not self._slots
 
         print(f"[conductor] Starting up to {target} agents in waves of {wave_size}...")
         if self.structured_log is not None:
             self.structured_log.log("startup", target=target, wave_size=wave_size)
         await self._resume_live_entries()
-        needed = max(0, target - len(self.registry.alive_agents()))
+        needed = 0 if track_only else max(0, target - len(self.registry.alive_agents()))
         wave_count = 0
         for delay in wave_startup(needed, wave_size, wave_delay):
             await self._wait_while_paused()
@@ -815,22 +827,27 @@ class Conductor:
                 last_snapshot = now
             if self.lifecycle.paused:
                 continue
-            if now - last_retry >= retry_interval:
+            # Reap before any start attempt: a just-expired task still counts
+            # against max_concurrent and would refuse a healthy spawn (#1954).
+            await self.supervisor.reap()
+            self._drop_finished_agents()
+            if not track_only and now - last_retry >= retry_interval:
                 try:
                     await self._retry_unclaimed()
                 except Exception as e:
                     self.metrics.log("resume_retry_error", error=str(e)[-300:])
                 last_retry = now
 
-            # Churn: spawn new agents, kill expired ones
-            arrived = self.churn.tick(1.0)
-            for aid in arrived:
-                entry = self.registry.get(aid)
-                if entry and await self._maybe_start(aid):
-                    self.metrics.log_agent_spawn(aid, entry.agent_type, entry.branch)
-                    self.mixer.assign_one(aid)
-            await self.supervisor.reap()
-            self._drop_finished_agents()
+            if not track_only:
+                # Churn: spawn new agents, kill expired ones
+                arrived = self.churn.tick(1.0)
+                for aid in arrived:
+                    entry = self.registry.get(aid)
+                    if entry and await self._maybe_start(aid):
+                        self.metrics.log_agent_spawn(
+                            aid, entry.agent_type, entry.branch
+                        )
+                        self.mixer.assign_one(aid)
 
             if self._watcher is not None:
                 await self._reload_checkpoints()
@@ -877,7 +894,7 @@ class Conductor:
                 last_pbt = now
 
             alive = len(self.registry.alive_agents())
-            if alive < target * 0.8:
+            if not track_only and alive < target * 0.8:
                 print(f"[conductor] Low agent count: {alive}/{target}")
 
     async def _wait_while_paused(self):

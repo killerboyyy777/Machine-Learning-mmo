@@ -247,7 +247,20 @@ async def _conductor_cancel_saves(tmpdir):
     """Ctrl-C (task cancellation under asyncio.run) still writes the run's
     registry row and flushes buffered metrics (#1351)."""
     base = os.path.join(tmpdir, "cancel")
-    cond = Conductor(base, max_agents=1, arrivals_per_minute=0, resume=False)
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
     task = asyncio.ensure_future(
         cond.run(duration_seconds=30, wave_size=1, wave_delay=0)
     )
@@ -560,6 +573,62 @@ async def _snapshot_error_does_not_end_run(tmpdir):
     print("CONDUCTOR_SNAPSHOT_ERROR_OK")
 
 
+async def _track_only_keeps_rows(tmpdir):
+    """#1950: no slots means nothing is supervised, not that rows die."""
+    base = os.path.join(tmpdir, "track-only")
+    first = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=False)
+    aid = first.churn._spawn_one()
+    first.registry.save()
+    first.metrics.flush()
+
+    second = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=True)
+    assert [a.agent_id for a in second.registry.alive_agents()] == [aid]
+    await second.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    entry = second.registry.get(aid)
+    assert entry is not None and entry.alive, entry
+    # No phantom rows were spawned by the track-only run.
+    assert second.registry.snapshot()["total"] == 1, second.registry.snapshot()
+    third = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=True)
+    assert [a.agent_id for a in third.registry.alive_agents()] == [aid]
+    print("CONDUCTOR_TRACK_ONLY_OK")
+
+
+async def _reap_precedes_arrivals(tmpdir):
+    """#1954: a finished task is reaped before churn wants its slot."""
+    base = os.path.join(tmpdir, "reap-order")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    order = []
+    real_reap = cond.supervisor.reap
+    real_tick = cond.churn.tick
+
+    async def traced_reap():
+        order.append("reap")
+        return await real_reap()
+
+    def traced_tick(dt):
+        order.append("tick")
+        return real_tick(dt)
+
+    cond.supervisor.reap = traced_reap
+    cond.churn.tick = traced_tick
+    await cond.run(duration_seconds=1.5, wave_size=1, wave_delay=0)
+    assert order[:2] == ["reap", "tick"], order
+    print("REAP_BEFORE_ARRIVALS_OK")
+
+
 async def main():
     tmpdir = tempfile.mkdtemp()
     await _supervisor_flow(tmpdir)
@@ -578,6 +647,8 @@ async def main():
     await _conductor_second_run_restarts(tmpdir)
     await _conductor_snapshot_mid_run(tmpdir)
     await _snapshot_error_does_not_end_run(tmpdir)
+    await _track_only_keeps_rows(tmpdir)
+    await _reap_precedes_arrivals(tmpdir)
 
 
 asyncio.run(main())
