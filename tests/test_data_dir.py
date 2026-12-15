@@ -215,6 +215,63 @@ def test_frozen_config_lives_in_data_dir():
     print("FROZEN_CONFIG_OK")
 
 
+def test_wait_healthy_probes_the_bound_host():
+    # #2157: the probe follows TEXTMMO_HTTP_HOST instead of always 127.0.0.1.
+    import http.server
+    import socket
+    import threading
+
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"ok"
+            self.send_response(200 if self.path == "/health" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class V6Server(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    class Proc:
+        def poll(self):
+            return None
+
+    try:
+        httpd = V6Server(("::1", 0), Handler)
+    except OSError:
+        print("WAIT_HEALTHY_HOST_SKIPPED (no IPv6 loopback)")
+        return
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    old = os.environ.get("TEXTMMO_HTTP_HOST")
+    try:
+        os.environ["TEXTMMO_HTTP_HOST"] = "::1"
+        assert start.health_url(port) == f"http://[::1]:{port}/health"
+        assert start.wait_healthy(port, Proc(), timeout=2) is True
+        # The v6 wildcard may be v6-only, so its probe is [::1], which this
+        # server answers too.
+        os.environ["TEXTMMO_HTTP_HOST"] = "::"
+        assert start.health_url(port) == f"http://[::1]:{port}/health"
+        assert start.wait_healthy(port, Proc(), timeout=2) is True
+        # An IPv4 wildcard still answers on loopback.
+        os.environ["TEXTMMO_HTTP_HOST"] = "0.0.0.0"
+        assert start.health_url(port) == f"http://127.0.0.1:{port}/health"
+    finally:
+        if old is None:
+            os.environ.pop("TEXTMMO_HTTP_HOST", None)
+        else:
+            os.environ["TEXTMMO_HTTP_HOST"] = old
+        httpd.shutdown()
+        httpd.server_close()
+    print("WAIT_HEALTHY_HOST_OK")
+
+
 def test_console_launcher_uses_caller_cwd():
     sys.path.insert(0, str(ROOT))
     import start
@@ -426,6 +483,7 @@ if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
     test_frozen_config_lives_in_data_dir()
+    test_wait_healthy_probes_the_bound_host()
     test_console_launcher_uses_caller_cwd()
     test_repo_root_checkpoints_are_ignored()
     test_trainer_defaults_live_in_data_dir()

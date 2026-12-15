@@ -481,6 +481,17 @@ def config_editor_check(folder):
         ("file://", False),
     ):
         assert srv._loopback_origin(origin) is want, origin
+    # A bracketed bind is still loopback: --http-host "[::1]" binds ::1 and
+    # must keep the Host check on (#2158).
+    for bind in ("[::1]", "::1", "[127.0.0.1]", "127.0.0.1"):
+        assert srv._loopback_host("evil.com", bind) is False, bind
+        assert srv._loopback_host("[::1]:8766", bind) is True, bind
+    # A specific bind prints itself; only loopback and wildcard say localhost
+    # (#2114).
+    assert srv._shown_host("192.168.1.5") == "192.168.1.5"
+    assert srv._shown_host("2001:db8::5") == "[2001:db8::5]"
+    for loop in ("127.0.0.1", "::1", "0.0.0.0", "::", "localhost", ""):
+        assert srv._shown_host(loop) == "localhost", loop
 
     # --- the GET payload ---------------------------------------------------
     path = sandbox("server_config.json", "server_config.json")

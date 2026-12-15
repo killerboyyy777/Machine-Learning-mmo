@@ -19462,6 +19462,9 @@ def _loopback_host(host_header, bind_host):
     only for a loopback bind: a wildcard bind is an explicit exposure
     decision where any Host is legitimate.
     """
+    # --http-host may arrive bracketed for IPv6 ([::1]) while the bind strips
+    # the brackets; the check must read the same address (#2158).
+    bind_host = str(bind_host).strip("[]")
     if not _loopback_peer(bind_host) or not host_header:
         return True
     from urllib.parse import urlsplit
@@ -19471,6 +19474,17 @@ def _loopback_host(host_header, bind_host):
     except ValueError:
         return False
     return name == "localhost" or _loopback_peer(name)
+
+
+def _shown_host(host):
+    """The host to print for a dashboard bind address (#2114).
+
+    localhost only for loopback and wildcard binds, where it resolves to the
+    listener. A specific address prints itself, or nothing listens there.
+    """
+    if host in ("", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost"):
+        return "localhost"
+    return f"[{host}]" if ":" in host else host
 
 
 def _host_port(host_header, fallback):
@@ -20671,7 +20685,7 @@ def start_dashboard():
 
         httpd = DashboardServer((host, HTTP_PORT), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        shown = f"[{host}]" if ":" in host else "localhost"
+        shown = _shown_host(host)
         print(f"Live dashboard: http://{shown}:{HTTP_PORT}/")
         return httpd
     except OSError as e:

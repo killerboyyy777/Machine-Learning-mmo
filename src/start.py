@@ -83,8 +83,30 @@ def port_number(value):
     return port
 
 
-def wait_healthy(http_port, proc, timeout=15.0):
+def health_url(http_port, host=None):
+    """The /health URL for the address the dashboard actually binds (#2157).
+
+    The child server reads TEXTMMO_HTTP_HOST, which may name ::1 or a LAN
+    address where 127.0.0.1 answers nothing. A wildcard bind still answers on
+    loopback, so probe that.
+    """
+    host = host or os.environ.get("TEXTMMO_HTTP_HOST") or "127.0.0.1"
+    host = str(host).strip("[]")
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    elif host == "::":
+        # The IPv6 wildcard can be v6-only (the Windows default), so loopback
+        # v4 proves nothing; [::1] answers under both settings.
+        host = "::1"
+    if ":" in host:
+        # A zone id is not a legal URL character before the escape.
+        host = f"[{host.replace('%', '%25')}]"
+    return f"http://{host}:{http_port}/health"
+
+
+def wait_healthy(http_port, proc, timeout=15.0, host=None):
     """Wait for /health (or an early server exit) after launch."""
+    url = health_url(http_port, host)
     deadline = time.time() + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -94,9 +116,7 @@ def wait_healthy(http_port, proc, timeout=15.0):
             )
             return False
         try:
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{http_port}/health", timeout=2
-            ) as r:
+            with urllib.request.urlopen(url, timeout=2) as r:
                 if r.status == 200:
                     return True
         except OSError:
