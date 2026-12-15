@@ -5,7 +5,6 @@ holdout-gated promotion, market-volume hour soak.
 """
 
 import asyncio
-import os
 import time
 import uuid
 from pathlib import Path
@@ -516,7 +515,7 @@ class Conductor:
         """Restart tasks for entries restored by registry.load() (#995).
 
         A stop/save leaves entries alive; without a task they still occupy
-        the cap and the startup wave then fails with "Registry full".
+        the cap and the startup wave then stops at "Registry full".
         Rehydrate each one with its goal, character, checkpoint and a fresh
         episode lifetime, then let run() spawn only the missing slots.
         Rows a peer owns stay queued in `_unclaimed`: its lease may lapse or
@@ -644,11 +643,11 @@ class Conductor:
             )
             return
         for path, digest in changed:
-            applied = True
+            retry = False
             path = canonical_path(path)
             for entry in self.registry.alive_agents():
                 entry_path = canonical_path(entry.checkpoint_path)
-                if os.path.normcase(entry_path) != os.path.normcase(path):
+                if entry_path != path:
                     continue
                 if self.registry.owned_elsewhere(entry.agent_id, self._owner_id):
                     # A peer conductor runs this row. Its restart is refused
@@ -670,7 +669,7 @@ class Conductor:
                     else:
                         restarted = await self.supervisor.restart_agent(entry.agent_id)
                 except Exception as e:
-                    applied = False
+                    retry = True
                     self._log_metric(
                         self.metrics.log,
                         "checkpoint_reload_error",
@@ -680,7 +679,11 @@ class Conductor:
                     )
                     continue
                 if not restarted:
-                    applied = False
+                    # A refused restart keeps the change visible only while a
+                    # task could still consume it: requeueing a row with no
+                    # supervised task retries and logs it on every poll
+                    # forever (#2034).
+                    retry = retry or self.supervisor.has_agent(entry.agent_id)
                 self._log_metric(
                     self.metrics.log,
                     "checkpoint_reload",
@@ -696,7 +699,7 @@ class Conductor:
                         path=path,
                         sha256=digest,
                     )
-            if not applied:
+            if retry:
                 # The watcher already committed this file as seen; put it
                 # back so the next poll retries the refused restart (#1353).
                 self._watcher.requeue(path)
@@ -801,6 +804,11 @@ class Conductor:
         if self.structured_log is not None:
             self.structured_log.log("startup", target=target, wave_size=wave_size)
         await self._resume_live_entries()
+        # A resumed task may already be finished (a short lifetime, a
+        # one-step episode): reap before the wave counts capacity, or a
+        # healthy spawn is refused and then marked dead (#2055).
+        await self.supervisor.reap()
+        self._drop_finished_agents()
         needed = 0 if track_only else max(0, target - len(self.registry.alive_agents()))
         wave_count = 0
         for delay in wave_startup(needed, wave_size, wave_delay):
@@ -811,7 +819,14 @@ class Conductor:
             await self._wait_while_paused()
             if self.lifecycle.stopping:
                 break
-            agent_id = self.churn._spawn_one()
+            try:
+                agent_id = self.churn._spawn_one()
+            except RuntimeError as e:
+                # A peer filled the registry between the alive count and the
+                # register. Churn tolerates that; the startup wave must not
+                # abort the run for it (#2035).
+                print(f"[conductor] Startup wave stopped: {e}")
+                break
             entry = self.registry.get(agent_id)
             # Log + assign only for agents that actually started
             # (_maybe_start kills failed starts outright, #230).
