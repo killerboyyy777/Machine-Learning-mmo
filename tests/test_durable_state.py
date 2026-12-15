@@ -294,6 +294,20 @@ def test_atomic_write_failure():
     print("ATOMIC_WRITE_FAILURE_OK")
 
 
+def test_atomic_write_returns_false_on_too_deep_payload():
+    # A state file json.load accepts can nest deeper than the encoder
+    # handles: that RecursionError is a failed write, not a crash (#2145).
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        value = 0
+        for _ in range(2000):
+            value = [value]
+        assert ds.atomic_write(path, {"version": 1, "rows": value}) is False
+        assert not os.path.exists(path + ".tmp")
+        assert not os.path.exists(path)
+    print("ATOMIC_WRITE_RECURSION_OK")
+
+
 def test_failed_rotation_copy_keeps_backup():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "state.json")
@@ -459,6 +473,7 @@ if __name__ == "__main__":
     test_settlement_defers_when_clean_write_fails()
     test_settle_refuses_newer_file()
     test_atomic_write_failure()
+    test_atomic_write_returns_false_on_too_deep_payload()
     test_failed_rotation_copy_keeps_backup()
     test_atomic_write_fsyncs_backups_and_directory()
     test_failed_backup_fsync_keeps_backup()

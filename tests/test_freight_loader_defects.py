@@ -187,6 +187,32 @@ def test_bad_state_recovered(tmp):
     print("FREIGHT_BAD_STATE_RECOVERY_OK")
 
 
+def test_junk_rows_retire_the_sidecar(tmp):
+    """#2147: a non-dict row settles no claim, so its sidecar is cleared."""
+    srv.SCORES.clear()
+    saved_pending = srv._FREIGHT_PENDING_CLEANUP
+    saved_applied = dict(srv._RECOVERY_APPLIED)
+    srv._FREIGHT_PENDING_CLEANUP = None
+    srv._RECOVERY_APPLIED.clear()
+    path = os.path.join(tmp, "freight-junk.json")
+    try:
+        _write(
+            path,
+            {
+                "version": srv.FREIGHT_VERSION,
+                "contracts": ["junk row", 42, {"id": "not an int"}],
+                "stats": {},
+            },
+        )
+        assert srv.load_freight(path) == {}
+        assert srv._recovery_sidecars(path) == []
+    finally:
+        srv._FREIGHT_PENDING_CLEANUP = saved_pending
+        srv._RECOVERY_APPLIED.clear()
+        srv._RECOVERY_APPLIED.update(saved_applied)
+    print("FREIGHT_JUNK_ROW_SIDECAR_OK")
+
+
 def test_duplicate_rejected_rows_paid_once(tmp):
     srv.SCORES.clear()
     path = os.path.join(tmp, "freight.json")
@@ -437,6 +463,7 @@ def main():
             test_bonus_seconds_atomic(tmp)
             test_future_expiry_recovered(tmp)
             test_bad_state_recovered(tmp)
+            test_junk_rows_retire_the_sidecar(tmp)
             test_duplicate_rejected_rows_paid_once(tmp)
             test_forged_refund_rejected(tmp)
             test_forged_escrow_rejected(tmp)

@@ -544,7 +544,8 @@ COMMISSION_MAX_XP = 500
 # Gold is real escrow, but the loader trusts a persisted amount and a fill
 # pays it out, so a corrupted row could mint an arbitrary purse (#2060).
 # Same order as MARKET_PRICE_MAX, the other player-escrowed purse.
-COMMISSION_MAX_GOLD = 10**12
+COMMISSION_DEFAULT_MAX_GOLD = 10**12
+COMMISSION_MAX_GOLD = COMMISSION_DEFAULT_MAX_GOLD
 # Open bounties hold real escrow and are never pruned, so an unfillable
 # bounty (required_kills:999999 against a 2000-entry kill log) locks its
 # escrow forever and pollutes the list. 100 kills ~= a long grinding
@@ -2526,9 +2527,9 @@ def _torn_collection(data, key, kind, source):
     return True
 
 
-def _score_backup_ready(path):
-    """True when a newer scores generation exists and parses as a table."""
-    for index in range(1, SCORES_BACKUP_GENERATIONS + 1):
+def _score_backup_ready(path, after=0):
+    """True when a scores generation newer than `after` exists and parses."""
+    for index in range(after + 1, SCORES_BACKUP_GENERATIONS + 1):
         try:
             with open(f"{path}.{index}", encoding="utf-8") as handle:
                 data = json.load(handle)
@@ -2546,14 +2547,26 @@ def _score_backup_ready(path):
     return False
 
 
+def _score_generation(source, path):
+    """The generation number of a scores candidate, or None if it is not one."""
+    source_abs = os.path.abspath(source)
+    if source_abs == os.path.abspath(path):
+        return 0
+    prefix = os.path.abspath(path) + "."
+    if not source_abs.startswith(prefix):
+        return None
+    suffix = source_abs[len(prefix) :]
+    return int(suffix) if suffix.isdigit() else None
+
+
 def _torn_score_entry(entry, source, path):
     """True when an entry carries a property field with the wrong type.
 
     Decoding it as empty would let the next save persist the loss: a dropped
     recovery claim lets a fill sidecar pay the delivered item again (#2019).
-    Only a readable backup makes a retry worth it. Without one the field is
-    dropped and the rest of the entry survives, so a torn entry never costs
-    the whole table.
+    Only a readable newer generation makes a retry worth it, whichever
+    generation is torn (#2146). Without one the field is dropped and the rest
+    of the entry survives, so a torn entry never costs the whole table.
     """
     torn = []
     for key in ("item_bank", RECOVERY_CLAIMS_KEY, "craft_jobs", "craft_pending"):
@@ -2567,9 +2580,8 @@ def _torn_score_entry(entry, source, path):
             torn.append(key)
     if not torn:
         return False
-    retry = os.path.abspath(source) == os.path.abspath(path) and _score_backup_ready(
-        path
-    )
+    generation = _score_generation(source, path)
+    retry = generation is not None and _score_backup_ready(path, after=generation)
     for key in torn:
         print(
             f"Warning: {os.path.basename(source)} entry {key} has the wrong "
@@ -3855,7 +3867,9 @@ def _freight_recovery_money(row):
 def _recover_freight_row(row, claim=None):
     """Bank goods and escrow a rejected row still owes, not what it claims."""
     if not isinstance(row, dict):
-        return 0
+        # Nothing durable to keep, so the caller settles no claim for it and
+        # the sidecar can retire instead of waiting for claim "0" (#2147).
+        return None
     raw_items = row.get("items")
     items = (
         [
@@ -6479,16 +6493,19 @@ def _refund_commission_row(row, claim=None):
         return None
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
         return None
-    if escrow > COMMISSION_MAX_GOLD:
-        # A corrupted row or a lowered cap can leave escrow past the bound.
-        # The excess was never real escrow the command path could hold, so
-        # say what is dropped instead of minting it.
+    # A lowered knob must not erase escrow that was valid when the bounty was
+    # posted: the refund trusts at least the shipped default (#2148).
+    refund_bound = max(COMMISSION_MAX_GOLD, COMMISSION_DEFAULT_MAX_GOLD)
+    if escrow > refund_bound:
+        # A corrupted row can leave escrow past the bound. The excess was
+        # never real escrow the command path could hold, so say what is
+        # dropped instead of minting it.
         print(
             f"Warning: commission #{row.get('id')} escrow {str(escrow)[:40]} is "
-            f"past the cap; refunding {COMMISSION_MAX_GOLD}",
+            f"past the refund bound; refunding {refund_bound}",
             flush=True,
         )
-        escrow = COMMISSION_MAX_GOLD
+        escrow = refund_bound
     if row.get("standing"):
         # A standing bounty was funded by the treasury, not a player, so its
         # escrow goes back there and there is no durable claim to keep.
