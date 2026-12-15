@@ -6240,19 +6240,21 @@ def _bank_clock(saved, now=None, stamps=()):
     once instead of skipping a period that was never paid (#1781).
     """
     now = time.time() if now is None else now
-    clock = min(saved, now) if saved > 0 else now
+    if saved <= 0:
+        # No bank file: a fresh server, so the clock starts now.
+        return now
     newest = max((stamp for stamp in stamps if stamp > 0), default=None)
+    clock = min(saved, now)
     return min(clock, newest) if newest is not None else clock
 
 
-def _bank_payout_stamps(now=None):
-    """Saved per-account payout stamps, excluding ones from the future."""
-    now = time.time() if now is None else now
+def _bank_payout_stamps():
+    """Saved per-account payout stamps."""
     for entry in SCORES.values():
         if not isinstance(entry, dict):
             continue
         stamp = _finite_number(entry.get("bank_interest_ts", 0))
-        if stamp is not None and 0 < stamp <= now:
+        if stamp is not None and stamp > 0:
             yield stamp
 
 
@@ -8132,7 +8134,8 @@ async def tick_bank_interest(now=None, force=False):
                 "treasury": round(tax_treasury, 2),
             }
         )
-    else:
+    elif not _bank_clock_pending:
+        # Nothing is waiting on a scores save, so the clock can move.
         _bank_clock_saved = now
     return payments
 

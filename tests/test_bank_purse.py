@@ -442,6 +442,11 @@ def test_snapshot_and_gm_stream():
             assert tables["bank"]["funding"] in ("treasury", "mint")
             saved_source = srv.BANK_INTEREST_SOURCE
             saved_treasury = srv.tax_treasury
+            saved_clock = (
+                srv._last_bank_interest_ts,
+                srv._bank_clock_pending,
+                srv._bank_clock_saved,
+            )
             try:
                 srv.BANK_INTEREST_SOURCE = 0
                 srv.tax_treasury = 100.0
@@ -450,6 +455,11 @@ def test_snapshot_and_gm_stream():
             finally:
                 srv.BANK_INTEREST_SOURCE = saved_source
                 srv.tax_treasury = saved_treasury
+                (
+                    srv._last_bank_interest_ts,
+                    srv._bank_clock_pending,
+                    srv._bank_clock_saved,
+                ) = saved_clock
         finally:
             srv.GM_STREAMS.discard(dummy)
             srv.send = original
@@ -547,6 +557,12 @@ def test_interest_restart_no_double_pay():
             paid = asyncio.run(srv.tick_bank_interest(now))
             assert [row["amount"] for row in paid] == [200], paid
             assert entry["gold_bank"] == 10200, entry
+
+            # A tick that pays nothing must not move the held clock either.
+            srv.tax_treasury = 0.0
+            assert asyncio.run(srv.tick_bank_interest(now + 1)) == []
+            srv.tax_treasury = 10000.0
+            assert srv._bank_clock_saved == 1000.0, srv._bank_clock_saved
 
             # While the credit is unsaved, a bank save keeps the old clock.
             assert srv.save_bank()
