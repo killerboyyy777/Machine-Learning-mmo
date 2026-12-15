@@ -153,6 +153,7 @@ class Conductor:
         self._owner_id = uuid.uuid4().hex
         self._pending_resume = []
         self._unclaimed = []
+        self._resume_taken = False
         if resume:
             # Resume-by-default (#293, slice 4/6): pick up the previous
             # run's population (entries, goals, parents) instead of
@@ -398,7 +399,6 @@ class Conductor:
                 self.registry.mark_dead(agent_id)
                 return False
             self._agent_slots[agent_id] = env_factory
-            return started
         except Exception as e:
             try:
                 self.metrics.log("spawn_error", agent_id=agent_id, error=str(e)[-300:])
@@ -406,6 +406,14 @@ class Conductor:
                 pass
             self.registry.mark_dead(agent_id)
             return False
+        # Bound crash loss: a kill that skips unwinding still leaves a
+        # resumable row table on disk (#1826). Outside the try, so a failed
+        # snapshot cannot retire an agent that started.
+        try:
+            self.registry.save_snapshot()
+        except Exception:
+            pass
+        return True
 
     def _floor_env_factory(self, base, floor):
         """Wrap a per-agent factory with the spawn target for a floor move."""
@@ -463,7 +471,12 @@ class Conductor:
             if not restarted:
                 self._agent_slots.pop(aid, None)
                 self.mixer.remove_agent(aid)
-                self.mixer.assign_one(aid, floor=old)
+                entry = self.registry.get(aid)
+                # A refusal can leave the old task running; re-add only then.
+                # A failed start marks the row dead, and re-adding it would
+                # leave a corpse in the mixer that reap() cannot see (#1769).
+                if entry is not None and entry.alive:
+                    self.mixer.assign_one(aid, floor=old)
                 continue
             self.mixer.remove_agent(aid)
             self.mixer.assign_one(aid, floor=new)
@@ -480,6 +493,16 @@ class Conductor:
         Rows a peer owns stay queued in `_unclaimed`: its lease may lapse or
         be released later in this run (#1807).
         """
+        if self._resume_taken:
+            # A second run() on this object must restart the live population:
+            # the first run consumed the init snapshot and spawned rows it
+            # never saw (#1766).
+            self._pending_resume = [
+                a.agent_id
+                for a in self.registry.alive_agents()
+                if a.agent_id not in self._agent_slots
+            ]
+        self._resume_taken = True
         pending, self._pending_resume = self._pending_resume, []
         for agent_id in pending:
             if not await self._resume_one(agent_id):
@@ -487,6 +510,10 @@ class Conductor:
 
     async def _resume_one(self, agent_id):
         """Resume one restored row. False while a peer conductor owns it."""
+        if agent_id in self._agent_slots:
+            # Already running here, queued by an earlier run: a second start
+            # would be refused and the row then marked dead (#1766 review).
+            return True
         entry = self.registry.get(agent_id)
         if entry is None or not entry.alive:
             return True
@@ -730,12 +757,19 @@ class Conductor:
         last_pbt = time.time()
         retry_interval = 30.0  # how often peer-owned resume rows are retried
         last_retry = time.time()
+        snapshot_interval = 300.0  # bounds what a hard kill can lose (#1826)
+        last_snapshot = time.time()
 
         while not self.lifecycle.stopping and time.time() < end_time:
             await asyncio.sleep(1.0)
+            now = time.time()
+            if now - last_snapshot >= snapshot_interval:
+                # Keep persisting while paused too: live tasks still record
+                # episodes into the registry.
+                self.registry.save_snapshot()
+                last_snapshot = now
             if self.lifecycle.paused:
                 continue
-            now = time.time()
             if now - last_retry >= retry_interval:
                 try:
                     await self._retry_unclaimed()

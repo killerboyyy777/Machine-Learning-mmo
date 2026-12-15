@@ -811,6 +811,23 @@ asyncio.run(_restart_bare_factory_fallback())
 print("RESTART_BARE_FACTORY_OK")
 
 
+async def _restart_carries_episodes():
+    # #1825: a restart continues the agent's episode sequence even without a
+    # transcript, so metric rows never repeat episode numbers.
+    r = Registry(os.path.join(tmpdir, "rsteps"), max_agents=5)
+    r.register("e1", "linear")
+    sup = Supervisor(r, max_concurrent=1)
+    assert await sup.start_agent("e1", lambda aid: _FakeEnv(), lambda o, a: 0) is True
+    sup._tasks["e1"].episodes = 7
+    assert await sup.restart_agent("e1") is True
+    assert sup._tasks["e1"].episodes == 7
+    await sup.stop_all()
+
+
+asyncio.run(_restart_carries_episodes())
+print("RESTART_EPISODES_OK")
+
+
 async def _restart_malformed_factory_fallback():
     # A factory returning a short tuple must not abort the restart: the stored
     # policy and hooks are the fallback for a malformed rebuild (#940).
@@ -1353,6 +1370,18 @@ _c2 = Conductor(_cbase, max_agents=2, reset="cell")  # resume defaults on
 assert _c2.registry.get("keep") is not None
 assert not os.path.isfile(_ce.checkpoint_path), "reset cell ran before load"
 print("RESET_CELL_AFTER_LOAD_OK")
+
+# --- #1827: --no-resume --reset cell still deletes the persisted checkpoint ---
+_cnbase = os.path.join(tmpdir, "creset-cell-noresume")
+_cn1 = Conductor(_cnbase, max_agents=2, resume=False)
+_cne = _cn1.registry.register("keep", "linear")
+os.makedirs(os.path.dirname(_cne.checkpoint_path), exist_ok=True)
+with open(_cne.checkpoint_path, "w") as _f:
+    _f.write("weights")
+_cn1.registry.save()
+Conductor(_cnbase, max_agents=2, resume=False, reset="cell")
+assert not os.path.isfile(_cne.checkpoint_path), "no-resume cell kept the checkpoint"
+print("RESET_CELL_NO_RESUME_OK")
 
 # --- #1277: torn rows must not kill startup under either reset mode ---
 import contextlib as _contextlib  # noqa: E402

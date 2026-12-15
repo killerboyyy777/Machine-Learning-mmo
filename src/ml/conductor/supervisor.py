@@ -836,14 +836,16 @@ class Supervisor:
         async with self._lock:
             at = self._lifecycle.pop_task(agent_id)
         fault_policy_fn = at.fault_policy_fn if at is not None else None
-        # A PBT restart reuses the agent's transcript file. Carry its episode
-        # count, incarnation and start clock so the next generation extends
-        # one timeline instead of overwriting the key space (#703 review).
-        episode_offset = 0
+        # A restart continues the agent's episode sequence, whatever path
+        # took it here (resume, floor move, reload, PBT): a reset to 0 would
+        # repeat episode numbers in metrics and timeout messages (#1825).
+        episode_offset = at.episodes if at is not None else 0
+        # A PBT restart reuses the agent's transcript file. Carry its
+        # incarnation and start clock so the next generation extends one
+        # timeline instead of overwriting the key space (#703 review).
         incarnation = 0
         transcript_started = None
         if at is not None and at.transcript_writer is not None:
-            episode_offset = at.episodes
             incarnation = at.transcript_writer.incarnation + 1
             transcript_started = at.transcript_writer.started
         await self._shutdown(at)

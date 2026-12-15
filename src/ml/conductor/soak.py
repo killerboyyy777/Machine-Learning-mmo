@@ -405,20 +405,35 @@ def count_metric_events(base_dir, names, session_id):
 
     MetricsLogger appends, and a soak reuses its base directory by default,
     so filtering by session_id keeps earlier runs out of the counters.
+    Rotation moves older events into numbered siblings, so every retained
+    segment is read (#1828).
     """
     counts = {name: 0 for name in names}
     try:
-        with open(os.path.join(base_dir, "metrics.jsonl"), errors="replace") as f:
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                name = event.get("event")
-                if name in counts and event.get("session_id") == session_id:
-                    counts[name] += 1
+        segments = sorted(
+            name
+            for name in os.listdir(base_dir)
+            if name == "metrics.jsonl"
+            or (
+                name.startswith("metrics.jsonl.")
+                and name[len("metrics.jsonl.") :].isdigit()
+            )
+        )
     except OSError:
-        pass
+        return counts
+    for segment in segments:
+        try:
+            with open(os.path.join(base_dir, segment), errors="replace") as f:
+                for line in f:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    name = event.get("event")
+                    if name in counts and event.get("session_id") == session_id:
+                        counts[name] += 1
+        except OSError:
+            continue
     return counts
 
 

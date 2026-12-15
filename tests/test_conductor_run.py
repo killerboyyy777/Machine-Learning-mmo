@@ -402,6 +402,95 @@ async def _conductor_resume_restarts_tasks(tmpdir):
     print("CONDUCTOR_RESUME_TASKS_OK")
 
 
+async def _conductor_second_run_restarts(tmpdir):
+    """A second run() on the same object restarts the live population (#1766)."""
+    base = os.path.join(tmpdir, "second-run")
+
+    def runner():
+        return {
+            "env_factory": lambda i: FakeEnv(),
+            "policy_fn": lambda o, a: 0,
+            "weight": 1,
+        }
+
+    cond = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=1000000,
+        runners=[runner()],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    starts = []
+    real_start = cond.supervisor.start_agent
+
+    async def counting_start(*args, **kwargs):
+        starts.append(args[0] if args else kwargs.get("agent_id"))
+        return await real_start(*args, **kwargs)
+
+    cond.supervisor.start_agent = counting_start
+    with mock.patch("ml.conductor.churn.geometric_lifetime", return_value=10**9):
+        await cond.run(duration_seconds=1, wave_size=10, wave_delay=0.01)
+        assert len(starts) == 2, starts
+        starts.clear()
+        await cond.run(duration_seconds=1, wave_size=10, wave_delay=0.01)
+    assert len(starts) == 2, starts
+    # The guard must not turn --no-resume into resume on the first run.
+    no_resume = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=1000000,
+        runners=[runner()],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    assert no_resume._pending_resume == []
+    print("CONDUCTOR_SECOND_RUN_OK")
+
+
+async def _conductor_snapshot_mid_run(tmpdir):
+    """A started agent is persisted mid-run, not only at shutdown (#1826)."""
+    base = os.path.join(tmpdir, "crash-snapshot")
+
+    def runner():
+        return {
+            "env_factory": lambda i: FakeEnv(),
+            "policy_fn": lambda o, a: 0,
+            "weight": 1,
+        }
+
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[runner()],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    task = asyncio.ensure_future(
+        cond.run(duration_seconds=30, wave_size=1, wave_delay=0)
+    )
+    reg = os.path.join(base, "registry", "registry.json")
+    try:
+        for _ in range(100):
+            if os.path.isfile(reg):
+                break
+            await asyncio.sleep(0.02)
+        assert os.path.isfile(reg), "row table not persisted while the run was live"
+        with open(reg) as fh:
+            rows = json.load(fh)["agents"]
+        assert rows and all(a["alive"] for a in rows), rows
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    print("CONDUCTOR_MIDRUN_SNAPSHOT_OK")
+
+
 async def main():
     tmpdir = tempfile.mkdtemp()
     await _supervisor_flow(tmpdir)
@@ -416,6 +505,8 @@ async def main():
     # population in this regression cannot expire mid-run on CI.
     with mock.patch("ml.conductor.churn.geometric_lifetime", return_value=10**9):
         await _conductor_resume_restarts_tasks(tmpdir)
+    await _conductor_second_run_restarts(tmpdir)
+    await _conductor_snapshot_mid_run(tmpdir)
 
 
 asyncio.run(main())

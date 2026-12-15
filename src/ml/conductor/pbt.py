@@ -73,8 +73,15 @@ class PBTManager:
         self._pending = set()
 
     def register(self, agent_id, hparams=None):
-        """Enroll a registered agent in the population."""
+        """Enroll a registered agent in the population.
+
+        An existing member keeps its evolved genes and scores: a second
+        run() on the same conductor is a continuation, not a fresh
+        enrollment (#1766).
+        """
         self._pending.discard(agent_id)
+        if agent_id in self._members:
+            return
         self._members[agent_id] = {
             "hparams": dict(hparams or {}),
             "fitness": float("-inf"),
