@@ -72,6 +72,17 @@ def check_ports(game, http, gm):
     return False
 
 
+def port_number(value):
+    """argparse type for a TCP port, so bind() never sees an overflow."""
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port: {value!r}") from None
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 0-65535, got {port}")
+    return port
+
+
 def wait_healthy(http_port, proc, timeout=15.0):
     """Wait for /health (or an early server exit) after launch."""
     deadline = time.time() + timeout
@@ -577,9 +588,9 @@ def parse_args(argv=None):
     )
     # SUPPRESS: a subparser default would overwrite a flag given before the
     # subcommand, since `serve` shares these options with the top-level parser.
-    p_serve.add_argument("--port", type=int, default=argparse.SUPPRESS)
-    p_serve.add_argument("--http-port", type=int, default=argparse.SUPPRESS)
-    p_serve.add_argument("--gm-port", type=int, default=argparse.SUPPRESS)
+    p_serve.add_argument("--port", type=port_number, default=argparse.SUPPRESS)
+    p_serve.add_argument("--http-port", type=port_number, default=argparse.SUPPRESS)
+    p_serve.add_argument("--gm-port", type=port_number, default=argparse.SUPPRESS)
     p_serve.add_argument("--roles", default=argparse.SUPPRESS)
     p_serve.add_argument("--bots", type=int, default=argparse.SUPPRESS)
     p_serve.set_defaults(func=cmd_serve)
@@ -617,9 +628,9 @@ def parse_args(argv=None):
     p_worker.set_defaults(func=cmd_torch_batch_worker)
 
     # No subcommand: serve with top-level serve flags (backward compatible).
-    ap.add_argument("--port", type=int, default=GAME_PORT)
-    ap.add_argument("--http-port", type=int, default=HTTP_PORT)
-    ap.add_argument("--gm-port", type=int, default=GM_PORT)
+    ap.add_argument("--port", type=port_number, default=GAME_PORT)
+    ap.add_argument("--http-port", type=port_number, default=HTTP_PORT)
+    ap.add_argument("--gm-port", type=port_number, default=GM_PORT)
     ap.add_argument("--roles", default=None)
     ap.add_argument("--bots", type=int, default=None)
     args = ap.parse_args(argv)
