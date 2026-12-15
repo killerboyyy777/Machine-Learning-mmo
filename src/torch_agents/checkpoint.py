@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import os
+import threading
 
 WEIGHTS_NAME = "ml_weights.json"
 FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
@@ -214,10 +215,20 @@ def _load_rnd(agent, ckpt, path):
             agent.rnd_pred.load_state_dict(pred_before)
             print(f"RND predictor shape changed, starting fresh: {e}")
     if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
+        # The optimizer state carries its own lr; keep the user's --rnd-lr
+        # from being discarded without a word (#1908).
+        requested_lr = agent.rnd_opt.param_groups[0].get("lr")
         try:
             agent.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
         except (RuntimeError, ValueError, KeyError):
             pass
+        else:
+            loaded_lr = agent.rnd_opt.param_groups[0].get("lr")
+            if requested_lr is not None and loaded_lr != requested_lr:
+                print(
+                    f"Checkpoint {path} restored rnd lr={loaded_lr}, "
+                    f"overriding the requested {requested_lr}."
+                )
     if rnd_pred_ok:
         try:
             mean = float(ckpt.get("rnd_mean", 0.0))
@@ -487,7 +498,9 @@ def write_farm_state(weights, steps, model_steps=None):
     if model_steps is not None:
         payload["model_steps"] = int(model_steps)
     path = sidecar_path(weights)
-    tmp = path + ".tmp"
+    # One temp name per writer: two overlapping checkpoint calls would
+    # otherwise interleave their bytes in one file (#1909).
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         # Truncating the sidecar in place would destroy the last good counters
         # when the write fails, so the new payload lands through a rename.
