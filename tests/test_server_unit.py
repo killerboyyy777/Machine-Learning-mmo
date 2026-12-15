@@ -9,6 +9,7 @@ generation + seal/respawn rules, market tax math, GM treasury spending
 import asyncio
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -5330,6 +5331,104 @@ async def main():
             srv.COMMISSION_TTL_SECONDS,
         ) = saved_ttls
     print("CONFIG_FLAG_OK")
+
+    # Port flags refuse values bind() cannot take (#2009), and keep the
+    # values the launcher accepts.
+    for flag in ("--port", "--http-port", "--gm-port"):
+        attr = flag[2:].replace("-", "_")
+        for good in ("0", "65535"):
+            assert getattr(srv.parse_args([flag, good]), attr) == int(good)
+        for bad in ("70000", "-1", "abc"):
+            try:
+                srv.parse_args([flag, bad])
+            except SystemExit as exc:
+                assert exc.code == 2, (flag, bad, exc.code)
+            else:
+                raise AssertionError(f"{flag} accepted {bad}")
+    print("PORT_FLAGS_OK")
+
+    # A schema error in a --config overlay names the overlay, not the file it
+    # replaces (#2027), for every kind of schema error.
+    real_cfg5 = srv.CONFIG_FILE
+    with tempfile.TemporaryDirectory() as overlay_dir:
+        try:
+            for index, (payload, needle) in enumerate(
+                (
+                    ({"version": 1, "port": 70000}, "unknown section"),
+                    ({"version": 2}, "not supported"),
+                    (
+                        {"version": 1, "economy": {"MARKET_ORDER_TTL_SECONDS": -5}},
+                        "MARKET_ORDER_TTL_SECONDS",
+                    ),
+                )
+            ):
+                overlay_bad = os.path.join(overlay_dir, f"bad_overlay_{index}.json")
+                write_text(overlay_bad, _json.dumps(payload))
+                srv.CONFIG_FILE = overlay_bad
+                try:
+                    srv._apply_config()
+                except srv.config_schema.ConfigError as exc:
+                    assert str(exc).startswith(f"bad_overlay_{index}.json:"), exc
+                    assert needle in str(exc), exc
+                else:
+                    raise AssertionError(f"bad overlay accepted: {payload}")
+        finally:
+            srv.CONFIG_FILE = real_cfg5
+    print("CONFIG_ERROR_FILE_OK")
+
+    # An empty TEXTMMO_GM_HOST falls back to loopback (#2025).
+    with tempfile.TemporaryDirectory() as probe_data:
+        probe_env = dict(os.environ)
+        probe_env["TEXTMMO_DATA_DIR"] = probe_data
+        probe_env["TEXTMMO_GM_HOST"] = ""
+        probe = srv.subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, %r); import server; "
+                "print(repr(server.GM_HOST))" % ROOT,
+            ],
+            capture_output=True,
+            text=True,
+            env=probe_env,
+        )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip().splitlines()[-1] == "'127.0.0.1'", probe.stdout
+    print("GM_HOST_FALLBACK_OK")
+
+    # A failed bind exits 1, so a supervisor sees that nothing started
+    # (#2024).
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    held = str(holder.getsockname()[1])
+    try:
+        for held_flag in (["--port", held], ["--gm-port", held]):
+            with tempfile.TemporaryDirectory() as bind_data:
+                failed = srv.subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(ROOT, "server.py"),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "0",
+                        "--http-port",
+                        "0",
+                        "--gm-port",
+                        "0",
+                        *held_flag,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, TEXTMMO_DATA_DIR=bind_data),
+                    timeout=120,
+                )
+            assert failed.returncode == 1, (held_flag, failed.stdout)
+            assert "Could not start server" in failed.stdout, failed.stdout
+    finally:
+        holder.close()
+    print("FAILED_BIND_EXIT_OK")
 
     # market stall + cancel share one case-insensitive identity (#192 market)
     caseseller = mkplayer("CaseSeller", 50029, room="market")

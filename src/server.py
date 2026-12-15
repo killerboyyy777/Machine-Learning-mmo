@@ -201,7 +201,7 @@ PORT = 8765
 # ws://server:8767 inside the docker network (#71); the GM port is NOT
 # published to the host by default, so the loopback-only posture holds
 # for non-compose runs unchanged.
-GM_HOST = os.environ.get("TEXTMMO_GM_HOST", "127.0.0.1")
+GM_HOST = os.environ.get("TEXTMMO_GM_HOST") or "127.0.0.1"
 GM_PORT = 8767
 
 HP_REGEN_AMOUNT = 2
@@ -735,7 +735,8 @@ def _apply_config(required=False):
     g = globals()
     # Materialize first: a file that fails halfway must not leave the
     # process with half of its overrides applied.
-    for entry, value in list(config_schema.entries("server", cfg)):
+    label = os.path.basename(CONFIG_FILE)
+    for entry, value in list(config_schema.entries("server", cfg, label)):
         if entry.name not in g:
             raise config_schema.ConfigError(
                 f"{os.path.basename(CONFIG_FILE)}: {entry.name} is in the "
@@ -21440,6 +21441,16 @@ def parse_args(argv=None):
     (TEXTMMO_GM_HOST=0.0.0.0 opts into docker-network reachability, #71)."""
     import argparse
 
+    def port_number(value):
+        """Same range check as start.py's launcher type (#1937, #2009)."""
+        try:
+            port = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid port: {value!r}") from None
+        if not 0 <= port <= 65535:
+            raise argparse.ArgumentTypeError(f"port must be 0-65535, got {port}")
+        return port
+
     ap = argparse.ArgumentParser(description="Text MMO engine.")
     ap.add_argument(
         "--host",
@@ -21448,10 +21459,12 @@ def parse_args(argv=None):
         "(default 0.0.0.0; use 127.0.0.1 for "
         "localhost-only training without firewall prompts)",
     )
-    ap.add_argument("--port", type=int, default=PORT, help="game port")
+    ap.add_argument("--port", type=port_number, default=PORT, help="game port")
     ap.add_argument("--http-host", default=HTTP_HOST, help="dashboard bind address")
-    ap.add_argument("--http-port", type=int, default=HTTP_PORT, help="dashboard port")
-    ap.add_argument("--gm-port", type=int, default=GM_PORT, help="GM port")
+    ap.add_argument(
+        "--http-port", type=port_number, default=HTTP_PORT, help="dashboard port"
+    )
+    ap.add_argument("--gm-port", type=port_number, default=GM_PORT, help="GM port")
     ap.add_argument(
         "--metrics",
         action="store_true",
@@ -21532,5 +21545,10 @@ if __name__ == "__main__":
             raise SystemExit(2) from None
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, OSError) as e:
+    except KeyboardInterrupt:
+        pass
+    except OSError as e:
+        # A failed bind means no listener ever started, so the exit code has
+        # to say so to a supervisor (#2024).
         print(f"Could not start server: {e}")
+        raise SystemExit(1) from None
