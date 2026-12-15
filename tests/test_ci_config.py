@@ -1032,6 +1032,12 @@ def test_automerge_uses_a_public_repo_trigger():
         "github.event.workflow_run.pull_requests[0].number",
     ):
         assert token in gate, token
+    # The gate holds a write token, so every condition must be AND-joined:
+    # an OR would let a failed Tests run through.
+    lines = [line.strip() for line in gate.splitlines() if line.strip()]
+    assert all(line.endswith("&&") for line in lines[:-1]), gate
+    assert not lines[-1].endswith("&&"), gate
+    assert not any("||" in line for line in lines), gate
     disabled = re.sub(
         r"^    if: >-\n(?:      .+\n)+",
         "    if: false\n",

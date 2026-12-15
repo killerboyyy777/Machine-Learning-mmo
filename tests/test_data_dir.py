@@ -244,10 +244,15 @@ def test_console_launcher_uses_caller_cwd():
 
 def test_repo_root_checkpoints_are_ignored():
     # DATA_DIR defaults to the current directory, so a run from the repo root
-    # writes the JSON checkpoints beside this file (#1891).
-    patterns = (ROOT.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
-    for name in ("/ml_weights.json", "/ml_best.json"):
-        assert name in patterns, name
+    # writes the JSON checkpoints beside this file (#1891). Ask git instead of
+    # matching pattern lines: a later negation keeps the lines but un-ignores.
+    for name in ("ml_weights.json", "ml_best.json"):
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", name],
+            cwd=ROOT.parent,
+            check=False,
+        )
+        assert result.returncode == 0, f"git does not ignore {name}"
     print("CHECKPOINT_IGNORE_OK")
 
 

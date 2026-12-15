@@ -4,6 +4,9 @@ Run from the repo root:  python tests/test_smoke_bundle.py
 """
 
 import importlib.util
+import json
+import os
+import shutil
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -163,6 +166,64 @@ def test_shutdown_checks_run_on_windows():
     print("SMOKE_SHUTDOWN_CHECKS_OK")
 
 
+def test_run_checks_shutdown_on_windows():
+    # #1935: run() must call check_shutdown, not only the helper, or the
+    # Windows guards can come back without a failing test.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "data").mkdir()
+        bundle = root / "bundle.zip"
+        bundle.write_bytes(b"")
+
+        class Temp:
+            def __enter__(self):
+                return str(root)
+
+            def __exit__(self, *exc):
+                return False
+
+        config = root / "data" / "server_config.json"
+        config.write_text(
+            json.dumps({"limits": {"MAX_PLAYERS_PER_ROOM": 13}}), encoding="utf-8"
+        )
+
+        def exercise(code, saved, want):
+            shutil.rmtree(root / "work", ignore_errors=True)
+            scores = root / "data" / "scores.json"
+            if saved:
+                scores.write_text("{}", encoding="utf-8")
+            elif scores.exists():
+                scores.unlink()
+            with (
+                mock.patch.object(smoke, "check_ports_free"),
+                mock.patch.object(
+                    smoke, "tempfile", SimpleNamespace(TemporaryDirectory=Temp)
+                ),
+                mock.patch.object(smoke.zipfile, "ZipFile"),
+                mock.patch.object(smoke, "find_exe", lambda root: Path("bundle.exe")),
+                mock.patch.object(smoke, "start_bundle", lambda *args: object()),
+                mock.patch.object(smoke, "wait_until_ready"),
+                mock.patch.object(
+                    smoke, "config_edit", lambda *args: (200, {"ok": True})
+                ),
+                mock.patch.object(smoke, "stop", lambda proc: code),
+                mock.patch.object(
+                    smoke, "os", SimpleNamespace(name="nt", environ=os.environ)
+                ),
+            ):
+                try:
+                    smoke.run(bundle)
+                except RuntimeError as exc:
+                    assert want in str(exc), (code, saved, str(exc))
+                else:
+                    assert want is None, (code, saved)
+
+        exercise(1, True, "stop cleanly")
+        exercise(0, False, "scores.json")
+        exercise(0, True, None)
+    print("SMOKE_RUN_SHUTDOWN_OK")
+
+
 if __name__ == "__main__":
     test_windows_launch_retries_transient_denial()
     test_posix_launch_does_not_retry()
@@ -170,3 +231,4 @@ if __name__ == "__main__":
     test_windows_stop_requests_a_console_break()
     test_windows_stop_force_kills_a_hung_bundle()
     test_shutdown_checks_run_on_windows()
+    test_run_checks_shutdown_on_windows()
