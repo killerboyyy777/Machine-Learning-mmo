@@ -487,7 +487,7 @@ def read_farm_state(weights, model_steps, window):
         # A zero window is zero tolerance (an exact match), not one step.
         if 0 <= saved - int(model_steps) <= max(0, int(window)):
             return saved, int(state.get("last_save_step", -1))
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         pass
     return None
 
