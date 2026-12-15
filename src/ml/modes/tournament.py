@@ -131,18 +131,19 @@ def load_state(path=None):
     """
     path = path or STATE_FILE
     data, error = _read_state_file(path)
+    if error is None and data is not None and not isinstance(data, dict):
+        error = f"not an object ({type(data).__name__})"
     if error is not None:
         print(f"Warning: could not load tournament state {path}: {error}")
-        backup, backup_error = _read_state_file(path + ".1")
-        if backup is None:
-            return new_state()
-        # A torn primary keeps the standings only in the previous copy;
-        # starting a new season would discard them (#1968).
-        print(f"Warning: tournament state {path} recovered from {path}.1")
-        data = backup
-    if data is None:
-        return new_state()
-        print(f"Warning: tournament state {path} is not an object; starting fresh")
+        backup, _ = _read_state_file(path + ".1")
+        if isinstance(backup, dict):
+            # A torn primary keeps the standings only in the previous copy;
+            # starting a new season would discard them (#1968).
+            print(f"Warning: tournament state {path} recovered from {path}.1")
+            data = backup
+        else:
+            data = None
+    if not isinstance(data, dict):
         return new_state()
     if "version" in data:
         version = data["version"]
@@ -196,13 +197,16 @@ def save_state(state, path=None):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if os.path.exists(path):
-            # Keep the previous copy: a torn replace would otherwise reset
-            # the season on the next load (#1968). Copy aside first so a
-            # failed copy cannot destroy the last readable backup.
+        if isinstance(existing, dict):
+            # Rotate only a readable primary: after a backup recovery the
+            # primary is still torn, and copying it over .1 would destroy the
+            # only good copy (#1968).
             backup_tmp = path + ".1.tmp"
             try:
-                shutil.copyfile(path, backup_tmp)
+                with open(path, "rb") as source, open(backup_tmp, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
                 os.replace(backup_tmp, path + ".1")
             except OSError:
                 try:

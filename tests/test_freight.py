@@ -825,6 +825,10 @@ def _recovery_keeps_large_escrow():
         money = srv._freight_recovery_money(row)
         assert money["fee"] == fee, (fee, money)
         assert money["deposit"] == row["deposit"], (fee, money)
+    # A lost contract refunds fee + deposit + bonus, past one field's bound.
+    rich = {"fee": 100000, "deposit": 25000, "bonus": 100000, "refund": 225000}
+    money = srv._freight_recovery_money(rich)
+    assert money["refund"] == 225000, money
     # A row whose deposit does not match its fee still recovers nothing.
     assert srv._freight_recovery_money({"fee": 5000, "deposit": 1}) == {
         "fee": 0,

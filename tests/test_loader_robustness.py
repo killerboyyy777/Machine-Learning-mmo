@@ -689,6 +689,7 @@ def test_torn_collections_try_backup(tmp):
         ("guild tombstones", srv._decode_guilds, "tombstones"),
         ("guild transfers", srv._decode_guilds, "transfers"),
         ("guild transfer stats", srv._decode_guilds, "transfer_stats"),
+        ("guild transfer incoming", srv._decode_guilds, "transfer_incoming"),
         ("trust reported", srv._decode_trust, "reported"),
     ):
         torn = {"version": 1, "guilds": {}, "receivers": {}, key: "torn"}

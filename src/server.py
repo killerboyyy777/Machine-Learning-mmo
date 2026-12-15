@@ -3560,11 +3560,21 @@ def _normalize_freight_record(row):
     rec["id"] = _finite_int(rec.get("id") or 0)
     if rec["id"] is None or rec["id"] <= 0:
         return None
-    for key in ("fee", "deposit", "bonus", "refund"):
+    for key in ("fee", "deposit", "bonus"):
         value = _finite_int(rec.get(key) or 0, minimum=0, maximum=FREIGHT_MAX_GOLD)
         if value is None:
             return None
         rec[key] = value
+    # A lost contract refunds fee + deposit + bonus, so the refund bound is
+    # that sum, not one field's bound (#1964).
+    refund = _finite_int(
+        rec.get("refund") or 0,
+        minimum=0,
+        maximum=rec["fee"] + rec["deposit"] + rec["bonus"],
+    )
+    if refund is None:
+        return None
+    rec["refund"] = refund
     for key in ("bonus_until", "posted_at", "expires_at", "delivered_at", "lost_at"):
         value = _finite_number(rec.get(key) or 0)
         if value is None:
@@ -3655,9 +3665,17 @@ def _freight_recovery_money(row):
     # recovery bound must match it or legitimate escrow is forfeited (#1964).
     money = {
         key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_MAX_GOLD)
-        for key in ("fee", "deposit", "bonus", "refund")
+        for key in ("fee", "deposit", "bonus")
     }
     if any(value is None for value in money.values()):
+        return {key: 0 for key in ("fee", "deposit", "bonus", "refund")}
+    # A lost contract refunds fee + deposit + bonus, past one field's bound.
+    money["refund"] = _finite_int(
+        row.get("refund"),
+        minimum=0,
+        maximum=money["fee"] + money["deposit"] + money["bonus"],
+    )
+    if money["refund"] is None:
         return {key: 0 for key in money}
     expected = max(1, money["fee"] * FREIGHT_DEPOSIT_PCT // 100) if money["fee"] else 0
     if money["deposit"] != expected:
@@ -4019,6 +4037,8 @@ def _decode_guilds(data, source, path):
     if _torn_collection(data, "transfers", dict, source):
         return durable_state.RETRY
     if _torn_collection(data, "transfer_stats", dict, source):
+        return durable_state.RETRY
+    if _torn_collection(data, "transfer_incoming", dict, source):
         return durable_state.RETRY
     guilds = {}
     duplicates = []
