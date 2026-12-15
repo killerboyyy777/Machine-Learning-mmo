@@ -267,6 +267,20 @@ def test_cli_fast_reports_fingerprint():
         )
         assert absent.returncode == 1, absent.stdout
         assert "cannot read transcript" in absent.stderr, absent.stderr
+
+        bad = os.path.join(tmp, "bad.jsonl")
+        with open(bad, "wb") as fh:
+            fh.write(b"{}\n\xff\n")
+        corrupt = subprocess.run(
+            [sys.executable, "-m", "ml.replay", bad, "--fast"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert corrupt.returncode == 1, corrupt.stdout
+        assert "cannot read transcript" in corrupt.stderr, corrupt.stderr
+        assert "Traceback" not in corrupt.stderr, corrupt.stderr
     print("REPLAY_CLI_OK")
 
 
