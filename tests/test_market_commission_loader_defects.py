@@ -418,12 +418,11 @@ def test_identical_duplicates_not_refunded(tmp):
     print("COMMISSION_DUPLICATE_REFUND_OK")
 
 
-def test_bounded_recovery_values(tmp):
-    """A rejected row refunds at most what the command path could hold (#2010, #2060)."""
-    market_path = os.path.join(tmp, "market.json")
-    now = time.time()
+def test_market_refund_bound(tmp):
+    """#2010: a rejected over-bound bid refunds at most MARKET_PRICE_MAX."""
+    path = os.path.join(tmp, "market.json")
     _write(
-        market_path,
+        path,
         {
             "version": srv.MARKET_VERSION,
             "orders": [],
@@ -433,29 +432,48 @@ def test_bounded_recovery_values(tmp):
                     "buyer": "HugeBidder",
                     "item": ITEM,
                     "price": 10**400,
-                    "ts": now,
+                    "ts": time.time(),
                 }
             ],
         },
     )
     srv.SCORES.pop("hugebidder", None)
-    orders, bids = srv.load_market(market_path)
+    orders, bids = srv.load_market(path)
     assert bids == [], bids
     assert srv.get_score_entry("HugeBidder")["gold_bank"] == srv.MARKET_PRICE_MAX
-    commission_path = os.path.join(tmp, "commissions.json")
+    print("MARKET_REFUND_BOUND_OK")
+
+
+def test_commission_refund_bound(tmp):
+    """#2060: an over-bound bounty refunds at most COMMISSION_MAX_GOLD."""
+    path = os.path.join(tmp, "commissions.json")
     over = _commission(
         802,
         poster="GoldPoster",
         reward_gold=srv.COMMISSION_MAX_GOLD + 1,
         escrow=srv.COMMISSION_MAX_GOLD + 1,
     )
-    _write(
-        commission_path,
-        {"version": srv.COMMISSIONS_VERSION, "commissions": [over]},
-    )
+    _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [over]})
     srv.SCORES.pop("goldposter", None)
-    assert srv.load_commissions(commission_path) == {}
+    assert srv.load_commissions(path) == {}
     assert srv.get_score_entry("GoldPoster")["gold_bank"] == srv.COMMISSION_MAX_GOLD
+    # A standing row refunds the treasury, which rounds the amount.
+    standing = _commission(
+        805,
+        poster="Guild",
+        standing="rat",
+        reward_gold=srv.COMMISSION_MAX_GOLD + 1,
+        escrow=srv.COMMISSION_MAX_GOLD + 1,
+    )
+    _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [standing]})
+    before = srv.tax_treasury
+    assert srv.load_commissions(path) == {}
+    assert srv.tax_treasury >= before
+    print("COMMISSION_REFUND_BOUND_OK")
+
+
+def test_commission_post_gold_cap(tmp):
+    """#2060: the post path refuses a gold reward past the cap."""
     poster = srv.Player(
         ws=None,
         id=9310,
@@ -487,7 +505,7 @@ def test_bounded_recovery_values(tmp):
         ), SENT
     finally:
         srv.players.pop(poster.id, None)
-    print("MARKET_COMMISSION_RECOVERY_BOUND_OK")
+    print("COMMISSION_POST_GOLD_CAP_OK")
 
 
 def test_commission_progress_shape(tmp):
@@ -534,6 +552,58 @@ def test_commission_progress_shape(tmp):
     print("COMMISSION_PROGRESS_SHAPE_OK")
 
 
+def test_commission_sibling_sync(tmp):
+    """A bad sibling progress count does not abort a fill (#2061)."""
+    saved = srv._commissions
+    filler = srv.Player(
+        ws=None,
+        id=9311,
+        name="SibFiller",
+        logged_in=True,
+        hp=20,
+        max_hp=20,
+        room=srv.GUILD_ROOM,
+        gold=0,
+        inventory=[],
+    )
+    srv.players[filler.id] = filler
+    now = time.time()
+    srv.get_score_entry("SibFiller")["kills_by_npc"] = {"giant rat": [now]}
+    srv._commissions = {
+        900: {
+            "id": 900,
+            "poster": "SibPoster",
+            "target": "rat",
+            "required_kills": 1,
+            "reward_gold": 10,
+            "reward_xp": 0,
+            "escrow": 10,
+            "status": "open",
+            "created_ts": now - 10,
+        },
+        901: {
+            "id": 901,
+            "poster": "OtherPoster",
+            "target": "giant",
+            "required_kills": 1,
+            "reward_gold": 1,
+            "reward_xp": 0,
+            "escrow": 1,
+            "status": "open",
+            "created_ts": now - 10,
+            "progress": {"sibfiller": "junk"},
+        },
+    }
+    try:
+        asyncio.run(srv.cmd_commission_fill(filler, {"commission_id": 900}))
+        assert srv._commissions[900]["status"] == "completed", srv._commissions[900]
+        assert srv._commissions[901]["progress"] == {"sibfiller": "junk"}
+    finally:
+        srv._commissions = saved
+        srv.players.pop(filler.id, None)
+    print("COMMISSION_SIBLING_SYNC_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,8 +614,11 @@ def main():
             test_future_market_rows(tmp)
             test_commission_runtime_fields(tmp)
             test_identical_duplicates_not_refunded(tmp)
-            test_bounded_recovery_values(tmp)
+            test_market_refund_bound(tmp)
+            test_commission_refund_bound(tmp)
+            test_commission_post_gold_cap(tmp)
             test_commission_progress_shape(tmp)
+            test_commission_sibling_sync(tmp)
     finally:
         _restore()
     print("ALL_MARKET_COMMISSION_DEFECTS_OK")

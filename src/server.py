@@ -6250,6 +6250,16 @@ def _refund_commission_row(row, claim=None):
         return None
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
         return None
+    if escrow > COMMISSION_MAX_GOLD:
+        # A corrupted row or a lowered cap can leave escrow past the bound.
+        # The excess was never real escrow the command path could hold, so
+        # say what is dropped instead of minting it.
+        print(
+            f"Warning: commission #{row.get('id')} escrow {escrow} is past the "
+            f"cap; refunding {COMMISSION_MAX_GOLD}",
+            flush=True,
+        )
+        escrow = COMMISSION_MAX_GOLD
     if row.get("standing"):
         # A standing bounty was funded by the treasury, not a player, so its
         # escrow goes back there and there is no durable claim to keep.
@@ -6258,9 +6268,7 @@ def _refund_commission_row(row, claim=None):
     entry = get_score_entry(poster)
     if claim is not None and _recovery_claimed(entry, claim):
         return claim
-    # The loader rejects an escrow past COMMISSION_MAX_GOLD (#2060), and the
-    # post path never escrows more, so a rejected row cannot have held more.
-    entry["gold_bank"] = entry.get("gold_bank", 0) + min(escrow, COMMISSION_MAX_GOLD)
+    entry["gold_bank"] = entry.get("gold_bank", 0) + escrow
     if claim is not None:
         _recovery_record(entry, claim)
     mark_scores_dirty()
@@ -8276,7 +8284,10 @@ def _treasury_refund(amount):
     expire cycle (#1595).
     """
     global tax_treasury, tax_sunk_lifetime
-    if amount <= 0:
+    # A persisted amount past the double range would raise OverflowError in
+    # round(); it cannot be real principal, so treat it as unusable.
+    amount = _finite_number(amount)
+    if amount is None or amount <= 0:
         return
     banked = min(amount, max(0.0, TREASURY_RESERVE - tax_treasury))
     sunk = round(amount - banked, 2)
@@ -10488,15 +10499,15 @@ async def cmd_commission_post(player, msg):
     target = (msg.get("target") or "").strip().lower()
     try:
         required_kills = int(msg.get("required_kills") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         required_kills = 0
     try:
         reward_gold = int(msg.get("reward_gold") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reward_gold = 0
     try:
         reward_xp = int(msg.get("reward_xp") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reward_xp = 0
     if not target:
         # ML env posts with no args; default to a simple rat bounty.
@@ -18675,7 +18686,16 @@ def _commission_progress(c):
     builders never mutate: the name resolves via a plain SCORES.get
     (get_score_entry would mint entries as a read side effect). Ties
     resolve to the earliest leader (dict insertion order)."""
-    prog = c.get("progress") or {}
+    prog = c.get("progress")
+    prog = (
+        {
+            hunter: count
+            for hunter, count in prog.items()
+            if isinstance(count, int) and not isinstance(count, bool)
+        }
+        if isinstance(prog, dict)
+        else {}
+    )
     required = c.get("required_kills", 0)
     if not prog:
         return {"leader": None, "kills": 0, "required": required}
