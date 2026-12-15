@@ -120,6 +120,7 @@ import os
 
 import ml.ml_botfarm as botfarm
 import ml.ml_client as client
+import ml.runlog as runlog
 from ml.conductor import soak
 
 print("PROBE " + json.dumps({
@@ -128,6 +129,7 @@ print("PROBE " + json.dumps({
         botfarm.BEST_FILE,
         client.WEIGHTS_FILE,
         soak.default_checkpoint(),
+        runlog.default_root(),
     ],
     "data": os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd(),
     "package": os.path.dirname(os.path.dirname(os.path.abspath(botfarm.__file__))),
