@@ -1135,6 +1135,32 @@ def expired_bid_refunded_once():
             assert (
                 srv.get_score_entry("ExpiredBidder")["gold_bank"] == 100
             ), "paid twice"
+
+            # Cancel takes the same journal path and refunds the purse.
+            canceller = srv.Player(
+                ws=None, id=97501, name="CancelBidder", logged_in=True, room="market"
+            )
+            srv.players[canceller.id] = canceller
+            srv.add_member(canceller)
+            try:
+                srv.market_bids.append(
+                    {
+                        "id": 502,
+                        "buyer": "CancelBidder",
+                        "item": _item(),
+                        "price": 50,
+                        "ts": now,
+                    }
+                )
+                asyncio.run(srv.cmd_market_cancel(canceller, {"id": 502}))
+                assert srv.market_bids == [], srv.market_bids
+                assert canceller.gold == 50, canceller.gold
+                cancel_entry = srv.get_score_entry("CancelBidder")
+                assert len(cancel_entry.get(srv.RECOVERY_CLAIMS_KEY, [])) == 1
+            finally:
+                srv.remove_member(canceller)
+                srv.players.pop(canceller.id, None)
+                srv.SCORES.pop("cancelbidder", None)
             print("EXPIRED_BID_REFUND_ONCE_OK")
         finally:
             (
@@ -1163,6 +1189,7 @@ def terminal_commission_escrow_refunded():
             srv._commission_counter,
             srv._last_commission_prune,
             srv.tax_treasury,
+            srv.tax_sunk_lifetime,
         )
         saved_scores = dict(srv.SCORES)
         saved_applied = dict(srv._RECOVERY_APPLIED)
@@ -1197,13 +1224,15 @@ def terminal_commission_escrow_refunded():
             # A standing bounty is treasury-funded: its leftover escrow goes
             # back to the treasury, not to a guild score entry.
             treasury = srv.tax_treasury
+            sunk = srv.tax_sunk_lifetime
             srv.SCORES.pop(srv.GUILD_POSTER.lower(), None)
             srv._commissions = {
                 73: dict(row, id=73, poster=srv.GUILD_POSTER, standing="wolf")
             }
             srv._last_commission_prune = 0.0
             assert srv.prune_commissions(now + srv.COMMISSION_TTL_SECONDS + 120) == 1
-            assert srv.tax_treasury >= treasury, srv.tax_treasury
+            gained = (srv.tax_treasury - treasury) + (srv.tax_sunk_lifetime - sunk)
+            assert gained == 10, gained
             assert srv.GUILD_POSTER.lower() not in srv.SCORES
             print("TERMINAL_COMMISSION_ESCROW_OK")
         finally:
@@ -1214,6 +1243,7 @@ def terminal_commission_escrow_refunded():
                 srv._commission_counter,
                 srv._last_commission_prune,
                 srv.tax_treasury,
+                srv.tax_sunk_lifetime,
             ) = saved
             srv.SCORES.clear()
             srv.SCORES.update(saved_scores)

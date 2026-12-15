@@ -1581,11 +1581,9 @@ def prune_commissions(now=None):
             COMMISSIONS_FILE, list(_commissions.values())
         ),
     )
-    if not recovery.write():
-        for cid, c in due:
-            _commissions[cid] = c
-        return 0
-    recovery.settle()
+    # A failed clean write stays pending in the store and pays on the next
+    # save, so the rows do not come back either way.
+    _COMMISSIONS_STORE.settle_recovery(recovery)
     mark_commissions_dirty()
     return len(due)
 
@@ -1644,16 +1642,17 @@ async def prune_market_orders(now=None):
         mark_scores_dirty()
         pruned += 1
     expired = [
-        (index, b)
-        for index, b in enumerate(list(market_bids))
+        b
+        for b in list(market_bids)
         if now - b.get("ts", now) > MARKET_ORDER_TTL_SECONDS
     ]
     if expired:
-        bids = [b for _index, b in expired]
-        for b in bids:
+        for b in expired:
             market_bids.remove(b)
-        if _settle_bid_refunds(bids):
-            for b in bids:
+        # A failed journal write stays pending in the store and pays on the
+        # next save, so the rows do not come back either way.
+        if _settle_bid_refunds(expired):
+            for b in expired:
                 buyer = _online_player(b.get("buyer", ""))
                 if buyer is not None:
                     await send(
@@ -1664,11 +1663,7 @@ async def prune_market_orders(now=None):
                         },
                     )
                     await send(buyer, stats_view(buyer))
-            pruned += len(bids)
-        else:
-            # Nothing was refunded, so the bids must not leave memory either.
-            for index, b in expired:
-                market_bids.insert(index, b)
+        pruned += len(expired)
     if pruned:
         mark_market_dirty()
     return pruned
@@ -5926,10 +5921,7 @@ def _settle_bid_refunds(bids):
         lambda claims: _settle_bid_rows(rows, claims),
         write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
     )
-    if not recovery.write():
-        return False
-    recovery.settle()
-    return True
+    return _MARKET_STORE.settle_recovery(recovery)
 
 
 def _decode_market(data, source, path):
@@ -15519,22 +15511,16 @@ async def cmd_market_cancel(player, msg):
                 return
             market_bids.remove(b)
             # Same journal as an expiry: the bid leaves market.json while the
-            # refund lands in scores.json (#1829).
-            if not _settle_bid_refunds([b]):
-                market_bids.append(b)
-                await send(
-                    player,
-                    {"type": "error", "text": "The market is busy; try again."},
-                )
-                return
+            # refund lands in scores.json (#1829). A failed clean write stays
+            # pending and pays on the next market save.
+            refunded = _settle_bid_refunds([b])
             mark_market_dirty()
-            await send(
-                player,
-                {
-                    "type": "message",
-                    "text": f"Cancelled bid #{oid} (escrow {b['price']} refunded).",
-                },
+            text = (
+                f"Cancelled bid #{oid} (escrow {b['price']} refunded)."
+                if refunded
+                else f"Cancelled bid #{oid} (escrow {b['price']} refunds on the next save)."
             )
+            await send(player, {"type": "message", "text": text})
             await send(player, stats_view(player))
             return
     await send(player, {"type": "error", "text": f"No order #{oid} of yours."})

@@ -391,6 +391,15 @@ class Store:
             self._set_blocked(True)
         return False
 
+    def settle_recovery(self, recovery):
+        """Clean a journaled file and pay it, retrying on the next save.
+
+        For a recovery started after open, such as an expiry or cancel
+        refund: a failed clean write is kept as pending, so the following
+        save finishes it before writing anything else.
+        """
+        return self._settle(recovery)
+
     def save(self, path=None, payload=None):
         adapter = self.adapter
         path = self._path(path)
