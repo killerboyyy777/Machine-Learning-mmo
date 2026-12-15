@@ -20052,19 +20052,7 @@ def start_dashboard():
                     if left <= 0:
                         raise TimeoutError("dashboard request timed out")
                     sock.settimeout(left)
-                    data = sock.recv_into(buffer)
-                    if not handler._raw_done:
-                        raw = handler._raw_headers
-                        raw += memoryview(buffer)[:data]
-                        end = raw.find(b"\r\n\r\n")
-                        if end < 0:
-                            end = raw.find(b"\n\n")
-                        if end >= 0:
-                            # Header block complete: stop recording so the
-                            # body is not kept.
-                            del raw[end:]
-                            handler._raw_done = True
-                    return data
+                    return sock.recv_into(buffer)
 
             # Detach the plain socket reader so only the deadline-aware one
             # is left on this socket.
@@ -20073,6 +20061,33 @@ def start_dashboard():
                 DeadlineRaw(),
                 io.DEFAULT_BUFFER_SIZE if self.rbufsize < 0 else self.rbufsize,
             )
+
+            class HeaderRecorder:
+                """Keeps the request line and header lines the parser reads.
+
+                Recording at the socket would miss a pipelined request already
+                sitting in the buffered reader, and could scan body bytes as
+                headers (#2063).
+                """
+
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def readline(self, *args):
+                    line = self._inner.readline(*args)
+                    if not handler._raw_done:
+                        handler._raw_headers += line
+                        if line in (b"\r\n", b"\n"):
+                            handler._raw_done = True
+                    return line
+
+                def read(self, *args):
+                    return self._inner.read(*args)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            self.rfile = HeaderRecorder(self.rfile)
 
         def handle_one_request(self):
             # A keep-alive connection starts a fresh request here, so the
@@ -20543,16 +20558,29 @@ def start_dashboard():
                     return
                 super().handle_error(request, client_address)
 
-        family = socket.AF_INET6 if ":" in str(HTTP_HOST) else socket.AF_INET
+        host = str(HTTP_HOST).strip("[]")
+        try:
+            infos = socket.getaddrinfo(
+                host, HTTP_PORT, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        except OSError:
+            infos = []
+        # Prefer IPv4 when the host resolves to both, so "localhost" keeps its
+        # old bind; an IPv6-only host gets AF_INET6 (#2066).
+        family = next(
+            (info[0] for info in infos if info[0] == socket.AF_INET),
+            infos[0][0] if infos else socket.AF_INET,
+        )
 
         class DashboardServer(BoundedThreadingHTTPServer):
-            # --http-host is a plain bind address, so an IPv6 host needs the
-            # matching family or getaddrinfo fails (#2066).
+            # --http-host is a plain bind address, so the family follows what
+            # it resolves to instead of always being AF_INET (#2066).
             address_family = family
 
-        httpd = DashboardServer((HTTP_HOST, HTTP_PORT), Handler)
+        httpd = DashboardServer((host, HTTP_PORT), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        print(f"Live dashboard: http://localhost:{HTTP_PORT}/")
+        shown = f"[{host}]" if ":" in host else "localhost"
+        print(f"Live dashboard: http://{shown}:{HTTP_PORT}/")
         return httpd
     except OSError as e:
         print(f"Warning: dashboard could not start on port {HTTP_PORT}: {e}")

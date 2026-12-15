@@ -567,9 +567,17 @@ def test_dashboard_unread_body_closes():
         assert data.startswith(b"HTTP/1.1 400"), data[:120]
         assert b"bad Content-Length" in data, data
 
-        # #2063: whitespace before a header colon is refused, because the
-        # stdlib parser silently drops that line and every line after it, so
-        # a Transfer-Encoding could vanish while a front end still honours it.
+    _with_dashboard(probe)
+    print("DASHBOARD_UNREAD_BODY_OK")
+
+
+def test_dashboard_header_spacing():
+    """#2063: whitespace before a header colon is refused, in order."""
+
+    def probe(port):
+        # The stdlib parser silently drops that line and every line after it,
+        # so a Transfer-Encoding could vanish while a front end still honours
+        # it.
         spaced = (
             b"POST /api/config HTTP/1.1\r\n"
             b"Host: 127.0.0.1\r\n"
@@ -585,8 +593,18 @@ def test_dashboard_unread_body_closes():
         assert b'"status": "ok"' not in data, data
         assert data.startswith(b"HTTP/1.1 400"), data[:120]
 
+        # A pipelined second request is recorded per request, not at the
+        # socket, so its bad header is caught too.
+        pipelined = (
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            b"GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n"
+        )
+        data = _raw_exchange(port, pipelined)
+        assert data.count(b"HTTP/1.1 ") == 2, data
+        assert b"HTTP/1.1 400" in data, data
+
     _with_dashboard(probe)
-    print("DASHBOARD_UNREAD_BODY_OK")
+    print("DASHBOARD_HEADER_SPACING_OK")
 
 
 def test_dashboard_config_encoding():
@@ -718,6 +736,7 @@ if __name__ == "__main__":
     test_gate_helpers()
     test_dashboard_framing_host_origin()
     test_dashboard_unread_body_closes()
+    test_dashboard_header_spacing()
     test_dashboard_config_encoding()
     test_dashboard_client_hangup()
     test_dashboard_ipv6_host()
