@@ -131,6 +131,10 @@ def test_pbt_event_counts_are_session_scoped():
         "pbt_reload": 1,
         "pbt_checkpoint": 0,
     }
+    # A rotated segment still holds this session's events (#1828).
+    with open(os.path.join(base, "metrics.jsonl.1"), "w") as f:
+        f.write(json.dumps({"event": "pbt_exploit", "session_id": "new"}) + "\n")
+    assert soak.count_metric_events(base, names, "new")["pbt_exploit"] == 2
     print("SOAK_PBT_EVENT_SCOPING_OK")
 
 

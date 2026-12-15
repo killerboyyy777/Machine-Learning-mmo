@@ -355,14 +355,45 @@ def test_failed_move_rolls_back():
         moves = cond.mixer.rebalance()
         assert len(moves) == 1, moves
         assert cond.mixer._floor_agents != before
-        cond.registry.mark_dead(moves[0][0])
+        move, old_floor, _new_floor = moves[0]
+        cond.registry.mark_dead(move)
         assert await cond._apply_moves(moves) == []
-        assert cond.mixer._floor_agents == before
+        # #1769: a dead row is dropped, never put back on its old floor.
+        assert move not in cond.mixer._floor_agents[old_floor]
         assert len(envs) == 4
         await cond.supervisor.stop_all()
 
     asyncio.run(scenario())
     print("FAILED_MOVE_ROLLBACK_OK")
+
+
+def test_failed_move_drops_dead_agent():
+    # #1769: a restart that fails after the task is popped marks the row
+    # dead; the mixer must not keep the corpse on the old floor.
+    cond = Conductor(
+        _tmp("dead-move"),
+        max_agents=2,
+        arrivals_per_minute=0,
+        resume=False,
+        floors=["f1", "f2"],
+        runners=[{"env_factory": lambda aid: _StepEnv(), "policy_fn": lambda o, a: 0}],
+    )
+
+    async def scenario():
+        cond.registry.register("m1", "linear")
+        assert await cond._maybe_start("m1")
+        cond.mixer.assign_one("m1", floor="f1")
+        cond._agent_slots["m1"] = lambda aid: (_ for _ in ()).throw(
+            RuntimeError("boom")
+        )
+        assert await cond._apply_moves([("m1", "f1", "f2")]) == []
+        await cond.supervisor.reap()
+        assert cond.registry.get("m1").alive is False
+        assert "m1" not in cond.mixer._floor_agents["f1"]
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("FAILED_MOVE_DEAD_AGENT_OK")
 
 
 def test_rebalance_survives_non_finite_reward():
@@ -387,4 +418,5 @@ if __name__ == "__main__":
     test_torch_mask_batch_compat()
     test_rebalance_moves_are_applied()
     test_failed_move_rolls_back()
+    test_failed_move_drops_dead_agent()
     print("ALL_AUDIT_FIXES_OK")

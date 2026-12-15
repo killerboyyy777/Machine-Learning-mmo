@@ -410,6 +410,12 @@ class Registry(RegistryBackend):
                 self.save_lineage(aid)
             self.prune_lineages()
 
+    def save_snapshot(self):
+        """Write registry.json only; lineage copies stay in save()."""
+        with self._lock:
+            data = self.snapshot()
+        self._store.write_snapshot(data)
+
     def lineage_dir(self, agent_id):
         """On-disk lineage record for one agent."""
         return self._store.lineage_dir(agent_id)
@@ -467,6 +473,18 @@ class Registry(RegistryBackend):
             if mode == "cell":
                 for entry in self._agents.values():
                     cp = self._store.remove_checkpoint(entry.checkpoint_path)
+                    if cp:
+                        removed.append(cp)
+                # A --no-resume start never loaded the snapshot, but the
+                # ladder promises to forget learned weights: also remove the
+                # checkpoints the persisted rows still reference (#1827).
+                for row in self._store.read_snapshot() or []:
+                    if not isinstance(row, dict):
+                        continue
+                    checkpoint = row.get("checkpoint")
+                    if not isinstance(checkpoint, str):
+                        continue
+                    cp = self._store.remove_checkpoint(checkpoint)
                     if cp:
                         removed.append(cp)
         return removed

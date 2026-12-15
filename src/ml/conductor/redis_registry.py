@@ -416,6 +416,10 @@ class RedisRegistry(RegistryBackend):
                     self.save_lineage(entry.agent_id)
             self.prune_lineages()
 
+    def save_snapshot(self):
+        """Rows already live in Redis, so a crash cannot lose them."""
+        return None
+
     def load(self, path=None):
         path = self._store.registry_path(path)
         agents = self._store.read_snapshot(path)

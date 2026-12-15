@@ -123,6 +123,10 @@ pbt2.register("b", {"lr": 0.01})
 pbt2.report("a", 5.0, episodes=2)
 pbt2.report("b", 5.2, episodes=2)  # gap 0.2 < 0.5
 assert pbt2.step() == []
+# Re-registering an existing member keeps its evolved state (#1766).
+pbt2.register("a", {"lr": 9.9})
+_member = pbt2.snapshot()["a"]
+assert _member["hparams"] == {"lr": 0.01} and _member["episodes"] == 2, _member
 print("PBT_MIN_DELTA_OK")
 
 # --- Conductor wiring: opt-in PBT, enroll + report + status ---

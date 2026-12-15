@@ -89,6 +89,14 @@ class RegistryBackend(ABC):
     def save(self, path=None):
         """Persist the registry and its lineages."""
 
+    def save_snapshot(self):
+        """Persist the row table without the lineage copies.
+
+        Called while a run is live, so a kill that skips unwinding still
+        leaves a resumable population; the full save() runs at shutdown.
+        """
+        self.save()
+
     @abstractmethod
     def load(self, path=None):
         """Restore persisted state."""
