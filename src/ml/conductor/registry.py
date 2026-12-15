@@ -41,6 +41,25 @@ def _is_number(value):
         return False
 
 
+def _bounded_nesting(value, limit=64):
+    """False when a JSON value nests deeper than limit.
+
+    A goal is a flat {axis: weight} object. A crafted, deeply nested one
+    still loads but cannot be re-serialized, which would wedge every later
+    save (#1939).
+    """
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > limit:
+            return False
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            stack.extend((child, depth + 1) for child in item)
+    return True
+
+
 def _accumulate_reward(total, value):
     """Add one episode reward, ignoring values the accumulator cannot keep.
 
@@ -183,6 +202,8 @@ def _entry_from_row(row, entry_cls=AgentEntry):
             raise TypeError(f"{name} must be a string or null")
     if goal is not None and not isinstance(goal, dict):
         raise TypeError("goal must be an object or null")
+    if goal is not None and not _bounded_nesting(goal):
+        raise TypeError("goal is nested too deeply")
     episodes = row.get("episodes", 0)
     if not _is_number(episodes):
         raise TypeError("episodes must be a number")

@@ -596,6 +596,7 @@ def test_redis_mutations_skip_torn_rows(tmp):
     junk = {"agent_id": "junk", "agent_type": "linear", "owner": ["owner-1"]}
     client.hset(backend._agents_key, "junk", json.dumps(junk))
     assert backend.claim_agent("junk", "owner-1") is False
+    assert "junk" not in backend.claimable_agents()
     assert json.loads(client.hget(backend._agents_key, "junk"))["owner"] == ["owner-1"]
     print("REDIS_TORN_MUTATIONS_OK")
 
@@ -1322,6 +1323,21 @@ def test_case_variant_ids_are_rejected(tmp):
     shared = RedisRegistry(os.path.join(tmp, "redis-case"), max_agents=5, client=client)
     shared.register("agent_y", "linear")
     expect_raises(ValueError, lambda: shared.register("AGENT_Y", "linear"))
+
+    snap = os.path.join(tmp, "redis-snapshot.json")
+    with open(snap, "w") as f:
+        json.dump(
+            {"agents": [dict(row, agent_id="agent_y"), dict(row, agent_id="AGENT_Y")]},
+            f,
+        )
+    empty = RedisRegistry(
+        os.path.join(tmp, "redis-load"), max_agents=5, client=FakeRedis()
+    )
+    with redirect_stdout(io.StringIO()) as out:
+        empty.load(snap)
+    assert "differs only by case" in out.getvalue(), out.getvalue()
+    assert [e.agent_id for e in empty.alive_agents()] == ["agent_y"]
+    assert empty._client.lrange(empty._order_key, 0, -1) == ["agent_y"]
     print("CASE_VARIANT_IDS_OK")
 
 

@@ -167,6 +167,10 @@ class RedisRegistry(RegistryBackend):
             if not isinstance(row, dict):
                 continue
             owner = row.get("owner")
+            if owner is not None and not isinstance(owner, str):
+                # Torn owner: claim_agent refuses it, so retrying forever
+                # would only burn the peer's scan (#1942).
+                continue
             if owner and self._client.exists(self._owner_key(owner)):
                 continue
             entry = _safe_entry(row)
@@ -498,22 +502,24 @@ class RedisRegistry(RegistryBackend):
                     self._store, entry, os.path.basename(path)
                 )
                 agent_id = entry.agent_id
+                torn = agent_id not in rows or _safe_entry(rows[agent_id]) is None
+                if torn:
+                    variant = case_variant_of(agent_id, rows)
+                    if variant is not None:
+                        print(
+                            f"Warning: {os.path.basename(path)}: skipping agent "
+                            f"{agent_id!r}, which differs only by case from "
+                            f"{variant!r}"
+                        )
+                        continue
+                    # A torn row must not mask the snapshot's good copy (#1813).
+                    data = _row(entry)
+                    self._put(agent_id, data)
+                    rows[agent_id] = data
                 if agent_id not in order:
                     # A row whose order entry was lost must be listed again.
                     self._client.rpush(self._order_key, agent_id)
                     order.add(agent_id)
-                if agent_id in rows and _safe_entry(rows[agent_id]) is not None:
-                    continue
-                variant = case_variant_of(agent_id, rows)
-                if variant is not None:
-                    print(
-                        f"Warning: {os.path.basename(path)}: skipping agent "
-                        f"{agent_id!r}, which differs only by case from "
-                        f"{variant!r}"
-                    )
-                    continue
-                # A torn row must not mask the snapshot's good copy (#1813).
-                self._put(agent_id, _row(entry))
             self._retire_history()
 
     def lineage_dir(self, agent_id):

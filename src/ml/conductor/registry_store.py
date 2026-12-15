@@ -56,7 +56,7 @@ def case_variant_of(agent_id, known_ids):
     """The known id that differs from this one only by case, or None.
 
     NTFS and APFS fold case, so two such ids would share one lineage
-    directory and overwrite each other, so the registry refuses the second
+    directory and overwrite each other; the registry refuses the second
     (#1941).
     """
     folded = agent_id.casefold()
@@ -211,7 +211,7 @@ class RegistryStore:
         try:
             with open(d / "goal.json", encoding="utf-8") as f:
                 goal = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             goal = {}
         try:
             with open(d / "parent_id") as f:
@@ -231,8 +231,11 @@ class RegistryStore:
         if not base.is_dir():
             return 0
         pruned = 0
+        known = {str(agent_id).casefold() for agent_id in known_ids}
         for child in base.iterdir():
-            if child.name not in known_ids:
+            # Compare folded: a re-registered variant writes the same
+            # directory under its old on-disk case (#1941).
+            if child.name.casefold() not in known:
                 shutil.rmtree(child, ignore_errors=True)
                 pruned += 1
         return pruned
