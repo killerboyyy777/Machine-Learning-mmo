@@ -771,8 +771,24 @@ class Conductor:
                         await heartbeat
                     except asyncio.CancelledError:
                         pass
+                    except Exception as e:
+                        # Defensive: a heartbeat task that dies for any
+                        # reason must not skip the release and the flush.
+                        self._log_metric(
+                            self.metrics.log, "heartbeat_error", error=str(e)[-300:]
+                        )
                 # Tasks are stopped, so a peer may resume these rows now.
-                self.registry.release_owner(self._owner_id)
+                try:
+                    self.registry.release_owner(self._owner_id)
+                except Exception as e:
+                    # A lost Redis connection fails the DELETE. The lease
+                    # lapses on its own, and the buffered metrics and the
+                    # lifecycle record still have to land (#2033).
+                    self._log_metric(
+                        self.metrics.log,
+                        "release_owner_error",
+                        error=str(e)[-300:],
+                    )
                 try:
                     self.metrics.flush()
                 except Exception:
