@@ -1428,6 +1428,10 @@ class TextMMOEnv:
             False  # refresh market snapshot after market actions
         )
         self._pending_arena = None  # queued arena command (enter/leave/status)
+        # Order ids this step already asked to cancel; the market snapshot
+        # only refreshes when the next step's market_list reply lands, so
+        # without this two cancels in a row target the same id (#1903).
+        self._cancelled_order_ids = set()
         # Per-step death economics (#68). The server already sends the whole
         # accounting on the death event; the env read only the counter, so a
         # formula had no way to ask what a death cost.
@@ -1605,8 +1609,16 @@ class TextMMOEnv:
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
+            # Fresh truth: an id cancelled earlier may be back (or gone).
+            self._cancelled_order_ids.clear()
         elif t == "party":
             self._state["party_info"] = event
+            members = event.get("members")
+            if isinstance(members, list):
+                # The roster is authoritative for the party size: a
+                # membership change does not send a stats event, so the
+                # stats mirror would stay stale (#1905).
+                self._state["party_size"] = max(1, len(members))
         elif t == "guild":
             payload = event or {}
             self._state["guild_name"] = str(
@@ -1811,6 +1823,10 @@ class TextMMOEnv:
         self._pending_gold_lost = 0.0
         self._pending_gold_dropped = 0.0
         self._pending_xp_lost = 0.0
+        # Commands queued by the last step of the old episode belong to it,
+        # not to the fresh one (#1899).
+        self._pending_market_list = False
+        self._pending_arena = None
         # No death yet this episode, so this equals steps (both start at
         # 0 and advance in lockstep until the first death resets it).
         # A bare 0 is ambiguous with "died this step", so disambiguate
@@ -2467,7 +2483,10 @@ class TextMMOEnv:
         if spent <= 0:
             return None
         gained = len(after) > len(inv_before) or set(after) - set(inv_before)
-        if gained or len(inv_before) >= INV_NAMES_CAP:
+        # At the display cap a bought item can be invisible (#1608), but a
+        # bid only escrows gold: no item is acquired, so leaving the purse
+        # is not a fill and must not book a negative market P&L (#1904).
+        if gained or (action == "market_buy" and len(inv_before) >= INV_NAMES_CAP):
             return {"side": "buy", "cost": spent}
         return None
 
@@ -2578,6 +2597,10 @@ class TextMMOEnv:
         cmd, refresh_market = self._plan_action(action)
         if refresh_market:
             self._pending_market_list = True
+        # Only the command path consumes an id: planning (the mask) must
+        # stay pure, so a second cancel after this one skips it (#1903).
+        if action == "market_cancel" and cmd is not None:
+            self._cancelled_order_ids.add(cmd["id"])
         return cmd
 
     def _action_cmd(self, action):
@@ -3161,15 +3184,27 @@ class TextMMOEnv:
             return {"cmd": "market_buy_order", "item": top.get("item"), "price": price}
         if action == "market_cancel":
             # Cancel our own cheapest standing order if we have any (asks
-            # first; bids need the market room, like server-side).
+            # first; bids need the market room, like server-side). Skip ids
+            # already cancelled this snapshot: the refresh reply is not
+            # back yet, so a second cancel would repeat the first id and
+            # error server-side (#1903).
             ms = s.get("market_state")
+            cancelled = self._cancelled_order_ids
             if ms and ms.get("orders"):
-                mine = [o for o in ms["orders"] if o.get("seller") == self.name]
+                mine = [
+                    o
+                    for o in ms["orders"]
+                    if o.get("seller") == self.name and o.get("id") not in cancelled
+                ]
                 if mine:
                     cheapest = min(mine, key=lambda o: o.get("price", 0))
                     return {"cmd": "market_cancel", "id": cheapest["id"]}
             if s.get("room_id") == "market" and ms and ms.get("bids"):
-                mine_b = [b for b in ms["bids"] if b.get("buyer") == self.name]
+                mine_b = [
+                    b
+                    for b in ms["bids"]
+                    if b.get("buyer") == self.name and b.get("id") not in cancelled
+                ]
                 if mine_b:
                     cheapest = min(mine_b, key=lambda b: b.get("price", 0))
                     return {"cmd": "market_cancel", "id": cheapest["id"]}
@@ -3310,9 +3345,21 @@ class TextMMOEnv:
             threshold = getattr(srv, "FLEE_THRESHOLD", 0.25)
             if hp < max_hp * threshold:
                 return {"cmd": "flee"}
-            party_size = max(1, int(s.get("party_size", 1) or 1))
             companion = s.get("companion") or {}
-            friendly = 1 + (party_size - 1)
+            # The server counts only party members in this room plus summoned
+            # companions (cmd_flee). Counting the whole party would keep an
+            # outnumbered agent in the fight (#1906).
+            friendly = 1
+            info = s.get("party_info") or {}
+            members = info.get("members") if isinstance(info, dict) else None
+            if isinstance(members, list):
+                roster = {
+                    str(m.get("name") or "").lower()
+                    for m in members
+                    if isinstance(m, dict) and m.get("name")
+                }
+                in_room = {str(n).lower() for n in (s.get("player_names") or []) if n}
+                friendly += len((roster - {self.name.lower()}) & in_room)
             if companion.get("summoned"):
                 friendly += 1
             if hostile_count > friendly:

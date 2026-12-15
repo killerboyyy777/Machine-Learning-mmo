@@ -91,8 +91,52 @@ def test_sidecar_write_is_atomic(tmp):
     finally:
         json.dump = real_dump
     assert checkpoint.read_farm_state(weights, 104, 0) == (104, 104)
-    assert not os.path.exists(checkpoint.sidecar_path(weights) + ".tmp")
+    assert not [n for n in os.listdir(tmp) if n.endswith(".tmp")]
     print("SIDECAR_ATOMIC_OK")
+
+
+def test_sidecar_temp_is_per_writer(tmp):
+    # #1909: two overlapping writes must not share one temp file.
+    import threading
+
+    weights = os.path.join(tmp, "concurrent.pt")
+    barrier = threading.Barrier(2)
+    seen = []
+    lock = threading.Lock()
+    real_dump = json.dump
+
+    def slow_dump(obj, fp, *args, **kwargs):
+        with lock:
+            seen.append(fp.name)
+        barrier.wait(5)
+        return real_dump(obj, fp, *args, **kwargs)
+
+    errors = []
+
+    def writer(steps):
+        try:
+            checkpoint.write_farm_state(weights, steps, model_steps=steps)
+        except BaseException as exc:
+            errors.append(exc)
+
+    json.dump = slow_dump
+    try:
+        threads = [threading.Thread(target=writer, args=(n,)) for n in (100, 150)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+    finally:
+        json.dump = real_dump
+    assert not errors, errors
+    assert len(seen) == 2, seen
+    assert len(set(seen)) == 2, seen
+    with open(checkpoint.sidecar_path(weights)) as handle:
+        payload = json.load(handle)
+    assert payload["steps"] in (100, 150), payload
+    assert payload["last_save_step"] == payload["steps"], payload
+    assert payload["model_steps"] == payload["steps"], payload
+    print("SIDECAR_PER_WRITER_OK")
 
 
 def test_rnd_stats_reconcile_once():
@@ -590,6 +634,7 @@ with tempfile.TemporaryDirectory() as folder:
     test_device_policy_without_torch()
     test_sidecar_window(folder)
     test_sidecar_write_is_atomic(folder)
+    test_sidecar_temp_is_per_writer(folder)
     test_default_weights_path_is_not_in_the_package(folder)
     test_rnd_stats_reconcile_once()
     test_frozen_dims()

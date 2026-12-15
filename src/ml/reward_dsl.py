@@ -319,6 +319,8 @@ class RewardFormula:
     def evaluate(self, signals):
         try:
             return _evaluate(self.tree, signals, self.text)
+        except RewardFormulaError:
+            raise
         except ZeroDivisionError:
             # A non-coder will divide by a count that is legitimately zero
             # (an empty party, no deaths yet). Zeroing the formula and
@@ -326,6 +328,13 @@ class RewardFormula:
             # lets the caller see it happened rather than guessing.
             self.zero_divisions += 1
             return 0.0
+        except (OverflowError, ValueError) as e:
+            # floor(inf) and ceil(nan) raise from the int conversion in the
+            # function table. Report them as this module's error instead of
+            # leaking a bare arithmetic exception (#1897).
+            raise RewardFormulaError(
+                self.text, None, f"cannot evaluate: {type(e).__name__}: {e}"
+            ) from e
 
 
 def _tree_depth(node):

@@ -521,12 +521,80 @@ def test_market_cancel_picks_cheapest():
         ],
         "bids": [],
     }
-    assert e._action_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
     e._state["market_state"]["orders"].append(
         {"id": 9, "seller": "Other", "item": "Gem", "price": 1}
     )
-    assert e._action_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
+    # #1903: the market snapshot has not refreshed yet, so the next cancel
+    # must take the next cheapest own order instead of repeating id 3.
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 5}
+    assert e._action_to_cmd("market_cancel") is None
+    # A fresh market event is new truth and re-enables the ids.
+    e._apply_event(
+        {"type": "market", "orders": e._state["market_state"]["orders"], "bids": []}
+    )
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
     print("MARKET_CANCEL_CHEAPEST_OK")
+
+
+def test_party_roster_updates_size():
+    # #1905: the party event carries the authoritative roster, and no stats
+    # event follows a membership change.
+    e = TextMMOEnv("PartyRoster")
+    e._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 3})
+    e._apply_event(
+        {"type": "party", "members": [{"name": "PartyRoster"}, {"name": "B"}]}
+    )
+    assert e._state["party_size"] == 2, e._state["party_size"]
+    assert len(e._state["party_info"]["members"]) == 2
+    print("PARTY_ROSTER_OK")
+
+
+def test_flee_counts_only_in_room_party():
+    # #1906: the server counts party members in this room, not the whole
+    # party, so a distant member must not keep an outnumbered agent in the
+    # fight.
+    e = TextMMOEnv("FleeCount")
+    e._state.update(hp=10, max_hp=10, party_size=4, npc_names=["Giant Rat"] * 3)
+    assert e._action_cmd("flee") == {"cmd": "flee"}
+    # Two party members actually in the room even the odds.
+    e._apply_event(
+        {
+            "type": "room",
+            "id": "town_square",
+            "exits": {},
+            "npcs": ["Giant Rat"] * 3,
+            "items": [],
+            "players": ["FleeCount", "Buddy", "Third"],
+        }
+    )
+    e._apply_event(
+        {
+            "type": "party",
+            "members": [
+                {"name": "FleeCount"},
+                {"name": "Buddy"},
+                {"name": "Third"},
+            ],
+        }
+    )
+    assert e._action_cmd("flee") is None
+    print("FLEE_IN_ROOM_PARTY_OK")
+
+
+def test_bid_at_inventory_cap_is_not_a_buy_fill():
+    # #1904: a bid escrows gold; at the display cap no item can appear, but
+    # that is not a purchase.
+    e = TextMMOEnv("BidCap")
+    e._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    e._state["gold"] = 90
+    assert e._detect_fill("market_buy_order", 100, list(e._state["inv_names"])) is None
+    # A real buy at the cap is still inferred from the spent gold.
+    assert e._detect_fill("market_buy", 100, list(e._state["inv_names"])) == {
+        "side": "buy",
+        "cost": 10,
+    }
+    print("BID_CAP_NOT_BUY_OK")
 
 
 def test_dead_socket_ends_masked_step():
@@ -1291,5 +1359,8 @@ test_env_goal_carriage()
 test_room_event_does_not_claim_other_party()
 test_level_up_updates_caps()
 test_market_cancel_picks_cheapest()
+test_party_roster_updates_size()
+test_flee_counts_only_in_room_party()
+test_bid_at_inventory_cap_is_not_a_buy_fill()
 test_dead_socket_ends_masked_step()
 print("ALL_ENV_PARSE_OK")

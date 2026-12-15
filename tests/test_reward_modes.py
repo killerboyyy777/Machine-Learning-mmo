@@ -710,4 +710,13 @@ except RewardFormulaError as e:
 assert compile_formula("+".join(["1"] * 50)).evaluate({}) == 50
 print("FLAT_CHAIN_DEPTH_OK")
 
+# --- 6: floor/ceil of a non-finite value is a formula error, not a crash ---
+for bad in ("floor(1e308*1e308)", "ceil(1e308*1e308-1e308*1e308)"):
+    try:
+        compile_formula(bad).evaluate({})
+        raise SystemExit(f"FAIL: {bad} evaluated")
+    except RewardFormulaError as e:
+        assert "cannot evaluate" in str(e), e
+print("NON_FINITE_FUNCTION_OK")
+
 print("ALL_REWARD_MODES_OK")

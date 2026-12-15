@@ -100,25 +100,45 @@ def load_transcript(path, agent_id=None, episode=None, incarnation=None):
     )
 
 
+def _playback_waits(steps):
+    """Chronological waits, attached to the step that advances the clock.
+
+    Playback order is trajectory order, and an overlapping transcript (two
+    agents, or a resumed agent from a pre-#1737 file) is not in elapsed
+    order, so consecutive values are not a clock. Walking the sorted
+    timestamps keeps the total wait equal to the trace span (#1907).
+    """
+    times = []
+    for index, step in enumerate(steps):
+        value = _finite(step.get("elapsed_s"))
+        if value is not None:
+            times.append((value, index))
+    times.sort()
+    waits = {}
+    for (earlier, _), (later, index) in zip(times, times[1:], strict=False):
+        if later > earlier:
+            waits[index] = later - earlier
+    return waits
+
+
 def play(steps, realtime=True, sleep=time.sleep, on_step=None):
     """Yield steps in order, waiting the recorded wall clock between them.
 
-    The wait is the delta between consecutive ``elapsed_s`` values, so a slow
-    consumer cannot drift the timeline. Non-positive delays are skipped, and
-    ``realtime=False`` skips every wait. ``sleep`` is injectable for tests.
+    Playback order is trajectory order, so the waits come from the sorted
+    timestamps rather than consecutive values (#1907): the total wait is the
+    trace span even when two timelines overlap. Non-positive gaps are
+    skipped, and ``realtime=False`` skips every wait. ``sleep`` is injectable
+    for tests.
 
     ``on_step`` sees each step after its wait. It cannot change the step or
     the world, which keeps playback informational.
     """
-    previous = None
-    for step in steps:
-        elapsed = _finite(step.get("elapsed_s"))
-        if realtime and previous is not None and elapsed is not None:
-            delay = elapsed - previous
-            if delay > 0:
-                sleep(delay)
-        if elapsed is not None:
-            previous = elapsed
+    steps = list(steps)
+    waits = _playback_waits(steps) if realtime else {}
+    for index, step in enumerate(steps):
+        delay = waits.get(index, 0.0)
+        if delay > 0:
+            sleep(delay)
         if on_step is not None:
             on_step(step)
         yield step
@@ -155,7 +175,10 @@ def replay_artifact(steps, source=None):
     """
     times = [_finite(step.get("elapsed_s")) for step in steps]
     times = [value for value in times if value is not None]
-    span = round(times[-1] - times[0], 6) if len(times) >= 2 else 0.0
+    # The span covers the whole trace: playback order is not elapsed order
+    # when two timelines overlap, so first and last are not the extremes
+    # (#1907).
+    span = round(max(times) - min(times), 6) if len(times) >= 2 else 0.0
     return {
         "schema_version": SCHEMA_VERSION,
         "source": source,

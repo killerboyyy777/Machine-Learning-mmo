@@ -185,4 +185,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (mismatch._rnd_mean, mismatch._rnd_var) == (0.0, 1.0)
 print("RND_TARGET_MISMATCH_OK")
 
+# --- #1908: a resume says when it overrides the requested --rnd-lr ---
+import contextlib  # noqa: E402
+import io  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "lr.pt")
+    TorchDQNAgent(rnd_lr=1e-3).save_weights(path)
+    resumed = TorchDQNAgent(rnd_lr=0.5)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert resumed.load_weights(path)
+    assert "restored rnd lr=0.001" in out.getvalue(), out.getvalue()
+    assert resumed.rnd_opt.param_groups[0]["lr"] == 1e-3
+print("RND_LR_DRIFT_OK")
+
 print("ALL_RND_OK")
