@@ -269,27 +269,31 @@ def test_refused_port_exits_nonzero():
 def test_bad_slot_prints_a_console_error():
     """An unknown --slot plugin fails on the console, not only in soak.log (#2054)."""
     with tempfile.TemporaryDirectory() as d:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                os.path.join(ROOT, "ml", "conductor", "soak.py"),
-                "--slot",
-                "nosuchplugin",
-                "--base-dir",
-                os.path.join(d, "run"),
-                "--duration",
-                "0",
-                "--status-every",
-                "0",
-                "--no-run-record",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            cwd=os.path.dirname(ROOT),
-        )
-    assert proc.returncode == 2, proc.returncode
-    assert "unknown agent plugin 'nosuchplugin'" in proc.stderr, proc.stderr
+        for spec, expected in (
+            ("nosuchplugin", "unknown agent plugin"),
+            ("linear:oops", "bad slot param"),
+        ):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(ROOT, "ml", "conductor", "soak.py"),
+                    "--slot",
+                    spec,
+                    "--base-dir",
+                    os.path.join(d, "run"),
+                    "--duration",
+                    "0",
+                    "--status-every",
+                    "0",
+                    "--no-run-record",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=os.path.dirname(ROOT),
+            )
+            assert proc.returncode == 2, (spec, proc.returncode)
+            assert expected in proc.stderr, (spec, proc.stderr)
     print("SOAK_BAD_SLOT_CONSOLE_OK")
 
 

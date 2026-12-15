@@ -81,8 +81,15 @@ def setup_file_logging(base_dir):
     faulthandler.dump_traceback_later(1800, repeat=True, file=logf)
 
     def _excepthook(t, v, tb):
-        logf.write("".join(traceback.format_exception(t, v, tb)))
-        logf.flush()
+        text = "".join(traceback.format_exception(t, v, tb))
+        # stderr is already teed into the log, so a crash shows on the
+        # console instead of dying silently in soak.log (#2054).
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - stderr may be gone at shutdown
+            logf.write(text)
+            logf.flush()
 
     sys.excepthook = _excepthook
     sys.stdout = _Tee(sys.stdout, logf)
