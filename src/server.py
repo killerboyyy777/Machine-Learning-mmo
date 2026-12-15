@@ -20700,12 +20700,16 @@ async def handle_connection(ws):
                 COMPANION_SUMMONED.discard(player.name.lower())
                 COMPANION_TARGETS.pop(player.name.lower(), None)
                 await _leave_party_on_disconnect(player)
-                # Carried gold is session-scoped, so a disconnect would
-                # otherwise destroy it. Park it in the bank, where offline
-                # refunds and GM grants already land, instead of the purse.
-                if player.gold > 0:
+                # Carried gold and items are session-scoped, so a disconnect
+                # would otherwise destroy them. Park them in the bank, where
+                # offline refunds and GM grants already land; login drains the
+                # item bank back into the pack.
+                if player.gold > 0 or player.inventory:
                     entry = get_score_entry(player.name)
-                    entry["gold_bank"] = entry.get("gold_bank", 0) + player.gold
+                    if player.gold > 0:
+                        entry["gold_bank"] = entry.get("gold_bank", 0) + player.gold
+                    if player.inventory:
+                        entry.setdefault("item_bank", []).extend(player.inventory)
                     mark_scores_dirty()
                 lvl = get_score_entry(player.name)["level"]
                 vlog(f"player {player.name} (lv{lvl}) disconnected")
@@ -20722,8 +20726,8 @@ async def _drain_connection_tasks(timeout=SHUTDOWN_CONNECTION_TIMEOUT):
 
     main() closes every player socket, and websockets' wait_closed() normally
     joins the handlers too, but a cancellation during that wait can leave them
-    running. The handler's finally banks carried gold into the score entry, so
-    saving without this join can persist before that credit (#1588).
+    running. The handler's finally banks carried gold and items into the score
+    entry, so saving without this join can persist before that credit (#1588).
     """
     pending = [
         t for t in _connection_tasks if t is not asyncio.current_task() and not t.done()
@@ -20876,7 +20880,7 @@ async def main():
                         await ws.close()
                     except Exception:
                         pass
-            # Give the handlers time to bank carried gold (#1588).
+            # Give the handlers time to bank carried gold and items (#1588).
             await _drain_connection_tasks()
             for t in bg_tasks:
                 t.cancel()
