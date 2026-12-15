@@ -867,6 +867,24 @@ def training_launch_check(folder):
     # A malformed request is refused before any process is built.
     code, body = srv._train_start({"agent": 1})
     assert code == 400 and "unknown field" in body["error"], (code, body)
+    # #2074: a bundle ships neither torch nor soak.py, so both launches are
+    # refused up front instead of starting a second server with their argv.
+    saved_frozen = srv._FROZEN
+    saved_popen = srv.subprocess.Popen
+
+    def refuse_spawn(argv, **kwargs):
+        raise AssertionError("a bundle must not spawn a child")
+
+    try:
+        srv._FROZEN = True
+        srv.subprocess.Popen = refuse_spawn
+        code, body = srv._train_start({})
+        assert code == 501 and "bundle" in body["error"], (code, body)
+        code, body = srv._agents_start({"plugin": "linear"})
+        assert code == 501 and "bundle" in body["error"], (code, body)
+    finally:
+        srv._FROZEN = saved_frozen
+        srv.subprocess.Popen = saved_popen
     # The read payload gates editing on the peer and hands out no host path.
     loop = srv._trainers_payload("127.0.0.1")
     lan = srv._trainers_payload("10.0.0.5")

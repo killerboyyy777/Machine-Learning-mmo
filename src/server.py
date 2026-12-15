@@ -19686,6 +19686,14 @@ def _train_start(body):
     global _train_proc, _train_meta
     if not isinstance(body, dict):
         return 400, {"ok": False, "error": "body must be a JSON object"}
+    if _FROZEN:
+        # A bundle ships neither torch nor the trainer script, so
+        # sys.executable would start a second server with trainer arguments
+        # (#2074).
+        return 501, {
+            "ok": False,
+            "error": "the bundle cannot start a trainer (it ships no torch)",
+        }
     package_root = dirname(abspath(__file__))
     try:
         if join(package_root, "ml") not in sys.path:
@@ -19864,6 +19872,13 @@ def _agents_start(body):
     name = body.get("plugin")
     if not isinstance(name, str) or not name.strip():
         return 400, {"ok": False, "error": "plugin is required"}
+    if _FROZEN:
+        # A bundle ships neither soak.py nor torch, so sys.executable would
+        # start a second server with conductor arguments (#2074).
+        return 501, {
+            "ok": False,
+            "error": "the bundle cannot start a conductor (it ships no soak.py)",
+        }
     try:
         agents = int(body.get("agents", 5))
         duration = float(body.get("duration", 300))
