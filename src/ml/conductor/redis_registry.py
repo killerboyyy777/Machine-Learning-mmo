@@ -5,10 +5,12 @@ prebuilt client can be passed instead, so tests need neither the package nor
 a server. Nothing imports this module unless the backend is selected.
 """
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -111,7 +113,58 @@ class RedisRegistry(RegistryBackend):
         self._lock_name = f"{self.prefix}:lock"
 
     def _lock(self):
-        return self._client.lock(self._lock_name, timeout=10, blocking_timeout=10)
+        # thread_local=False: the TTL watchdog extends the lock from another
+        # thread, and redis-py keeps the owner token in a threading.local by
+        # default, where the renewer cannot see it (#1974).
+        return self._client.lock(
+            self._lock_name, timeout=10, blocking_timeout=10, thread_local=False
+        )
+
+    @contextlib.contextmanager
+    def _renewing_lock(self):
+        """Hold the registry lock with its TTL renewed for long work.
+
+        ``save`` writes a snapshot, copies one checkpoint per history row
+        and prunes lineages while holding the lock, which easily outlasts
+        the lock's timeout. Without renewal the lock expires mid-section
+        and a peer mutates the shared hash under it (#1974).
+        """
+        lock = self._lock()
+        if not lock.acquire():
+            raise TimeoutError(f"could not acquire registry lock {self._lock_name!r}")
+        stop = threading.Event()
+        lost = threading.Event()
+
+        def renew():
+            interval = max(0.05, lock.timeout / 3.0)
+            while not stop.wait(interval):
+                try:
+                    lock.extend(lock.timeout, replace_ttl=True)
+                except Exception as exc:
+                    if type(exc).__name__ == "LockNotOwnedError":
+                        # A peer owns the lock now, so the rest of this
+                        # section is not exclusive. Surface it on exit.
+                        lost.set()
+                        return
+                    # A transient client error is not proof the lock is
+                    # gone; retry until stop. A lost lock reports itself
+                    # as LockNotOwnedError on a later attempt.
+                    continue
+
+        renewer = threading.Thread(target=renew, name="registry-lock", daemon=True)
+        renewer.start()
+        try:
+            yield lock
+        finally:
+            stop.set()
+            renewer.join(timeout=5)
+            try:
+                lock.release()
+            except Exception:
+                if not lost.is_set():
+                    raise
+        if lost.is_set():
+            raise RuntimeError("registry lock was lost during a long save")
 
     # A conductor keeps its claim on live rows through this lease. The key
     # outlives a crashed process by OWNER_TTL seconds, so a peer can adopt
@@ -467,7 +520,7 @@ class RedisRegistry(RegistryBackend):
         }
 
     def save(self, path=None):
-        with self._lock():
+        with self._renewing_lock():
             path = self._store.registry_path(path)
             data = self.snapshot()
             self._store.write_snapshot(data, path)

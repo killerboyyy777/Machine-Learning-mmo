@@ -66,15 +66,28 @@ def expect_raises(error, call):
 class FakeLock:
     def __init__(self):
         self.held = False
+        self.timeout = 10
+        self.extends = 0
 
-    def __enter__(self):
+    def acquire(self, blocking=True, blocking_timeout=None):
         if self.held:
             raise AssertionError("reentrant lock")
         self.held = True
+        return True
+
+    def release(self):
+        self.held = False
+
+    def extend(self, additional_time, replace_ttl=False):
+        self.extends += 1
+        return True
+
+    def __enter__(self):
+        self.acquire()
         return self
 
     def __exit__(self, *exc):
-        self.held = False
+        self.release()
         return False
 
 
@@ -88,6 +101,7 @@ class FakeRedis:
         self.strings = {}
 
     def lock(self, name, **kwargs):
+        self.lock_kwargs = kwargs
         return self.locks.setdefault(name, FakeLock())
 
     def set(self, name, value, ex=None, xx=False):
@@ -701,6 +715,147 @@ def test_redis_save_skips_non_dict_rows(tmp):
     assert [a["agent_id"] for a in data["agents"]] == ["good"], data
     assert backend.get("good") is not None
     print("REDIS_SAVE_NON_DICT_OK")
+
+
+def test_redis_save_renews_the_lock(tmp):
+    """#1974: a save longer than the lock TTL keeps its critical section."""
+    import time as _time
+    from ml.conductor.redis_registry import RedisRegistry
+
+    class ExpiringLock:
+        """Lock whose hold lapses after its timeout unless extended.
+
+        ``token_shared`` mirrors redis-py's ``thread_local``: with the
+        default a token is visible only to the thread that acquired, so an
+        extend from the renewer thread must fail like the real library.
+        """
+
+        def __init__(self, timeout, token_shared, lose=False):
+            self.timeout = timeout
+            self.token_shared = token_shared
+            self.lose = lose
+            self.expires = 0.0
+            self.owner = None
+            self.owner_thread = None
+            self.extends = 0
+            self._mu = threading.Lock()
+
+        def acquire(self, blocking=True, blocking_timeout=None):
+            deadline = _time.monotonic() + (
+                blocking_timeout if blocking_timeout is not None else 1.0
+            )
+            while True:
+                now = _time.monotonic()
+                with self._mu:
+                    if self.owner is None or self.expires <= now:
+                        self.owner = object()
+                        self.owner_thread = threading.current_thread()
+                        self.expires = now + self.timeout
+                        return True
+                if _time.monotonic() >= deadline:
+                    return False
+                _time.sleep(0.01)
+
+        def extend(self, additional_time, replace_ttl=False):
+            with self._mu:
+                if self.owner is None:
+                    raise AssertionError("extended an unheld lock")
+                if (
+                    not self.token_shared
+                    and threading.current_thread() is not self.owner_thread
+                ):
+                    raise RuntimeError("lock token is thread local")
+                if self.lose:
+                    raise LockNotOwnedError("lock was lost")
+                self.extends += 1
+                self.expires = _time.monotonic() + additional_time
+                return True
+
+        def release(self):
+            with self._mu:
+                self.owner = None
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+            return False
+
+    class LockNotOwnedError(Exception):
+        pass
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=3, client=client)
+    backend._lock()  # real construction, recorded by the fake client
+    shared = client.lock_kwargs.get("thread_local") is False
+    lock = ExpiringLock(timeout=0.3, token_shared=shared)
+    backend._lock = lambda: lock
+    backend.register("a", "linear")
+    real_save_lineage = backend._store.save_lineage
+
+    def slow_save_lineage(*args, **kwargs):
+        _time.sleep(1.0)
+        return real_save_lineage(*args, **kwargs)
+
+    backend._store.save_lineage = slow_save_lineage
+    saver = threading.Thread(target=backend.save)
+    saver.start()
+    _time.sleep(0.5)  # past the lock's TTL unless the save renewed it
+    started = _time.monotonic()
+    backend.register("b", "linear")
+    waited = _time.monotonic() - started
+    saver.join()
+    assert lock.extends >= 1, lock.extends
+    assert waited >= 0.3, waited
+
+    # A lock a peer took over is reported, not ignored.
+    lost = ExpiringLock(timeout=0.3, token_shared=True, lose=True)
+    backend._lock = lambda: lost
+    try:
+        backend.save()
+    except RuntimeError as exc:
+        assert "lost" in str(exc), exc
+    else:
+        raise AssertionError("a lost lock did not surface")
+    print("REDIS_LOCK_RENEWED_OK")
+
+
+def test_legacy_reward_overflow_is_rejected_at_load(tmp):
+    """#1975: a reconstruction that overflows must not persist Infinity."""
+    from ml.conductor.registry import Registry
+
+    base = os.path.join(tmp, "registry")
+    os.makedirs(base)
+    path = os.path.join(base, "registry.json")
+    row = {
+        "agent_id": "legacy",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 10,
+        "mean_reward": 1e308,
+        "alive": True,
+    }
+    with open(path, "w") as f:
+        json.dump({"agents": [row]}, f)
+    reg = Registry(base, max_agents=3)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        reg.load()
+    assert reg.get("legacy") is None
+    assert "skipping malformed" in out.getvalue(), out.getvalue()
+    reg.save()
+    with open(path) as f:
+        raw = f.read()
+    assert "Infinity" not in raw, raw
+    again = Registry(base, max_agents=3)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        again.load()
+    assert out.getvalue().strip() == "", out.getvalue()
+    print("LEGACY_REWARD_OVERFLOW_OK")
 
 
 def test_redis_capacity_count_tolerates_non_dict_row(tmp):
@@ -1746,6 +1901,8 @@ if __name__ == "__main__":
     test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
     test_redis_register_torn_row_is_skipped(tempfile.mkdtemp())
     test_redis_save_skips_non_dict_rows(tempfile.mkdtemp())
+    test_redis_save_renews_the_lock(tempfile.mkdtemp())
+    test_legacy_reward_overflow_is_rejected_at_load(tempfile.mkdtemp())
     test_redis_capacity_count_tolerates_non_dict_row(tempfile.mkdtemp())
     test_redis_role_pool_tolerates_broken_rows(tempfile.mkdtemp())
     test_decoder_requires_boolean_alive()

@@ -220,6 +220,11 @@ def _entry_from_row(row, entry_cls=AgentEntry):
         if not _is_number(mean_reward):
             raise TypeError("mean_reward must be a number")
         total_reward = mean_reward * episodes
+        if not _is_number(total_reward):
+            # A huge mean times the episode count overflows to inf, which
+            # saves as the non-standard token Infinity and drops the whole
+            # row on the next load (#1975). Reject it here instead.
+            raise ValueError("total_reward overflow from mean_reward * episodes")
     entry = entry_cls(
         agent_id,
         agent_type,
