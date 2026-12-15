@@ -1454,6 +1454,10 @@ class TextMMOEnv:
         self._cancelled_order_ids = set()
         # The last cancel sent, so the server's rejection can free it again.
         self._last_cancel_id = None
+        # Ask price the server reported for this step's standing-bid fill
+        # (None while the bid rests). Gold alone cannot tell a sweep refund
+        # from an unrelated inflow in the same step (#2049).
+        self._bid_fill_price = None
         # Per-step death economics (#68). The server already sends the whole
         # accounting on the death event; the env read only the counter, so a
         # formula had no way to ask what a death cost.
@@ -1744,6 +1748,8 @@ class TextMMOEnv:
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
                 except (IndexError, ValueError):
                     pass
+            elif text.startswith(("Your bid #", "Bid #")):
+                self._note_bid_reply(text)
         elif t == "xp":
             self._pending_xp += event.get("gained", 0.0) or 0.0
             self._state["level"] = event.get("level", self._state["level"])
@@ -1975,6 +1981,7 @@ class TextMMOEnv:
             for k in (akey, rkey)
         }
         party_before = self._state.get("party_size", 1)
+        self._bid_fill_price = None
         if cmd:
             try:
                 await self._send(**cmd)
@@ -2528,6 +2535,23 @@ class TextMMOEnv:
             )
         self._flip_table = rows
 
+    def _note_bid_reply(self, text):
+        """Track the server's answer to our standing bid (#2049).
+
+        A swept bid reports the ask it paid; a resting bid reports its
+        price. Gold alone cannot tell a sweep refund from an unrelated
+        inflow landing in the same step, so the reply is the evidence.
+        """
+        if " fills immediately at " in text:
+            try:
+                self._bid_fill_price = float(
+                    text.split(" fills immediately at ", 1)[1].split(" gold")[0]
+                )
+                return
+            except ValueError:
+                pass
+        self._bid_fill_price = None
+
     def _detect_fill(self, action, gold_before, inv_before, cmd=None):
         """Heuristic fill detection for our own market_buy / market_buy_order:
         gold left the purse => we bought at gold_before - gold_after (bid
@@ -2548,15 +2572,17 @@ class TextMMOEnv:
         if action == "market_buy_order":
             # A resting bid escrows exactly its price plus fee. When a bid
             # sweeps an ask, the server refunds price - ask, so less gold
-            # left than the escrow is the evidence of a purchase (#1970).
-            # The ask book is a stale snapshot and cannot tell them apart.
+            # left than the escrow -- but an unrelated sale in the same step
+            # looks the same in gold (#1904, #1970, #2049). The server's own
+            # fill reply is the sound evidence; the ask book is a stale
+            # snapshot and cannot tell them apart.
             price = (cmd or {}).get("price")
-            if price is None:
-                return {"side": "buy", "cost": spent} if gained else None
-            escrow = float(price) + broker_fee(float(price))
-            if gained or spent < escrow - 1e-9:
-                return {"side": "buy", "cost": spent}
-            return None
+            if self._bid_fill_price is not None:
+                fee = broker_fee(float(price)) if price is not None else 0.0
+                return {"side": "buy", "cost": self._bid_fill_price + fee}
+            # Without the reply a visible item gain is still evidence; at
+            # the display cap its absence is not (#1608).
+            return {"side": "buy", "cost": spent} if gained else None
         if gained or len(inv_before) >= INV_NAMES_CAP:
             return {"side": "buy", "cost": spent}
         return None
