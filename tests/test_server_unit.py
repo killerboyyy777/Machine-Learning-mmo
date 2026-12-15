@@ -5050,7 +5050,7 @@ async def main():
     await srv.cmd_party_accept(fighter, {})
     assert fighter.party_id == partyD.id
     await srv._arena_restore(fighter, {"entry_room": dC.room_id(2), "entry_hp": 10})
-    assert srv.dungeon_for_room(fighter.room) is not dC, fighter.room
+    assert fighter.room == srv.DUNGEON_ENTRANCE_ROOM, fighter.room
     for p in (partyC, partyD):
         if p.id in srv.parties:
             srv._delete_party(p)
