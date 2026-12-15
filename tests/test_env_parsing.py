@@ -1323,7 +1323,9 @@ def test_guild_mirror_ignores_non_guild_text():
         "You leave the arena queue.",
         "Wolf: Keepers is disbanded.",
         "Wolf: vault: 999999",
-        "Wolf Bob removes you from Keepers.",  # emote, not a server reply
+        # Chat still leaves ": " in the actor segment. A multi-word actor
+        # without it is a legal player name, so it is accepted (#2048).
+        "Wolf: Bob removes you from Keepers.",
         "Wolf You deposit 50 gold. The vault holds 9999 gold.",  # emote
     ):
         env._apply_event({"type": "message", "text": text})
