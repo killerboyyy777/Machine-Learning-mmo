@@ -81,8 +81,15 @@ def setup_file_logging(base_dir):
     faulthandler.dump_traceback_later(1800, repeat=True, file=logf)
 
     def _excepthook(t, v, tb):
-        logf.write("".join(traceback.format_exception(t, v, tb)))
-        logf.flush()
+        text = "".join(traceback.format_exception(t, v, tb))
+        # stderr is already teed into the log, so a crash shows on the
+        # console instead of dying silently in soak.log (#2054).
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - stderr may be gone at shutdown
+            logf.write(text)
+            logf.flush()
 
     sys.excepthook = _excepthook
     sys.stdout = _Tee(sys.stdout, logf)
@@ -635,7 +642,7 @@ async def main():
 
     loop.set_exception_handler(_async_handler)
     ckpt = args.checkpoint if args.checkpoint is not None else default_checkpoint()
-    from ml.plugins import load_plugins, parse_slot
+    from ml.plugins import get, load_plugins, parse_slot
 
     admitted, rejected = load_plugins(args.plugin_dir)
     for name, why in rejected:
@@ -643,7 +650,16 @@ async def main():
     if admitted:
         print(f"plugins admitted: {', '.join(admitted)}")
     if args.slot:
-        slots = [parse_slot(spec) for spec in args.slot]
+        try:
+            slots = [parse_slot(spec) for spec in args.slot]
+            for slot in slots:
+                get(slot["plugin"])
+        except (KeyError, ValueError) as e:
+            # parse_args is already gone, so mirror its bad-argument report on
+            # the console instead of dying into soak.log only (#2054).
+            message = e.args[0] if e.args else e
+            print(f"error: --slot: {message}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from None
         # soak-level env/step defaults apply unless the slot overrides them
         for slot in slots:
             slot["env"].setdefault("reward_mode", args.reward_mode)

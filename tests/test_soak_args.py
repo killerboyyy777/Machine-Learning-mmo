@@ -11,6 +11,7 @@ import faulthandler
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from unittest import mock
@@ -265,6 +266,37 @@ def test_refused_port_exits_nonzero():
     print("SOAK_REFUSED_PORT_OK")
 
 
+def test_bad_slot_prints_a_console_error():
+    """An unknown --slot plugin fails on the console, not only in soak.log (#2054)."""
+    with tempfile.TemporaryDirectory() as d:
+        for spec, expected in (
+            ("nosuchplugin", "unknown agent plugin"),
+            ("linear:oops", "bad slot param"),
+        ):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(ROOT, "ml", "conductor", "soak.py"),
+                    "--slot",
+                    spec,
+                    "--base-dir",
+                    os.path.join(d, "run"),
+                    "--duration",
+                    "0",
+                    "--status-every",
+                    "0",
+                    "--no-run-record",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=os.path.dirname(ROOT),
+            )
+            assert proc.returncode == 2, (spec, proc.returncode)
+            assert expected in proc.stderr, (spec, proc.stderr)
+    print("SOAK_BAD_SLOT_CONSOLE_OK")
+
+
 def test_resumed_soak_reports_only_its_own_episodes():
     """A resumed population's counters are not attributed to the new run (#1879)."""
 
@@ -410,6 +442,7 @@ if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
     test_pbt_is_opt_in()
+    test_bad_slot_prints_a_console_error()
     test_pbt_event_counts_are_session_scoped()
     test_help_documents_opt_in_pbt()
     test_setup_file_logging_mirrors_the_console()
