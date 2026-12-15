@@ -837,6 +837,27 @@ if HAVE_TORCH:
             assert checkpoint.read_best_score(best) == float("-inf"), bad
         print("OPTIONAL_METADATA_OK")
 
+    def test_implausible_counters_are_refused(tmp):
+        """#2039: an oversized or negative counter cannot break epsilon."""
+        source = _matrix_agent()
+        full = checkpoint._payload(source)
+        cases = (
+            ("training_steps", 10**400),
+            ("training_steps", -5),
+            ("learn_step", float("inf")),
+        )
+        for i, (field, bad) in enumerate(cases):
+            path = _matrix_save(tmp, f"counter-{i}", dict(full, **{field: bad}))
+            agent = _matrix_agent()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert checkpoint.load(agent, path) is False, (field, out.getvalue())
+            # A refused file leaves the agent untouched.
+            assert (agent.t_step, agent.learn_step) == (9, 4), field
+            assert agent._epsilon() >= 0.0, field
+            assert field in out.getvalue(), (field, out.getvalue())
+        print("IMPLAUSIBLE_COUNTERS_OK")
+
 
 def test_default_weights_path_is_not_in_the_package(tmp):
     """#1614: a pip install must not write its weights into site-packages.
@@ -892,5 +913,6 @@ with tempfile.TemporaryDirectory() as folder:
         test_failed_load_leaves_agent_untouched(folder)
         test_optimizer_group_missing_key_is_filled(folder)
         test_optimizer_group_unusable_value_is_replaced(folder)
+        test_implausible_counters_are_refused(folder)
         test_optional_metadata_does_not_discard_checkpoint(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
