@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,23 @@ ASSETS = (
 
 # Apache-2.0 section 4 requires these with any binary distribution (#1629).
 NOTICE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+
+# server.py flat-imports these from ml inside request handlers, after adding
+# ml to sys.path, so PyInstaller's static analysis cannot see them (#1936).
+HIDDEN_IMPORTS = (
+    "http.server",
+    "ml.modes.arena",
+    "runlog",
+    "launcher",
+    "plugin_inventory",
+)
+
+# The flat ml imports resolve only when ml is on the module search path.
+SEARCH_PATHS = (SRC / "ml",)
+
+# runlog imports torch lazily to seed its RNG; the server bundle has no torch,
+# and following it would add the whole training stack to the executable.
+EXCLUDED_MODULES = ("torch",)
 
 EXPECTED_SYSTEM = {
     "linux-x86_64": "Linux",
@@ -64,7 +82,13 @@ def normalize_machine(machine):
 
 def resolve_version():
     tag = os.environ.get("GITHUB_REF_NAME", "")
-    if tag.startswith("v"):
+    # GITHUB_REF_NAME is set for branch pushes too, so only a tag shape counts,
+    # and GITHUB_REF_TYPE rules out a branch that looks like one (#1934).
+    if (
+        tag.startswith("v")
+        and re.fullmatch(r"v\d+\.\d+\.\d+.*", tag)
+        and os.environ.get("GITHUB_REF_TYPE", "tag") == "tag"
+    ):
         return tag[1:]
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     return data["project"]["version"]
@@ -100,11 +124,13 @@ def build_exe():
         str(WORK),
         "--runtime-hook",
         str(HOOK),
-        "--hidden-import",
-        "http.server",
-        "--hidden-import",
-        "ml.modes.arena",
     ]
+    for path in SEARCH_PATHS:
+        cmd.extend(["--paths", str(path)])
+    for name in HIDDEN_IMPORTS:
+        cmd.extend(["--hidden-import", name])
+    for name in EXCLUDED_MODULES:
+        cmd.extend(["--exclude-module", name])
     for rel, dest in ASSETS:
         cmd.extend(["--add-data", f"{SRC / rel}{os.pathsep}{dest}"])
     cmd.append(str(ENTRY))
