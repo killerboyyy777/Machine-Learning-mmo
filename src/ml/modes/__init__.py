@@ -322,7 +322,9 @@ def load_config(path):
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+        # Deeply nested JSON raises RecursionError, which is a failed read
+        # like a decode error (#2119).
         print(f"Warning: could not load mode config {path}: {e}")
         return {}
     if not isinstance(data, dict):
@@ -358,7 +360,7 @@ def migrate_config(path):
         return "error", f"mode config {path}: could not read ({exc})"
     try:
         data = json.loads(original)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return "error", f"mode config {path}: not valid JSON ({exc})"
     if not isinstance(data, dict):
         return "error", f"mode config {path}: top-level value must be an object"
@@ -370,7 +372,11 @@ def migrate_config(path):
         return "current", f"mode config {path}: already version {version}"
 
     payload = {"version": MODE_CONFIG_VERSION, "modes": modes}
-    updated = json.dumps(payload, indent=2) + "\n"
+    try:
+        updated = json.dumps(payload, indent=2) + "\n"
+    except (ValueError, RecursionError) as exc:
+        # A config can parse and still overflow the encoder (#2119).
+        return "error", f"mode config {path}: could not write ({exc})"
     backup = path + ".v0"
     if not os.path.exists(backup):
         try:

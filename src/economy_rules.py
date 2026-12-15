@@ -113,12 +113,23 @@ def merchant_sell_value(value, gathered=False, divisor=GATHER_BUYBACK_DIVISOR):
 # --- Market book ----------------------------------------------------------
 
 
+def _same_identity(owner, exclude):
+    """Case-folded offer identity, the way the server matches names (#2154).
+
+    None excludes nobody: a missing owner field is not an identity.
+    """
+    if exclude is None:
+        return False
+    return str(owner or "").strip().lower() == str(exclude).strip().lower()
+
+
 def best_ask(orders, item_name, exclude_seller=None):
     """Cheapest open ask for `item_name` from other sellers (None if none)."""
     asks = [
         o["price"]
         for o in orders or []
-        if o.get("item") == item_name and o.get("seller") != exclude_seller
+        if o.get("item") == item_name
+        and not _same_identity(o.get("seller"), exclude_seller)
     ]
     return min(asks) if asks else None
 
@@ -128,7 +139,8 @@ def best_bid(bids, item_name, exclude_buyer=None):
     prices = [
         b["price"]
         for b in bids or []
-        if b.get("item") == item_name and b.get("buyer") != exclude_buyer
+        if b.get("item") == item_name
+        and not _same_identity(b.get("buyer"), exclude_buyer)
     ]
     return max(prices) if prices else None
 
