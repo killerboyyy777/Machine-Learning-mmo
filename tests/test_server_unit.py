@@ -9,6 +9,7 @@ generation + seal/respawn rules, market tax math, GM treasury spending
 import asyncio
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -5330,6 +5331,84 @@ async def main():
             srv.COMMISSION_TTL_SECONDS,
         ) = saved_ttls
     print("CONFIG_FLAG_OK")
+
+    # Port flags refuse values bind() cannot take (#2009).
+    for flag in ("--port", "--http-port", "--gm-port"):
+        try:
+            srv.parse_args([flag, "70000"])
+        except SystemExit as exc:
+            assert exc.code == 2, (flag, exc.code)
+        else:
+            raise AssertionError(f"{flag} accepted 70000")
+    print("PORT_FLAGS_OK")
+
+    # A schema error in a --config overlay names the overlay, not the file it
+    # replaces (#2027).
+    overlay_bad = _os2.path.join(_os2.path.dirname(srv.CONFIG_FILE), "bad_overlay.json")
+    write_text(overlay_bad, _json.dumps({"version": 1, "port": 70000}))
+    real_cfg5 = srv.CONFIG_FILE
+    try:
+        srv.CONFIG_FILE = overlay_bad
+        try:
+            srv._apply_config()
+        except srv.config_schema.ConfigError as exc:
+            assert str(exc).startswith("bad_overlay.json:"), exc
+        else:
+            raise AssertionError("bad overlay accepted")
+    finally:
+        srv.CONFIG_FILE = real_cfg5
+        if _os2.path.exists(overlay_bad):
+            _os2.remove(overlay_bad)
+    print("CONFIG_ERROR_FILE_OK")
+
+    # An empty TEXTMMO_GM_HOST falls back to loopback (#2025).
+    probe_env = dict(os.environ)
+    probe_env["TEXTMMO_DATA_DIR"] = tempfile.mkdtemp()
+    probe_env["TEXTMMO_GM_HOST"] = ""
+    probe = srv.subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, %r); import server; "
+            "print(repr(server.GM_HOST))" % ROOT,
+        ],
+        capture_output=True,
+        text=True,
+        env=probe_env,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip().splitlines()[-1] == "'127.0.0.1'", probe.stdout
+    print("GM_HOST_FALLBACK_OK")
+
+    # A failed bind exits non-zero, so a supervisor sees that nothing started
+    # (#2024).
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    try:
+        failed = srv.subprocess.run(
+            [
+                sys.executable,
+                os.path.join(ROOT, "server.py"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(holder.getsockname()[1]),
+                "--http-port",
+                "0",
+                "--gm-port",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, TEXTMMO_DATA_DIR=tempfile.mkdtemp()),
+            timeout=120,
+        )
+        assert failed.returncode != 0, failed.stdout
+        assert "Could not start server" in failed.stdout, failed.stdout
+    finally:
+        holder.close()
+    print("FAILED_BIND_EXIT_OK")
 
     # market stall + cancel share one case-insensitive identity (#192 market)
     caseseller = mkplayer("CaseSeller", 50029, room="market")

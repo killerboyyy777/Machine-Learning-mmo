@@ -570,23 +570,25 @@ class ConfigError(ValueError):
     """A config file that must stop startup instead of falling back."""
 
 
-def check_version(file_id, data):
-    """The envelope version of one parsed file: 0 when absent, 1 today."""
+def check_version(file_id, data, label=None):
+    """The envelope version of one parsed file: 0 when absent, 1 today.
+
+    label names the file in the error; an overlay must not be reported as the
+    file it replaces (#2027).
+    """
+    label = label or FILES[file_id]["label"]
     version = data.get("version", 0)
     if isinstance(version, bool) or not isinstance(version, int):
-        raise ConfigError(
-            f"{FILES[file_id]['label']}: version must be an integer, "
-            f"got {version!r}"
-        )
+        raise ConfigError(f"{label}: version must be an integer, " f"got {version!r}")
     if version < 0 or version > CONFIG_VERSION:
         raise ConfigError(
-            f"{FILES[file_id]['label']}: version {version} is not supported "
+            f"{label}: version {version} is not supported "
             f"by this build (it reads version {CONFIG_VERSION})"
         )
     return version
 
 
-def entries(file_id, data):
+def entries(file_id, data, label=None):
     """Yield (Knob, value) for every operator entry, enforcing the contract.
 
     The 1.0 contract: only known sections and keys, correctly nested, with
@@ -595,12 +597,12 @@ def entries(file_id, data):
     default is how a typo runs for months. A missing "version" is the v0
     shape and stays readable.
     """
-    label = FILES[file_id]["label"]
+    label = label or FILES[file_id]["label"]
     if not isinstance(data, dict):
         raise ConfigError(
             f"{label}: top-level value must be an object, " f"got {type(data).__name__}"
         )
-    check_version(file_id, data)
+    check_version(file_id, data, label)
     known_sections = {
         entry.section for entry in KNOBS.values() if entry.file_id == file_id
     }
