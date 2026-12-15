@@ -109,16 +109,16 @@ class TorchPlugin(AgentPlugin):
             )
 
     @contextmanager
-    def _held(self, operation, bounded=True):
+    def _held(self, operation, bounded=True, timeout=_LOCK_BUDGET_S):
         """Hold the agent lock, with a budget for event-loop callers.
 
         Policy calls run on the slot worker and keep their unbounded wait:
         the supervisor's policy timeout already bounds that path. Every
         caller on the event loop gets a short budget so a stuck worker can
-        never freeze the loop.
+        never freeze the loop. A caller that polls passes timeout=0.
         """
         if bounded:
-            acquired = self._lock.acquire(timeout=_LOCK_BUDGET_S)
+            acquired = self._lock.acquire(timeout=timeout)
         else:
             self._lock.acquire()
             acquired = True
@@ -134,13 +134,13 @@ class TorchPlugin(AgentPlugin):
         finally:
             self._lock.release()
 
-    def reset_episode(self, env):
+    def reset_episode(self, env, timeout=_LOCK_BUDGET_S):
         """Drop per-episode HER state and draw a fresh goal for the new life.
 
         Timeouts and connection loss end an episode without a done step, so
         the reset path cannot rely on learn() seeing done=True.
         """
-        with self._held("reset_episode"):
+        with self._held("reset_episode", timeout=timeout):
             key = id(env)
             state = self._episodes.get(key) or {"episode": 0, "step": 0, "id": ""}
             state["episode"] += 1
@@ -186,18 +186,19 @@ class TorchPlugin(AgentPlugin):
                 deadline = time.monotonic() + _RESET_RETRY_S
                 while True:
                     try:
-                        self.reset_episode(env)
+                        # A non-blocking probe: the retry loop must keep the
+                        # event loop free between attempts.
+                        self.reset_episode(env, timeout=0)
+                        break
                     except PluginBusy:
                         # A learn() holding the lock past its budget is not a
                         # reason to kill the agent, but the new episode must
                         # not inherit the old HER id, goal or shaper (#2044).
-                        # Retry while yielding; a wedged worker still gets a
-                        # bounded wait and the next boundary retries again.
+                        # A wedged worker still gets a bounded wait, and a
+                        # done boundary retries the drop later.
                         if time.monotonic() >= deadline:
                             break
                         await asyncio.sleep(_RESET_RETRY_DELAY_S)
-                        continue
-                    break
                 return result
 
             env.reset = reset

@@ -434,12 +434,33 @@ def test_busy_reset_retries_instead_of_reusing_state():
                 assert held.wait(2.0), "holder never took the lock"
                 timer = threading.Timer(0.15, release.set)
                 timer.start()
+
+                async def scenario():
+                    ticks = {"count": 0}
+
+                    async def tick():
+                        while True:
+                            await asyncio.sleep(0.01)
+                            ticks["count"] += 1
+
+                    ticker = asyncio.create_task(tick())
+                    try:
+                        await env.reset()
+                    finally:
+                        ticker.cancel()
+                        await asyncio.gather(ticker, return_exceptions=True)
+                    return ticks["count"]
+
                 try:
-                    asyncio.run(env.reset())
+                    ticks = asyncio.run(scenario())
                 finally:
                     release.set()
                     thread.join(2.0)
                     timer.join(2.0)
+
+                # A blocking acquire per attempt would starve this ticker;
+                # the probe must yield between attempts.
+                assert ticks >= 5, ticks
 
                 state = plugin._episodes[id(env)]
                 assert state["episode"] == episode + 1, state
