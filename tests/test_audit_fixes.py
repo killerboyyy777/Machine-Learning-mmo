@@ -333,12 +333,15 @@ def test_failed_move_rolls_back():
         envs.append(env)
         return env
 
+    def policy(obs, aid):
+        return 0
+
     cond = Conductor(
         _tmp("rollback"),
         max_agents=4,
         resume=False,
         floors=["f1", "f2"],
-        runners=[{"env_factory": make_env, "policy_fn": lambda o, a: 0}],
+        runners=[{"env_factory": make_env, "policy_fn": policy}],
     )
 
     async def scenario():
@@ -355,7 +358,8 @@ def test_failed_move_rolls_back():
         moves = cond.mixer.rebalance()
         assert len(moves) == 1, moves
         assert cond.mixer._floor_agents != before
-        cond.supervisor._drop_specs((moves[0][0],))
+        # A retired plugin refuses the restart while the task keeps running.
+        cond.supervisor._policy_failed[policy] = "forced for the rollback test"
         assert await cond._apply_moves(moves) == []
         assert cond.mixer._floor_agents == before
         assert len(envs) == 4
@@ -390,12 +394,14 @@ def test_failed_restart_drops_dead_agent():
         cond.mixer._floor_agents["f2"] = ["d2"]
         fail["on"] = True
         assert await cond._apply_moves([("d1", "f1", "f2")]) == []
+        assert cond.registry.get("d1").alive is False
+        assert "d1" not in cond._agent_slots
         ids = [aid for agents in cond.mixer._floor_agents.values() for aid in agents]
         await cond.supervisor.stop_all()
         return ids
 
     ids = asyncio.run(scenario())
-    assert "d1" not in ids, ids
+    assert ids == ["d2"], ids
     print("FAILED_RESTART_DROPS_DEAD_AGENT_OK")
 
 
