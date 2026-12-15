@@ -598,7 +598,8 @@ class Conductor:
             return True
         # The slot's plugin loads its own checkpoint; the agent's saved
         # weights live at entry.checkpoint_path and need a rebuild.
-        if not await self.supervisor.restart_agent(agent_id):
+        hparams = self.pbt.hparams_for(agent_id) if self.pbt is not None else None
+        if not await self.supervisor.restart_agent(agent_id, hparams=hparams):
             self._retire_agent(agent_id)
             await self.supervisor.stop_agent(agent_id)
             self.mixer.remove_agent(agent_id)
@@ -662,6 +663,7 @@ class Conductor:
             if self.registry.claim_agent(agent_id, self._owner_id):
                 continue
             self._log_metric(self.metrics.log, "owner_lost", agent_id=agent_id)
+            self.supervisor.note_lease_lost(agent_id)
             try:
                 await self.supervisor.stop_agent(agent_id)
             finally:
@@ -850,17 +852,21 @@ class Conductor:
                     pass
                 self.lifecycle.finish()
         elapsed = time.time() - self._start_time
-        print(
-            f"[conductor] Run complete: {elapsed:.0f}s, "
-            f"{self.registry.snapshot()['alive']} agents alive"
-        )
+        # The registry may still be unreachable after teardown (#2162). Its
+        # final read is evidence for the report, not part of the lifecycle.
+        try:
+            alive = self.registry.snapshot()["alive"]
+        except Exception:
+            alive = None
+        if alive is None:
+            print(f"[conductor] Run complete: {elapsed:.0f}s, registry unavailable")
+        else:
+            print(f"[conductor] Run complete: {elapsed:.0f}s, {alive} agents alive")
         if self.structured_log is not None:
-            self.structured_log.log(
-                "run_complete",
-                scope="conductor",
-                elapsed=round(elapsed, 3),
-                alive=self.registry.snapshot()["alive"],
-            )
+            fields = {"elapsed": round(elapsed, 3)}
+            if alive is not None:
+                fields["alive"] = alive
+            self.structured_log.log("run_complete", scope="conductor", **fields)
 
     async def _run_loop(self, duration_seconds, wave_size, wave_delay):
         """Startup waves, then the churn/rebalance/PBT main loop."""

@@ -2222,6 +2222,71 @@ def test_lineage_parent_id_keeps_leading_space(tmp):
     print("LINEAGE_PARENT_ID_ROUNDTRIP_OK")
 
 
+def test_reclaim_stops_inflight_restart(tmp):
+    """A restart in flight must not resurrect a row a peer reclaimed (#2160)."""
+
+    class SlowCloseEnv:
+        def __init__(self, close_gate, closing):
+            self._n = 0
+            self._close_gate = close_gate
+            self._closing = closing
+
+        async def reset(self):
+            await asyncio.sleep(0)
+            self._n = 0
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            self._n += 1
+            return ({"obs": self._n}, 1.0, True, {})
+
+        async def close(self):
+            self._closing.set()
+            await self._close_gate.wait()
+
+    async def scenario():
+        close_gate = asyncio.Event()
+        closing = asyncio.Event()
+        cond = Conductor(
+            os.path.join(tmp, "reclaim-restart"),
+            max_agents=2,
+            arrivals_per_minute=0,
+            runners=[
+                {
+                    "env_factory": lambda aid: SlowCloseEnv(close_gate, closing),
+                    "policy_fn": lambda o, a: 0,
+                    "weight": 1,
+                }
+            ],
+            url="ws://localhost:9",
+            resume=False,
+        )
+        cond.registry.register("a", "linear")
+        assert await cond._maybe_start("a") is True
+        real_claim = cond.registry.claim_agent
+        lost = {"done": False}
+
+        def claim(agent_id, owner_id):
+            if agent_id == "a" and lost["done"]:
+                return False
+            return real_claim(agent_id, owner_id)
+
+        cond.registry.claim_agent = claim
+        restart = asyncio.ensure_future(cond.supervisor.restart_agent("a"))
+        await asyncio.wait_for(closing.wait(), 5.0)
+        lost["done"] = True
+        await cond._reclaim_lease()
+        close_gate.set()
+        assert await asyncio.wait_for(restart, 10.0) is False
+        assert not cond.supervisor.has_agent("a")
+        assert sum(v.count("a") for v in cond.mixer._floor_agents.values()) == 0
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("RECLAIM_STOPS_RESTART_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -2287,4 +2352,5 @@ if __name__ == "__main__":
     test_redis_legacy_created_at_is_stable(tempfile.mkdtemp())
     test_redis_torn_hash_value_is_retired(tempfile.mkdtemp())
     test_lineage_parent_id_keeps_leading_space(tempfile.mkdtemp())
+    test_reclaim_stops_inflight_restart(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
