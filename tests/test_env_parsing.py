@@ -332,7 +332,7 @@ def test_gate_matrix():
             False,
         ),
         # party_leave/info are deliberately UNGATED (membership isn't
-        # client-verifiable: room-event party_size lags joins, so gating
+        # client-verifiable: stats-event party_size lags joins, so gating
         # blocks the valid info right after accept -- proven by live test).
     ]
     for action, over, expect_none in rows:
@@ -472,6 +472,97 @@ def test_death_accounting_reaches_reward_signals():
     e._apply_event({"type": "death"})
     assert e._pending_deaths == 1.0, e._pending_deaths
     print("DEATH_SIGNALS_OK")
+
+
+def test_room_event_does_not_claim_other_party():
+    # #1774: the room view carries one party size for the whole room; the
+    # stats event owns the agent's own size.
+    e = TextMMOEnv("SoloLeak")
+    e._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 1})
+    e._apply_event(
+        {
+            "type": "room",
+            "id": "town_square",
+            "exits": {"north": "market"},
+            "npcs": [],
+            "items": [],
+            "players": ["SoloLeak", "Stranger1", "Stranger2", "Stranger3"],
+            "party_size": 3,
+        }
+    )
+    assert e._state["party_size"] == 1
+    reward = e._mode_reward(0.0, 0.0, 0, 0.0, 0.0, party_before=1)
+    assert round(reward, 3) == 0.0, reward
+    # A stats event still owns the value.
+    e._apply_event({"type": "stats", "party_size": 2})
+    assert e._state["party_size"] == 2
+    print("ROOM_PARTY_ISOLATED_OK")
+
+
+def test_level_up_updates_caps():
+    # #1780: the level_up event carries the new max_hp and attack, and a
+    # stats event may not follow (only present contributors get one).
+    e = TextMMOEnv("LevelObs")
+    e._apply_event({"type": "stats", "hp": 15, "max_hp": 20, "level": 2})
+    e._apply_event({"type": "level_up", "level": 3, "max_hp": 25, "attack": 7})
+    assert e._state["level"] == 3
+    assert e._state["max_hp"] == 25
+    assert e._state["attack"] == 7
+    print("LEVEL_UP_CAPS_OK")
+
+
+def test_market_cancel_picks_cheapest():
+    # #1779: the action cancels the cheapest own order, not the oldest.
+    e = TextMMOEnv("CancelPick")
+    e._state["market_state"] = {
+        "orders": [
+            {"id": 5, "seller": "CancelPick", "item": "Healing Herb", "price": 100},
+            {"id": 3, "seller": "CancelPick", "item": "Arrow", "price": 2},
+        ],
+        "bids": [],
+    }
+    assert e._action_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
+    e._state["market_state"]["orders"].append(
+        {"id": 9, "seller": "Other", "item": "Gem", "price": 1}
+    )
+    assert e._action_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
+    print("MARKET_CANCEL_CHEAPEST_OK")
+
+
+def test_dead_socket_ends_masked_step():
+    # #1776: a closed connection ends the episode even when the chosen
+    # action maps to no command, so nothing is sent and no send can fail.
+    class _DeadWS:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            from websockets.exceptions import ConnectionClosedError
+
+            raise ConnectionClosedError(None, None)
+
+        async def send(self, data):
+            from websockets.exceptions import ConnectionClosedError
+
+            raise ConnectionClosedError(None, None)
+
+        async def close(self):
+            return None
+
+    async def go():
+        e = TextMMOEnv("DeadSock", step_delay=0)
+        e.ws = _DeadWS()
+        e._reader_task = asyncio.create_task(e._reader())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert e._reader_task.done()
+        assert (await e.step(ACTIONS.index("sell")))[2] is True
+        await e._close_ws()
+        healthy = TextMMOEnv("HealthySock", step_delay=0)
+        assert (await healthy.step(ACTIONS.index("sell")))[2] is False
+
+    asyncio.run(go())
+    print("DEAD_SOCKET_DONE_OK")
 
 
 def _pendings(e):
@@ -1197,4 +1288,8 @@ test_dynamic_shard_valuation()
 test_goal_vector_and_dot()
 test_goal_sampling()
 test_env_goal_carriage()
+test_room_event_does_not_claim_other_party()
+test_level_up_updates_caps()
+test_market_cancel_picks_cheapest()
+test_dead_socket_ends_masked_step()
 print("ALL_ENV_PARSE_OK")

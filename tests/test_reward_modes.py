@@ -701,4 +701,13 @@ except RewardFormulaError as e:
     assert "xp_delta" in str(e), e
 print("CLOSEST_OK")
 
+# --- 5: a flat chain is bounded by tree depth, not only by parentheses ---
+try:
+    compile_formula("+".join(["1"] * 2000))
+    raise SystemExit("FAIL: 2000-term chain compiled")
+except RewardFormulaError as e:
+    assert "nests 2000 levels" in str(e), e
+assert compile_formula("+".join(["1"] * 50)).evaluate({}) == 50
+print("FLAT_CHAIN_DEPTH_OK")
+
 print("ALL_REWARD_MODES_OK")

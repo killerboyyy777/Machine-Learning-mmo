@@ -95,4 +95,13 @@ def _backoff_check():
 _backoff_check()
 print("RECONNECT_BACKOFF_OK")
 
+# #1775: deaths_total is per episode ("0/0 means episode start").
+_death_env = TextMMOEnv("DeathCarry")
+_death_env._apply_event({"type": "death", "gold_lost": 5, "gold_dropped": 3})
+assert _death_env._state["deaths"] == 1
+_death_env._reset_episode_counters()
+_death_sig = _death_env._reward_signals(0, 0, 0, 0, 0, 0, 0, 0, 0, steps_since_death=0)
+assert _death_sig["deaths_total"] == 0.0, _death_sig
+print("DEATHS_RESET_OK")
+
 print("ALL_ENV_RESET_OK")
