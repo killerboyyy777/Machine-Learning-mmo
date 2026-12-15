@@ -5,6 +5,7 @@ holdout-gated promotion, market-volume hour soak.
 """
 
 import asyncio
+import os
 import time
 import uuid
 from pathlib import Path
@@ -14,7 +15,7 @@ from .lifecycle import AgentLifecycle
 from .metrics import MetricsLogger
 from .mixer import Mixer
 from .pbt import PBTManager
-from .reload import CheckpointWatcher
+from .reload import CheckpointWatcher, canonical_path
 from .registry_backend import create_registry_backend
 from .supervisor import Supervisor
 
@@ -304,9 +305,10 @@ class Conductor:
                 )
                 # The old task is gone, so the replacement may report and
                 # save at once; waiting for the whole round would drop its
-                # first episodes (#1861 review). The finally below still
-                # covers ops a failure stops before.
-                self.pbt.exploit_done(op["loser"])
+                # first episodes (#1861 review). A refused restart leaves
+                # the old task running, so its guard must stay (#1933).
+                if restarted or not self.supervisor.has_agent(op["loser"]):
+                    self.pbt.exploit_done(op["loser"])
                 try:
                     self.metrics.log(
                         "pbt_reload",
@@ -322,7 +324,8 @@ class Conductor:
                     pass
         finally:
             for op in ops:
-                self.pbt.exploit_done(op["loser"])
+                if not self.supervisor.has_agent(op["loser"]):
+                    self.pbt.exploit_done(op["loser"])
 
     def _next_slot(self):
         """Next slot in weighted round-robin order (None when slotless).
@@ -635,8 +638,10 @@ class Conductor:
             return
         for path, digest in changed:
             applied = True
+            path = canonical_path(path)
             for entry in self.registry.alive_agents():
-                if entry.checkpoint_path != path:
+                entry_path = canonical_path(entry.checkpoint_path)
+                if os.path.normcase(entry_path) != os.path.normcase(path):
                     continue
                 if self.registry.owned_elsewhere(entry.agent_id, self._owner_id):
                     # A peer conductor runs this row. Its restart is refused
@@ -730,8 +735,12 @@ class Conductor:
                 except Exception as e:
                     # Teardown still completes: a failed final save must not
                     # keep the lease, the buffered metrics or the lifecycle
-                    # open (#1876).
-                    self.metrics.log("registry_save_error", error=str(e)[-300:])
+                    # open (#1876). The same disk usually breaks the metrics
+                    # writer, so the report itself is best effort (#1949).
+                    try:
+                        self.metrics.log("registry_save_error", error=str(e)[-300:])
+                    except Exception:
+                        pass
                 if heartbeat is not None:
                     heartbeat.cancel()
                     try:
@@ -740,7 +749,12 @@ class Conductor:
                         pass
                 # Tasks are stopped, so a peer may resume these rows now.
                 self.registry.release_owner(self._owner_id)
-                self.metrics.flush()
+                try:
+                    self.metrics.flush()
+                except Exception:
+                    # A full disk breaks the flush as well; the lifecycle
+                    # must still finish (#1949, #1953).
+                    pass
                 self.lifecycle.finish()
         elapsed = time.time() - self._start_time
         print(

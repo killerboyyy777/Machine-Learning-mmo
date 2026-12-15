@@ -79,11 +79,13 @@ class MetricsLogger:
                 try:
                     os.replace(src, f"{self.path}.{i + 1}")
                 except OSError:
-                    continue
+                    # The segments below did not move, so shifting one of
+                    # them here would overwrite this one (#1930).
+                    return
         try:
             os.replace(self.path, f"{self.path}.1")
         except OSError:
-            pass
+            return
         extra = f"{self.path}.{self.keep_files + 1}"
         if os.path.exists(extra):
             try:

@@ -259,6 +259,64 @@ def test_watcher_retries_after_transient_hash_error():
     print("WATCHER_RETRY_OK")
 
 
+def test_watch_root_spelling_does_not_hide_reloads():
+    """#1976: a C:/... or ./... watch root still matches checkpoint paths."""
+    old = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        try:
+            for index in range(2):
+                watch_dir = os.path.join(d, f"watch{index}")
+                os.makedirs(watch_dir)
+                ckpt = os.path.join(watch_dir, "hot.pt")
+                _write_checkpoint(ckpt, 0.0)
+                root = (
+                    f"./watch{index}" if index == 0 else watch_dir.replace(os.sep, "/")
+                )
+                cond = Conductor(
+                    os.path.join(d, f"run{index}"), max_agents=2, reload=root
+                )
+                cond.registry.register("hot", "linear", checkpoint=ckpt)
+                cond._watcher.interval = 0.0
+                assert cond._watcher.poll() == []
+
+                calls = []
+
+                class FakeSupervisor:
+                    async def restart_agent(self, agent_id, hparams=None, calls=calls):
+                        calls.append(agent_id)
+                        return True
+
+                cond.supervisor = FakeSupervisor()
+                _write_checkpoint(ckpt, _HEAVY_MARKER + index)
+                asyncio.run(cond._reload_checkpoints())
+                assert calls == ["hot"], (root, calls)
+        finally:
+            os.chdir(old)
+    print("WATCH_ROOT_SPELLING_OK")
+
+
+def test_self_write_matches_across_spellings():
+    """#1976: note_write recognizes its own write whatever the root spelling."""
+    old = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        try:
+            ckpt = os.path.join("registry", "a", "checkpoint.pt")
+            os.makedirs(os.path.dirname(ckpt))
+            with open(ckpt, "w") as fh:
+                fh.write("v1")
+            watcher = CheckpointWatcher("./registry", interval=0.0)
+            assert watcher.poll() == []
+            with open(ckpt, "w") as fh:
+                fh.write("v2")
+            watcher.note_write(os.path.join(d, "registry", "a", "checkpoint.pt"))
+            assert watcher.poll() == []
+        finally:
+            os.chdir(old)
+    print("SELF_WRITE_SPELLING_OK")
+
+
 def test_source_guard():
     with open(SOAK_SRC, encoding="utf-8") as fh:
         src = fh.read()
@@ -276,5 +334,7 @@ if __name__ == "__main__":
     test_conductor_restarts_only_matching_agents()
     test_failed_reload_is_retried_and_logged_as_failed()
     test_pbt_self_write_does_not_reload()
+    test_watch_root_spelling_does_not_hide_reloads()
+    test_self_write_matches_across_spellings()
     test_source_guard()
     print("ALL_CHECKPOINT_RELOAD_OK")

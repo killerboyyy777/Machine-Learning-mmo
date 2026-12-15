@@ -1661,12 +1661,53 @@ def _metrics_rotation_best_effort():
     with mock.patch.object(metrics_module.os, "replace", picky):
         logger.log("probe", value=1)  # buffer full -> flush -> rotate
     with open(f"{path}.1") as f:
-        assert f.read().startswith("x" * 2048)
-    logger.log("probe", value=2)  # logging continues on the fresh file
-    assert os.path.exists(path)
+        # The blocked segment was not shifted, so the new file must not
+        # overwrite it either (#1930).
+        assert f.read() == "old\n"
+    logger.log("probe", value=2)  # logging continues
+    with open(f"{path}.1") as f:
+        text = f.read()
+    assert text.startswith("x" * 2048)
+    assert '"value": 2' in text
 
 
 _metrics_rotation_best_effort()
 print("METRICS_ROTATION_OK")
+
+
+# --- #1930: a blocked shift does not let the next one overwrite it ---
+def _metrics_rotation_blocked_middle_keeps_segments():
+    from ml.conductor import metrics as metrics_module
+    from unittest import mock
+
+    path = os.path.join(tmpdir, "rot2.jsonl")
+    for i in range(1, 6):
+        with open(f"{path}.{i}", "w") as f:
+            f.write(f"segment-{i}\n")
+    with open(path, "w") as f:
+        f.write("x" * 2048)
+    logger = MetricsLogger(path, buffer_size=1, rotate_mb=0.001)
+    real_replace = metrics_module.os.replace
+
+    def picky(src, dst):
+        if str(src).endswith(".3") and str(dst).endswith(".4"):
+            raise PermissionError("segment is open")
+        return real_replace(src, dst)
+
+    with mock.patch.object(metrics_module.os, "replace", picky):
+        logger.log("probe", value=1)
+    contents = {}
+    for i in range(1, 6):
+        if os.path.exists(f"{path}.{i}"):
+            with open(f"{path}.{i}") as f:
+                contents[i] = f.read().strip()
+    assert contents.get(3) == "segment-3", contents
+    assert contents.get(2) == "segment-2", contents
+    # The higher segment still shifted into the free slot.
+    assert contents.get(5) == "segment-4", contents
+
+
+_metrics_rotation_blocked_middle_keeps_segments()
+print("METRICS_ROTATION_BLOCKED_MIDDLE_OK")
 
 print("ALL_CONDUCTOR_OK")
