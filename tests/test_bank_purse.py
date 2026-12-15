@@ -253,7 +253,7 @@ def test_backup_recovery_does_not_rotate():
             with open(path + ".1", "w", encoding="utf-8") as fh:
                 json.dump({"version": 1, "last_interest_ts": 1234567.0}, fh)
             assert srv.load_bank(path) == 1234567.0
-            assert srv._BANK_RECOVERED_FROM_BACKUP is True
+            assert getattr(srv, "_BANK_RECOVERED_FROM_BACKUP", False) is True
             real_replace = durable_state.os.replace
 
             def failing_replace(src, dst, *args, **kwargs):
