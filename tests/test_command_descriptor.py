@@ -55,6 +55,34 @@ def main():
     assert (
         srv._command_ticks_buffs("guild", {"action": "vault", "op": "deposit"}) is True
     )
+    # Read-only subcommands never spend a crafted buff (#1800).
+    for name, msg in (
+        ("arena", {"action": "status"}),
+        ("arena", {"action": "ladder"}),
+        ("freight", {}),
+        ("freight", {"action": "list"}),
+        ("freight", {"action": "quote"}),
+        ("freight", {"action": "status"}),
+        # An empty action falls back to list in the handler.
+        ("freight", {"action": "", "sub": "post"}),
+        ("companion", {}),
+        ("companion", {"action": "status"}),
+        ("companion", {"action": "script", "sub": "show"}),
+    ):
+        assert srv._command_ticks_buffs(name, msg) is False, (name, msg)
+    for name, msg in (
+        ("arena", {"action": "enter"}),
+        ("arena", {"action": "watch"}),
+        ("arena", {"action": "unwatch"}),
+        ("freight", {"action": "post"}),
+        ("freight", {"action": "claim"}),
+        ("freight", {"action": "deliver"}),
+        ("companion", {"action": "adopt"}),
+        ("companion", {"action": "breed_accept"}),
+        ("companion", {"action": "script", "sub": "set"}),
+        ("companion", {"action": "script", "sub": "clear"}),
+    ):
+        assert srv._command_ticks_buffs(name, msg) is True, (name, msg)
     print("COMMAND_DESCRIPTOR_POLICY_OK")
 
     assert srv.bad_string_arg("move", {"dir": 3}) == "dir"

@@ -9236,7 +9236,8 @@ async def cmd_use(player, msg):
     player.inventory.remove(iid)
     _spend_gathered(player, iid)
     if heal > 0:
-        recovered = heal * _companion_heal_mult(player)
+        # The sheep blessing is a fraction; HP is an int everywhere else.
+        recovered = round(heal * _companion_heal_mult(player))
         before = player.hp
         player.hp = min(player.max_hp, player.hp + recovered)
         await send(
@@ -17742,6 +17743,24 @@ def _guild_ticks_buffs(msg):
     return action != "vault" or bool(msg.get("op"))
 
 
+def _arena_ticks_buffs(msg):
+    action = str(msg.get("action") or msg.get("sub") or "status").lower()
+    return action not in ("status", "ladder")
+
+
+def _freight_ticks_buffs(msg):
+    # Same resolution as cmd_freight, so policy and handler cannot disagree.
+    action = str(msg.get("action", msg.get("sub", "list")) or "list").lower()
+    return action not in ("list", "quote", "status")
+
+
+def _companion_ticks_buffs(msg):
+    action = str(msg.get("action") or "status").strip().lower()
+    if action == "script":
+        return str(msg.get("sub") or "").strip().lower() != "show"
+    return action != "status"
+
+
 COMMANDS = {
     spec.name: spec
     for spec in (
@@ -17794,7 +17813,12 @@ COMMANDS = {
             arena_blocked=True,
             ticks_buffs=_bank_ticks_buffs,
         ),
-        Command("companion", game=cmd_companion, arena_blocked=True),
+        Command(
+            "companion",
+            game=cmd_companion,
+            arena_blocked=True,
+            ticks_buffs=_companion_ticks_buffs,
+        ),
         Command(
             "buy",
             game=cmd_buy,
@@ -17893,8 +17917,11 @@ COMMANDS = {
                 msg.get("id", msg.get("contract_id", ""))
             ).lower(),
             arena_blocked=True,
+            ticks_buffs=_freight_ticks_buffs,
         ),
-        Command("arena", game=cmd_arena, watch_allowed=True),
+        Command(
+            "arena", game=cmd_arena, watch_allowed=True, ticks_buffs=_arena_ticks_buffs
+        ),
         # GM stream commands
         Command("gm_reward", gm=cmd_gm_reward),
         Command("gm_buff", gm=cmd_gm_buff),
