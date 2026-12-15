@@ -1976,10 +1976,14 @@ def _recovery_begin(entry):
 
 
 def _recovery_clear(path):
+    """Remove a settled sidecar; False while it is still on disk."""
     try:
         os.remove(path)
+    except FileNotFoundError:
+        return True
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _saved_recovery_claims():
@@ -2013,7 +2017,10 @@ def _recovery_after_scores_save():
     for batch, (sidecar, claims) in list(_RECOVERY_APPLIED.items()):
         if not all(claim in saved for claim in claims):
             continue
-        _recovery_clear(sidecar)
+        if not _recovery_clear(sidecar):
+            # Still on disk: keep the batch pending so the claim cap cannot
+            # evict a claim its sidecar would pay again, and retry next save.
+            continue
         del _RECOVERY_APPLIED[batch]
 
 

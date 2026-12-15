@@ -242,6 +242,43 @@ finally:
     srv._RECOVERY_SETTLING.clear()
 print("RECOVERY_CLAIM_TRIM_OK")
 
+# --- #1868: a sidecar the save could not unlink stays pending. Dropping the
+# batch anyway lets the claim cap evict the claim and the sidecar pays again.
+saved_applied = dict(srv._RECOVERY_APPLIED)
+with tempfile.TemporaryDirectory() as tmp:
+    sidecar = os.path.join(tmp, "market.json.recovery.abc")
+    with open(sidecar, "w") as f:
+        f.write("{}")
+    scores_path = os.path.join(tmp, "scores.json")
+    with open(scores_path, "w") as f:
+        json.dump({"scores": {"CrashBuyer": {"recovery_claims": ["claimX"]}}}, f)
+    old_file = srv.SCORES_FILE
+    srv.SCORES_FILE = scores_path
+    srv._RECOVERY_APPLIED.clear()
+    srv._RECOVERY_APPLIED["batch"] = (sidecar, {"claimX"})
+    real_remove = os.remove
+
+    def fail_remove(path):
+        raise OSError("simulated sharing violation")
+
+    os.remove = fail_remove
+    try:
+        srv._recovery_after_scores_save()
+    finally:
+        os.remove = real_remove
+    assert "batch" in srv._RECOVERY_APPLIED, "a failed unlink dropped the batch"
+    entry = {"recovery_claims": ["claimX"]}
+    for i in range(srv.RECOVERY_CLAIMS_MAX):
+        srv._recovery_record(entry, f"old{i}")
+    assert "claimX" in entry["recovery_claims"], entry
+    srv._recovery_after_scores_save()
+    assert "batch" not in srv._RECOVERY_APPLIED
+    assert not os.path.exists(sidecar)
+    srv.SCORES_FILE = old_file
+srv._RECOVERY_APPLIED.clear()
+srv._RECOVERY_APPLIED.update(saved_applied)
+print("RECOVERY_SIDECAR_UNLINK_OK")
+
 # --- #173 flag parsing (defaults preserve current behavior) ---
 d = srv.parse_args([])
 assert (d.host, d.port, d.http_port, d.gm_port) == ("0.0.0.0", 8765, 8766, 8767), d
