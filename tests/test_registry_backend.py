@@ -543,6 +543,19 @@ def test_redis_url_uses_shared_constant(tmp):
     print("REDIS_URL_CONSTANT_OK")
 
 
+def test_created_at_round_trips(tmp):
+    """A reloaded row keeps its incarnation stamp (#2053)."""
+    from ml.conductor.registry import Registry
+
+    registry = Registry(tmp)
+    stamp = registry.register("a", "linear").created_at
+    registry.save()
+    reloaded = Registry(tmp)
+    reloaded.load()
+    assert reloaded.get("a").created_at == stamp
+    print("CREATED_AT_ROUND_TRIP_OK")
+
+
 def test_redis_torn_rows_are_skipped(tmp):
     """A valid-JSON row with torn fields must not raise from read paths (#1179)."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -2147,6 +2160,7 @@ if __name__ == "__main__":
     test_lineage_parent_id_round_trips_unicode(tempfile.mkdtemp())
     test_redis_load_validates_rows(tempfile.mkdtemp())
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
+    test_created_at_round_trips(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
     test_redis_history_is_capped(tempfile.mkdtemp())
     test_redis_history_retires_invalid_live_row(tempfile.mkdtemp())

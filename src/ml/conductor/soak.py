@@ -382,6 +382,9 @@ class _Attribution:
         episodes, reward, by_type = _delta(st, self._baseline)
         self._episodes += episodes
         self._reward += reward
+        # A type whose last row retired must not keep its old alive count.
+        for cell in self._by_type.values():
+            cell["alive"] = 0
         for name, (own_episodes, own_reward, alive) in by_type.items():
             cell = self._by_type.setdefault(
                 name, {"alive": 0, "episodes": 0, "reward": 0.0}
