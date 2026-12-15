@@ -408,6 +408,36 @@ def test_dashboard_unread_body_closes():
         assert data.count(b"HTTP/1.1 ") == 1, data
         assert b"chunked bodies are not supported" in data, data
 
+        # #1958: an empty first Transfer-Encoding must not hide a later
+        # chunked one, or the body is framed by Content-Length and the
+        # leftover chunks run as the next request.
+        doubled_te = (
+            b"POST /api/config HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Transfer-Encoding: \r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Content-Length: 2\r\n"
+            b"\r\n"
+            b"{}"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, doubled_te)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+        assert b'"status": "ok"' not in data, data
+
+        # The GET guard counts every Transfer-Encoding value too.
+        doubled_te_get = (
+            b"GET /health HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Transfer-Encoding: \r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"\r\n"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, doubled_te_get)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+
         # #1871: two different Content-Length values are ambiguous, so the
         # request is refused and the connection closed instead of reading the
         # first length and parsing the rest as a second request.
