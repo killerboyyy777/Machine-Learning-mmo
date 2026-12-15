@@ -311,12 +311,15 @@ def _attributed(st, baseline):
     by_type = {}
     for agent in st["registry"]["agents"]:
         old_episodes, old_reward = baseline.get(agent["agent_id"], (0, 0.0))
-        own_episodes = max(0, agent["episodes"] - old_episodes)
-        own_reward = max(
-            0.0,
-            agent.get("total_reward", agent["mean_reward"] * agent["episodes"])
-            - old_reward,
-        )
+        row_episodes = agent["episodes"]
+        row_reward = agent.get("total_reward", agent["mean_reward"] * agent["episodes"])
+        if row_episodes < old_episodes:
+            # The row was re-registered after a reset, so the baseline
+            # belongs to another incarnation. Start this one from zero
+            # instead of clamping a real loss to it (#1948).
+            old_episodes, old_reward = 0, 0.0
+        own_episodes = row_episodes - old_episodes
+        own_reward = row_reward - old_reward
         episodes += own_episodes
         reward += own_reward
         cell = by_type.setdefault(

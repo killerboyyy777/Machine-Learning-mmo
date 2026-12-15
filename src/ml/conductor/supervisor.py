@@ -197,17 +197,37 @@ class AgentTask:
             return self.policy_fn(*args)
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
+        executor = self.policy_executor()
 
         def call():
             # The budget bounds the policy's own execution, so mark the
             # moment the worker picks the call up: time spent queued behind
             # another agent's slow call is not this policy's fault (#1880).
-            loop.call_soon_threadsafe(started.set)
-            return self.policy_fn(*args)
+            executor.note_call_started(self.policy_timeout)
+            try:
+                loop.call_soon_threadsafe(started.set)
+                return self.policy_fn(*args)
+            finally:
+                executor.note_call_finished()
 
-        fut = loop.run_in_executor(self.policy_executor(), call)
+        fut = loop.run_in_executor(executor, call)
+        queued_at = time.monotonic()
         try:
-            await started.wait()
+            while not started.is_set():
+                # Queue time is free while the worker's call is inside its
+                # own budget (#1880), but a call that already blew it keeps
+                # the worker forever: after this call's own budget, give up
+                # like any other expiry (#1931).
+                if (
+                    executor.running_past_budget()
+                    and time.monotonic() - queued_at >= self.policy_timeout
+                ):
+                    fut.cancel()
+                    raise PolicyTimeout(self.policy_timeout, self.episodes + 1)
+                try:
+                    await asyncio.wait_for(started.wait(), 0.05)
+                except TimeoutError:
+                    continue
         except asyncio.CancelledError:
             # Still queued: cancelling the future makes the worker skip it,
             # so an abandoned agent does not run its policy later.
@@ -506,6 +526,10 @@ class Supervisor:
     def _tasks(self):
         return self._lifecycle.tasks
 
+    def has_agent(self, agent_id):
+        """True while a task for agent_id is live."""
+        return agent_id in self._tasks
+
     @property
     def _specs(self):
         return self._lifecycle.specs
@@ -644,6 +668,10 @@ class Supervisor:
             if len(self._tasks) >= self.max_concurrent:
                 return False
             disabled = self.policy_disabled(policy_fn)
+            if disabled is None and fault_policy_fn is not None:
+                # A rebuilt closure still belongs to the slot plugin that
+                # faulted, so refusal follows the fault identity (#1947).
+                disabled = self.policy_disabled(fault_policy_fn)
             if disabled is not None:
                 # A retired plugin gets no new agent (#176): the crash would
                 # only repeat the fault that retired it.
@@ -722,6 +750,7 @@ class Supervisor:
                     reward_hook=reward_hook,
                     policy_timeout=policy_timeout,
                     telemetry=telemetry,
+                    fault_policy_fn=fault_policy_fn,
                 ),
                 at,
             )
@@ -850,13 +879,13 @@ class Supervisor:
         if entry is None or not entry.alive:
             self._lifecycle.drop_specs((agent_id,))
             return False
-        if self.policy_disabled(spec[1]):
+        if self.policy_disabled(spec.fault_policy_fn or spec.policy_fn):
             # PBT must not hand a retired plugin another agent (#176): the
-            # restart would fault again and trip the same limit.
+            # restart would fault again and trip the same limit. The fault
+            # identity is the slot closure, not a rebuilt one (#1947).
             return False
         async with self._lock:
             at = self._lifecycle.pop_task(agent_id)
-        fault_policy_fn = at.fault_policy_fn if at is not None else None
         # A restart continues the agent's episode sequence, whatever path
         # took it here (resume, floor move, reload, PBT): a reset to 0 would
         # repeat episode numbers in metrics and timeout messages (#1825).
@@ -883,6 +912,7 @@ class Supervisor:
             reward_hook,
             policy_timeout,
             telemetry,
+            fault_policy_fn,
         ) = spec
         if env_factory is None:
             env_factory = stored_env_factory

@@ -12,6 +12,7 @@ Soak reach it through them instead of each writing a piece of the lifecycle.
 import asyncio
 import queue
 import threading
+import time
 from concurrent.futures import Future
 from enum import Enum
 from typing import Any, NamedTuple
@@ -38,6 +39,8 @@ class _PolicyExecutor:
         self._active = 0
         self._closed = False
         self.on_idle = None
+        self._call_started = None
+        self._call_budget = None
         self._thread = threading.Thread(
             target=self._work,
             name=f"{thread_name_prefix}_0",
@@ -84,6 +87,24 @@ class _PolicyExecutor:
                 return True
         return False
 
+    def note_call_started(self, budget):
+        """Record the running call's own budget for queued callers (#1931)."""
+        with self._lock:
+            self._call_started = time.monotonic()
+            self._call_budget = budget
+
+    def note_call_finished(self):
+        with self._lock:
+            self._call_started = None
+            self._call_budget = None
+
+    def running_past_budget(self):
+        """True when the call occupying the worker outlived its budget."""
+        with self._lock:
+            if self._call_started is None or self._call_budget is None:
+                return False
+            return time.monotonic() - self._call_started >= self._call_budget
+
     def submit(self, fn, *args, **kwargs):
         with self._lock:
             if self._closed:
@@ -127,6 +148,7 @@ class LaunchSpec(NamedTuple):
     reward_hook: Any = None
     policy_timeout: Any = None
     telemetry: Any = None
+    fault_policy_fn: Any = None
 
 
 class AgentLifecycle:

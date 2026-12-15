@@ -304,6 +304,57 @@ def test_resumed_soak_reports_only_its_own_episodes():
     print("SOAK_RESUME_ATTRIBUTION_OK")
 
 
+def test_attribution_keeps_a_negative_delta():
+    """A run that lost reward reports the loss instead of zero (#1948)."""
+    st = {
+        "registry": {
+            "alive": 1,
+            "total": 1,
+            "agents": [
+                {
+                    "agent_id": "a",
+                    "agent_type": "linear",
+                    "alive": True,
+                    "episodes": 12,
+                    "total_reward": 2.0,
+                    "mean_reward": 2.0 / 12,
+                }
+            ],
+        }
+    }
+    episodes, reward, by_type = soak._attributed(st, {"a": (10, 5.0)})
+    assert (episodes, reward) == (2, -3.0), (episodes, reward)
+    assert by_type["linear"] == {
+        "alive": 1,
+        "episodes": 2,
+        "mean_reward": -1.5,
+    }, by_type
+    print("SOAK_NEGATIVE_ATTRIBUTION_OK")
+
+
+def test_attribution_resets_a_re_registered_row():
+    """A row re-registered after a reset starts from zero (#1948)."""
+    st = {
+        "registry": {
+            "alive": 1,
+            "total": 1,
+            "agents": [
+                {
+                    "agent_id": "a",
+                    "agent_type": "linear",
+                    "alive": True,
+                    "episodes": 2,
+                    "total_reward": 1.0,
+                    "mean_reward": 0.5,
+                }
+            ],
+        }
+    }
+    episodes, reward, _ = soak._attributed(st, {"a": (10, 5.0)})
+    assert (episodes, reward) == (2, 1.0), (episodes, reward)
+    print("SOAK_REREGISTERED_ATTRIBUTION_OK")
+
+
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
@@ -314,4 +365,6 @@ if __name__ == "__main__":
     test_gate_reads_the_report_evidence()
     test_refused_port_exits_nonzero()
     test_resumed_soak_reports_only_its_own_episodes()
+    test_attribution_keeps_a_negative_delta()
+    test_attribution_resets_a_re_registered_row()
     print("ALL_SOAK_ARGS_OK")

@@ -1627,6 +1627,62 @@ test_pending_loser_ignores_old_task_reports()
 test_drop_forgets_a_reclaimed_member()
 
 
+def test_refused_pbt_restart_keeps_pending_guard():
+    """#1933: a refused restart leaves the old task running, so its reports
+    must stay out of the member's mean and its checkpoint save must wait."""
+    from types import SimpleNamespace
+
+    class RefusingSupervisor:
+        def __init__(self):
+            self.live = {"loser"}
+
+        async def restart_agent(self, agent_id, hparams=None):
+            return False
+
+        def has_agent(self, agent_id):
+            return agent_id in self.live
+
+    class Metrics:
+        def log(self, *args, **kwargs):
+            pass
+
+    pbt_r = PBTManager(None)
+    pbt_r.register("loser", {"lr": 0.1})
+    pbt_r._pending.add("loser")
+    sup = RefusingSupervisor()
+    cond = SimpleNamespace(
+        supervisor=sup,
+        pbt=pbt_r,
+        metrics=Metrics(),
+        structured_log=None,
+        _watcher=None,
+        _pbt_session_id=None,
+        registry=None,
+    )
+    asyncio.run(
+        Conductor._apply_pbt_ops(
+            cond, [{"loser": "loser", "hparams": {"lr": 0.2}, "weights_copied": False}]
+        )
+    )
+    assert pbt_r.is_pending_exploit("loser")
+    pbt_r.report("loser", 5.0)
+    assert pbt_r.snapshot()["loser"]["episodes"] == 0
+
+    # Once the old task is gone, the guard no longer has anything to protect.
+    sup.live.clear()
+    pbt_r._pending.add("loser")
+    asyncio.run(
+        Conductor._apply_pbt_ops(
+            cond, [{"loser": "loser", "hparams": {"lr": 0.3}, "weights_copied": False}]
+        )
+    )
+    assert not pbt_r.is_pending_exploit("loser")
+    print("PBT_REFUSED_RESTART_PENDING_OK")
+
+
+test_refused_pbt_restart_keeps_pending_guard()
+
+
 def test_pbt_soak_offline():
     asyncio.run(_pbt_soak_flow())
     print("PBT_SOAK_OFFLINE_OK")

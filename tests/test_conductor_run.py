@@ -311,6 +311,31 @@ async def _conductor_teardown_save_failure(tmpdir):
     assert any(r["event"] == "registry_save_error" for r in rows), rows
 
 
+async def _conductor_teardown_metrics_failure(tmpdir):
+    # #1949/#1953: a metrics write failure during teardown must not skip the
+    # lease release or the lifecycle finish.
+    for name, break_save in (("both", True), ("flush-only", False)):
+        base = os.path.join(tmpdir, f"metrics-failure-{name}")
+        cond = Conductor(base, max_agents=0, arrivals_per_minute=0, resume=False)
+        released = []
+        cond.registry.release_owner = released.append
+        if break_save:
+
+            def failing_save(*args, **kwargs):
+                raise OSError("disk full")
+
+            cond.registry.save = failing_save
+        cond.metrics.buffer_size = 1
+
+        def failing_write(event):
+            raise OSError("disk full")
+
+        cond.metrics._write_line = failing_write
+        await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+        assert cond.lifecycle.state == "stopped", (name, cond.lifecycle.state)
+        assert released == [cond._owner_id], (name, released)
+
+
 async def _conductor_resume(tmpdir):
     d = os.path.join(tmpdir, "resume")
     c1 = Conductor(d, max_agents=3)
@@ -641,6 +666,7 @@ async def main():
     await _conductor_cancel_saves(tmpdir)
     await _conductor_reset_all_teardown(tmpdir)
     await _conductor_teardown_save_failure(tmpdir)
+    await _conductor_teardown_metrics_failure(tmpdir)
     await _conductor_resume(tmpdir)
     # A geometric draw can be tiny even with a huge mean; pin it so the
     # population in this regression cannot expire mid-run on CI.

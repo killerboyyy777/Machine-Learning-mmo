@@ -53,11 +53,12 @@ def test_launch_spec_is_named_and_tuple_compatible():
     policy_fn = object()
     spec = LaunchSpec(env_factory=env_factory, policy_fn=policy_fn)
     assert spec.max_steps == 2000 and spec.step_timeout is None
-    assert len(spec) == 9
+    assert len(spec) == 10
     assert tuple(spec)[0] is env_factory
     first, second, *_rest = spec
     assert first is env_factory and second is policy_fn
     assert spec._fields[0] == "env_factory" and spec._fields[8] == "telemetry"
+    assert spec._fields[9] == "fault_policy_fn"
     try:
         spec.max_steps = 1
     except AttributeError:
