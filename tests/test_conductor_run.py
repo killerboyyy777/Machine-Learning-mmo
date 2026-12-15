@@ -583,7 +583,9 @@ async def _track_only_keeps_rows(tmpdir):
 
     second = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=True)
     assert [a.agent_id for a in second.registry.alive_agents()] == [aid]
-    await second.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    # A full main-loop iteration (track-only skips churn and the low-count
+    # warning) must leave the row and the row table alone.
+    await second.run(duration_seconds=1, wave_size=1, wave_delay=0)
     entry = second.registry.get(aid)
     assert entry is not None and entry.alive, entry
     # No phantom rows were spawned by the track-only run.

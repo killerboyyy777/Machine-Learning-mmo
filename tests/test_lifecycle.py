@@ -196,14 +196,14 @@ def test_conductor_run_state():
         )
         assert cond._running is False
         assert cond.pause() is False  # nothing is running yet
-        ticks = []
-        tick = cond.churn.tick
+        beats = []
+        reap = cond.supervisor.reap
 
-        def counting(*args, **kwargs):
-            ticks.append(1)
-            return tick(*args, **kwargs)
+        async def counting(*args, **kwargs):
+            beats.append(1)
+            return await reap(*args, **kwargs)
 
-        cond.churn.tick = counting
+        cond.supervisor.reap = counting
         run = asyncio.create_task(
             cond.run(duration_seconds=15, wave_size=1, wave_delay=0.01)
         )
@@ -215,12 +215,12 @@ def test_conductor_run_state():
         assert cond.pause() is True
         assert cond.lifecycle.paused and cond._running is True
         await asyncio.sleep(0.3)
-        held = len(ticks)
+        held = len(beats)
         await asyncio.sleep(1.5)
-        assert len(ticks) == held, (len(ticks), held)
+        assert len(beats) == held, (len(beats), held)
         assert cond.resume() is True
         await asyncio.sleep(1.5)
-        assert len(ticks) > held
+        assert len(beats) > held
         assert cond.pause() is True
         assert cond.stop("test") is True
         await run
