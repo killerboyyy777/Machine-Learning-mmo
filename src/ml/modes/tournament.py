@@ -123,6 +123,20 @@ def _read_state_file(path):
         return None, e
 
 
+def _future_version(data):
+    """The version when data is a record this build must not overwrite."""
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version > STATE_VERSION
+    ):
+        return version
+    return None
+
+
 def _torn_league(data):
     """True when a version 2 record carries no usable league object.
 
@@ -206,12 +220,8 @@ def save_state(state, path=None):
     ):
         existing = None
     if isinstance(existing, dict):
-        version = existing.get("version")
-        if (
-            isinstance(version, int)
-            and not isinstance(version, bool)
-            and version > STATE_VERSION
-        ):
+        version = _future_version(existing)
+        if version is not None:
             print(
                 f"Warning: tournament state {path} version {version} is newer; "
                 "not overwriting"
@@ -226,10 +236,18 @@ def save_state(state, path=None):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if isinstance(existing, dict) and existing and not _torn_league(existing):
+        backup, _ = _read_state_file(path + ".1")
+        if (
+            isinstance(existing, dict)
+            and existing
+            and not _torn_league(existing)
+            and _future_version(backup) is None
+        ):
             # Rotate only a readable, non-empty primary: after a backup
             # recovery the primary is still torn (or empty), and copying it
             # over .1 would destroy the only good copy (#1968, #2021, #2045).
+            # A backup from a newer build is that build's only copy, so it is
+            # never rotated over either (#2168).
             backup_tmp = path + ".1.tmp"
             try:
                 with open(path, "rb") as source, open(backup_tmp, "wb") as target:

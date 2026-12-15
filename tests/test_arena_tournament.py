@@ -177,6 +177,16 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     assert open(ladder, encoding="utf-8").read() == ladder_before
     assert json.load(open(path, encoding="utf-8"))["version"] == t.STATE_VERSION
 
+    # A backup from a newer build is that build's only copy: no rotation over
+    # it (#2168).
+    future_backup = {"version": t.STATE_VERSION + 1, "league": {}}
+    with open(path + ".1", "w", encoding="utf-8") as handle:
+        json.dump(future_backup, handle)
+    assert t.save_state(converged, path)
+    with open(path + ".1", encoding="utf-8") as handle:
+        assert json.load(handle) == future_backup
+    os.remove(path + ".1")
+
     legacy = {
         "season": 4,
         "ratings": {"p1": {"name": "P1", "rating": 1234.5, "matches": 9}},

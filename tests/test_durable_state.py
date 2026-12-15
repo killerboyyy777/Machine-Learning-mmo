@@ -122,6 +122,33 @@ def test_rotation():
     print("ROTATION_OK")
 
 
+def test_newer_backup_survives_rotation():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        demo.rows = [{"id": 1}]
+        assert store.save() is True
+        # A downgraded build must not rotate over a backup it cannot read.
+        _write(demo.path + ".1", {"version": 2, "rows": [{"id": 99}]})
+        demo.rows = [{"id": 2}]
+        assert store.save() is True
+        assert _read(demo.path) == {"version": 1, "rows": [{"id": 2}]}
+        assert _read(demo.path + ".1") == {"version": 2, "rows": [{"id": 99}]}
+    print("NEWER_BACKUP_SURVIVES_OK")
+
+
+def test_purge_backup_keeps_newer():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path + ".1", {"version": 2, "rows": [{"id": 99}]})
+        demo.rows = [{"id": 1}]
+        # Nothing left to retry: the newer backup is protected, not stale.
+        assert store.purge_backup() is True
+        assert _read(demo.path + ".1") == {"version": 2, "rows": [{"id": 99}]}
+    print("PURGE_KEEPS_NEWER_OK")
+
+
 def test_recovery_from_backup():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -420,6 +447,8 @@ def test_settle_refuses_newer_file():
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
+    test_newer_backup_survives_rotation()
+    test_purge_backup_keeps_newer()
     test_recovery_from_backup()
     test_shape_falls_back_to_backup()
     test_blocked_file()
