@@ -291,16 +291,55 @@ def parse_args():
     return args
 
 
-def summarize(cond):
+def _baseline(cond):
+    """Per-agent counters at soak start.
+
+    Registry rows are cumulative across runs, so a resumed soak would
+    report the previous run's episodes as its own without this (#1879).
+    """
+    return cond.resume_baseline()
+
+
+def _attributed(st, baseline):
+    """This run's episodes, reward and per-type totals, shaped like status().
+
+    Each agent contributes only what it added since the baseline, so a
+    resumed population does not double-count the previous run (#1879).
+    """
+    episodes = 0
+    reward = 0.0
+    by_type = {}
+    for agent in st["registry"]["agents"]:
+        old_episodes, old_reward = baseline.get(agent["agent_id"], (0, 0.0))
+        own_episodes = max(0, agent["episodes"] - old_episodes)
+        own_reward = max(
+            0.0,
+            agent.get("total_reward", agent["mean_reward"] * agent["episodes"])
+            - old_reward,
+        )
+        episodes += own_episodes
+        reward += own_reward
+        cell = by_type.setdefault(
+            agent["agent_type"], {"alive": 0, "episodes": 0, "reward": 0.0}
+        )
+        cell["episodes"] += own_episodes
+        cell["reward"] += own_reward
+        if agent["alive"]:
+            cell["alive"] += 1
+    for cell in by_type.values():
+        cell["mean_reward"] = round(cell["reward"] / max(1, cell["episodes"]), 4)
+        del cell["reward"]
+    return episodes, reward, by_type
+
+
+def summarize(cond, baseline=None):
     """Lean status snapshot for the overnight log (aggregates only -- the
     full per-agent registry is saved by the conductor at the end)."""
     st = cond.status()
-    agents = st["registry"]["agents"]
-    episodes = sum(a["episodes"] for a in agents)
-    total_r = sum(
-        a.get("total_reward", a["mean_reward"] * a["episodes"]) for a in agents
-    )
-    mean_r = total_r / max(1, episodes)
+    if baseline is None:
+        baseline = cond.resume_baseline()
+    episodes, reward, _by_type = _attributed(st, baseline)
+    mean_r = reward / max(1, episodes)
     return {
         "ts": time.time(),
         "uptime": round(st["uptime"], 1),
@@ -320,11 +359,11 @@ def _append_jsonl(path, obj):
         f.write(json.dumps(obj) + "\n")
 
 
-async def status_logger(cond, path, interval, run=None):
+async def status_logger(cond, path, interval, run=None, baseline=None):
     """Append summarize() lines until the run ends, plus a final snapshot."""
     await asyncio.sleep(min(interval, 5.0))
     while cond.status()["running"]:
-        snap = summarize(cond)
+        snap = summarize(cond, baseline)
         _append_jsonl(path, snap)
         if run is not None:
             # One run-log sample per status line (#65): a soak is hours long,
@@ -344,7 +383,7 @@ async def status_logger(cond, path, interval, run=None):
             step = min(1.0, interval - slept)
             await asyncio.sleep(step)
             slept += step
-    final = summarize(cond)
+    final = summarize(cond, baseline)
     _append_jsonl(path, final)
     if run is not None:
         # The loop exits without one more record, so a soak's last sample
@@ -543,6 +582,9 @@ async def main():
         structured_log=structured_log,
         pbt={"session_id": session_id} if args.pbt else None,
     )
+    # Taken before the run starts: a resumed population's counters are
+    # already in the rows, and only what this run adds belongs to it (#1879).
+    baseline = _baseline(cond)
     if args.reset == "all":
         # Registry tree is wiped by reset_state; metrics live outside
         # it, so clear them here for a truly fresh population.
@@ -588,7 +630,11 @@ async def main():
             )
         ]
         if args.status_every > 0:
-            tasks.append(status_logger(cond, status_file, args.status_every, run=run))
+            tasks.append(
+                status_logger(
+                    cond, status_file, args.status_every, run=run, baseline=baseline
+                )
+            )
         try:
             await asyncio.gather(*tasks)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -616,7 +662,7 @@ async def main():
                 alive=alive,
                 supervisor_running=running,
             )
-        by_type = st.get("by_type", {})
+        episodes, reward, by_type = _attributed(st, baseline)
         for ptype, cell in sorted(by_type.items()):
             print(
                 f"[soak]   {ptype}: alive={cell['alive']} "
@@ -648,7 +694,7 @@ async def main():
             "alive": alive,
             "supervisor_running": running,
             "steps": steps,
-            "episodes": sum(c.get("episodes", 0) for c in by_type.values()),
+            "episodes": episodes,
             "by_type": {
                 k: {
                     "alive": c.get("alive"),
@@ -695,16 +741,7 @@ async def main():
             run.finish(
                 "failed" if fails else "finished",
                 episodes=report["episodes"],
-                mean_reward=(
-                    round(
-                        sum(
-                            c.get("mean_reward", 0) * c.get("episodes", 0)
-                            for c in by_type.values()
-                        )
-                        / max(1, report["episodes"]),
-                        4,
-                    )
-                ),
+                mean_reward=round(reward / max(1, episodes), 4),
                 alive=alive,
                 duration=report["duration"],
                 report=report_path,

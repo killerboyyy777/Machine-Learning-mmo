@@ -174,6 +174,52 @@ class RedisRegistry(RegistryBackend):
         """Drop this conductor's lease so the next one resumes its rows."""
         self._client.delete(self._owner_key(owner_id))
 
+    def owned_elsewhere(self, agent_id, owner_id):
+        """True when a peer conductor holds this row's lease."""
+        row = self._row_or_none(agent_id)
+        if not isinstance(row, dict):
+            return False
+        owner = row.get("owner")
+        if not owner or owner == owner_id:
+            return False
+        return bool(self._client.exists(self._owner_key(owner)))
+
+    def retire_orphans(self):
+        """Drop live rows no conductor can still be running.
+
+        A fresh run (resume=False) must not inherit a previous population
+        that the shared hash keeps across processes: those rows hold cap
+        slots and the retry scan would adopt them anyway (#1874). A row
+        under a live owner lease stays, since a peer runs it, and an
+        ownerless row younger than OWNER_TTL stays too, since a peer may be
+        between register and claim. Returns the retired ids.
+        """
+        retired = []
+        now = time.time()
+        with self._lock():
+            for agent_id, row in self._rows().items():
+                if not isinstance(row, dict):
+                    continue
+                entry = _safe_entry(row)
+                if entry is None or not entry.alive:
+                    continue
+                owner = row.get("owner")
+                if owner and self._client.exists(self._owner_key(owner)):
+                    continue
+                created = row.get("created_at")
+                if (
+                    not owner
+                    and isinstance(created, (int, float))
+                    and now - created < self.OWNER_TTL
+                ):
+                    continue
+                self._client.hdel(self._agents_key, agent_id)
+                self._client.lrem(self._order_key, 1, agent_id)
+                retired.append(agent_id)
+            if retired:
+                self._retire_history()
+        return retired
+
     def _rows(self):
         raw = self._client.hgetall(self._agents_key) or {}
         rows = {}

@@ -265,6 +265,45 @@ def test_refused_port_exits_nonzero():
     print("SOAK_REFUSED_PORT_OK")
 
 
+def test_resumed_soak_reports_only_its_own_episodes():
+    """A resumed population's counters are not attributed to the new run (#1879)."""
+
+    class FakeCond:
+        def resume_baseline(self):
+            return {"a": (10, 5.0)}
+
+        def status(self):
+            return {
+                "uptime": 1.0,
+                "registry": {
+                    "alive": 1,
+                    "total": 1,
+                    "agents": [
+                        {
+                            "agent_id": "a",
+                            "agent_type": "linear",
+                            "alive": True,
+                            "episodes": 13,
+                            "total_reward": 8.0,
+                            "mean_reward": 8.0 / 13,
+                        }
+                    ],
+                },
+                "supervisor": {"running": 1},
+                "mixer": {},
+            }
+
+    snap = soak.summarize(FakeCond())
+    assert snap["episodes"] == 3, snap
+    assert snap["mean_reward"] == 1.0, snap
+    episodes, reward, by_type = soak._attributed(
+        FakeCond().status(), FakeCond().resume_baseline()
+    )
+    assert (episodes, reward) == (3, 3.0), (episodes, reward)
+    assert by_type["linear"] == {"alive": 1, "episodes": 3, "mean_reward": 1.0}, by_type
+    print("SOAK_RESUME_ATTRIBUTION_OK")
+
+
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
@@ -274,4 +313,5 @@ if __name__ == "__main__":
     test_setup_file_logging_mirrors_the_console()
     test_gate_reads_the_report_evidence()
     test_refused_port_exits_nonzero()
+    test_resumed_soak_reports_only_its_own_episodes()
     print("ALL_SOAK_ARGS_OK")

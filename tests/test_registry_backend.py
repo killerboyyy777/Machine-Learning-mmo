@@ -1386,6 +1386,87 @@ def test_owner_lease_reconciles_after_lapse(tmp):
     print("OWNER_LEASE_RECONCILED_OK")
 
 
+def test_peer_owned_row_is_not_reloaded(tmp):
+    """A peer conductor's row is skipped, not requeued and logged forever (#1877)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        base = os.path.join(tmp, "reload")
+        regdir = os.path.join(base, "registry")
+        ckpt = os.path.join(regdir, "peer", "checkpoint.pt")
+        os.makedirs(os.path.dirname(ckpt))
+        with open(ckpt, "w") as f:
+            f.write("weights")
+
+        backend = RedisRegistry(regdir, 2, client=client)
+        backend.register("peer", "linear", checkpoint=ckpt)
+        assert backend.claim_agent("peer", "peer-owner") is True
+
+        cond = Conductor(
+            base,
+            max_agents=2,
+            arrivals_per_minute=0,
+            runners=[_runner()],
+            registry_backend=RedisRegistry(regdir, 2, client=client),
+            reload=regdir,
+        )
+        cond._watcher.interval = 0.0
+        assert cond._watcher.poll() == []
+
+        calls = []
+
+        class FakeSupervisor:
+            async def restart_agent(self, agent_id, hparams=None):
+                calls.append(agent_id)
+                return False
+
+        cond.supervisor = FakeSupervisor()
+        with open(ckpt, "w") as f:
+            f.write("weights v2")
+        await cond._reload_checkpoints()
+        assert calls == [], calls
+        cond.metrics.flush()
+        rows = []
+        if os.path.exists(cond.metrics.path):
+            with open(cond.metrics.path) as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        assert [r for r in rows if r.get("event") == "checkpoint_reload"] == []
+        # The path stays committed: the next poll does not report it again.
+        assert cond._watcher.poll() == []
+
+    asyncio.run(scenario())
+    print("PEER_ROW_NOT_RELOADED_OK")
+
+
+def test_no_resume_retires_orphans(tmp):
+    """A fresh run does not inherit the previous population (#1874)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    base = os.path.join(tmp, "fresh")
+    previous = RedisRegistry(base, max_agents=2, client=client)
+    previous.register("old", "linear")
+    assert previous.claim_agent("old", "old-owner") is True
+    previous.release_owner("old-owner")  # clean exit: row alive, lease gone
+    peer = RedisRegistry(base, max_agents=2, client=client)
+    peer.register("peer_row", "linear")
+    assert peer.claim_agent("peer_row", "peer-owner") is True
+
+    cond = Conductor(
+        tmp,
+        max_agents=2,
+        registry_backend=RedisRegistry(base, max_agents=2, client=client),
+        resume=False,
+    )
+    left = [a.agent_id for a in cond.registry.alive_agents()]
+    assert left == ["peer_row"], left
+    assert cond.registry.get("old") is None
+    # The retired row frees its slot for the fresh population.
+    assert cond.registry.register("next", "linear") is not None
+    print("NO_RESUME_RETIRES_ORPHANS_OK")
+
+
 def test_file_backend_keeps_non_finite_reward_row(tmp):
     """A bad reward no longer erases its row on the next load (#1809)."""
     base = os.path.join(tmp, "reward")
@@ -1467,6 +1548,8 @@ if __name__ == "__main__":
     test_shared_registry_resume_is_owned(tempfile.mkdtemp())
     test_owner_lease(tempfile.mkdtemp())
     test_owner_lease_reconciles_after_lapse(tempfile.mkdtemp())
+    test_no_resume_retires_orphans(tempfile.mkdtemp())
+    test_peer_owned_row_is_not_reloaded(tempfile.mkdtemp())
     test_file_backend_keeps_non_finite_reward_row(tempfile.mkdtemp())
     test_redis_backend_keeps_non_finite_reward_row(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
