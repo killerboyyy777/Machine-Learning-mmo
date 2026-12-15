@@ -240,6 +240,11 @@ def test_gate_helpers():
     assert srv._loopback_host("localhost:8766", "127.0.0.1")
     assert srv._loopback_host("localhost.:8766", "127.0.0.1")
     assert not srv._loopback_host("localhost..:8766", "127.0.0.1")
+    # #1870: a hostname that merely starts with 127. is not loopback.
+    assert srv._loopback_peer("127.0.0.2")
+    assert not srv._loopback_peer("127.0.evil.com")
+    assert not srv._loopback_host("127.0.evil.com:8766", "127.0.0.1")
+    assert not srv._loopback_origin("http://127.0.evil.com:8766", 8766)
     print("DASHBOARD_GATE_HELPERS_OK")
 
 
@@ -321,6 +326,11 @@ def test_dashboard_framing_host_origin():
         # #1585: a loopback bind refuses a rebinding Host, keeps real ones.
         status, _, body = _http(port, "GET", "/api/state", headers={"Host": "evil.com"})
         assert status == 403, (status, body)
+        # #1870: the same refusal for a rebinding name that starts with 127.
+        status, _, body = _http(
+            port, "GET", "/api/state", headers={"Host": "127.0.evil.com"}
+        )
+        assert status == 403, (status, body)
         status, _, _ = _http(
             port, "GET", "/health", headers={"Host": f"localhost:{port}"}
         )
@@ -335,6 +345,18 @@ def test_dashboard_framing_host_origin():
             "/api/config",
             headers={
                 "Origin": f"http://127.0.0.1:{port + 1}",
+                "Content-Type": "application/json",
+            },
+            body=b"{}",
+        )
+        assert status == 403, (status, body)
+        # #1870: the Origin gate refuses the same rebinding name.
+        status, _, body = _http(
+            port,
+            "POST",
+            "/api/config",
+            headers={
+                "Origin": f"http://127.0.evil.com:{port}",
                 "Content-Type": "application/json",
             },
             body=b"{}",
@@ -385,6 +407,36 @@ def test_dashboard_unread_body_closes():
         data = _raw_exchange(port, chunked)
         assert data.count(b"HTTP/1.1 ") == 1, data
         assert b"chunked bodies are not supported" in data, data
+
+        # #1871: two different Content-Length values are ambiguous, so the
+        # request is refused and the connection closed instead of reading the
+        # first length and parsing the rest as a second request.
+        conflicting = (
+            b"POST /api/config HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 2\r\n"
+            b"Content-Length: 40\r\n"
+            b"\r\n"
+            b"{}"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, conflicting)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+        assert b'"status": "ok"' not in data, data
+
+        # The GET guard counts every declared length too: a first 0 must not
+        # hide a second 40 (#1871).
+        get_conflict = (
+            b"GET /health HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 0\r\n"
+            b"Content-Length: 40\r\n"
+            b"\r\n"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, get_conflict)
+        assert data.count(b"HTTP/1.1 ") == 1, data
 
         # #1802: a zero or negative declared length is refused the same way,
         # so the bytes a disagreeing intermediary thinks are a body are never
