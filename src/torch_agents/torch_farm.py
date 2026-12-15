@@ -101,6 +101,10 @@ class TorchFarm:
         self.stop = asyncio.Event()
         self.steps = 0
         self.last_save_step = -1
+        # Serializes the run-record and sidecar writes: runners hit the same
+        # checkpoint boundary together, and two overlapping writes could
+        # replace a newer manifest with an older one (#1816).
+        self._checkpoint_write_lock = asyncio.Lock()
         self.last_best_score = float("-inf")
         self.pending_best = float("-inf")
         self.agent = TorchDQNAgent(
@@ -273,7 +277,27 @@ class TorchFarm:
             )
             self._sample_run(saved_steps)
 
-        await asyncio.to_thread(_write_state)
+        async with self._checkpoint_write_lock:
+            write = asyncio.ensure_future(asyncio.to_thread(_write_state))
+            cancelled = False
+            while True:
+                try:
+                    await asyncio.shield(write)
+                    break
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if write.done():
+                        break
+                    # A second cancel must not release the lock while the
+                    # thread still writes: the shutdown checkpoint would
+                    # then be overwritten by this older one (#1816).
+                    task = asyncio.current_task()
+                    if task is not None:
+                        task.uncancel()
+            # Surface a failed write even when the wait was interrupted.
+            write.result()
+            if cancelled:
+                raise asyncio.CancelledError()
 
     def _sample_run(self, steps=None):
         """One run-log sample per checkpoint (#65).  Score is the run's best so

@@ -146,6 +146,7 @@ def test_checkpoint_sidecar_step():
                 self.args = argparse.Namespace(save_every=100, weights=path)
                 self.steps = 100
                 self.last_save_step = -1
+                self._checkpoint_write_lock = asyncio.Lock()
                 self.agent = _Recorder()
                 self._farm_state_path = path + ".farm.json"
                 self.run = None
@@ -186,6 +187,33 @@ def test_checkpoint_sidecar_step():
         assert farm.sampled == 100, farm.sampled
         assert farm.steps == 200
         print("CHECKPOINT_SIDECAR_OK")
+
+    # Overlapping checkpoints (#1816): the older sidecar write must not land
+    # after the newer one. _sample_run blocks in the worker thread, so only
+    # serializing the writes keeps the order.
+    class _SlowFarm(_Farm):
+        def __init__(self, path):
+            super().__init__(path)
+            self.order = []
+
+        def _sample_run(self, steps=None):
+            if steps == 10:
+                time.sleep(0.1)
+            self.order.append(steps)
+
+    farm = _SlowFarm(path)
+    farm.steps = 10
+
+    async def overlap():
+        first = asyncio.create_task(farm.checkpoint(force=True))
+        await asyncio.sleep(0)  # the first call captures steps=10
+        farm.steps = 20
+        second = asyncio.create_task(farm.checkpoint(force=True))
+        await asyncio.gather(first, second)
+
+    asyncio.run(overlap())
+    assert farm.order == [10, 20], farm.order
+    print("CHECKPOINT_OVERLAP_OK")
 
 
 def test_learn_hooks_receive_next_mask():
