@@ -190,6 +190,14 @@ _bot = ml_botfarm.BotRunner(
 assert _bot.fitness() is None, "an empty window must not divide by zero"
 print("BOTFARM_CLI_GUARDS_OK")
 
+# --- #2047: --scripted accepts every policy in the registry ---
+
+for _name in ml_botfarm.SCRIPTED_NAMES:
+    assert _botfarm_parse(["--scripted", _name]).scripted == _name, _name
+assert _botfarm_parse(["--scripted", "mixed"]).scripted == "mixed"
+assert _botfarm_parse([]).scripted == "none"
+print("BOTFARM_SCRIPTED_CHOICES_OK")
+
 # --- #1002: TextMMOEnv.step is an integer-index contract, not a bool one ---
 
 
