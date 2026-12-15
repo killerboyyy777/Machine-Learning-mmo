@@ -259,6 +259,25 @@ def _pbt_checkpoint_format_guard():
 
 _pbt_checkpoint_format_guard()
 
+
+# --- #2032: a failing metrics writer never ends a PBT round ---
+class _BoomMetrics:
+    def log(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+
+reg_boom = Registry(os.path.join(tmpdir, "reg-boom"), max_agents=4)
+for boom_id in ("b1", "b2"):
+    reg_boom.register(boom_id, "linear")
+pbt_boom = PBTManager(reg_boom, _BoomMetrics(), min_episodes=1, min_delta=0.0)
+pbt_boom.register("b1", {"lr": 0.01})
+pbt_boom.register("b2", {"lr": 0.01})
+pbt_boom.report("b1", 10.0)
+pbt_boom.report("b2", 1.0)
+assert pbt_boom.step()  # the round completes with its metric lost
+pbt_boom.prune([])  # the prune metric is lost too, no raise
+print("PBT_METRICS_FAILURE_OK")
+
 # --- #1742: a row checkpoint outside the registry root is never written ---
 reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
 we = reg_escape.register("we", "torch")

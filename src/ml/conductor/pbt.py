@@ -136,6 +136,19 @@ class PBTManager:
                 m["fitness"] = mean
         m["episodes"] = done + episodes
 
+    def _log(self, event, **fields):
+        """Write one population metric, best effort.
+
+        A full disk or a locked segment must not end a PBT round; the
+        conductor loop around it is guarded for the same reason (#2032).
+        """
+        if self.metrics is None:
+            return
+        try:
+            self.metrics.log(event, **fields)
+        except Exception:
+            pass
+
     def prune(self, alive_ids):
         """Drop members whose agent is gone; return the removed ids.
 
@@ -147,8 +160,8 @@ class PBTManager:
         for aid in dropped:
             del self._members[aid]
             self._pending.discard(aid)
-        if dropped and self.metrics is not None:
-            self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
+        if dropped:
+            self._log("pbt_prune", agents=dropped, session_id=self.session_id)
         return dropped
 
     def drop(self, agent_id):
@@ -302,8 +315,8 @@ class PBTManager:
             # Freeze this loser's checkpoint saves until its restart: the
             # copy above is the weights it must come back with.
             self._pending.add(loser_id)
-        if ops and self.metrics is not None:
-            self.metrics.log("pbt_exploit", ops=ops, session_id=self.session_id)
+        if ops:
+            self._log("pbt_exploit", ops=ops, session_id=self.session_id)
         return ops
 
     def snapshot(self):

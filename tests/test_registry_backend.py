@@ -1390,9 +1390,11 @@ def test_windows_device_names_are_rejected(tmp):
         "a..",
         # The lineage dir nests temp files named after the id (#2029).
         "x" * 300,
+        # Windows counts UTF-16 units, so 128 astral chars are 256 units.
+        "\U0001F600" * 128,
     ):
         assert not is_safe_agent_id(bad), bad
-    for good in ("a", "con1", "console", "agent_1", "com10", "x" * 128):
+    for good in ("a", "con1", "console", "agent_1", "com10", "x" * 128, "\u4e2d" * 128):
         assert is_safe_agent_id(good), good
 
     base = os.path.join(tmp, "device")
