@@ -151,12 +151,21 @@ def market_invalid_row_refunds():
                 "price": 9,
                 "ts": "not a timestamp",
             }
+            # #1969: the loader is bounded like the command path, so a huge
+            # price is refunded instead of loading as real escrow.
+            huge_bid = {
+                "id": 4,
+                "buyer": "HugeBuyer",
+                "item": item,
+                "price": srv.MARKET_PRICE_MAX + 1,
+                "ts": 1002.0,
+            }
             _write(
                 path,
                 {
                     "version": srv.MARKET_VERSION,
                     "orders": [bad_ask, good],
-                    "bids": [bad_bid],
+                    "bids": [bad_bid, huge_bid],
                 },
             )
             orders, bids = srv.load_market(path)
@@ -164,6 +173,10 @@ def market_invalid_row_refunds():
             assert bids == [], bids
             assert item in srv.get_score_entry("RefundSeller")["item_bank"]
             assert srv.get_score_entry("RefundBuyer")["gold_bank"] >= 9
+            assert (
+                srv.get_score_entry("HugeBuyer")["gold_bank"]
+                >= srv.MARKET_PRICE_MAX + 1
+            )
             assert srv._scores_dirty is True
             assert srv._market_dirty is True
             cleaned = _read(path)

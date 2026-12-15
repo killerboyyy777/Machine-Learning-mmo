@@ -813,7 +813,30 @@ def _loader_keeps_newest_rows():
         srv._freight_dirty = dirty
 
 
+def _recovery_keeps_large_escrow():
+    # #1964: a fee up to FREIGHT_MAX_GOLD is legitimate and must be refunded.
+    for fee in (999, 1000, 1001, 5000):
+        row = {
+            "fee": fee,
+            "deposit": max(1, fee * srv.FREIGHT_DEPOSIT_PCT // 100),
+            "bonus": 0,
+            "refund": 0,
+        }
+        money = srv._freight_recovery_money(row)
+        assert money["fee"] == fee, (fee, money)
+        assert money["deposit"] == row["deposit"], (fee, money)
+    # A row whose deposit does not match its fee still recovers nothing.
+    assert srv._freight_recovery_money({"fee": 5000, "deposit": 1}) == {
+        "fee": 0,
+        "deposit": 0,
+        "bonus": 0,
+        "refund": 0,
+    }
+    print("FREIGHT_RECOVERY_ESCROW_OK")
+
+
 _gathered_marker_reserved()
 _loader_keeps_newest_rows()
+_recovery_keeps_large_escrow()
 
 print("FREIGHT_CONSERVATION_OK")

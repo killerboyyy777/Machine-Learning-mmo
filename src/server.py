@@ -548,7 +548,6 @@ FREIGHT_DELIVERED_RETENTION_SECONDS = 86400
 FREIGHT_BONUS_DEFAULT_SECONDS = 1800
 FREIGHT_TIME_SKEW_SECONDS = 300
 FREIGHT_MAX_GOLD = 100000
-FREIGHT_RECOVERY_MAX_GOLD = 1000
 # NPC stations trade with each other and post their own consignments. The
 # goods are real items already lying at the origin station, so a station
 # contract creates no items; only the fee is minted, on delivery, as payment
@@ -3095,7 +3094,12 @@ def _write_breeding_journal(entries):
     # refuses new work at the bound instead of dropping one here.
     room = BREED_JOURNAL_MAX_ENTRIES - len(pending)
     kept_done = done[-room:] if room > 0 else []
-    pruned_done = done[:-room] if room > 0 else done
+    if done and done[-1] not in kept_done:
+        # The newest settled row carries the newest treasury snapshot, and
+        # the restore reads it by creation time. A journal full of old
+        # pending rows must not prune it (#1963).
+        kept_done.append(done[-1])
+    pruned_done = [entry for entry in done if entry not in kept_done]
     kept = pending + kept_done
     payload = _load_breeding_journal_payload()
     if BREED_JOURNAL_FILE_BLOCKED:
@@ -3647,8 +3651,10 @@ def _distinct_recovery(rows, retained):
 
 def _freight_recovery_money(row):
     """Escrow a rejected row could have held, or zero when it cannot be trusted."""
+    # A contract may be posted with a fee up to FREIGHT_MAX_GOLD, so the
+    # recovery bound must match it or legitimate escrow is forfeited (#1964).
     money = {
-        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_RECOVERY_MAX_GOLD)
+        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_MAX_GOLD)
         for key in ("fee", "deposit", "bonus", "refund")
     }
     if any(value is None for value in money.values()):
@@ -4005,6 +4011,15 @@ def _decode_guilds(data, source, path):
     global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
     if _torn_collection(data, "guilds", dict, source):
         return durable_state.RETRY
+    # Every collection of the envelope is checked, not just the main one: a
+    # torn secondary would load empty and the next save would persist it
+    # over the readable backup (#1967).
+    if _torn_collection(data, "tombstones", list, source):
+        return durable_state.RETRY
+    if _torn_collection(data, "transfers", dict, source):
+        return durable_state.RETRY
+    if _torn_collection(data, "transfer_stats", dict, source):
+        return durable_state.RETRY
     guilds = {}
     duplicates = []
     raw_guilds = data.get("guilds")
@@ -4157,6 +4172,21 @@ def _guilds_payload():
     }
 
 
+_GUILDS_BACKUP_PURGE = False
+
+
+def _guilds_saved():
+    """Purge the pre-dissolve backup once a save replaced the primary.
+
+    A save rotates the previous primary into .1, where open would restore a
+    disbanded guild and pay its vault a second time (#1885). A failed first
+    save leaves the flag set, so the save loop's retry purges after it lands.
+    """
+    global _GUILDS_BACKUP_PURGE
+    if _GUILDS_BACKUP_PURGE and _GUILDS_STORE.purge_backup():
+        _GUILDS_BACKUP_PURGE = False
+
+
 _GUILDS_STORE = DURABLE.register(
     durable_state.Adapter(
         name="guilds",
@@ -4173,6 +4203,7 @@ _GUILDS_STORE = DURABLE.register(
         pending=durable_state.Ref(lambda: _GUILDS_PENDING_CLEANUP, _set_guilds_pending),
         generations=_guild_generations,
         on_open_start=_reset_guild_transfers,
+        on_saved=_guilds_saved,
     )
 )
 
@@ -5746,6 +5777,10 @@ def _decode_trust(data, source, path):
     raw = data.get("receivers")
     if _torn_collection(data, "receivers", dict, source):
         return durable_state.RETRY
+    # A torn reported set would load empty and the next save would write it
+    # back, losing every duplicate-report guard (#1967).
+    if _torn_collection(data, "reported", list, source):
+        return durable_state.RETRY
     if not isinstance(raw, dict):
         return {}, None
     loaded = {}
@@ -5855,6 +5890,10 @@ def _valid_market_row(row, owner_key, seen):
         return False
     price = row.get("price")
     if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
+        return False
+    if price > MARKET_PRICE_MAX:
+        # The loader is the second entry point for the price. Unbounded, it
+        # mints escrow the command path would refuse (#1969).
         return False
     ts = _finite_number(row.get("ts"))
     if ts is None or ts > time.time() + MARKET_TIME_SKEW_SECONDS:
@@ -11181,6 +11220,7 @@ def _guild_audit(
 
 
 def _guild_dissolve(record, now):
+    global _GUILDS_BACKUP_PURGE
     gid = record.get("id")
     GUILDS.pop(gid, None)
     GUILD_DISSOLVING.discard(gid)
@@ -11209,10 +11249,10 @@ def _guild_dissolve(record, now):
     _intel_drop_guild(record.get("id"))
     _claim_drop_guild(record.get("id"))
     mark_guilds_dirty()
-    if save_guilds():
-        # A plain save rotates the pre-dissolve record into .1, where open
-        # would restore it and pay its vault a second time (#1885).
-        _GUILDS_STORE.purge_backup()
+    # The save rotates the pre-dissolve record into .1. Purge after it lands,
+    # also when the first save fails and the save loop retries (#1885).
+    _GUILDS_BACKUP_PURGE = True
+    save_guilds()
 
 
 def _guild_info_payload(player, record, online):
