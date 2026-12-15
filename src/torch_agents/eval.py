@@ -5,7 +5,7 @@ running both checkpoints on identical seeds.
 Live (needs the server), from the repo root::
 
     python src/server.py                                  # terminal 1
-    python src/torch_agents/eval.py --checkpoint src/torch_agents/ml_best.json --seeds 10
+    python src/torch_agents/eval.py --checkpoint ml_torch_best.pt --seeds 10
     python src/torch_agents/eval.py --checkpoint A.pt --baseline B.pt --seeds 10
     python src/torch_agents/eval.py --checkpoint goal.pt --her --seeds 10
 

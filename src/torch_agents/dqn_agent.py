@@ -40,11 +40,13 @@ Key design:
     That is the exploration signal: RND pays for unfamiliar states, and
     spawn_room/spawn_spread moves the character somewhere unfamiliar to
     start with. Do not add a second novelty payment on top (#417).
-  - Save/load weights: <data dir>/ml_weights.json (torch.save format,
+  - Save/load weights: <data dir>/ml_torch_weights.pt (torch.save format,
     separate from the JSON weights used by ml_client.py); torch_farm.py
     defaults to ml_farm_weights.pt / ml_farm_best.pt instead, reading the
-    pre-rename .json names when only those exist. The data dir is
-    TEXTMMO_DATA_DIR or the working directory, never the installed package.
+    pre-rename .json names when only those exist. The pre-split shared
+    ml_weights.json / ml_best.json are still read when the new files are
+    absent, and never written. The data dir is TEXTMMO_DATA_DIR or the
+    working directory, never the installed package.
     Note:
     obs/action growth (quest blocks, new actions) changes OBS_SIZE/N_ACTIONS,
     so older checkpoints need retraining (load warns instead of crashing on
@@ -95,9 +97,26 @@ from runlog import seed_everything, start_run
 from torch import nn, optim
 
 # The single-agent loop's peak snapshot, written beside its weights.
-BEST_WEIGHTS = str(Path(checkpoint.default_weights_path()).with_name("ml_best.json"))
+BEST_WEIGHTS = checkpoint.default_best_path()
 # How often the target network catches up with the online one.
 TARGET_REFRESH_STEPS = 100
+
+
+def load_startup_weights(agent):
+    """Resume the single agent like the farm: primary, then best.
+
+    The best file is written between primary saves, so a crash can leave it
+    as the only checkpoint. Loading just the primary resumed random weights
+    while train() adopted the best peak, and a later worse score never
+    replaced the file (#2016).
+    """
+    best = checkpoint.resolve_read_path(BEST_WEIGHTS)
+    loaded, from_best = checkpoint.resume(
+        agent, checkpoint.default_weights_path(), best
+    )
+    if from_best:
+        print(f"No primary checkpoint; resumed the best policy from {best}")
+    return loaded
 
 
 def _fmt_loss(v) -> str:
@@ -941,7 +960,7 @@ class TorchDQNAgent:
                     self.best_score = obs["score_raw"]
                     self.save_weights(BEST_WEIGHTS)
                     print(
-                        f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
+                        f"\nNew best score {self.best_score:.2f} -> saved {BEST_WEIGHTS}"
                     )
 
                 if self.t_step % save_every == 0:
@@ -970,7 +989,7 @@ class TorchDQNAgent:
             )
             print(
                 f"Weights saved to {checkpoint.default_weights_path()} "
-                "(separate from ml/ml_weights.json)"
+                "(separate from the linear trainers' ml_weights.json)"
             )
             if self.run is not None:
                 self.run.finish(
@@ -1136,7 +1155,7 @@ def main():
         her=getattr(args, "her", False),
         her_social=getattr(args, "her_social", False),
     )
-    agent.load_weights()
+    load_startup_weights(agent)
     if args.run_record:
         run = start_run(
             "dqn",

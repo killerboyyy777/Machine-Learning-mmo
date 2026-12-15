@@ -180,7 +180,16 @@ class TorchFarm:
             self.last_best_score = reduced
             self.agent.best_score = reduced
             if self.dist.should_write_checkpoints:
-                self.agent.save_weights(self.args.best_weights)
+                try:
+                    self.agent.save_weights(self.args.best_weights)
+                except PermissionError as e:
+                    # A reader holds the file open on Windows. The primary
+                    # checkpoint still carries this state at the next
+                    # boundary, so log and keep training (#2017).
+                    print(
+                        f"[torch-farm] best checkpoint skipped: {e}",
+                        flush=True,
+                    )
 
     def _distributed_sync(self, module, zero=False):
         reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
@@ -455,8 +464,30 @@ class Runner:
                         self.farm.last_best_score = self.score
                         self.farm.agent.best_score = self.score
                         if _dist(self.farm).should_write_checkpoints:
-                            self.farm.agent.save_weights(self.farm.args.best_weights)
-                await self.farm.checkpoint()
+                            try:
+                                self.farm.agent.save_weights(
+                                    self.farm.args.best_weights
+                                )
+                            except PermissionError as e:
+                                # A reader holds the file open on Windows. The
+                                # primary checkpoint still carries this state
+                                # at the next boundary, so keep training
+                                # (#2017).
+                                print(
+                                    f"[torch-farm] {self.name}: best checkpoint "
+                                    f"skipped: {e}",
+                                    flush=True,
+                                )
+                try:
+                    await self.farm.checkpoint()
+                except PermissionError as e:
+                    # Same open-reader race for the boundary save. The weights
+                    # on disk are the last good ones, so skip this boundary
+                    # and keep the runners alive (#2017).
+                    print(
+                        f"[torch-farm] {self.name}: checkpoint skipped: {e}",
+                        flush=True,
+                    )
 
                 if done:
                     if not await self._reset_or_stop():
