@@ -457,6 +457,8 @@ def test_backends_share_persistence_policy(tmp):
     for snapshot in snapshots:
         for agent in snapshot["agents"]:
             agent["checkpoint"] = "<ckpt>"
+            # Wall-clock spawn time differs between the two backends.
+            agent["created_at"] = "<ts>"
     assert snapshots[0] == snapshots[1], snapshots
     assert goals == [{"w_score": 1.0}, {"w_score": 1.0}], goals
     assert parents == ["root", "root"], parents

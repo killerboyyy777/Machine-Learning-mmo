@@ -187,6 +187,7 @@ class Conductor:
         # run's own episodes subtracts them (#1879).
         self._resume_baseline = {
             a["agent_id"]: (
+                a.get("created_at"),
                 a["episodes"],
                 a.get("total_reward", a["mean_reward"] * a["episodes"]),
             )

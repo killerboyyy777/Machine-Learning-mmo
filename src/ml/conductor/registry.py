@@ -169,6 +169,9 @@ class AgentEntry:
             "goal": dict(self.goal) if self.goal else None,
             "character": self.character,
             "parent_id": self.parent_id,
+            # Incarnation identity: a reused id compares it to tell a fresh
+            # agent from the row a resumed run counted (#2053).
+            "created_at": self.created_at,
         }
 
 
@@ -235,6 +238,13 @@ def _entry_from_row(row, entry_cls=AgentEntry):
         parent_id=parent_id,
     )
     entry._apply(episodes=episodes, total_reward=total_reward, alive=alive)
+    # Incarnation identity must survive a restart: a resumed soak compares
+    # it to tell a reused id from the row it counted (#2053).
+    created_at = row.get("created_at")
+    if created_at is not None:
+        if not _is_number(created_at):
+            raise TypeError("created_at must be a number")
+        entry._apply(created_at=created_at)
     return entry
 
 
