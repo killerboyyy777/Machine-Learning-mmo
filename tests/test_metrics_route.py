@@ -45,6 +45,7 @@ class Stub:
         self.headers = {}
         self.client_address = ("127.0.0.1", 12345)
         self.calls = []
+        self._raw_headers = b""
 
     def _send(self, body, content_type, status=200):
         self.calls.append(("send", body, content_type, status))

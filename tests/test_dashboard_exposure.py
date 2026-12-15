@@ -385,7 +385,8 @@ def test_dashboard_framing_host_origin():
         # #1957: a forwarded port (SSH tunnel, reverse proxy) makes the
         # browser's authority differ from HTTP_PORT. The Origin matching the
         # Host header is the same local dashboard and must be accepted.
-        tunnel = port + 1000
+        # Stay inside the port range: an ephemeral port plus 1000 can overflow.
+        tunnel = port + 1000 if port <= 64535 else port - 1000
         status, _, body = _http(
             port,
             "POST",
