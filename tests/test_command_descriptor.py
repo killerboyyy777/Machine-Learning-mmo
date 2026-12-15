@@ -7,6 +7,8 @@ command. These checks drive it the way dispatch does: registry key to row,
 row to port handler, and the policy helpers that read it.
 """
 
+import asyncio
+import json
 import os
 import sys
 
@@ -88,10 +90,32 @@ def main():
     assert srv.bad_string_arg("move", {"dir": 3}) == "dir"
     assert srv.bad_string_arg("move", {"dir": "north"}) is None
     assert srv.bad_string_arg("take", {"item": "gold", "amount": 5}) is None
-    # #2026: buy is an item command like take or sell.
-    assert srv.COMMANDS["buy"].string_args == ("item",)
-    assert srv.bad_string_arg("buy", {"item": 5}) == "item"
+    # #2026: item commands declare their item argument.
+    for name in ("buy", "drop"):
+        assert srv.COMMANDS[name].string_args == ("item",), name
+        assert srv.bad_string_arg(name, {"item": 5}) == "item", name
+    assert srv.bad_string_arg("commission_post", {"target": 5}) == "target"
     print("COMMAND_DESCRIPTOR_ARGS_OK")
+
+    # The gap showed as the generic dispatch failure, not a clean refusal.
+    buyer = srv.Player(
+        ws=None, id=97001, name="DescriptorBuyer", logged_in=True, room="market"
+    )
+    srv.players[buyer.id] = buyer
+    srv.add_member(buyer)
+    try:
+        asyncio.run(srv.GamePort(buyer).dispatch("buy", {"item": 5}))
+        replies = [json.loads(row) for row in buyer.outbound]
+    finally:
+        srv.remove_member(buyer)
+        srv.players.pop(buyer.id, None)
+    assert any(
+        "'item' must be a string" in row.get("text", "") for row in replies
+    ), replies
+    assert not any(
+        "failed on that input" in row.get("text", "") for row in replies
+    ), replies
+    print("COMMAND_DESCRIPTOR_DISPATCH_OK")
 
     class Watching:
         arena_spectating = True

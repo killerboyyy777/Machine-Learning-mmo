@@ -18348,6 +18348,7 @@ COMMANDS = {
             "drop",
             game=cmd_drop,
             score_arg=_lower_arg("item"),
+            string_args=("item",),
             arena_blocked=True,
         ),
         Command("equip", game=cmd_equip, string_args=("item",), arena_blocked=True),
@@ -18443,6 +18444,7 @@ COMMANDS = {
             score_arg=lambda msg: str(
                 msg.get("target") or msg.get("required_kills", "")
             ).lower(),
+            string_args=("target",),
             arena_blocked=True,
         ),
         Command("commission_list", game=cmd_commission_list, ticks_buffs=False),
