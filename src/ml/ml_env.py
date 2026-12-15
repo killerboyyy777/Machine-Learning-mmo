@@ -254,6 +254,22 @@ def _parse_commissions(text):
     return economy_rules.parse_commission_list(text)
 
 
+def _invited_to_guild(text):
+    """The guild name in the server's invite line, or "" for prose.
+
+    Chat is "Speaker: text" and an emote is "Speaker text", so both leave a
+    space or colon in the actor segment; a real line names one actor. Prose
+    must not set the invite mirror (#1987).
+    """
+    actor, marker, tail = text.partition(" invites you to join ")
+    suffix = ". Send guild join to accept."
+    if not marker or not tail.endswith(suffix):
+        return ""
+    if not actor or " " in actor or ":" in actor:
+        return ""
+    return tail[: -len(suffix)].strip()
+
+
 def _kicked_from_guild(text, guild):
     """True for the server's "{actor} removes you from {guild}." line.
 
@@ -1673,9 +1689,7 @@ class TextMMOEnv:
             elif "No open commissions" in text:
                 self._state["open_commissions"] = []
             elif " invites you to join " in text:
-                invited = (
-                    text.split(" invites you to join ", 1)[1].split(".")[0].strip()
-                )
+                invited = _invited_to_guild(text)
                 if invited:
                     self._state["guild_invite"] = invited
                     self._state["guild_invite_at"] = time.time()

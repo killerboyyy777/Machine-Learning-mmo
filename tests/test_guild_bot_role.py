@@ -148,6 +148,15 @@ assert env._state["guild_invite"] == "Iron Pact"
 env._apply_event({"type": "message", "text": "You join Iron Pact as a member."})
 assert env._state["guild_rank"] == "member"
 assert env._state["guild_invite"] == ""
+# A chat line that quotes the invite phrase is not an invite (#1987).
+env._apply_event(
+    {
+        "type": "message",
+        "text": "Wolf: Bob invites you to join Fake Pact. Send guild join to accept.",
+    }
+)
+assert env._state["guild_invite"] == "", env._state["guild_invite"]
+print("GUILD_INVITE_SPOOF_OK")
 env._apply_event({"type": "message", "text": "Iron Pact vault: 90 gold, 2 item(s)."})
 assert env._state["guild_vault_gold"] == 90, env._state["guild_vault_gold"]
 env._apply_event(
