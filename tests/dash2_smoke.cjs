@@ -1176,6 +1176,13 @@ function auditRenderCase() {
   if (els["trainStart"].disabled !== true) {
     failed++; console.error("FAIL Start enabled after a failed trainers load");
   }
+  // Stop only signals the child, so a degraded trainers payload must not
+  // take away the only control over a running job.
+  vm.runInContext("trainStatusData = {running: true}; renderTrainStatus()", sandbox);
+  if (els["trainStop"].disabled !== false) {
+    failed++; console.error("FAIL Stop disabled by a failed trainers load");
+  }
+  vm.runInContext("trainStatusData = {running: false}; renderTrainStatus()", sandbox);
   const posted = [];
   sandbox.fetch = async url => {
     posted.push(String(url));
@@ -1201,7 +1208,7 @@ function auditRenderCase() {
   if (sources.length !== 0) {
     failed++; console.error("FAIL off-box activity stream opened");
   }
-  sandbox.location.hostname = "127.0.0.1";
+  sandbox.location.hostname = "127.0.0.2";
   vm.runInContext("actStream()", sandbox);
   if (sources.length !== 1) {
     failed++; console.error("FAIL loopback activity stream missing");

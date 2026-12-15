@@ -1621,12 +1621,15 @@ function actStreamAllowed() {
   // off-box browser gets a permanent 403, which EventSource cannot tell
   // apart from the retryable 503, so it would rebuild the stream on every
   // poll tick forever (#1793). The snapshot poll still fills the panel.
-  const host = location.hostname;
+  const host = String(location.hostname || "")
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase();
   return (
     host === "localhost" ||
-    host === "127.0.0.1" ||
     host === "::1" ||
-    host === "[::1]"
+    host === "0:0:0:0:0:0:0:1" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host) ||
+    /^::ffff:127\.\d+\.\d+\.\d+$/.test(host)
   );
 }
 function actStream() {
@@ -3196,14 +3199,16 @@ function renderTrainStatus() {
   trainRunning = !!s.running;
   // A failed /api/trainers load still reports editable, but the form has no
   // fields: Start would POST {} and the server would launch defaults (#1794).
-  const editable = !!(
+  const canStart = !!(
     trainData &&
     trainData.editable &&
     !trainData.error &&
     (trainData.fields || []).length
   );
-  $("trainStart").disabled = !editable || trainBusy || trainRunning;
-  $("trainStop").disabled = !editable || trainBusy || !trainRunning;
+  // Stop only signals the running child, so it needs no trainer schema.
+  const canStop = !!(trainData && trainData.editable);
+  $("trainStart").disabled = !canStart || trainBusy || trainRunning;
+  $("trainStop").disabled = !canStop || trainBusy || !trainRunning;
   const state = $("trainState");
   if (trainRunning) {
     state.textContent = "running";
