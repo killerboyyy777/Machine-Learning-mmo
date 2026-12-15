@@ -372,11 +372,12 @@ PARTY_MAX_MEMBERS = 4
 # Party invites unanswered after 5 minutes are stale (longer than any real
 # accept delay, shorter than a session).
 PARTY_INVITE_TTL_SECONDS = 300
-# Leaving a party whose dungeon still has live guards stamps a re-entry
+# Leaving a party whose dungeon instance still exists stamps a re-entry
 # delay on the leaver (#195.2): without it, leave (instance deleted) +
 # re-enter mints a fresh Floor 1 on demand, evading dungeon scaling to
-# farm the safest floor forever. 60s breaks the loop's cadence while a
-# legit regroup barely notices it.
+# farm the safest floor forever. A cleared floor has no live guards left,
+# so the stamp cannot depend on them (#2170). 60s breaks the loop's cadence
+# while a legit regroup barely notices it.
 DUNGEON_REENTER_DELAY_SECONDS = 60
 # Escalating re-entry delay (#335/#343): each consecutive dungeon death
 # lengthens the next re-entry wait by this many seconds on top of the base
@@ -8633,17 +8634,14 @@ def _dungeon_move(player, dungeon, floor_no):
     return True
 
 
-def _dungeon_has_live_guards(party):
-    """True when the party's instance still has live guards anywhere."""
-    d = dungeons.get(party.dungeon_id) if party and party.dungeon_id else None
-    if not d:
-        return False
-    return any(g.get("alive") for f in d.floors.values() for g in f.guards)
-
-
 def _stamp_dungeon_leave(player, party):
-    """Stamp a re-entry delay when abandoning an uncleared descent."""
-    if _dungeon_has_live_guards(party):
+    """Stamp a re-entry delay when leaving a party that holds a dungeon.
+
+    A cleared instance has no live guards left, but leaving still deletes it
+    and the next entry mints a fresh Floor 1 whose first-clear rewards pay
+    again, so the stamp cannot depend on guards.
+    """
+    if party and party.dungeon_id in dungeons:
         get_score_entry(player.name)["dungeon_left_ts"] = time.time()
         mark_scores_dirty()
 
@@ -8673,7 +8671,7 @@ async def _enter_dungeon(player):
             player,
             {
                 "type": "error",
-                "text": f"The archway rejects you for {int(wait)}s more (you abandoned an uncleared descent); descent readiness {adaptive_score(player)}.",
+                "text": f"The archway rejects you for {int(wait)}s more (you left a descent recently); descent readiness {adaptive_score(player)}.",
             },
         )
         return
@@ -8700,7 +8698,7 @@ async def _enter_dungeon(player):
                     m,
                     {
                         "type": "error",
-                        "text": f"The archway rejects you for {int(_mwait)}s more (you abandoned an uncleared descent).",
+                        "text": f"The archway rejects you for {int(_mwait)}s more (you left a descent recently).",
                     },
                 )
                 continue
@@ -21275,7 +21273,7 @@ async def _leave_party_on_disconnect(player):
     # Same stamp as leave/accept-switch (#195.2): quitting to title and
     # relogging must not mint a fresh Floor 1 unstamped. Disconnects cost
     # carried loot either way, so this closes the XP-farm bypass, not
-    # ordinary relogs (no dungeon, or cleared, stamps nothing).
+    # ordinary relogs (no dungeon in the party stamps nothing).
     _stamp_dungeon_leave(player, party)
     party.member_ids.discard(player.id)
     player.party_id = None
