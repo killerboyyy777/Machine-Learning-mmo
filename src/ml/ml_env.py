@@ -257,16 +257,17 @@ def _parse_commissions(text):
 def _invited_to_guild(text):
     """The guild name in the server's invite line, or "" for prose.
 
-    Chat is "Speaker: text", so a quoted phrase leaves a colon in the actor
-    segment and is refused. A one-word emote ("Wolf invites you to join ...")
-    is still indistinguishable from the server line, the same residual the
-    kick mirror accepts (#1729, #1987).
+    Chat is "Speaker: text", so a quoted phrase leaves ": " in the actor
+    segment and is refused. A player name may contain spaces or a bare
+    colon, so only the chat separator is rejected. A multi-word emote is
+    still indistinguishable from the server line, the same residual the
+    kick mirror accepts (#1729, #1987, #2048).
     """
     actor, marker, tail = text.partition(" invites you to join ")
     suffix = ". Send guild join to accept."
     if not marker or not tail.endswith(suffix):
         return ""
-    if not actor or " " in actor or ":" in actor:
+    if not actor or ": " in actor:
         return ""
     return tail[: -len(suffix)].strip()
 
@@ -274,9 +275,9 @@ def _invited_to_guild(text):
 def _kicked_from_guild(text, guild):
     """True for the server's "{actor} removes you from {guild}." line.
 
-    Chat is "Speaker: text" and an emote is "Speaker text", so both leave a
-    space or colon in the actor segment; a real line names one actor. Prose
-    must not clear the guild mirror (#1729).
+    Chat is "Speaker: text", so a quoted line leaves ": " in the actor
+    segment and is refused; a legal name may contain spaces or a bare
+    colon (#1729, #2048).
     """
     actor, marker, tail = text.partition(" removes you from ")
     return (
@@ -284,8 +285,7 @@ def _kicked_from_guild(text, guild):
         and bool(guild)
         and tail == f"{guild}."
         and bool(actor)
-        and " " not in actor
-        and ":" not in actor
+        and ": " not in actor
     )
 
 
