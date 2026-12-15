@@ -109,6 +109,9 @@ async def main():
         await e1.step(A2IDX["attack"])
         await asyncio.sleep(0.4)
     assert "Giant Rat" not in (e1._state.get("npc_names") or []), e1._state
+    # A death respawns in town_square, where no rat is listed: without this
+    # the kill assert above would pass on death (#1784).
+    assert e1._state.get("room_id") == "old_shop", e1._state
     print("ATTACK_ENV_OK rat killed at hp", e1._state["hp"])
     await e1.step(A2IDX["move_west"])
     await wait_state(e1, lambda s: s.get("room_id") == "town_square")
@@ -191,10 +194,21 @@ async def main():
         for o in listed["market_state"]["orders"]
         if o.get("seller") == e1.name and o.get("id") not in before_ids
     )
+    seller_gold = e1._state["gold"]
     gold_before = e2._state["gold"]
     await e2.step(A2IDX["market_buy"])
     bought = await wait_state(e2, lambda s: s.get("gold") < gold_before)
-    print("MARKET_ENV_OK order=", posted["id"], "spent=", gold_before - bought["gold"])
+    # The seller's purse is credited by the fill, so this attributes the buy
+    # to the posted order instead of any affordable ask (#1784).
+    paid = await wait_state(e1, lambda s: s.get("gold") > seller_gold)
+    print(
+        "MARKET_ENV_OK order=",
+        posted["id"],
+        "spent=",
+        gold_before - bought["gold"],
+        "seller_gained=",
+        paid["gold"] - seller_gold,
+    )
 
     await e1._send("market_list")
     await asyncio.sleep(0.3)

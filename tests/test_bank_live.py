@@ -145,6 +145,7 @@ def main():
             "--config",
             config,
         ]
+        crash = None
         with open(log, "w", encoding="utf-8") as logf:
             proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=logf, stderr=logf)
             try:
@@ -158,15 +159,20 @@ def main():
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=10)
-                # terminate() is SIGTERM on POSIX (-15), TerminateProcess on
-                # Windows (1); 0 is a clean handler exit. Anything else is a
-                # crash after the cycle and must fail, not just print (#1789).
-                if proc.returncode not in (0, -1, 1, -signal.SIGTERM):
+                # terminate() is SIGTERM on POSIX (-15); on Windows it is
+                # TerminateProcess, which reports 1. 0 is a clean exit.
+                # Anything else is a crash after the cycle: record it here so
+                # an error from the cycle itself is not masked (#1789).
+                expected = (0, -signal.SIGTERM)
+                if os.name == "nt":
+                    expected += (1,)
+                if proc.returncode not in expected:
                     with open(log, encoding="utf-8", errors="replace") as fh:
-                        raise AssertionError(
+                        crash = (
                             f"server exited {proc.returncode} after the cycle:\n"
                             + fh.read()[-2000:]
                         )
+        assert crash is None, crash
 
 
 if __name__ == "__main__":
