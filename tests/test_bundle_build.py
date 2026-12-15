@@ -6,6 +6,7 @@ Run from the repo root:  python tests/test_bundle_build.py
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -35,6 +36,42 @@ def test_lazy_ml_imports_are_frozen():
     print("BUNDLE_HIDDEN_IMPORTS_OK")
 
 
+def test_build_exe_passes_pyinstaller_flags():
+    """#2056: the tuple only matters if build_exe puts it on the argv."""
+    build_bundle = _build_bundle()
+    captured = {}
+
+    class _Done:
+        returncode = 0
+
+    def fake_run(cmd, cwd=None, **kwargs):
+        captured["cmd"] = cmd
+        return _Done()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dist = Path(tmp)
+        suffix = ".exe" if os.name == "nt" else ""
+        exe = dist / f"small-text-mmo{suffix}"
+        exe.write_bytes(b"exe")
+        with (
+            patch.object(build_bundle, "DIST", dist),
+            patch.object(build_bundle.subprocess, "run", fake_run),
+        ):
+            built = build_bundle.build_exe()
+
+    assert built == exe, built
+    cmd = captured["cmd"]
+    pairs = list(zip(cmd, cmd[1:], strict=False))
+    hidden = [value for flag, value in pairs if flag == "--hidden-import"]
+    expected_hidden = list(build_bundle.HIDDEN_IMPORTS)
+    assert hidden == expected_hidden, (hidden, expected_hidden)
+    paths = [value for flag, value in pairs if flag == "--paths"]
+    expected_paths = [str(path) for path in build_bundle.SEARCH_PATHS]
+    assert paths == expected_paths, (paths, expected_paths)
+    assert cmd[-1] == str(build_bundle.ENTRY), cmd[-1]
+    print("BUNDLE_PYINSTALLER_ARGV_OK")
+
+
 def test_version_ignores_branch_names():
     """#1934: GITHUB_REF_NAME is set for branches too, so only a tag counts."""
     build_bundle = _build_bundle()
@@ -56,4 +93,5 @@ def test_version_ignores_branch_names():
 
 if __name__ == "__main__":
     test_lazy_ml_imports_are_frozen()
+    test_build_exe_passes_pyinstaller_flags()
     test_version_ignores_branch_names()

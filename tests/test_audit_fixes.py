@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from types import ModuleType
 from unittest.mock import patch
 
@@ -66,13 +67,26 @@ def test_floor_keys_match_supervisor():
     assert cond.mixer.snapshot()["town_square"]["mean_reward"] == 7.0
 
     async def episode():
+        # A fresh conductor keeps the assertion independent of the 123.0
+        # already recorded above: Mixer averages a fixed reward window.
+        run = Conductor(_tmp("floors-episode"), max_agents=1, resume=False)
         env = _StepEnv({"room_id": "d_10_f1", "is_dungeon": True, "dungeon_floor": 1})
-        await cond.supervisor.start_agent("d1a", lambda aid: env, lambda o, a: 0)
-        await asyncio.sleep(0.1)
-        await cond.supervisor.stop_all()
+        await run.supervisor.start_agent("d1a", lambda aid: env, lambda o, a: 0)
+        # The episode runs on its own task, so a fixed sleep races it under
+        # load. Wait for the reward to reach the mixer instead (#2058).
+        deadline = time.monotonic() + 10.0
+        try:
+            while run.mixer.snapshot()["d1"]["mean_reward"] != 1.0:
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await run.supervisor.stop_all()
+        return run
 
-    asyncio.run(episode())
-    assert cond.mixer.snapshot()["d1"]["mean_reward"] == 1.0
+    run = asyncio.run(episode())
+    final = run.mixer.snapshot()["d1"]
+    assert final["mean_reward"] == 1.0, final
     print("FLOOR_KEYS_OK")
 
 

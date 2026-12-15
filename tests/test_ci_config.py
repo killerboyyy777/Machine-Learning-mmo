@@ -314,6 +314,7 @@ def test_persistence_runs_torch_halves():
         "test_farm_resume.py",
         "test_training_loops.py",
         "test_audit_fixes.py",
+        "test_agent_compare.py",
         "test_pbt.py",
     ):
         assert f"python tests/{script}" in persistence, script
