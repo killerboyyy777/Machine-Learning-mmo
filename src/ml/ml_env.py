@@ -1317,7 +1317,7 @@ class TextMMOEnv:
             raise ValueError(f"curriculum_stage must be 0-3, got {curriculum_stage!r}")
         if spawn_room is not None and spawn_room not in srv.ROOMS:
             raise ValueError(f"spawn_room {spawn_room!r} is not a room in world.json")
-        self.name = name
+        self.name = str(name).strip()
         # Stable per-character token so reconnects (after death/disconnect)
         # are not rejected by the token-takeover protection added in #557.
         # Harness names are not human accounts; determinism from the name is
@@ -2460,6 +2460,15 @@ class TextMMOEnv:
                 flush=True,
             )
 
+    def _is_me(self, name):
+        """True when a server-side name is this player's, whatever its case.
+
+        The server strips the login name and folds case when it matches
+        identities (``_own_open_orders``), so every mirror comparison here
+        must fold too or party, guild and own-order state desync (#2050).
+        """
+        return str(name or "").lower() == self.name.lower()
+
     def _own_orders(self):
         """Our standing sell orders with exact after-tax net, from the latest
         `market` snapshot. The item id lets trainers tell a fill (item gone)
@@ -2467,7 +2476,7 @@ class TextMMOEnv:
         ms = self._state.get("market_state") or {}
         out = []
         for o in ms.get("orders") or []:
-            if o.get("seller") == self.name:
+            if self._is_me(o.get("seller")):
                 price = o.get("price", 0)
                 out.append(
                     {
@@ -2784,7 +2793,7 @@ class TextMMOEnv:
                     (
                         side
                         for side, names in teams.items()
-                        if self.name in (names or [])
+                        if any(self._is_me(n) for n in names or [])
                     ),
                     None,
                 )
@@ -2794,7 +2803,7 @@ class TextMMOEnv:
                         continue
                     for pname in names or []:
                         hp = hp_by_name.get(pname)
-                        if pname == self.name or not hp or hp <= 0:
+                        if self._is_me(pname) or not hp or hp <= 0:
                             continue
                         hostiles.append((pname, max(1, int(hp)), player_atk))
             if not hostiles:
@@ -3150,7 +3159,9 @@ class TextMMOEnv:
             if s.get("room_id") != getattr(srv, "GUILD_ROOM", "guild_hall"):
                 return None
             cands = [
-                c for c in (s.get("open_commissions") or []) if c["poster"] != self.name
+                c
+                for c in (s.get("open_commissions") or [])
+                if not self._is_me(c["poster"])
             ]
             if not cands:
                 return None
@@ -3159,7 +3170,7 @@ class TextMMOEnv:
         if action == "commission_cancel":
             # Cancel our own oldest open bounty, if the last listing showed one.
             mine = [
-                c for c in (s.get("open_commissions") or []) if c["poster"] == self.name
+                c for c in (s.get("open_commissions") or []) if self._is_me(c["poster"])
             ]
             if not mine:
                 return None
@@ -3206,11 +3217,11 @@ class TextMMOEnv:
             own_open = sum(
                 1
                 for o in ((s.get("market_state") or {}).get("orders") or [])
-                if o.get("seller") == self.name
+                if self._is_me(o.get("seller"))
             ) + sum(
                 1
                 for b in ((s.get("market_state") or {}).get("bids") or [])
-                if b.get("buyer") == self.name
+                if self._is_me(b.get("buyer"))
             )
             if own_open >= s.get("market_slots", MARKET_SLOTS_BASE):
                 return None
@@ -3245,7 +3256,7 @@ class TextMMOEnv:
             # snapshot yet) still goes through; the server decides.
             ms = s.get("market_state") or {}
             if ms.get("orders") is not None:
-                others = [o for o in ms["orders"] if o.get("seller") != self.name]
+                others = [o for o in ms["orders"] if not self._is_me(o.get("seller"))]
                 if not others:
                     return None
                 cheapest = min(o.get("price", 0) for o in others)
@@ -3262,12 +3273,12 @@ class TextMMOEnv:
             ms = s.get("market_state") or {}
             bids = ms.get("bids") or []
             asks = ms.get("orders") or []
-            own_open = sum(1 for o in asks if o.get("seller") == self.name) + sum(
-                1 for b in bids if b.get("buyer") == self.name
+            own_open = sum(1 for o in asks if self._is_me(o.get("seller"))) + sum(
+                1 for b in bids if self._is_me(b.get("buyer"))
             )
             if own_open >= s.get("market_slots", MARKET_SLOTS_BASE):
                 return None
-            others = [o for o in asks if o.get("seller") != self.name]
+            others = [o for o in asks if not self._is_me(o.get("seller"))]
             if not others:
                 return None
             top = max(others, key=lambda o: o.get("price", 0))
@@ -3290,7 +3301,7 @@ class TextMMOEnv:
                 mine = [
                     o
                     for o in ms["orders"]
-                    if o.get("seller") == self.name and o.get("id") not in cancelled
+                    if self._is_me(o.get("seller")) and o.get("id") not in cancelled
                 ]
                 if mine:
                     cheapest = min(mine, key=lambda o: o.get("price", 0))
@@ -3299,7 +3310,7 @@ class TextMMOEnv:
                 mine_b = [
                     b
                     for b in ms["bids"]
-                    if b.get("buyer") == self.name and b.get("id") not in cancelled
+                    if self._is_me(b.get("buyer")) and b.get("id") not in cancelled
                 ]
                 if mine_b:
                     cheapest = min(mine_b, key=lambda b: b.get("price", 0))
@@ -3334,11 +3345,11 @@ class TextMMOEnv:
             own_open = sum(
                 1
                 for o in ((s.get("market_state") or {}).get("orders") or [])
-                if o.get("seller") == self.name
+                if self._is_me(o.get("seller"))
             ) + sum(
                 1
                 for b in ((s.get("market_state") or {}).get("bids") or [])
-                if b.get("buyer") == self.name
+                if self._is_me(b.get("buyer"))
             )
             if own_open < slots:
                 return None
@@ -3347,7 +3358,7 @@ class TextMMOEnv:
             return None
         if action == "party_invite":
             for pname in s.get("player_names") or []:
-                if pname != self.name:
+                if not self._is_me(pname):
                     return {"cmd": "party_invite", "target": pname}
             return None
         if action == "party_accept":
@@ -3383,7 +3394,7 @@ class TextMMOEnv:
                 if not guild or rank not in GUILD_OUTRANK:
                     return None
                 for pname in s.get("player_names") or []:
-                    if pname != self.name:
+                    if not self._is_me(pname):
                         return {"cmd": "guild", "action": "invite", "target": pname}
                 return None
             if action == "guild_join":
@@ -3555,7 +3566,7 @@ class TextMMOEnv:
         own_net = sum(
             market_net(o.get("price", 0))
             for o in orders
-            if o.get("seller") == self.name
+            if self._is_me(o.get("seller"))
         )
 
         # --- Disposition features: quicksell vs hold vs speculate ---
