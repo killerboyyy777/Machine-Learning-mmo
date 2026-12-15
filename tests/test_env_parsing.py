@@ -600,8 +600,11 @@ def test_bid_sweep_at_inventory_cap_books_a_buy():
 
     async def fake_send(cmd, **kwargs):
         sent.append((cmd, kwargs))
-        # The creation sweep lifts the 5-gold ask; the fee stays sunk.
+        # The creation sweep lifts the 5-gold ask and says so; the fee stays sunk.
         e._state["gold"] -= 5 + ml_env.broker_fee(kwargs["price"])
+        e._apply_event(
+            {"type": "message", "text": "Your bid #1 fills immediately at 5 gold."}
+        )
 
     e._send = fake_send
     _, _, _, info = asyncio.run(e.step(ACTIONS.index("market_buy_order")))
@@ -623,6 +626,43 @@ def test_bid_sweep_at_inventory_cap_books_a_buy():
         )
         is None
     )
+    # An unrelated 50-gold sale in the same step is not a bid fill (#2049):
+    # gold alone cannot tell its inflow from a sweep refund.
+    bid = {"cmd": "market_buy_order", "item": "Healing Herb", "price": 100}
+    sale = TextMMOEnv("BidSale", step_delay=0)
+    sale._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    sale._state["gold"] = 1000 - (100 + ml_env.broker_fee(100)) + 50
+    assert (
+        sale._detect_fill(
+            "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+        )
+        is None
+    )
+    # The resting reply keeps it None, and the fill reply books the ask plus
+    # the bid's sunk fee, whatever else moved the purse.
+    sale._apply_event(
+        {"type": "message", "text": "Bid #7: buying Healing Herb for 100 gold (fee 5)."}
+    )
+    assert (
+        sale._detect_fill(
+            "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+        )
+        is None
+    )
+    sale._apply_event(
+        {"type": "message", "text": "Your bid #7 fills immediately at 10 gold."}
+    )
+    assert sale._detect_fill(
+        "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+    ) == {"side": "buy", "cost": 10 + ml_env.broker_fee(100)}
+    # An inflow that fully hides the spend still leaves the reply to book it.
+    sale._state["gold"] = 1000
+    sale._apply_event(
+        {"type": "message", "text": "Your bid #7 fills immediately at 10 gold."}
+    )
+    assert sale._detect_fill(
+        "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+    ) == {"side": "buy", "cost": 10 + ml_env.broker_fee(100)}
     print("MARKET_BID_SWEEP_OK")
 
 
