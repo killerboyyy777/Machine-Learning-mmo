@@ -1158,6 +1158,14 @@ async function activityStreamRestartCase() {
       failed++; console.error("FAIL activity stream reopened after a 403");
     }
   }
+  // #1959: the DNS root dot is the same loopback host the server accepts.
+  sandbox.location.hostname = "localhost.";
+  vm.runInContext("actSource = null; actStreamBlocked = false", sandbox);
+  vm.runInContext("actStream()", sandbox);
+  if (sources.length !== 3) {
+    failed++; console.error("FAIL activity stream refused localhost.");
+  }
+  sandbox.location.hostname = "127.0.0.1";
   console.log("ACTIVITY_SSE_RESTART_OK");
 }
 

@@ -19011,6 +19011,25 @@ def _loopback_host(host_header, bind_host):
     return name == "localhost" or _loopback_peer(name)
 
 
+def _host_port(host_header, fallback):
+    """The port the browser addressed, read from its Host header.
+
+    A forwarded port (SSH tunnel, reverse proxy) differs from HTTP_PORT, and
+    the browser's Origin carries the forwarded authority, so comparing the
+    Origin to the bind port refuses every write through the tunnel (#1957).
+    A Host without a port means the scheme default, 80 for this dashboard.
+    """
+    if not host_header:
+        return fallback
+    from urllib.parse import urlsplit
+
+    try:
+        port = urlsplit("//" + host_header).port
+    except ValueError:
+        return fallback
+    return 80 if port is None else port
+
+
 def _config_read(path):
     """(data, error). A file that does not parse is reported, not rewritten."""
     try:
@@ -19678,11 +19697,14 @@ def start_dashboard():
                 # (RFC 9112 6.3); a proxy may honour the other one (#1871).
                 self.close_connection = True
                 return None, "conflicting Content-Length"
-            try:
-                length = int(lengths[0]) if lengths else 0
-            except (TypeError, ValueError):
+            # RFC 9112 6.3 allows only 1*DIGIT. int() also takes 1_0, +5,
+            # surrounding space and non-ASCII digits, which an intermediary
+            # framing strictly would read differently (#1966).
+            text = lengths[0].strip(" \t") if lengths else "0"
+            if not text.isascii() or not text.isdigit():
                 self.close_connection = True
                 return None, "bad Content-Length"
+            length = int(text)
             if length <= 0:
                 # The request is refused, and a zero or negative length is
                 # exactly how a disagreeing intermediary hides a body (#1802).
@@ -19792,7 +19814,10 @@ def start_dashboard():
                 peer = self.client_address[0] if self.client_address else ""
                 origin = self.headers.get("Origin")
                 allowed = _loopback_peer(peer) and not (
-                    origin and not _loopback_origin(origin, HTTP_PORT)
+                    origin
+                    and not _loopback_origin(
+                        origin, _host_port(self.headers.get("Host"), HTTP_PORT)
+                    )
                 )
                 if not allowed:
                     self.send_error(403)
@@ -19857,7 +19882,9 @@ def start_dashboard():
                 )
                 return
             origin = self.headers.get("Origin")
-            if origin and not _loopback_origin(origin, HTTP_PORT):
+            if origin and not _loopback_origin(
+                origin, _host_port(self.headers.get("Host"), HTTP_PORT)
+            ):
                 self.close_connection = True
                 self._send_json(
                     {
