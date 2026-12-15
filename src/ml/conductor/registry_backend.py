@@ -109,6 +109,32 @@ class RegistryBackend(ABC):
     def reset_state(self, mode="none"):
         """Wipe persisted state per the reset ladder."""
 
+    def claim_agent(self, agent_id, owner_id):
+        """Reserve a live row for this conductor; True when it may run it.
+
+        False means a peer holds the row (or it is gone), so starting it
+        here would charge the same agent twice. Only a backend shared
+        between conductors refuses; the default backend is single-process,
+        so every row is its own.
+        """
+        return True
+
+    # How often a conductor must renew its claims; None for a backend
+    # without a lease.
+    owner_refresh_interval = None
+
+    def refresh_owner(self, owner_id):
+        """Keep this conductor's claims alive (no-op without a lease)."""
+        return None
+
+    def release_owner(self, owner_id):
+        """Drop this conductor's claims so the next conductor resumes them."""
+        return None
+
+    def claimable_agents(self):
+        """Live ids whose recorded owner holds no lease (none by default)."""
+        return []
+
 
 def create_registry_backend(base_dir, max_agents, backend=None):
     """Return the registry backend for one conductor.

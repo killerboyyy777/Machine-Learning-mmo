@@ -41,6 +41,24 @@ def _is_number(value):
         return False
 
 
+def _accumulate_reward(total, value):
+    """Add one episode reward, ignoring values the accumulator cannot keep.
+
+    Rewards are environment output: inf, nan or an overflowing sum would be
+    persisted as a non-standard JSON token, and the next load drops the
+    whole row (#1809).
+    """
+    try:
+        reward = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return total
+    if not math.isfinite(reward):
+        return total
+    base = total if _is_number(total) else 0.0
+    candidate = base + reward
+    return candidate if math.isfinite(candidate) else base
+
+
 class AgentEntry:
     """One agent in the registry, as a read-only value.
 
@@ -326,7 +344,7 @@ class Registry(RegistryBackend):
             if entry:
                 entry._apply(
                     episodes=entry.episodes + 1,
-                    total_reward=entry.total_reward + reward,
+                    total_reward=_accumulate_reward(entry.total_reward, reward),
                     last_active=time.time(),
                 )
 
