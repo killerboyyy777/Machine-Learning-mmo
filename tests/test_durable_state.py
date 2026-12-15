@@ -306,6 +306,37 @@ def test_on_saved_hook():
     print("ON_SAVED_OK")
 
 
+def test_settle_refuses_newer_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp, version=2)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 2, "rows": []})
+        demo.adapter.versions = (1,)
+        opened = store.open()
+        assert opened.blocked is True, opened
+        writes = []
+
+        def clean():
+            writes.append(1)
+            return ds.atomic_write(demo.path, {"version": 1, "rows": []})
+
+        recovery = ds.Recovery(
+            path=demo.path,
+            write=clean,
+            settle=lambda: demo.settled.append("row"),
+        )
+        assert store.settle_recovery(recovery) is False
+        assert writes == [], writes
+        assert demo.settled == [], demo.settled
+        assert demo.pending is recovery
+        assert _read(demo.path) == {"version": 2, "rows": []}
+        _write(demo.path, {"version": 1, "rows": []})
+        assert store.settle_recovery(recovery) is True
+        assert demo.settled == ["row"]
+        assert demo.pending is None
+    print("SETTLE_NEWER_FILE_OK")
+
+
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
@@ -317,6 +348,7 @@ if __name__ == "__main__":
     test_explicit_load_order()
     test_settlement_at_open()
     test_settlement_defers_when_clean_write_fails()
+    test_settle_refuses_newer_file()
     test_atomic_write_failure()
     test_failed_rotation_copy_keeps_backup()
     test_on_saved_hook()

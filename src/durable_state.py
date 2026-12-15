@@ -382,6 +382,17 @@ class Store:
             # this one would replace it and lose its payout.
             if not self._settle(pending):
                 return False
+        if self._newer_on_disk(recovery.path) is not None:
+            # A file this build cannot read is never cleaned away: the clean
+            # write would replace newer state (#1973). The payout stays
+            # pending so a later save retries it.
+            if pending is not recovery:
+                print(
+                    f"Warning: {os.path.basename(recovery.path)} is newer; "
+                    "not overwriting"
+                )
+            self._set_pending(recovery)
+            return False
         if recovery.write():
             recovery.settle()
             # Only the recovery that is pending may clear the slot: another
