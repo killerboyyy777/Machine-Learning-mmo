@@ -539,6 +539,102 @@ def _assert_recovery_keeps_backup(path, backup, recovered_attr, version, load, s
     assert _read(path + ".1")["version"] == version
 
 
+def _assert_journal_clean_keeps_backup(path, backup, recovered_attr, load, write):
+    _write(path + ".1", backup)
+    _corrupt(path)
+    setattr(srv, recovered_attr, False)
+    load(path)
+    assert getattr(srv, recovered_attr) is True, "backup not marked recovered"
+    with open(path + ".1", encoding="utf-8") as handle:
+        expected = handle.read()
+    real_replace = os.replace
+
+    def fail_live_replace(src, dst):
+        if dst == path:
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
+    os.replace = fail_live_replace
+    try:
+        assert write() is False
+    finally:
+        os.replace = real_replace
+    with open(path + ".1", encoding="utf-8") as handle:
+        assert handle.read() == expected, "journal clean write rotated over the backup"
+
+
+def test_market_journal_clean_keeps_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "market.json")
+        backup = {"version": srv.MARKET_VERSION, "orders": [], "bids": []}
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._MARKET_PENDING_CLEANUP,
+            srv._market_dirty,
+            srv._MARKET_RECOVERED_FROM_BACKUP,
+        )
+        try:
+            srv.MARKET_FILE = path
+            srv.market_orders, srv.market_bids = [], []
+            srv._MARKET_PENDING_CLEANUP = None
+            srv._market_dirty = False
+            _assert_journal_clean_keeps_backup(
+                path,
+                backup,
+                "_MARKET_RECOVERED_FROM_BACKUP",
+                _reload_market,
+                lambda: srv._save_market_rows(path, [], []),
+            )
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._MARKET_PENDING_CLEANUP,
+                srv._market_dirty,
+                srv._MARKET_RECOVERED_FROM_BACKUP,
+            ) = saved
+        print("PERSIST_MARKET_JOURNAL_BACKUP_OK")
+
+
+def test_commissions_journal_clean_keeps_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "commissions.json")
+        backup = {"version": srv.COMMISSIONS_VERSION, "commissions": []}
+        saved = (
+            srv.COMMISSIONS_FILE,
+            srv._commissions,
+            srv._COMMISSIONS_PENDING_CLEANUP,
+            srv._commissions_dirty,
+            srv._commission_counter,
+            srv._COMMISSIONS_RECOVERED_FROM_BACKUP,
+        )
+        try:
+            srv.COMMISSIONS_FILE = path
+            srv._commissions = {}
+            srv._COMMISSIONS_PENDING_CLEANUP = None
+            srv._commissions_dirty = False
+            _assert_journal_clean_keeps_backup(
+                path,
+                backup,
+                "_COMMISSIONS_RECOVERED_FROM_BACKUP",
+                _reload_commissions,
+                lambda: srv._save_commission_rows(path, []),
+            )
+        finally:
+            (
+                srv.COMMISSIONS_FILE,
+                srv._commissions,
+                srv._COMMISSIONS_PENDING_CLEANUP,
+                srv._commissions_dirty,
+                srv._commission_counter,
+                srv._COMMISSIONS_RECOVERED_FROM_BACKUP,
+            ) = saved
+        print("PERSIST_COMMISSIONS_JOURNAL_BACKUP_OK")
+
+
 def test_market_backup_survives_save_after_recovery():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "market.json")
@@ -732,7 +828,9 @@ def main():
     test_guild_backup_survives_save_after_recovery()
     test_intel_backup_survives_save_after_recovery()
     test_market_backup_survives_save_after_recovery()
+    test_market_journal_clean_keeps_backup()
     test_commissions_backup_survives_save_after_recovery()
+    test_commissions_journal_clean_keeps_backup()
     test_arena_backup_survives_save_after_recovery()
     test_arena_case_variant_keys()
     test_claims_backup_survives_save_after_recovery()

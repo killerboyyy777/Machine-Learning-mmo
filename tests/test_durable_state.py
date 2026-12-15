@@ -266,6 +266,32 @@ def test_atomic_write_failure():
     print("ATOMIC_WRITE_FAILURE_OK")
 
 
+def test_failed_rotation_copy_keeps_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        keeper = {"version": 1, "rows": [{"id": 1}]}
+        _write(path, {"version": 1, "rows": [{"id": 2}]})
+        _write(path + ".1", keeper)
+        real_copy = ds.shutil.copyfile
+
+        def half_copy(src, dst):
+            with open(src, "rb") as fin, open(dst, "wb") as fout:
+                fout.write(fin.read(8))
+            raise OSError(28, "No space left on device")
+
+        ds.shutil.copyfile = half_copy
+        try:
+            assert (
+                ds.atomic_write(path, {"version": 1, "rows": []}, generations=1) is True
+            )
+        finally:
+            ds.shutil.copyfile = real_copy
+        assert _read(path + ".1") == keeper
+        assert not os.path.exists(path + ".1.tmp")
+        assert _read(path) == {"version": 1, "rows": []}
+    print("ROTATION_COPY_FAILURE_OK")
+
+
 def test_on_saved_hook():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -292,5 +318,6 @@ if __name__ == "__main__":
     test_settlement_at_open()
     test_settlement_defers_when_clean_write_fails()
     test_atomic_write_failure()
+    test_failed_rotation_copy_keeps_backup()
     test_on_saved_hook()
     print("ALL_DURABLE_STATE_OK")

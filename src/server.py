@@ -5881,6 +5881,7 @@ def _save_market_rows(path, orders, bids):
     return _atomic_json_write(
         path,
         {"version": MARKET_VERSION, "orders": orders, "bids": bids},
+        _market_generations(),
     )
 
 
@@ -6133,7 +6134,9 @@ def _refund_commission_row(row, claim=None):
 
 def _save_commission_rows(path, rows):
     return _atomic_json_write(
-        path, {"version": COMMISSIONS_VERSION, "commissions": rows}
+        path,
+        {"version": COMMISSIONS_VERSION, "commissions": rows},
+        _commissions_generations(),
     )
 
 

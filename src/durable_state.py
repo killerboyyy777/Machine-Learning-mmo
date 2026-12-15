@@ -181,12 +181,17 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
             src = path if index == 1 else f"{path}.{index - 1}"
             dst = f"{path}.{index}"
             if os.path.exists(src):
+                backup_tmp = dst + ".tmp"
                 try:
-                    if os.path.exists(dst):
-                        os.remove(dst)
-                    shutil.copyfile(src, dst)
+                    # Copy aside first: a torn copy over dst would destroy
+                    # the last readable generation.
+                    shutil.copyfile(src, backup_tmp)
+                    os.replace(backup_tmp, dst)
                 except OSError:
-                    pass
+                    try:
+                        os.remove(backup_tmp)
+                    except OSError:
+                        pass
         os.replace(tmp, path)
     except (OSError, TypeError, ValueError):
         try:
