@@ -287,9 +287,9 @@ def _load_rnd(agent, ckpt, path):
         try:
             agent.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
             rnd_target_ok = True
-        except RuntimeError as e:
+        except (RuntimeError, AttributeError, TypeError) as e:
             agent.rnd_target.load_state_dict(target_before)
-            print(f"RND target shape changed, starting fresh: {e}")
+            print(f"rnd_target_state_dict unusable, starting fresh: {e}")
     else:
         print(
             f"Checkpoint {path} predates RND target state; the fresh "
@@ -301,9 +301,9 @@ def _load_rnd(agent, ckpt, path):
         try:
             agent.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
             rnd_pred_ok = True
-        except RuntimeError as e:
+        except (RuntimeError, AttributeError, TypeError) as e:
             agent.rnd_pred.load_state_dict(pred_before)
-            print(f"RND predictor shape changed, starting fresh: {e}")
+            print(f"rnd_pred_state_dict unusable, starting fresh: {e}")
     if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
         # The optimizer state carries its own lr; keep the user's --rnd-lr
         # from being discarded without a word (#1908).
@@ -325,7 +325,8 @@ def _load_rnd(agent, ckpt, path):
         try:
             mean = float(ckpt.get("rnd_mean", 0.0))
             var = float(ckpt.get("rnd_var", 1.0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError) as e:
+            print(f"rnd_mean/rnd_var unreadable ({e}); using fresh defaults")
             mean, var = 0.0, 1.0
         # Checkpoints are untrusted input: a non-finite or negative running
         # variance would poison every later bonus (#1790).
@@ -371,12 +372,19 @@ def _warn_objective_drift(agent, ckpt, path):
                 f"Checkpoint {path} predates td_norm provenance; it was "
                 f"fit unconditioned, this run uses td_norm=True."
             )
-    elif bool(saved_norm) != bool(agent.td_norm):
-        print(
-            f"Checkpoint {path} was saved with td_norm={bool(saved_norm)} "
-            f"but this run uses td_norm={bool(agent.td_norm)}; the loaded "
-            f"weights were fit under a different TD conditioning."
-        )
+    else:
+        try:
+            saved_norm_flag = bool(saved_norm)
+        except (RuntimeError, ValueError, TypeError):
+            # A multi-element tensor is not a flag; ignore the field.
+            print(f"Checkpoint {path} has an unreadable td_norm; ignoring it.")
+        else:
+            if saved_norm_flag != bool(agent.td_norm):
+                print(
+                    f"Checkpoint {path} was saved with td_norm={saved_norm_flag} "
+                    f"but this run uses td_norm={bool(agent.td_norm)}; the loaded "
+                    f"weights were fit under a different TD conditioning."
+                )
     saved_clip = _float_field(ckpt, "td_clip", path)
     if saved_clip is not None and saved_clip != float(agent.td_clip) and agent.td_norm:
         print(
