@@ -37,6 +37,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import time
@@ -115,11 +116,22 @@ RESET_BACKOFF_MAX = 30.0
 
 
 def load_json(path, default):
+    # OS errors (a directory, a lock), undecodable bytes and deep nesting
+    # are all just an unreadable side file (#1944).
     try:
         with open(path) as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return default
+
+
+def finite_float(value, default):
+    """A numeric side-file field, or default when it is not a finite number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 def save_json(path, data):
@@ -229,9 +241,11 @@ class Farm:
         if loaded:
             print(f"Resumed policy from {loaded}")
             meta = load_json(BEST_FILE, None)
-            if meta:
-                self.best_fitness = meta.get("fitness", float("-inf"))
-                self.best_score = meta.get("best_score", float("-inf"))
+            if isinstance(meta, dict):
+                # The best file is auxiliary: bad fields fall back to the
+                # fresh peaks instead of poisoning the evaluator (#1944).
+                self.best_fitness = finite_float(meta.get("fitness"), float("-inf"))
+                self.best_score = finite_float(meta.get("best_score"), float("-inf"))
         else:
             print("Starting from fresh (zeroed) weights")
         self.next_checkpoint = max(1, args.checkpoint_every)
