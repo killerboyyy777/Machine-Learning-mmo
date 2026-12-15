@@ -457,6 +457,8 @@ def test_backends_share_persistence_policy(tmp):
     for snapshot in snapshots:
         for agent in snapshot["agents"]:
             agent["checkpoint"] = "<ckpt>"
+            # Wall-clock spawn time differs between the two backends.
+            agent["created_at"] = "<ts>"
     assert snapshots[0] == snapshots[1], snapshots
     assert goals == [{"w_score": 1.0}, {"w_score": 1.0}], goals
     assert parents == ["root", "root"], parents
@@ -539,6 +541,19 @@ def test_redis_url_uses_shared_constant(tmp):
         redis_registry.RedisRegistry(tmp)
     assert captured["url"] == "redis://from-env/2"
     print("REDIS_URL_CONSTANT_OK")
+
+
+def test_created_at_round_trips(tmp):
+    """A reloaded row keeps its incarnation stamp (#2053)."""
+    from ml.conductor.registry import Registry
+
+    registry = Registry(tmp)
+    stamp = registry.register("a", "linear").created_at
+    registry.save()
+    reloaded = Registry(tmp)
+    reloaded.load()
+    assert reloaded.get("a").created_at == stamp
+    print("CREATED_AT_ROUND_TRIP_OK")
 
 
 def test_redis_torn_rows_are_skipped(tmp):
@@ -2145,6 +2160,7 @@ if __name__ == "__main__":
     test_lineage_parent_id_round_trips_unicode(tempfile.mkdtemp())
     test_redis_load_validates_rows(tempfile.mkdtemp())
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
+    test_created_at_round_trips(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
     test_redis_history_is_capped(tempfile.mkdtemp())
     test_redis_history_retires_invalid_live_row(tempfile.mkdtemp())

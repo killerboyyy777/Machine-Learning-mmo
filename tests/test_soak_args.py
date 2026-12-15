@@ -355,6 +355,57 @@ def test_attribution_resets_a_re_registered_row():
     print("SOAK_REREGISTERED_ATTRIBUTION_OK")
 
 
+def test_attribution_resets_a_reused_id_after_it_passes_the_old_count():
+    """A re-minted id starts from zero even once it passed the old count (#2053)."""
+    st = {
+        "registry": {
+            "alive": 1,
+            "total": 1,
+            "agents": [
+                {
+                    "agent_id": "a",
+                    "agent_type": "linear",
+                    "alive": True,
+                    "episodes": 25,
+                    "total_reward": 20.0,
+                    "mean_reward": 0.8,
+                    "created_at": 2.0,
+                }
+            ],
+        }
+    }
+    episodes, reward, _ = soak._attributed(st, {"a": (1.0, 10, 5.0)})
+    assert (episodes, round(reward, 6)) == (25, 20.0), (episodes, reward)
+    print("SOAK_REUSED_ID_ATTRIBUTION_OK")
+
+
+def test_attribution_keeps_a_retired_row():
+    """A row retired mid-run keeps what it did before it vanished (#2053)."""
+    attribution = soak._Attribution({"a": (1.0, 10, 5.0)})
+    live = {
+        "registry": {
+            "agents": [
+                {
+                    "agent_id": "a",
+                    "agent_type": "linear",
+                    "alive": True,
+                    "episodes": 13,
+                    "total_reward": 7.1,
+                    "mean_reward": 7.1 / 13,
+                    "created_at": 1.0,
+                }
+            ]
+        }
+    }
+    episodes, reward, by_type = attribution.fold(live)
+    assert (episodes, round(reward, 6)) == (3, 2.1), (episodes, reward)
+    assert by_type["linear"]["episodes"] == 3, by_type
+    gone = {"registry": {"agents": []}}
+    episodes, reward, _ = attribution.fold(gone)
+    assert (episodes, round(reward, 6)) == (3, 2.1), (episodes, reward)
+    print("SOAK_RETIRED_ROW_ATTRIBUTION_OK")
+
+
 if __name__ == "__main__":
     test_defaults_and_accepted_boundaries()
     test_invalid_values_fail_before_startup()
@@ -367,4 +418,6 @@ if __name__ == "__main__":
     test_resumed_soak_reports_only_its_own_episodes()
     test_attribution_keeps_a_negative_delta()
     test_attribution_resets_a_re_registered_row()
+    test_attribution_resets_a_reused_id_after_it_passes_the_old_count()
+    test_attribution_keeps_a_retired_row()
     print("ALL_SOAK_ARGS_OK")

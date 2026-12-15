@@ -300,48 +300,130 @@ def _baseline(cond):
     return cond.resume_baseline()
 
 
+def _delta(st, baseline):
+    """This run's raw episodes, reward and per-type totals since baseline.
+
+    A baseline value is (created_at, episodes, total_reward) or the older
+    (episodes, total_reward) pair. A row whose created_at differs is a new
+    incarnation of the id, so the old counters belong to another agent
+    (#1948, #2053).
+    """
+    episodes = 0
+    reward = 0.0
+    by_type = {}
+    for agent in st["registry"]["agents"]:
+        old = baseline.get(agent["agent_id"])
+        old_created = None
+        old_episodes, old_reward = 0, 0.0
+        if old is not None:
+            if len(old) == 3:
+                old_created, old_episodes, old_reward = old
+            else:
+                old_episodes, old_reward = old
+        row_episodes = agent["episodes"]
+        row_reward = agent.get("total_reward", agent["mean_reward"] * agent["episodes"])
+        row_created = agent.get("created_at")
+        if row_episodes < old_episodes or (
+            old_created is not None
+            and row_created is not None
+            and row_created != old_created
+        ):
+            # The row was re-registered after a reset, so the baseline
+            # belongs to another incarnation. Start this one from zero
+            # instead of clamping a real loss to it (#1948). created_at
+            # catches the reuse even after the new count passed the old.
+            old_episodes, old_reward = 0, 0.0
+        own_episodes = row_episodes - old_episodes
+        own_reward = row_reward - old_reward
+        episodes += own_episodes
+        reward += own_reward
+        cell = by_type.setdefault(agent["agent_type"], [0, 0.0, 0])
+        cell[0] += own_episodes
+        cell[1] += own_reward
+        if agent["alive"]:
+            cell[2] += 1
+    return episodes, reward, by_type
+
+
 def _attributed(st, baseline):
     """This run's episodes, reward and per-type totals, shaped like status().
 
     Each agent contributes only what it added since the baseline, so a
     resumed population does not double-count the previous run (#1879).
     """
-    episodes = 0
-    reward = 0.0
-    by_type = {}
-    for agent in st["registry"]["agents"]:
-        old_episodes, old_reward = baseline.get(agent["agent_id"], (0, 0.0))
-        row_episodes = agent["episodes"]
-        row_reward = agent.get("total_reward", agent["mean_reward"] * agent["episodes"])
-        if row_episodes < old_episodes:
-            # The row was re-registered after a reset, so the baseline
-            # belongs to another incarnation. Start this one from zero
-            # instead of clamping a real loss to it (#1948).
-            old_episodes, old_reward = 0, 0.0
-        own_episodes = row_episodes - old_episodes
-        own_reward = row_reward - old_reward
-        episodes += own_episodes
-        reward += own_reward
-        cell = by_type.setdefault(
-            agent["agent_type"], {"alive": 0, "episodes": 0, "reward": 0.0}
-        )
-        cell["episodes"] += own_episodes
-        cell["reward"] += own_reward
-        if agent["alive"]:
-            cell["alive"] += 1
-    for cell in by_type.values():
-        cell["mean_reward"] = round(cell["reward"] / max(1, cell["episodes"]), 4)
-        del cell["reward"]
-    return episodes, reward, by_type
+    episodes, reward, by_type = _delta(st, baseline)
+    shaped = {}
+    for name, (own_episodes, own_reward, alive) in by_type.items():
+        shaped[name] = {
+            "alive": alive,
+            "episodes": own_episodes,
+            "mean_reward": round(own_reward / max(1, own_episodes), 4),
+        }
+    return episodes, reward, shaped
 
 
-def summarize(cond, baseline=None):
+class _Attribution:
+    """This run's counters, folded as the population changes.
+
+    A resumed soak starts from a baseline, but history retires rows and an
+    id can be minted again while it runs. One final subtraction loses a
+    retired row's work and misreads a reused id; folding each observation
+    into a running total keeps the first and rebases the second (#2053).
+    """
+
+    def __init__(self, baseline):
+        self._baseline = dict(baseline)
+        self._episodes = 0
+        self._reward = 0.0
+        self._by_type = {}
+
+    def fold(self, st):
+        """Add what the population did since the last fold; return totals."""
+        episodes, reward, by_type = _delta(st, self._baseline)
+        self._episodes += episodes
+        self._reward += reward
+        # A type whose last row retired must not keep its old alive count.
+        for cell in self._by_type.values():
+            cell["alive"] = 0
+        for name, (own_episodes, own_reward, alive) in by_type.items():
+            cell = self._by_type.setdefault(
+                name, {"alive": 0, "episodes": 0, "reward": 0.0}
+            )
+            cell["episodes"] += own_episodes
+            cell["reward"] += own_reward
+            cell["alive"] = alive
+        self._baseline = {
+            agent["agent_id"]: (
+                agent.get("created_at"),
+                agent["episodes"],
+                agent.get("total_reward", agent["mean_reward"] * agent["episodes"]),
+            )
+            for agent in st["registry"]["agents"]
+        }
+        return self.totals()
+
+    def totals(self):
+        """The folded report, shaped like _attributed's by_type."""
+        by_type = {
+            name: {
+                "alive": cell["alive"],
+                "episodes": cell["episodes"],
+                "mean_reward": round(cell["reward"] / max(1, cell["episodes"]), 4),
+            }
+            for name, cell in self._by_type.items()
+        }
+        return self._episodes, self._reward, by_type
+
+
+def summarize(cond, baseline=None, attribution=None):
     """Lean status snapshot for the overnight log (aggregates only -- the
     full per-agent registry is saved by the conductor at the end)."""
     st = cond.status()
-    if baseline is None:
-        baseline = cond.resume_baseline()
-    episodes, reward, _by_type = _attributed(st, baseline)
+    if attribution is None:
+        if baseline is None:
+            baseline = cond.resume_baseline()
+        attribution = _Attribution(baseline)
+    episodes, reward, _by_type = attribution.fold(st)
     mean_r = reward / max(1, episodes)
     return {
         "ts": time.time(),
@@ -362,11 +444,21 @@ def _append_jsonl(path, obj):
         f.write(json.dumps(obj) + "\n")
 
 
-async def status_logger(cond, path, interval, run=None, baseline=None):
-    """Append summarize() lines until the run ends, plus a final snapshot."""
+async def status_logger(
+    cond, path, interval, run=None, baseline=None, attribution=None
+):
+    """Append summarize() lines until the run ends, plus a final snapshot.
+
+    One attribution is folded across the whole run, so its lines are
+    cumulative and a row retired mid-run keeps what it did (#2053).
+    """
+    if attribution is None:
+        attribution = _Attribution(
+            baseline if baseline is not None else cond.resume_baseline()
+        )
     await asyncio.sleep(min(interval, 5.0))
     while cond.status()["running"]:
-        snap = summarize(cond, baseline)
+        snap = summarize(cond, attribution=attribution)
         _append_jsonl(path, snap)
         if run is not None:
             # One run-log sample per status line (#65): a soak is hours long,
@@ -386,7 +478,7 @@ async def status_logger(cond, path, interval, run=None, baseline=None):
             step = min(1.0, interval - slept)
             await asyncio.sleep(step)
             slept += step
-    final = summarize(cond, baseline)
+    final = summarize(cond, attribution=attribution)
     _append_jsonl(path, final)
     if run is not None:
         # The loop exits without one more record, so a soak's last sample
@@ -590,6 +682,9 @@ async def main():
     # Taken before the run starts: a resumed population's counters are
     # already in the rows, and only what this run adds belongs to it (#1879).
     baseline = _baseline(cond)
+    # One folding attribution for the whole run: the periodic lines and the
+    # final report share it, so a row retired mid-run is not lost (#2053).
+    attribution = _Attribution(baseline)
     if args.reset == "all":
         # Registry tree is wiped by reset_state; metrics live outside
         # it, so clear them here for a truly fresh population.
@@ -637,7 +732,12 @@ async def main():
         if args.status_every > 0:
             tasks.append(
                 status_logger(
-                    cond, status_file, args.status_every, run=run, baseline=baseline
+                    cond,
+                    status_file,
+                    args.status_every,
+                    run=run,
+                    baseline=baseline,
+                    attribution=attribution,
                 )
             )
         try:
@@ -667,7 +767,7 @@ async def main():
                 alive=alive,
                 supervisor_running=running,
             )
-        episodes, reward, by_type = _attributed(st, baseline)
+        episodes, reward, by_type = attribution.fold(st)
         for ptype, cell in sorted(by_type.items()):
             print(
                 f"[soak]   {ptype}: alive={cell['alive']} "
