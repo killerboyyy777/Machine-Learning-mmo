@@ -81,7 +81,7 @@ def _missing_test_scripts(text):
     scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
     wired = set(
         re.findall(
-            r"^      - run: python tests/(test_[\w]+\.py)(?:\s|$)",
+            r"^      - run: python tests/(test_[\w]+\.py)(?: [^\s&|;<>()$#]+)*$",
             _active_lines(text),
             re.MULTILINE,
         )
@@ -385,7 +385,9 @@ def test_offline_runner_matches_workflow():
     assert len(parts) == 2, "tests.yml has no offline job"
     offline = parts[1].split("\n  live:", 1)[0]
     expected = re.findall(
-        r"^      - run: (python tests/[^#\n]+?)\s*$", offline, re.MULTILINE
+        r"^      - run: (python tests/[^\s&|;<>()$#]+(?: [^\s&|;<>()$#]+)*)$",
+        offline,
+        re.MULTILINE,
     )
     assert expected, "the offline job runs no test commands"
     assert run_offline_tests.offline_commands(workflow) == expected

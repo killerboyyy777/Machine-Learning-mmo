@@ -14,6 +14,11 @@ on:
     workflows: ["Tests"]
     types: [completed]
 
+# Two Tests runs on one PR must not both enable auto-merge.
+concurrency:
+  group: automerge-${{ github.event.workflow_run.pull_requests[0].number }}
+  cancel-in-progress: false
+
 permissions:
   pull-requests: write
   contents: write
@@ -32,12 +37,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           url="https://github.com/$REPO/pull/$PR"
           author=$(gh api "repos/$REPO/pulls/$PR" --jq .user.login)
           if [ "$author" != "dependabot[bot]" ]; then
             echo "#$PR is by $author, not Dependabot; nothing to do"
+            exit 0
+          fi
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$head" != "$SHA" ]; then
+            echo "#$PR moved past the tested commit; the next run decides"
             exit 0
           fi
           # Only Dependabot's own commits: a human push to the branch makes
@@ -49,9 +60,7 @@ jobs:
             exit 0
           fi
           # Dependabot embeds the update metadata in its commit messages.
-          # A rebase merge commit carries none, so read every commit. No
-          # metadata (a hand-consolidated bump) or a major update stays
-          # with a human.
+          # A rebase merge commit carries none, so read every commit.
           message=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
             --jq '.[].commit.message')
           types=$(printf '%s\n' "$message" |
@@ -60,8 +69,11 @@ jobs:
             echo "no Dependabot update metadata on #$PR; leaving it for a human"
             exit 0
           fi
-          if printf '%s\n' "$types" | grep -q semver-major; then
-            echo "#$PR has a major update; leaving it for a human"
+          # Fail closed: anything that is not patch or minor stays.
+          bad=$(printf '%s\n' "$types" |
+            grep -vE '^version-update:semver-(patch|minor)$' || true)
+          if [ -n "$bad" ]; then
+            echo "#$PR has a non-patch/minor update ($bad); leaving it for a human"
             exit 0
           fi
           if [ "$(gh pr view "$url" --json reviewDecision --jq .reviewDecision)" != "APPROVED" ]; then

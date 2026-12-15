@@ -23,7 +23,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "tests.yml"
-RUN_STEP = re.compile(r"^      - run: (python tests/[^#\n]+?)\s*$", re.MULTILINE)
+# One run step as YAML executes it: a single-line python tests command
+# without shell syntax. An env prefix or a pipeline cannot be replayed
+# locally, so it stays unmatched and the wiring guard fails loudly (#1788).
+RUN_STEP = re.compile(
+    r"^      - run: (python tests/[^\s&|;<>()$#]+(?: [^\s&|;<>()$#]+)*)$",
+    re.MULTILINE,
+)
 
 
 def offline_commands(text):
