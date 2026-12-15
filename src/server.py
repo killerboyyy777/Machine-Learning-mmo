@@ -518,6 +518,10 @@ MAX_NAME_LEN = 24
 # 50 XP), so one bounty can never exceed ~an hour of top-end grinding; the
 # poster's 10% coordination cut then stays <= 50 XP by construction (#189).
 COMMISSION_MAX_XP = 500
+# Gold is real escrow, but the loader trusts a persisted amount and a fill
+# pays it out, so a corrupted row could mint an arbitrary purse (#2060).
+# Same order as MARKET_PRICE_MAX, the other player-escrowed purse.
+COMMISSION_MAX_GOLD = 10**12
 # Open bounties hold real escrow and are never pruned, so an unfillable
 # bounty (required_kills:999999 against a 2000-entry kill log) locks its
 # escrow forever and pollutes the list. 100 kills ~= a long grinding
@@ -4779,8 +4783,13 @@ def _attribute_commission_progress(name, npc_key):
             continue
         if str(c.get("target", "")).lower() not in npc_key:
             continue
-        prog = c.setdefault("progress", {})
-        prog[hunter] = prog.get(hunter, 0) + 1
+        prog = c.get("progress")
+        if not isinstance(prog, dict):
+            prog = c["progress"] = {}
+        count = prog.get(hunter, 0)
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            count = 0
+        prog[hunter] = count + 1
 
 
 def verified_npc_kills(name, target, since_ts):
@@ -5946,7 +5955,13 @@ def _refund_market_row(row, owner_key, claim=None, banked=None):
     else:
         price = row.get("price")
         if isinstance(price, int) and not isinstance(price, bool) and price > 0:
-            entry["gold_bank"] = entry.get("gold_bank", 0) + price
+            # The loader rejects a row priced past MARKET_PRICE_MAX (#1969),
+            # and the command path never escrows more than that, so paying
+            # its face value would mint gold a corrupted row never held
+            # (#2010).
+            entry["gold_bank"] = entry.get("gold_bank", 0) + min(
+                price, MARKET_PRICE_MAX
+            )
             mark_scores_dirty()
             applied = True
     if not applied:
@@ -5990,6 +6005,7 @@ def _settle_bid_rows(rows, claims=None):
         price = bid.get("price")
         if not isinstance(price, int) or isinstance(price, bool) or price <= 0:
             continue
+        price = min(price, MARKET_PRICE_MAX)
         buyer = _online_player(bid.get("buyer", ""))
         if buyer is not None:
             buyer.gold += price
@@ -6178,6 +6194,20 @@ def _valid_commission_row(row, cid):
         return False
     if row["reward_xp"] > COMMISSION_MAX_XP:
         return False
+    if row["reward_gold"] > COMMISSION_MAX_GOLD or row["escrow"] > COMMISSION_MAX_GOLD:
+        return False
+    # A persisted progress map is read by kill attribution, the sibling sync
+    # and the dashboard snapshot; a list or a non-numeric count crashes the
+    # first two (#2061). Keep only real hunter -> count pairs.
+    progress = row.get("progress")
+    if progress is not None:
+        if not isinstance(progress, dict):
+            return False
+        for hunter, count in progress.items():
+            if not isinstance(hunter, str):
+                return False
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                return False
     if row.get("status") not in ("open", "completed", "cancelled", "expired"):
         return False
     if row["status"] == "open":
@@ -6219,6 +6249,16 @@ def _refund_commission_row(row, claim=None):
         return None
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
         return None
+    if escrow > COMMISSION_MAX_GOLD:
+        # A corrupted row or a lowered cap can leave escrow past the bound.
+        # The excess was never real escrow the command path could hold, so
+        # say what is dropped instead of minting it.
+        print(
+            f"Warning: commission #{row.get('id')} escrow {str(escrow)[:40]} is "
+            f"past the cap; refunding {COMMISSION_MAX_GOLD}",
+            flush=True,
+        )
+        escrow = COMMISSION_MAX_GOLD
     if row.get("standing"):
         # A standing bounty was funded by the treasury, not a player, so its
         # escrow goes back there and there is no durable claim to keep.
@@ -8243,6 +8283,16 @@ def _treasury_refund(amount):
     expire cycle (#1595).
     """
     global tax_treasury, tax_sunk_lifetime
+    # A persisted amount past the double range would raise OverflowError in
+    # round(); it cannot be real principal, so treat it as unusable.
+    raw = amount
+    amount = _finite_number(raw)
+    if amount is None:
+        print(
+            f"Warning: treasury refund {str(raw)[:40]!r} is not a usable number",
+            flush=True,
+        )
+        return
     if amount <= 0:
         return
     banked = min(amount, max(0.0, TREASURY_RESERVE - tax_treasury))
@@ -10455,15 +10505,15 @@ async def cmd_commission_post(player, msg):
     target = (msg.get("target") or "").strip().lower()
     try:
         required_kills = int(msg.get("required_kills") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         required_kills = 0
     try:
         reward_gold = int(msg.get("reward_gold") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reward_gold = 0
     try:
         reward_xp = int(msg.get("reward_xp") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reward_xp = 0
     if not target:
         # ML env posts with no args; default to a simple rat bounty.
@@ -10520,6 +10570,15 @@ async def cmd_commission_post(player, msg):
             {
                 "type": "error",
                 "text": f"XP reward capped at {COMMISSION_MAX_XP} per bounty (asked {reward_xp}).",
+            },
+        )
+        return
+    if reward_gold > COMMISSION_MAX_GOLD:
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"Gold reward capped at {COMMISSION_MAX_GOLD} per bounty (asked {reward_gold}).",
             },
         )
         return
@@ -10712,9 +10771,12 @@ async def cmd_commission_fill(player, msg):
             _lost = sum(1 for key in consumed_keys if _other in key)
             if not _lost:
                 continue
-            _sp = _sib.setdefault("progress", {})
-            if _filler in _sp:
-                _sp[_filler] = max(0, _sp[_filler] - _lost)
+            _sp = _sib.get("progress")
+            if not isinstance(_sp, dict):
+                continue
+            _count = _sp.get(_filler)
+            if isinstance(_count, int) and not isinstance(_count, bool) and _count > 0:
+                _sp[_filler] = max(0, _count - _lost)
     # Anti-collusion: repeated poster+filler pairs earn diminishing rewards.
     # Any escrow remainder (posted gold minus reduced payout) is sunk to the
     # treasury as an additional collusion deterrent.
@@ -18630,7 +18692,16 @@ def _commission_progress(c):
     builders never mutate: the name resolves via a plain SCORES.get
     (get_score_entry would mint entries as a read side effect). Ties
     resolve to the earliest leader (dict insertion order)."""
-    prog = c.get("progress") or {}
+    prog = c.get("progress")
+    prog = (
+        {
+            hunter: count
+            for hunter, count in prog.items()
+            if isinstance(count, int) and not isinstance(count, bool)
+        }
+        if isinstance(prog, dict)
+        else {}
+    )
     required = c.get("required_kills", 0)
     if not prog:
         return {"leader": None, "kills": 0, "required": required}

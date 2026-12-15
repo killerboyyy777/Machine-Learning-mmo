@@ -173,10 +173,9 @@ def market_invalid_row_refunds():
             assert bids == [], bids
             assert item in srv.get_score_entry("RefundSeller")["item_bank"]
             assert srv.get_score_entry("RefundBuyer")["gold_bank"] >= 9
-            assert (
-                srv.get_score_entry("HugeBuyer")["gold_bank"]
-                >= srv.MARKET_PRICE_MAX + 1
-            )
+            # #2010: a rejected over-bound row never held more escrow than
+            # the command path accepts, so its refund is capped.
+            assert srv.get_score_entry("HugeBuyer")["gold_bank"] == srv.MARKET_PRICE_MAX
             assert srv._scores_dirty is True
             assert srv._market_dirty is True
             cleaned = _read(path)
