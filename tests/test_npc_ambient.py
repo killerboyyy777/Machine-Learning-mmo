@@ -115,7 +115,10 @@ control._state["open_commissions"] = [{"id": 1}]
 control._apply_event({"type": "message", "text": "No open commissions"})
 assert control._state["open_commissions"] == []
 control._apply_event(
-    {"type": "message", "text": "Sentinel invites you to join Rivals."}
+    {
+        "type": "message",
+        "text": "Sentinel invites you to join Rivals. Send guild join to accept.",
+    }
 )
 assert control._state["guild_invite"] == "Rivals"
 control._apply_event({"type": "message", "text": "Guild Founders founded."})

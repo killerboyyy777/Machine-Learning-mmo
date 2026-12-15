@@ -257,9 +257,10 @@ def _parse_commissions(text):
 def _invited_to_guild(text):
     """The guild name in the server's invite line, or "" for prose.
 
-    Chat is "Speaker: text" and an emote is "Speaker text", so both leave a
-    space or colon in the actor segment; a real line names one actor. Prose
-    must not set the invite mirror (#1987).
+    Chat is "Speaker: text", so a quoted phrase leaves a colon in the actor
+    segment and is refused. A one-word emote ("Wolf invites you to join ...")
+    is still indistinguishable from the server line, the same residual the
+    kick mirror accepts (#1729, #1987).
     """
     actor, marker, tail = text.partition(" invites you to join ")
     suffix = ". Send guild join to accept."
