@@ -79,7 +79,10 @@ def _entry(row):
     """Rebuild an entry from one stored row, skipping torn fields."""
     entry = _registry._entry_from_row(row)
     entry._apply(
-        created_at=row.get("created_at", entry.created_at),
+        # A legacy row has no created_at. The constructor minted one from
+        # the wall clock during this read, and soak's baseline would take
+        # each read for a new incarnation (#2151). Zero is stable.
+        created_at=row.get("created_at", 0.0),
         last_active=row.get("last_active", entry.last_active),
     )
     return entry
@@ -379,6 +382,10 @@ class RedisRegistry(RegistryBackend):
             if overflow <= 0 or retired >= _registry.REGISTRY_HISTORY_CAP:
                 break
             if agent_id not in rows:
+                # _rows() skips a hash value it cannot decode, so this sweep
+                # is the only place its field can leave with its order entry
+                # (#2152).
+                self._client.hdel(self._agents_key, agent_id)
                 self._client.lrem(self._order_key, 1, agent_id)
                 overflow -= 1
                 retired += 1
@@ -525,7 +532,7 @@ class RedisRegistry(RegistryBackend):
                 return None
             row["agent_type"] = agent_type
             self._put(agent_id, row)
-            return _safe_entry(row)
+            return self._contained_entry(_safe_entry(row))
 
     def remove(self, agent_id):
         with self._lock():
@@ -562,7 +569,7 @@ class RedisRegistry(RegistryBackend):
         agents = []
         for agent_id in ids:
             if agent_id in rows:
-                entry = _safe_entry(rows[agent_id])
+                entry = self._contained_entry(_safe_entry(rows[agent_id]))
                 if entry is not None:
                     agents.append(entry.to_dict())
         return {
