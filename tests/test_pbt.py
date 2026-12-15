@@ -101,6 +101,11 @@ assert moved_keys == set(original), moved_keys
 # A fractional low bound on an int key still leaves the value inside it.
 fractional = PBTManager(None, None, perturb=(0.1, 0.1), bounds={"batch": (2.5, 8)})
 assert fractional.mutate({"batch": 1})["batch"] >= 3
+# A range that holds no integer never clamps below its low bound (#1812):
+# the key keeps its value instead of being forced down to floor(high).
+empty_range = PBTManager(None, None, perturb=(0.1, 10.0), bounds={"batch": (2.5, 2.9)})
+for _ in range(50):
+    assert empty_range.mutate({"batch": 1})["batch"] == 1
 # Inverted or non-finite bounds are a config error, not a silent clamp.
 for bad in ({"batch": (8, 1)}, {"gamma": (0.0, float("nan"))}):
     try:
@@ -325,6 +330,155 @@ assert moved == [("l849", cond.pbt.hparams_for("l849"))], moved
 assert moved[0][1], moved  # enrolled member never gets empty hparams
 print("PBT_FLOOR_MOVE_HPARAMS_OK")
 
+
+def _pbt_slot_seed_regression():
+    """#1767: a plugin slot enrolls with its config, so explore moves genes."""
+    from unittest.mock import patch
+
+    from ml.conductor import runners as runners_mod
+    from ml.plugins.linear import LinearPlugin
+
+    class _SeedEnv:
+        async def reset(self):
+            await asyncio.sleep(0)
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return {"obs": 0}, 1.0, True, {}
+
+        async def close(self):
+            pass
+
+    async def go():
+        with patch.object(
+            runners_mod, "make_env_factory", lambda **kw: (lambda aid: _SeedEnv())
+        ):
+            cond = Conductor(
+                os.path.join(tmpdir, "pbt-seed"),
+                max_agents=1,
+                arrivals_per_minute=0,
+                mean_lifetime_episodes=10**9,
+                resume=False,
+                pbt={},
+                runners=[{"plugin": "linear", "config": {"epsilon": 0.1}, "env": {}}],
+            )
+            cond.registry.register("seed0", "linear")
+            with patch.object(LinearPlugin, "act", lambda self, obs, aid, mask=None: 0):
+                await cond._maybe_start("seed0")
+                await asyncio.sleep(0.05)
+        member = cond.pbt.snapshot().get("seed0")
+        assert member is not None and member["hparams"].get("epsilon") == 0.1, member
+        moved = cond.pbt.mutate(cond.pbt.hparams_for("seed0"))
+        assert moved["epsilon"] != 0.1, moved
+        assert 0.0 <= moved["epsilon"] <= 1.0, moved
+        await cond.supervisor.stop_all()
+
+    asyncio.run(go())
+
+
+_pbt_slot_seed_regression()
+print("PBT_SLOT_SEED_OK")
+
+
+def _pbt_exploit_keeps_copied_weights():
+    """#1808: a loser's own checkpoint save cannot overwrite the exploit copy
+    before that loser's restart reads it."""
+    reads = []
+
+    class _ExploitEnv:
+        def __init__(self):
+            self._n = 0
+
+        async def reset(self):
+            await asyncio.sleep(0)
+            self._n = 0
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            self._n += 1
+            return ({"obs": self._n}, 1.0, True, {})
+
+    class _Stub:
+        def __init__(self, aid):
+            self.aid = aid
+
+        def learn(self, *a):
+            return None
+
+        def save(self, path):
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w") as f:
+                f.write(f"own-{self.aid}")
+            return True
+
+    def policy_factory(path, hparams):
+        content = None
+        if path and os.path.isfile(path):
+            with open(path) as f:
+                content = f.read()
+        reads.append(content)
+        stub = _Stub(os.path.basename(os.path.dirname(path)))
+        return (lambda o, a: 0, stub.learn, None)
+
+    cond = Conductor(
+        os.path.join(tmpdir, "pbt-exploit-race"),
+        max_agents=4,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        resume=False,
+        pbt={"min_episodes": 1, "min_delta": 0.0, "exploit_frac": 0.5, "interval": 999},
+        runners=[
+            {
+                "env_factory": lambda aid: _ExploitEnv(),
+                "policy_fn": lambda o, a: 0,
+                "policy_factory": policy_factory,
+                "weight": 1,
+            }
+        ],
+    )
+
+    async def go():
+        ids = []
+        for _ in range(4):
+            aid = cond.churn._spawn_one()
+            await cond._maybe_start(aid)
+            ids.append(aid)
+        win_a, win_b, lose_0, lose_1 = ids
+        for aid, fit in ((win_a, 9.0), (win_b, 10.0), (lose_0, 1.0), (lose_1, 2.0)):
+            cond.pbt._members[aid] = {"hparams": {}, "fitness": fit, "episodes": 5}
+        for aid in (win_a, win_b):
+            path = cond.registry.get(aid).checkpoint_path
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w") as f:
+                f.write(f"own-{aid}")
+        ops = cond.pbt.step()
+        assert len(ops) == 2, ops
+        real_restart = cond.supervisor.restart_agent
+        calls = []
+
+        async def racing_restart(agent_id, hparams=None):
+            calls.append(agent_id)
+            if len(calls) == 1:
+                # The other loser finishes an episode while this one restarts
+                # and would save its own weights over the copied ones.
+                cond._on_episode(ops[1]["loser"], {"reward": 1.0})
+            return await real_restart(agent_id, hparams=hparams)
+
+        cond.supervisor.restart_agent = racing_restart
+        await cond._apply_pbt_ops(ops)
+        second = ops[1]
+        assert reads, "policy factory never ran"
+        assert reads[-1] == f"own-{second['winner']}", (reads[-1], second)
+        await cond.supervisor.stop_all()
+
+    asyncio.run(go())
+
+
+_pbt_exploit_keeps_copied_weights()
+print("PBT_EXPLOIT_WEIGHTS_OK")
+
 # --- goal-weighted fitness: weights influence selection (#288) ---
 from ml.ml_env import GOAL_AXES, reward_vector  # noqa: E402
 
@@ -366,6 +520,17 @@ assert pbt7._members["m"]["episodes"] == 2, pbt7._members["m"]
 pbt7.report("m", 10.0, episodes=2)
 assert abs(pbt7._members["m"]["fitness"] - 5.0) < 1e-9, pbt7._members["m"]
 print("PBT_MEAN_FITNESS_OK")
+
+# --- #1768: a non-finite sample never poisons the mean ---
+pbt8 = PBTManager(reg7, None, min_episodes=1)
+pbt8.register("m", {"lr": 0.01})
+pbt8.report("m", float("nan"))
+pbt8.report("m", 10.0)
+assert pbt8._members["m"]["fitness"] == 10.0, pbt8._members["m"]
+pbt8.report("m", float("inf"))
+pbt8.report("m", -10.0)
+assert pbt8._members["m"]["fitness"] == 0.0, pbt8._members["m"]
+print("PBT_NONFINITE_FITNESS_OK")
 
 # --- #1226: docs advertise opt-in PBT; the default soak stays a no-op ---
 import re  # noqa: E402

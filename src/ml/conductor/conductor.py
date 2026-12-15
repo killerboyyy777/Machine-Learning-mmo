@@ -93,6 +93,9 @@ def _materialize_slot(slot, url):
             "save_hook": (
                 plugin.save if callable(getattr(plugin, "save", None)) else None
             ),
+            # Seed genes for PBT explore; mutated hparams are overlaid on
+            # this config by the restart-time policy factory (#1767).
+            "hparams": dict(slot.get("config", {})),
             "step_timeout": slot.get("step_timeout"),
             "policy_timeout": slot.get("policy_timeout"),
         }
@@ -106,6 +109,7 @@ def _materialize_slot(slot, url):
         "learn_hook": slot.get("learn_hook"),
         "reward_hook": slot.get("reward_hook"),
         "save_hook": slot.get("save_hook"),
+        "hparams": dict(slot.get("hparams") or {}),
         "step_timeout": slot.get("step_timeout"),
         "policy_timeout": slot.get("policy_timeout"),
     }
@@ -229,6 +233,10 @@ class Conductor:
 
     def _save_pbt_checkpoint(self, agent_id):
         """Persist one agent's weights so an exploit can copy them."""
+        if self.pbt is not None and self.pbt.is_pending_exploit(agent_id):
+            # Its checkpoint holds the winner's copied weights and the old
+            # task has not been restarted yet; saving would overwrite them.
+            return
         entry = self.registry.get(agent_id)
         if entry is None or not entry.checkpoint_path:
             return
@@ -250,6 +258,44 @@ class Conductor:
                 path=entry.checkpoint_path,
                 session_id=self._pbt_session_id,
             )
+
+    async def _apply_pbt_ops(self, ops):
+        """Restart exploit losers on their copied weights and new genes.
+
+        The losers keep training while the round restarts them one by one,
+        and every finished episode saves its checkpoint. PBTManager holds
+        each loser pending until its restart, so a later loser cannot
+        overwrite the winner's copied weights with its own (#1808).
+        """
+        try:
+            for op in ops:
+                if op.get("weights_copied") and self._watcher is not None:
+                    # The exploit copy is this process's own write, not an
+                    # external change (#1350).
+                    copied = self.registry.get(op["loser"])
+                    if copied is not None and copied.checkpoint_path:
+                        self._watcher.note_write(copied.checkpoint_path)
+                # Reload the loser's task so the copied weights + hparams
+                # actually take effect at runtime (#228).
+                restarted = await self.supervisor.restart_agent(
+                    op["loser"], hparams=op.get("hparams")
+                )
+                try:
+                    self.metrics.log(
+                        "pbt_reload",
+                        agent_id=op["loser"],
+                        restarted=restarted,
+                        session_id=self._pbt_session_id,
+                    )
+                    if self.structured_log is not None:
+                        self.structured_log.log(
+                            "pbt_reload", ids=[op["loser"]], restarted=restarted
+                        )
+                except Exception:
+                    pass
+        finally:
+            for op in ops:
+                self.pbt.exploit_done(op["loser"])
 
     def _next_slot(self):
         """Next slot in weighted round-robin order (None when slotless).
@@ -293,7 +339,9 @@ class Conductor:
             # pre-#291 rows): identical to the old behavior.
             login = (entry.character if entry is not None else None) or agent_id
             # Enroll before the task starts so its first episode has a member.
-            self.enroll_pbt(agent_id)
+            # The slot config seeds the genes PBT explores; an empty dict
+            # made explore a no-op in the shipped path (#1767).
+            self.enroll_pbt(agent_id, slot.get("hparams"))
             self._agent_saves[agent_id] = slot.get("save_hook")
             base_factory = slot["env_factory"]
             if login != agent_id:
@@ -647,33 +695,7 @@ class Conductor:
             if self.pbt is not None and now - last_pbt >= self._pbt_interval:
                 self.pbt.prune(e.agent_id for e in self.registry.alive_agents())
                 ops = self.pbt.step()
-                for op in ops:
-                    if op.get("weights_copied") and self._watcher is not None:
-                        # The exploit copy is this process's own write, not
-                        # an external change (#1350).
-                        copied = self.registry.get(op["loser"])
-                        if copied is not None and copied.checkpoint_path:
-                            self._watcher.note_write(copied.checkpoint_path)
-                    # Reload the loser's task so the copied weights +
-                    # hparams actually take effect at runtime (#228).
-                    restarted = await self.supervisor.restart_agent(
-                        op["loser"], hparams=op.get("hparams")
-                    )
-                    try:
-                        self.metrics.log(
-                            "pbt_reload",
-                            agent_id=op["loser"],
-                            restarted=restarted,
-                            session_id=self._pbt_session_id,
-                        )
-                        if self.structured_log is not None:
-                            self.structured_log.log(
-                                "pbt_reload",
-                                ids=[op["loser"]],
-                                restarted=restarted,
-                            )
-                    except Exception:
-                        pass
+                await self._apply_pbt_ops(ops)
                 if ops:
                     print(
                         f"[conductor] PBT: {len(ops)} exploit(s) "
