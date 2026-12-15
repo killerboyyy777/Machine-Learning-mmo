@@ -87,8 +87,8 @@ def resolve_read_path(path):
 
     Before the torch agent got its own checkpoint names it wrote the linear
     trainers' ml_weights.json / ml_best.json. When the new file is absent,
-    read the old one once; a load never writes it back (#2013). Paths with
-    any other name are returned unchanged.
+    read the old one as a fallback; a load never writes it back (#2013).
+    Paths with any other name are returned unchanged.
     """
     if not path or weights_present(path):
         return path
