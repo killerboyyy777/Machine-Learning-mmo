@@ -181,6 +181,29 @@ def _restore(agent, snapshot):
     agent.best_score = snapshot["best_score"]
 
 
+def _reconcile_optimizer_state(optimizer, state):
+    """Fill keys a saved param group omits from the live optimizer.
+
+    ``Optimizer.load_state_dict`` replaces each saved group wholesale and
+    only re-points ``params``, so a group saved without e.g. ``lr`` leaves
+    Adam.step() reading None and crashing on the first update after a load
+    that looked successful (#1980). Missing keys take the live value.
+    """
+    if not isinstance(state, dict):
+        return state
+    groups = state.get("param_groups")
+    if not isinstance(groups, list):
+        return state
+    live = optimizer.param_groups
+    for index, group in enumerate(groups):
+        if index >= len(live) or not isinstance(group, dict):
+            continue
+        for key, value in live[index].items():
+            if key != "params":
+                group.setdefault(key, value)
+    return state
+
+
 def _load_rnd(agent, ckpt, path):
     """Reconcile the RND group as one unit.
 
@@ -219,7 +242,9 @@ def _load_rnd(agent, ckpt, path):
         # from being discarded without a word (#1908).
         requested_lr = agent.rnd_opt.param_groups[0].get("lr")
         try:
-            agent.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
+            agent.rnd_opt.load_state_dict(
+                _reconcile_optimizer_state(agent.rnd_opt, ckpt["rnd_opt_state_dict"])
+            )
         except (RuntimeError, ValueError, KeyError):
             pass
         else:
@@ -375,7 +400,11 @@ def load(agent, path=None):
         else:
             agent.target.load_state_dict(agent.q.state_dict())
         if "optimizer_state_dict" in ckpt:
-            agent.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            agent.optimizer.load_state_dict(
+                _reconcile_optimizer_state(
+                    agent.optimizer, ckpt["optimizer_state_dict"]
+                )
+            )
         _load_rnd(agent, ckpt, path)
         agent.ckpt_version = ckpt.get("version")
         notes = version_notes(agent.ckpt_version, OBS_SIZE, N_ACTIONS)

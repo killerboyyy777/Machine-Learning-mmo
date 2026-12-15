@@ -601,6 +601,51 @@ if HAVE_TORCH:
         assert (agent._rnd_mean, agent._rnd_var) == (0.5, 1.5)
         print("FAILED_LOAD_ROLLBACK_OK")
 
+    def test_optimizer_group_missing_key_is_filled(tmp):
+        # #1980: load_state_dict replaces a group wholesale, so a saved
+        # group without lr used to leave Adam.step() reading None.
+        agent = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        payload = checkpoint._payload(agent)
+        main_state = payload["optimizer_state_dict"]
+        main_group = dict(main_state["param_groups"][0])
+        main_group.pop("lr")
+        payload["optimizer_state_dict"] = {
+            "state": main_state["state"],
+            "param_groups": [main_group],
+        }
+        rnd_state = payload["rnd_opt_state_dict"]
+        rnd_group = dict(rnd_state["param_groups"][0])
+        rnd_group.pop("lr")
+        payload["rnd_opt_state_dict"] = {
+            "state": rnd_state["state"],
+            "param_groups": [rnd_group],
+        }
+        path = os.path.join(tmp, "no-lr.pt")
+        torch.save(payload, path)
+        fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        assert checkpoint.load(fresh, path)
+        assert fresh.optimizer.param_groups[0]["lr"] == (
+            agent.optimizer.param_groups[0]["lr"]
+        )
+        assert (
+            fresh.rnd_opt.param_groups[0]["lr"] == agent.rnd_opt.param_groups[0]["lr"]
+        )
+        for _ in range(16):
+            fresh.store(
+                {
+                    "state": [0.1] * OBS_SIZE,
+                    "action": 0,
+                    "reward": 1.0,
+                    "next_state": [0.1] * OBS_SIZE,
+                    "next_mask": [1] * N_ACTIONS,
+                    "done": False,
+                }
+            )
+        fresh.learn()
+        assert fresh.learn_step > 0, "learn did not reach the optimizer"
+        fresh.update_rnd(torch.zeros(4, OBS_SIZE))
+        print("OPTIMIZER_GROUP_KEYS_OK")
+
 
 def test_default_weights_path_is_not_in_the_package(tmp):
     """#1614: a pip install must not write its weights into site-packages.
@@ -651,4 +696,5 @@ with tempfile.TemporaryDirectory() as folder:
         test_compatibility_matrix(folder)
         test_legacy_json_resume_with_torch(folder)
         test_failed_load_leaves_agent_untouched(folder)
+        test_optimizer_group_missing_key_is_filled(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
