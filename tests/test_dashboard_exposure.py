@@ -245,6 +245,11 @@ def test_gate_helpers():
     assert not srv._loopback_peer("127.0.evil.com")
     assert not srv._loopback_host("127.0.evil.com:8766", "127.0.0.1")
     assert not srv._loopback_origin("http://127.0.evil.com:8766", 8766)
+    # #1957: the Origin is compared with the authority the browser used, so
+    # the port comes from the Host header, not from the bind port.
+    assert srv._host_port("localhost:9000", 8766) == 9000
+    assert srv._host_port("localhost", 8766) == 80
+    assert srv._host_port("", 8766) == 8766
     print("DASHBOARD_GATE_HELPERS_OK")
 
 
@@ -374,6 +379,48 @@ def test_dashboard_framing_host_origin():
         )
         assert status == 415, status
 
+        # #1957: a forwarded port (SSH tunnel, reverse proxy) makes the
+        # browser's authority differ from HTTP_PORT. The Origin matching the
+        # Host header is the same local dashboard and must be accepted.
+        tunnel = port + 1000
+        status, _, body = _http(
+            port,
+            "POST",
+            "/api/config",
+            headers={
+                "Host": f"localhost:{tunnel}",
+                "Origin": f"http://localhost:{tunnel}",
+                "Content-Type": "application/json",
+            },
+            body=b'{"file": "server", "edits": {}}',
+        )
+        # The Origin gate passed: the refusal is about the empty edits, not
+        # about a cross-origin write.
+        assert status == 400, (status, body)
+        assert b"cross-origin" not in body, body
+        # The bind port in the Origin is not the authority the browser used.
+        status, _, body = _http(
+            port,
+            "POST",
+            "/api/config",
+            headers={
+                "Host": f"localhost:{tunnel}",
+                "Origin": f"http://localhost:{port}",
+                "Content-Type": "application/json",
+            },
+            body=b"{}",
+        )
+        assert status == 403, (status, body)
+        # The activity stream's Origin gate follows the Host authority too.
+        stream = (
+            b"GET /api/activity/stream?since=0 HTTP/1.1\r\n"
+            + f"Host: localhost:{tunnel}\r\n".encode()
+            + f"Origin: http://localhost:{tunnel}\r\n".encode()
+            + b"\r\n"
+        )
+        data = _raw_exchange(port, stream, wait=1.0)
+        assert data.startswith(b"HTTP/1.1 200"), data[:120]
+
     _with_dashboard(probe)
     print("DASHBOARD_FRAMING_HOST_ORIGIN_OK")
 
@@ -483,6 +530,23 @@ def test_dashboard_unread_body_closes():
             data = _raw_exchange(port, refused)
             assert data.count(b"HTTP/1.1 ") == 1, (length, data)
             assert b'"status": "ok"' not in data, (length, data)
+
+        # #1966: Content-Length is 1*DIGIT. int() also takes these spellings,
+        # while a strictly framing proxy reads a different length.
+        for length in (b"1_0", b"+10"):
+            ambiguous = (
+                b"POST /api/config HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: " + length + b"\r\n"
+                b"\r\n"
+                b"{}"
+                b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+            )
+            data = _raw_exchange(port, ambiguous)
+            assert data.count(b"HTTP/1.1 ") == 1, (length, data)
+            assert b'"status": "ok"' not in data, (length, data)
+            assert b"bad Content-Length" in data, (length, data)
 
     _with_dashboard(probe)
     print("DASHBOARD_UNREAD_BODY_OK")
