@@ -751,6 +751,27 @@ def test_release_version_guard():
     print("RELEASE_VERSION_GUARD_OK")
 
 
+def test_release_permissions_are_scoped():
+    """#1896: write access and the profile PAT stay where they are used."""
+    text = _workflow("release.yml")
+    assert re.search(
+        r"^permissions:\n  contents: read$", text, re.MULTILINE
+    ), "workflow-level permissions are not read-only"
+    assert text.count("contents: write") == 1, "contents: write granted more than once"
+    assert text.index("contents: write") > text.index(
+        "\n  release:\n"
+    ), "contents: write is not scoped to the release job"
+    assert (
+        "    env:\n      PROFILE_DISPATCH_TOKEN:" not in text
+    ), "the profile PAT is exposed to the whole release job"
+    assert (
+        "        env:\n"
+        "          PROFILE_DISPATCH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}\n"
+        "          GH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}"
+    ) in text, "the profile PAT is not on the dispatch step"
+    print("RELEASE_PERMISSIONS_OK")
+
+
 def test_release_bundle_assets():
     text = _workflow("release.yml")
     assert re.search(r"^  bundle:\n", text, re.MULTILINE)
@@ -983,7 +1004,16 @@ def test_soak_gate_follows_agents():
     assert "--min-agents 40" not in text, "gate still hardcoded"
     assert 'min="${{ inputs.min_agents }}"' in text, "input not read"
     assert "agents * 4 / 5" in text, "proportional default missing"
+    # #1894: the argument must be the computed value, not just some number.
+    assert '--min-agents "$min"' in text, "gate is not the computed minimum"
+    assert 'if [ "$min" -lt 1 ]; then min=1; fi' in text, "no positive floor"
     print("SOAK_GATE_OK")
+
+
+def _automerge_gate(text):
+    """The automerge job's if: block, or None when the job cannot run."""
+    match = re.search(r"^    if: >-\n((?:      .+\n)+)", text, re.MULTILINE)
+    return match.group(1) if match else None
 
 
 def test_automerge_uses_a_public_repo_trigger():
@@ -993,6 +1023,29 @@ def test_automerge_uses_a_public_repo_trigger():
     assert re.search(r"^  workflow_run:$", text, re.MULTILINE), "trigger missing"
     # workflow_run holds a write token: never check out or execute the PR.
     assert "actions/checkout" not in text, "automerge checks out PR code"
+    # #1893: the job gate must actually run, and only for a successful PR run.
+    gate = _automerge_gate(text)
+    assert gate, "automerge job has no if: gate"
+    for token in (
+        "github.event.workflow_run.event == 'pull_request'",
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.pull_requests[0].number",
+    ):
+        assert token in gate, token
+    disabled = re.sub(
+        r"^    if: >-\n(?:      .+\n)+",
+        "    if: false\n",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert _automerge_gate(disabled) is None, "a disabled job still passes"
+    # The run holds a write token, so it may only act on the tested head of a
+    # Dependabot patch/minor PR, and anything else must be left alone.
+    assert 'if [ "$author" != "dependabot[bot]" ]' in text, "author check missing"
+    assert 'if [ "$head" != "$SHA" ]' in text, "tested-head check missing"
+    assert "version-update:semver-(patch|minor)" in text, "update type not parsed"
+    assert "grep -vE" in text, "update type is not fail-closed"
     assert "gh pr merge --auto" in text, "auto-merge step missing"
     print("AUTOMERGE_TRIGGER_OK")
 
@@ -1017,6 +1070,7 @@ if __name__ == "__main__":
     if not os.environ.get("DOCS_GUARD_PROBE"):
         test_docs_guard_rejects_disabled_checks()
     test_release_version_guard()
+    test_release_permissions_are_scoped()
     test_release_bundle_assets()
     test_release_preflight_gates_publications()
     test_bundle_target_architecture()
