@@ -196,7 +196,11 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
 
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(
-            {"version": t.STATE_VERSION, "tournaments": [{"id": 5, "season": 2}]},
+            {
+                "version": t.STATE_VERSION,
+                "league": t.new_state()["league"],
+                "tournaments": [{"id": 5, "season": 2}],
+            },
             handle,
         )
     numbered = t.load_state(path)
@@ -595,23 +599,29 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
         handle.write("[]")
     assert t.SeasonRecord(path=junk_path).state["league"]["season"] == 1
 
-    # #2021: a version 2 record whose nested league is null is torn too, so
-    # the standings survive and the next save does not rotate the good
-    # backup away.
-    with open(path + ".1", encoding="utf-8") as handle:
-        backup_payload = json.load(handle)
-    torn = dict(backup_payload)
-    torn["league"] = None
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(torn, handle)
-    recovered = t.SeasonRecord(path=path, matches_per_season=8)
-    assert (
-        recovered.state["league"]["season_matches"]
-        == backup_payload["league"]["season_matches"]
-    )
-    assert recovered.record(["A"], ["E"], 1)["saved"] is True
-    with open(path + ".1", encoding="utf-8") as handle:
-        assert json.load(handle) == backup_payload, "the torn league overwrote .1"
+    # #2021: a version 2 record whose nested league is null or missing is
+    # torn, so the standings survive and the next save does not rotate the
+    # good backup away.
+    for drop in ("null", "missing"):
+        with open(path + ".1", encoding="utf-8") as handle:
+            backup_payload = json.load(handle)
+        torn = dict(backup_payload)
+        if drop == "null":
+            torn["league"] = None
+        else:
+            del torn["league"]
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(torn, handle)
+        recovered = t.SeasonRecord(path=path, matches_per_season=8)
+        assert (
+            recovered.state["league"]["season_matches"]
+            == backup_payload["league"]["season_matches"]
+        ), drop
+        assert recovered.record(["A"], ["E"], 1)["saved"] is True
+        with open(path + ".1", encoding="utf-8") as handle:
+            assert (
+                json.load(handle) == backup_payload
+            ), f"the torn league ({drop}) overwrote .1"
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

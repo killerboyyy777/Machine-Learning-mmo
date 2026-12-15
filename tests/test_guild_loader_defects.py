@@ -180,6 +180,14 @@ def test_torn_members_map(tmp):
     entry = srv.get_score_entry("Aria")
     assert entry["gold_bank"] == 75, entry
     assert entry["item_bank"] == ["rusty_sword"], entry
+    # With no founder to bank to, the row is kept so its vault is not deleted.
+    ownerless = srv.new_guild_record(2, "Ownerless", "Ghost", 1.0)
+    ownerless["members"] = None
+    ownerless["founder"] = ""
+    ownerless["vault_gold"] = 5
+    _write(path, _payload({"2": ownerless}))
+    loaded, _ = srv.load_guilds(path)
+    assert 2 in loaded and loaded[2]["vault_gold"] == 5, loaded
     print("GUILD_TORN_MEMBERS_OK")
 
 

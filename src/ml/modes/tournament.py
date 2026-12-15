@@ -124,16 +124,17 @@ def _read_state_file(path):
 
 
 def _torn_league(data):
-    """True when a nested league record is present with the wrong type.
+    """True when a version 2 record carries no usable league object.
 
     Version 1 kept the league fields at the top level, so only a record that
-    claims version 2 or later and carries the key must nest an object (#2021).
-    A missing key is a partial legacy record and still migrates.
+    claims version 2 or later is expected to nest one (#2021). A v2 record
+    without it would migrate to a fresh season and rotate the good backup
+    away on the next save.
     """
     version = data.get("version", 1)
     if isinstance(version, bool) or not isinstance(version, int) or version < 2:
         return False
-    return "league" in data and not isinstance(data["league"], dict)
+    return not isinstance(data.get("league"), dict)
 
 
 def load_state(path=None):

@@ -82,7 +82,7 @@ def test_non_list_companions(tmp):
     path = os.path.join(tmp, "companions.json")
     good = {
         "version": srv.COMPANION_VERSION,
-        "players": {"alice": {"companions": [_rec()], "active": 0}},
+        "players": {"alice": {"companions": [_rec(hp=7)], "active": 0}},
     }
     _write(path + ".1", good)
     _write(
@@ -102,7 +102,12 @@ def test_non_list_companions(tmp):
     with contextlib.redirect_stdout(out):
         loaded = srv.load_companions(path)
     assert set(loaded) == {"alice"}, loaded
+    assert loaded["alice"]["companions"][0]["hp"] == 7, loaded["alice"]
     assert "trying backup" in out.getvalue(), out.getvalue()
+    # With no readable backup the torn row is dropped and the rest survives.
+    os.remove(path + ".1")
+    loaded = srv.load_companions(path)
+    assert set(loaded) == {"alice"}, loaded
     print("COMPANION_NON_LIST_OK")
 
 

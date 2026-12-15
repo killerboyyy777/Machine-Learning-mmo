@@ -241,6 +241,26 @@ async def main():
         write_text(path, json.dumps(dict(good, history=None)))
         _, torn_history, _ = srv.load_arena(path)
         assert torn_history == [{"match_id": 7}], torn_history
+        # Without a readable backup the history is dropped and the rest of
+        # the file survives.
+        lonely = os.path.join(tmpdir, "lonely.json")
+        write_text(
+            lonely,
+            json.dumps(
+                {
+                    "version": srv.ARENA_VERSION,
+                    "ratings": {"kept": {"name": "Kept", "rating": 1300}},
+                    "history": None,
+                    "clamps": 3,
+                }
+            ),
+        )
+        kept, lonely_history, lonely_clamps = srv.load_arena(lonely)
+        assert "kept" in kept and lonely_history == [] and lonely_clamps == 3, (
+            kept,
+            lonely_history,
+            lonely_clamps,
+        )
         print("TORN_HISTORY_RECOVERS_OK")
 
         # --- Non-finite stored values cost their field, not the startup ---
