@@ -27,6 +27,11 @@ BEST_NAME = "ml_torch_best.pt"
 LEGACY_WEIGHTS_NAME = "ml_weights.json"
 LEGACY_BEST_NAME = "ml_best.json"
 
+# The largest step counter a float holds exactly. Epsilon decay and the RND
+# decay horizon divide the counter as a float, so a larger value is no longer
+# exact and a far larger one overflows them (#2039).
+MAX_COUNTER = 2**53
+
 FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
 FARM_BEST_NAME = "ml_farm_best.pt"
 SIDECAR_SUFFIX = ".farm.json"
@@ -347,6 +352,24 @@ def _load_rnd(agent, ckpt, path):
         agent._rnd_var = 1.0
 
 
+def _counter_refusal(ckpt):
+    """The first unusable step counter, or None.
+
+    Epsilon and RND decay divide the counter as a float: above MAX_COUNTER
+    it stops being exact, and far above it the division overflows, crashing
+    every later use and save (#2039).
+    """
+    for key in ("training_steps", "learn_step"):
+        raw = ckpt.get(key, 0)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError, RuntimeError):
+            return f"{key}={raw!r} is not an integer"
+        if value < 0 or value > MAX_COUNTER:
+            return f"{key}={raw!r} is outside 0..{MAX_COUNTER}"
+    return None
+
+
 def _float_field(ckpt, key, path):
     """A numeric metadata field, or None (with a warning) when unusable."""
     raw = ckpt.get(key)
@@ -460,8 +483,9 @@ def _refusal(agent, ckpt):
     """The first named reason this checkpoint cannot resume the agent.
 
     Every reason names the field it is about (format_version, obs_size,
-    n_actions, policy_input_size or her), so a log line identifies the
-    contract that was broken. A payload without a format_version is format 1.
+    n_actions, policy_input_size, her or a step counter), so a log line
+    identifies the contract that was broken. A payload without a
+    format_version is format 1.
     """
     from gcrl import checkpoint_refusal
     from ml_env import N_ACTIONS, OBS_SIZE
@@ -479,6 +503,9 @@ def _refusal(agent, ckpt):
     saved_actions = ckpt.get("n_actions")
     if saved_actions is not None and _dim_int(saved_actions) != N_ACTIONS:
         return f"n_actions={saved_actions!r} but this build has {N_ACTIONS}"
+    counter = _counter_refusal(ckpt)
+    if counter:
+        return counter
     refusal = checkpoint_refusal(ckpt, agent.her)
     if refusal:
         return refusal
