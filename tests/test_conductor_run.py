@@ -274,6 +274,30 @@ async def _conductor_reset_all_teardown(tmpdir):
     assert os.path.isdir(os.path.join(base, "registry")), "registry root not restored"
 
 
+async def _conductor_teardown_save_failure(tmpdir):
+    # #1876: a failed final save must not skip the flush, the lease release
+    # or the lifecycle finish.
+    base = os.path.join(tmpdir, "save-failure")
+    cond = Conductor(base, max_agents=0, arrivals_per_minute=0, resume=False)
+    cond.metrics.log("buffered_event", value=1)
+    released = []
+    cond.registry.release_owner = released.append
+
+    def failing_save(*args, **kwargs):
+        raise OSError("disk full")
+
+    cond.registry.save = failing_save
+    await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    assert released == [cond._owner_id], released
+    assert cond.metrics._buffer == [], cond.metrics._buffer
+    metrics_path = os.path.join(base, "metrics.jsonl")
+    assert os.path.isfile(metrics_path)
+    with open(metrics_path) as fh:
+        rows = [json.loads(line) for line in fh if line.strip()]
+    assert any(r["event"] == "registry_save_error" for r in rows), rows
+
+
 async def _conductor_resume(tmpdir):
     d = os.path.join(tmpdir, "resume")
     c1 = Conductor(d, max_agents=3)
@@ -545,6 +569,7 @@ async def main():
     await _conductor_run(tmpdir)
     await _conductor_cancel_saves(tmpdir)
     await _conductor_reset_all_teardown(tmpdir)
+    await _conductor_teardown_save_failure(tmpdir)
     await _conductor_resume(tmpdir)
     # A geometric draw can be tiny even with a huge mean; pin it so the
     # population in this regression cannot expire mid-run on CI.

@@ -167,11 +167,27 @@ class Conductor:
             # backend the rows exist regardless, and this keeps both
             # backends behaving the same.
             self.registry.reset_state(reset)
+        if not resume:
+            # A fresh population must not inherit rows the shared backend
+            # keeps across processes: they hold cap slots and the retry
+            # scan would adopt them anyway (#1874). Rows under a live peer
+            # lease stay, since a peer runs them.
+            self.registry.retire_orphans()
         if resume:
             # Live entries have no task yet. run() restarts them before its
             # startup wave so they do not silently count against the cap
             # (#995). Read after the reset: a wiped population has none.
             self._pending_resume = [a.agent_id for a in self.registry.alive_agents()]
+        # Counters the rows already carried before this run: a resumed
+        # population keeps its lifetime totals, and a caller reporting this
+        # run's own episodes subtracts them (#1879).
+        self._resume_baseline = {
+            a["agent_id"]: (
+                a["episodes"],
+                a.get("total_reward", a["mean_reward"] * a["episodes"]),
+            )
+            for a in self.registry.snapshot()["agents"]
+        }
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
         self.metrics = MetricsLogger(str(self.base_dir / "metrics.jsonl"))
         self.churn = ChurnManager(
@@ -613,6 +629,11 @@ class Conductor:
             for entry in self.registry.alive_agents():
                 if entry.checkpoint_path != path:
                     continue
+                if self.registry.owned_elsewhere(entry.agent_id, self._owner_id):
+                    # A peer conductor runs this row. Its restart is refused
+                    # here, so requeueing the path would retry and log it
+                    # forever (#1877).
+                    continue
                 # A watcher reload must carry PBT's current genes, or an
                 # exploit's checkpoint copy undoes them (#849).
                 hparams = (
@@ -695,7 +716,13 @@ class Conductor:
                 self._agent_saves.clear()
                 # A second Ctrl-C can cancel stop_all itself: the record is
                 # written even then.
-                self.registry.save()
+                try:
+                    self.registry.save()
+                except Exception as e:
+                    # Teardown still completes: a failed final save must not
+                    # keep the lease, the buffered metrics or the lifecycle
+                    # open (#1876).
+                    self.metrics.log("registry_save_error", error=str(e)[-300:])
                 if heartbeat is not None:
                     heartbeat.cancel()
                     try:
@@ -872,6 +899,15 @@ class Conductor:
     def resume(self):
         """Leave a pause."""
         return self.lifecycle.resume()
+
+    def resume_baseline(self):
+        """Per-agent counters the population carried at construction.
+
+        A report of this run's own episodes (the soak) subtracts them, so a
+        resumed population does not attribute the previous run's work to
+        this one (#1879).
+        """
+        return dict(self._resume_baseline)
 
     def status(self):
         snap = self.registry.snapshot()

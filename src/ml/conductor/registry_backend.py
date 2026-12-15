@@ -143,6 +143,19 @@ class RegistryBackend(ABC):
         """Live ids whose recorded owner holds no lease (none by default)."""
         return []
 
+    def owned_elsewhere(self, agent_id, owner_id):
+        """True when a peer conductor holds this row's lease (never here)."""
+        return False
+
+    def retire_orphans(self):
+        """Drop rows no live owner can resume; a fresh run starts without them.
+
+        Only a backend shared across processes keeps rows after their process
+        is gone. The default backend holds one process's rows, so there is
+        nothing to retire.
+        """
+        return []
+
 
 def create_registry_backend(base_dir, max_agents, backend=None):
     """Return the registry backend for one conductor.
