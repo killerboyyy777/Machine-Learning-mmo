@@ -4,7 +4,9 @@ Torch stays a lazy import so the plugin package (and discovery) works
 without it; instantiating this plugin without torch raises a clear error.
 """
 
+import asyncio
 import threading
+import time
 from contextlib import contextmanager
 
 from . import AgentPlugin, register
@@ -22,6 +24,12 @@ GOAL_DIM = len(GOAL_AXES)
 # Event-loop callers must never wait on that worker: a wedged act would
 # otherwise block learn, close and the whole conductor.
 _LOCK_BUDGET_S = 0.05
+# A reset must not be lost because a policy step took longer than the
+# event-loop budget: it retries while yielding for this long, then falls
+# back to the next boundary. A wedged worker is still never waited on
+# forever.
+_RESET_RETRY_S = 2.0
+_RESET_RETRY_DELAY_S = 0.01
 
 
 class PluginBusy(RuntimeError):
@@ -175,13 +183,21 @@ class TorchPlugin(AgentPlugin):
 
             async def reset(*args, **kwargs):
                 result = await original_reset(*args, **kwargs)
-                try:
-                    self.reset_episode(env)
-                except PluginBusy:
-                    # A learn() holding the lock past its budget is not a
-                    # reason to kill the agent; the next episode boundary
-                    # retries the state drop.
-                    pass
+                deadline = time.monotonic() + _RESET_RETRY_S
+                while True:
+                    try:
+                        self.reset_episode(env)
+                    except PluginBusy:
+                        # A learn() holding the lock past its budget is not a
+                        # reason to kill the agent, but the new episode must
+                        # not inherit the old HER id, goal or shaper (#2044).
+                        # Retry while yielding; a wedged worker still gets a
+                        # bounded wait and the next boundary retries again.
+                        if time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(_RESET_RETRY_DELAY_S)
+                        continue
+                    break
                 return result
 
             env.reset = reset
