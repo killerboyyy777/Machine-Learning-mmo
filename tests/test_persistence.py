@@ -81,14 +81,16 @@ def linear_bad_checkpoint_check(folder):
         fh.write("{")
     assert not LinearQAgent(3, 2).load(path)
 
-    # The bound itself is exact as a float and stays loadable.
+    # The bound is exclusive and exact: 2**53 loads, one more is refused.
     from ml_client import MAX_TRAINING_STEPS
 
-    bounded = LinearQAgent(3, 2)
-    bounded.training_steps = MAX_TRAINING_STEPS
-    bounded.save(path)
-    reloaded = LinearQAgent(3, 2)
-    assert reloaded.load(path) and reloaded.training_steps == MAX_TRAINING_STEPS
+    for steps, expected in ((MAX_TRAINING_STEPS, True), (MAX_TRAINING_STEPS + 1, False)):
+        bounded = LinearQAgent(3, 2)
+        bounded.training_steps = steps
+        bounded.save(path)
+        reloaded = LinearQAgent(3, 2)
+        assert reloaded.load(path) is expected, steps
+        assert reloaded.training_steps == (steps if expected else 0), steps
     print("LINEAR_BAD_CHECKPOINT_OK")
 
 

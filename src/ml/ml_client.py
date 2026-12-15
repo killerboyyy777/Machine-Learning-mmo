@@ -54,8 +54,8 @@ except ImportError:
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 WEIGHTS_FILE = os.path.join(data_dir(), "ml_weights.json")
-# training_steps only feeds float epsilon decay. Past 2**53 an int is not
-# exact as a float, and the decay division overflows (#2046).
+# training_steps only feeds epsilon decay. Above 2**53 an int stops being
+# exact as a float, and far above it the division overflows (#2046).
 MAX_TRAINING_STEPS = 2**53
 
 
