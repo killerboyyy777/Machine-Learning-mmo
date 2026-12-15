@@ -5,3 +5,9 @@ include src/server_config.json
 include plugins/README.md
 recursive-include plugins *.py
 recursive-include src/ml *.json
+exclude src/ml/ml_weights.json
+exclude src/ml/ml_best.json
+# Setuptools ships tests/test*.py by default, but the fixtures and helper
+# scripts they import are not part of its sdist set, so the tarball carried
+# tests that could not run (#1889).
+prune tests
