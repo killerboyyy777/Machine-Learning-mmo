@@ -614,6 +614,25 @@ def test_client_extra_paths():
     print("CLIENT_EXTRA_OK")
 
 
+def test_package_docstring_names_every_endpoint():
+    """#2059: the package docstring must not imply /api/state has everything."""
+    import tui
+    from tui import snapshot
+
+    doc = tui.__doc__ or ""
+    for path in (
+        snapshot.STATE_PATH,
+        snapshot.CONFIG_PATH,
+        snapshot.RUNS_PATH,
+        snapshot.PLUGINS_PATH,
+    ):
+        assert path in doc, f"{path} missing from the tui package docstring"
+    assert (
+        "every panel is rendered from" not in doc
+    ), "docstring overstates the snapshot"
+    print("DOCSTRING_ENDPOINTS_OK")
+
+
 def test_poller_keeps_last_good_snapshot():
     server, port, handler = stub_server()
     try:
@@ -1895,6 +1914,7 @@ def main():
     test_tab_navigation()
     test_client_fetches_and_fails_cleanly()
     test_client_extra_paths()
+    test_package_docstring_names_every_endpoint()
     test_client_survives_http_exceptions()
     test_poller_keeps_last_good_snapshot()
     test_poller_wakes_for_requests()
