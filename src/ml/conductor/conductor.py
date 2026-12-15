@@ -538,7 +538,14 @@ class Conductor:
         self._resume_taken = True
         pending, self._pending_resume = self._pending_resume, []
         for agent_id in pending:
-            if not await self._resume_one(agent_id):
+            try:
+                resumed = await self._resume_one(agent_id)
+            except RuntimeError as e:
+                # A peer's save holds the shared registry lock. Keep the row
+                # queued for the retry pass instead of ending startup (#2014).
+                print(f"[conductor] resume of {agent_id} deferred: {e}")
+                resumed = False
+            if not resumed:
                 self._unclaimed.append(agent_id)
 
     async def _resume_one(self, agent_id):

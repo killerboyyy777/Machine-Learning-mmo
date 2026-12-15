@@ -16,6 +16,16 @@ REDIS_URL_ENV = "TEXTMMO_REDIS_URL"
 MEMORY_BACKENDS = ("", "memory", "inprocess", "in-process")
 
 
+class RegistryBusy(RuntimeError):
+    """A shared backend's lock is held by a peer, so retry on the next tick.
+
+    RuntimeError on purpose: churn and the startup wave already treat a full
+    registry as transient, and lock contention is the same "try later".
+    redis-py's LockError is a ValueError, which those guards would miss
+    (#2014).
+    """
+
+
 class RegistryBackend(ABC):
     """Surface the conductor stack needs from an agent registry.
 

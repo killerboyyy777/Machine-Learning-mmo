@@ -16,8 +16,51 @@ from pathlib import Path
 
 from . import registry as _registry
 from .registry import RESET_MODES, AgentEntry
-from .registry_backend import REDIS_URL_ENV, RegistryBackend
+from .registry_backend import REDIS_URL_ENV, RegistryBackend, RegistryBusy
 from .registry_store import RegistryStore, case_variant_of, is_safe_agent_id
+
+
+def _raise_if_lock_error(exc):
+    """Translate redis-py LockError into a retryable RegistryBusy.
+
+    Matched by name because the redis package is an optional dependency
+    imported only when the backend is selected, the same way the renewer
+    recognizes LockNotOwnedError.
+    """
+    if type(exc).__name__ == "LockError":
+        raise RegistryBusy(f"registry lock is held by a peer: {exc}") from exc
+
+
+class _LockGuard:
+    """A redis-py Lock whose contention surfaces as RegistryBusy (#2014).
+
+    Everything else proxies to the real lock, so the renewing save still
+    extends, reads the timeout and releases the same object.
+    """
+
+    def __init__(self, lock):
+        self._lock = lock
+
+    def __getattr__(self, name):
+        return getattr(self._lock, name)
+
+    def acquire(self, *args, **kwargs):
+        try:
+            return self._lock.acquire(*args, **kwargs)
+        except Exception as exc:
+            _raise_if_lock_error(exc)
+            raise
+
+    def __enter__(self):
+        try:
+            self._lock.__enter__()
+        except Exception as exc:
+            _raise_if_lock_error(exc)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
 
 
 def _text(value):
@@ -116,8 +159,10 @@ class RedisRegistry(RegistryBackend):
         # thread_local=False: the TTL watchdog extends the lock from another
         # thread, and redis-py keeps the owner token in a threading.local by
         # default, where the renewer cannot see it (#1974).
-        return self._client.lock(
-            self._lock_name, timeout=10, blocking_timeout=10, thread_local=False
+        return _LockGuard(
+            self._client.lock(
+                self._lock_name, timeout=10, blocking_timeout=10, thread_local=False
+            )
         )
 
     @contextlib.contextmanager
@@ -437,16 +482,22 @@ class RedisRegistry(RegistryBackend):
         return agents
 
     def record_episode(self, agent_id, reward):
-        with self._lock():
-            row = self._mutable_row(agent_id)
-            if row is None:
-                return
-            row["episodes"] = row.get("episodes", 0) + 1
-            row["total_reward"] = _registry._accumulate_reward(
-                row.get("total_reward", 0), reward
-            )
-            row["last_active"] = time.time()
-            self._put(agent_id, row)
+        try:
+            with self._lock():
+                row = self._mutable_row(agent_id)
+                if row is None:
+                    return
+                row["episodes"] = row.get("episodes", 0) + 1
+                row["total_reward"] = _registry._accumulate_reward(
+                    row.get("total_reward", 0), reward
+                )
+                row["last_active"] = time.time()
+                self._put(agent_id, row)
+        except RegistryBusy:
+            # A peer's long save holds the lock. These counters are
+            # telemetry, and the next report updates the row; killing the
+            # agent task over one lost update is worse (#2014).
+            return
 
     def promote(self, agent_id):
         with self._lock():
