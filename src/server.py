@@ -1556,17 +1556,36 @@ def prune_commissions(now=None):
     if now - _last_commission_prune < 60:
         return 0
     _last_commission_prune = now
-    pruned = 0
+    due = []
     for cid, c in list(_commissions.items()):
         if c.get("status") not in ("completed", "cancelled", "expired"):
             continue
         latest = max(c.get("created_ts", now), c.get("filled_ts", 0) or 0)
         if now - latest > COMMISSION_TTL_SECONDS:
-            del _commissions[cid]
-            pruned += 1
-    if pruned:
-        mark_commissions_dirty()
-    return pruned
+            due.append((cid, c))
+    if not due:
+        return 0
+    for cid, _c in due:
+        del _commissions[cid]
+    rows = [c for _cid, c in due]
+    # A terminal row that still holds escrow lost its payout leg to a crash.
+    # The journal and its claims keep the refund from repeating or vanishing
+    # when the two files save apart (#1830).
+    recovery = _journaled_recovery(
+        "commissions",
+        COMMISSIONS_FILE,
+        {"version": COMMISSIONS_VERSION, "commissions": list(_commissions.values())},
+        rows,
+        lambda claims: _settle_commission_rows(rows, claims),
+        write=lambda: _save_commission_rows(
+            COMMISSIONS_FILE, list(_commissions.values())
+        ),
+    )
+    # A failed clean write stays pending in the store and pays on the next
+    # save, so the rows do not come back either way.
+    _COMMISSIONS_STORE.settle_recovery(recovery)
+    mark_commissions_dirty()
+    return len(due)
 
 
 _last_market_prune = 0.0
@@ -1622,27 +1641,29 @@ async def prune_market_orders(now=None):
                 _credit_gathered(owner, o["item"], 1)
         mark_scores_dirty()
         pruned += 1
-    for b in list(market_bids):
-        if now - b.get("ts", now) <= MARKET_ORDER_TTL_SECONDS:
-            continue
-        market_bids.remove(b)
-        buyer = _online_player(b.get("buyer", ""))
-        if buyer is not None:
-            buyer.gold += b["price"]
-            mark_scores_dirty()
-            await send(
-                buyer,
-                {
-                    "type": "message",
-                    "text": f"Your bid #{b['id']} expired after a day unfilled; {b['price']} gold escrow is back in your purse.",
-                },
-            )
-            await send(buyer, stats_view(buyer))
-        else:
-            entry = get_score_entry(str(b.get("buyer", "")))
-            entry["gold_bank"] = entry.get("gold_bank", 0) + b["price"]
-            mark_scores_dirty()
-        pruned += 1
+    expired = [
+        b
+        for b in list(market_bids)
+        if now - b.get("ts", now) > MARKET_ORDER_TTL_SECONDS
+    ]
+    if expired:
+        for b in expired:
+            market_bids.remove(b)
+        # A failed journal write stays pending in the store and pays on the
+        # next save, so the rows do not come back either way.
+        if _settle_bid_refunds(expired):
+            for b in expired:
+                buyer = _online_player(b.get("buyer", ""))
+                if buyer is not None:
+                    await send(
+                        buyer,
+                        {
+                            "type": "message",
+                            "text": f"Your bid #{b['id']} expired after a day unfilled; {b['price']} gold escrow is refunded.",
+                        },
+                    )
+                    await send(buyer, stats_view(buyer))
+        pruned += len(expired)
     if pruned:
         mark_market_dirty()
     return pruned
@@ -2242,6 +2263,11 @@ def _normalize_score_job(job):
 
 def _normalize_score_pending(item):
     row = dict(item)
+    result = row.get("result")
+    if not isinstance(result, str) or not result:
+        # Delivery appends the result to the inventory and formats it, so a
+        # non-string value errors on every login and is never consumed (#1833).
+        return None
     cap = CRAFT_SAVE_MAX_UNITS
     rid = row.get("recipe")
     recipe = RECIPES.get(rid) if isinstance(rid, str) else None
@@ -2349,7 +2375,11 @@ def _normalize_score_entry(entry):
         if key in norm:
             value = norm[key]
             norm[key] = (
-                [normalizer(row) for row in value if isinstance(row, dict)]
+                [
+                    clean
+                    for row in value
+                    if isinstance(row, dict) and (clean := normalizer(row)) is not None
+                ]
                 if isinstance(value, list)
                 else []
             )
@@ -4470,6 +4500,8 @@ def _decode_intel(data, source, path):
     this runs, and the store leaves it untouched and blocks saving, so a
     rollback can still read what a newer build wrote.
     """
+    if _torn_collection(data, "observations", list, source):
+        return durable_state.RETRY
     rows = []
     seen = set()
     raw_rows = data.get("observations")
@@ -5844,6 +5876,54 @@ def _settle_market_rows(recovery_rows, claims=None):
     return satisfied
 
 
+def _settle_bid_rows(rows, claims=None):
+    """Refund bid escrow once, to the purse when the buyer is online (#1829)."""
+    satisfied = set()
+    for index, row in enumerate(rows):
+        bid = row.get("row") if isinstance(row, dict) else None
+        if not isinstance(bid, dict):
+            continue
+        claim = claims[index] if claims is not None else None
+        entry = get_score_entry(str(bid.get("buyer", "")))
+        if claim is not None and _recovery_claimed(entry, claim):
+            satisfied.add(claim)
+            continue
+        price = bid.get("price")
+        if not isinstance(price, int) or isinstance(price, bool) or price <= 0:
+            continue
+        buyer = _online_player(bid.get("buyer", ""))
+        if buyer is not None:
+            buyer.gold += price
+        else:
+            entry["gold_bank"] = entry.get("gold_bank", 0) + price
+        if claim is not None:
+            _recovery_record(entry, claim)
+            satisfied.add(claim)
+        mark_scores_dirty()
+    mark_market_dirty()
+    return satisfied
+
+
+def _settle_bid_refunds(bids):
+    """Refund bid escrow through the market recovery journal (#1829).
+
+    A bid leaves market.json while its refund lands in scores.json, and the
+    two save apart. The refund carries a claim recorded in the buyer's score
+    entry, and the sidecar stays until that entry is on disk, so a restart
+    cannot pay the same escrow twice. False when the journal cannot be written.
+    """
+    rows = [{"row": bid, "owner": "buyer"} for bid in bids]
+    recovery = _journaled_recovery(
+        "market",
+        MARKET_FILE,
+        {"version": MARKET_VERSION, "orders": market_orders, "bids": market_bids},
+        rows,
+        lambda claims: _settle_bid_rows(rows, claims),
+        write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
+    )
+    return _MARKET_STORE.settle_recovery(recovery)
+
+
 def _decode_market(data, source, path):
     global _id_counter
     orders, bids = [], []
@@ -6017,6 +6097,11 @@ def _refund_commission_row(row, claim=None):
         return None
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
         return None
+    if row.get("standing"):
+        # A standing bounty was funded by the treasury, not a player, so its
+        # escrow goes back there and there is no durable claim to keep.
+        _treasury_refund(escrow)
+        return None
     entry = get_score_entry(poster)
     if claim is not None and _recovery_claimed(entry, claim):
         return claim
@@ -6069,6 +6154,12 @@ def _decode_commissions(data, source, path):
             or not isinstance(cid, int)
             or not _valid_commission_row(row, cid)
         ):
+            invalid.append(row)
+            continue
+        if row["status"] != "open" and row["escrow"] > 0:
+            # A terminal row that still holds escrow was saved between the
+            # status flip and the payout; journal the refund instead of
+            # loading it and pruning the gold later (#1830).
             invalid.append(row)
             continue
         loaded[cid] = row
@@ -15419,16 +15510,17 @@ async def cmd_market_cancel(player, msg):
                 )
                 return
             market_bids.remove(b)
-            await credit_gold(player.name, b["price"])
-            mark_scores_dirty()
+            # Same journal as an expiry: the bid leaves market.json while the
+            # refund lands in scores.json (#1829). A failed clean write stays
+            # pending and pays on the next market save.
+            refunded = _settle_bid_refunds([b])
             mark_market_dirty()
-            await send(
-                player,
-                {
-                    "type": "message",
-                    "text": f"Cancelled bid #{oid} (escrow {b['price']} refunded).",
-                },
+            text = (
+                f"Cancelled bid #{oid} (escrow {b['price']} refunded)."
+                if refunded
+                else f"Cancelled bid #{oid} (escrow {b['price']} refunds on the next save)."
             )
+            await send(player, {"type": "message", "text": text})
             await send(player, stats_view(player))
             return
     await send(player, {"type": "error", "text": f"No order #{oid} of yours."})

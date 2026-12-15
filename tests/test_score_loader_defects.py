@@ -279,6 +279,25 @@ def test_pending_recipe_cap(tmp):
     print("SCORE_PENDING_RECIPE_CAP_OK")
 
 
+def test_pending_result_type(tmp):
+    _load(
+        tmp,
+        {
+            "alice": {
+                "craft_pending": [
+                    {"id": 1, "result": [1], "qty": 1, "kind": "output"},
+                    {"id": 2, "result": "", "qty": 1, "kind": "output"},
+                    {"id": 3, "result": {"item": "iron_plate"}, "qty": 1},
+                    {"id": 4, "result": "iron_plate", "qty": 1, "kind": "output"},
+                ]
+            }
+        },
+    )
+    pending = srv.get_score_entry("Alice")["craft_pending"]
+    assert [row["id"] for row in pending] == [4], pending
+    print("SCORE_PENDING_RESULT_TYPE_OK")
+
+
 def test_invalid_job_view(tmp):
     view = srv._craft_job_view(
         {
@@ -355,6 +374,7 @@ def main():
             test_canonical_job_round_trip(tmp)
             test_history_scalar_preserved(tmp)
             test_pending_recipe_cap(tmp)
+            test_pending_result_type(tmp)
             test_invalid_job_view(tmp)
             test_non_object_primary_falls_back(tmp)
             test_history_keeps_newest(tmp)
