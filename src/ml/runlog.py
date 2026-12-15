@@ -25,6 +25,7 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from urllib.parse import parse_qsl
@@ -127,13 +128,34 @@ def _finite(value):
     return value
 
 
+# A dashboard read can hold run.json open on Windows, which makes os.replace
+# fail with a sharing violation for as long as the read lasts (#1816).
+_REPLACE_ATTEMPTS = 20
+_REPLACE_DELAY = 0.01
+
+
 def _atomic_write_json(path, obj):
     # Same tmp+os.replace dance as scores.json and the DQN checkpoint: a
-    # dashboard read must never catch a half-written manifest.
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(_finite(obj), fh, indent=2, sort_keys=True, allow_nan=False)
-    os.replace(tmp, path)
+    # dashboard read must never catch a half-written manifest. The temp name
+    # is unique per write: a shared path + ".tmp" let two writers truncate and
+    # replace each other, losing samples and regressing the manifest (#1816).
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_finite(obj), fh, indent=2, sort_keys=True, allow_nan=False)
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(_REPLACE_DELAY)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def _append_jsonl(path, obj):
@@ -239,6 +261,11 @@ class Run:
         self.root = root
         self.manifest = manifest
         self.path = os.path.join(root, manifest["run_id"])
+        # record() runs from worker threads (the farm samples through
+        # asyncio.to_thread), so the sample append and the manifest fold have
+        # to be one critical section: otherwise the manifest can end up
+        # describing an older sample than the last line on disk (#1816).
+        self._lock = threading.RLock()
         os.makedirs(self.path, exist_ok=True)
         self._write()
 
@@ -251,30 +278,33 @@ class Run:
         return os.path.join(self.path, SAMPLES_NAME)
 
     def _write(self):
-        m = self.manifest
-        ended = m.get("ended") or 0.0
-        m["elapsed"] = round((ended or time.time()) - m["started"], 3)
-        _atomic_write_json(os.path.join(self.path, MANIFEST_NAME), m)
+        with self._lock:
+            m = self.manifest
+            ended = m.get("ended") or 0.0
+            m["elapsed"] = round((ended or time.time()) - m["started"], 3)
+            _atomic_write_json(os.path.join(self.path, MANIFEST_NAME), m)
 
     def note(self, **fields):
         """Set manifest fields (checkpoint paths, hparams, free-form notes)
         without touching the metric log."""
-        self.manifest.update(fields)
-        self._write()
+        with self._lock:
+            self.manifest.update(fields)
+            self._write()
         return self
 
     def record(self, **metrics):
         """Append one sample and fold it into the manifest's latest values."""
         sample = {"_ts": round(time.time(), 3)}
         sample.update(metrics)
-        _append_jsonl(self.samples_path, sample)
-        self.manifest["metrics"].update(metrics)
-        self.manifest["elapsed"] = round(time.time() - self.manifest["started"], 3)
-        if "score" in metrics:
-            hr = rate_per_hour(metrics["score"], self.manifest["elapsed"])
-            if hr is not None:
-                self.manifest["metrics"]["score_hr"] = hr
-        self._write()
+        with self._lock:
+            _append_jsonl(self.samples_path, sample)
+            self.manifest["metrics"].update(metrics)
+            self.manifest["elapsed"] = round(time.time() - self.manifest["started"], 3)
+            if "score" in metrics:
+                hr = rate_per_hour(metrics["score"], self.manifest["elapsed"])
+                if hr is not None:
+                    self.manifest["metrics"]["score_hr"] = hr
+            self._write()
         return sample
 
     def finish(self, status="finished", **extra):
@@ -284,15 +314,16 @@ class Run:
         manifest field.  Bools are metrics too -- record() has always taken
         them -- and an int-flag must not be filed as an invisible top-level
         key just because Python distinguishes bool from int."""
-        for key, val in extra.items():
-            if val is None or isinstance(val, (int, float, bool)):
-                self.manifest["metrics"][key] = val
-            else:
-                self.manifest[key] = val
-        self.manifest["status"] = status
-        self.manifest["ended"] = round(time.time(), 3)
-        self.manifest["ended_at"] = _utc(self.manifest["ended"])
-        self._write()
+        with self._lock:
+            for key, val in extra.items():
+                if val is None or isinstance(val, (int, float, bool)):
+                    self.manifest["metrics"][key] = val
+                else:
+                    self.manifest[key] = val
+            self.manifest["status"] = status
+            self.manifest["ended"] = round(time.time(), 3)
+            self.manifest["ended_at"] = _utc(self.manifest["ended"])
+            self._write()
         return self.manifest
 
     def __enter__(self):

@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -537,6 +538,54 @@ def runlog_pkg_import_check():
     print("RUNLOG_PKG_IMPORT_OK")
 
 
+def runlog_concurrent_writers_check(folder):
+    """Two threads recording into one run (#1816): every writer used the same
+    path + ".tmp", so one os.replace hit a sharing violation and its thread
+    died with its remaining samples, and an older manifest could replace a
+    newer one."""
+    from unittest.mock import patch
+
+    root = os.path.join(folder, "runs_race")
+    run = runlog.start_run("probe", root=root)
+    replaced = []
+    real_replace = runlog.os.replace
+
+    def recording_replace(src, dst):
+        real_replace(src, dst)
+        replaced.append(os.path.basename(src))
+
+    errors = []
+
+    def worker(tag):
+        try:
+            for i in range(100):
+                run.record(metric=f"{tag}{i}")
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(f"{tag}: {type(exc).__name__}: {exc}")
+
+    with patch.object(runlog.os, "replace", recording_replace):
+        threads = [threading.Thread(target=worker, args=(tag,)) for tag in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert not errors, errors
+    samples = runlog.read_samples(root, run.run_id)
+    assert len(samples) == 200, len(samples)
+    manifest = runlog.read_run(root, run.run_id)
+    # The manifest describes the newest sample, never an older one that
+    # happened to finish its write last.
+    assert manifest["metrics"]["metric"] == samples[-1]["metric"], (
+        manifest["metrics"],
+        samples[-1],
+    )
+    # A shared temp name is the root cause: one writer truncates another's
+    # file between its dump and its replace.
+    assert len(set(replaced)) == len(replaced), "writers shared a manifest temp file"
+    print("RUNLOG_CONCURRENT_WRITERS_OK")
+
+
 def freight_refund_persistence_check(folder):
     """Terminal freight refunds survive a save/load cycle (#857)."""
     path = os.path.join(folder, "freight.json")
@@ -957,6 +1006,7 @@ with tempfile.TemporaryDirectory() as folder:
     runlog_check(folder)
     runlog_sendback_check(folder)
     runlog_pkg_import_check()
+    runlog_concurrent_writers_check(folder)
     freight_refund_persistence_check(folder)
     freight_death_refund_save_load_check(folder)
     freight_delivered_refund_persistence_check(folder)
