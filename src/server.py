@@ -4468,6 +4468,10 @@ def _intel_drop_guild(guild):
     dropped = before - len(INTEL_ROWS)
     if dropped:
         mark_intel_dirty()
+        if save_intel():
+            # The save rotates the dead rows into .1; purge so a recovery
+            # cannot hand them to a rechartered id (#1886).
+            _INTEL_STORE.purge_backup()
     return dropped
 
 
@@ -5676,9 +5680,17 @@ def _claim_drop_guild(guild):
     before = len(CLAIM_ROWS)
     CLAIM_ROWS[:] = [row for row in CLAIM_ROWS if row.get("guild") != guild]
     dropped = before - len(CLAIM_ROWS)
-    if dropped and not save_claims():
-        # The rows are gone for this run; the next send rewrites the file.
-        print("Warning: claims could not be saved after a guild dissolved", flush=True)
+    if dropped:
+        if save_claims():
+            # The save rotates the dead rows into .1; purge so a recovery
+            # cannot hand them to a rechartered id (#1886).
+            _CLAIMS_STORE.purge_backup()
+        else:
+            # The rows are gone for this run; the next send rewrites the file.
+            print(
+                "Warning: claims could not be saved after a guild dissolved",
+                flush=True,
+            )
     return dropped
 
 
@@ -11132,6 +11144,10 @@ def _guild_dissolve(record, now):
     _intel_drop_guild(record.get("id"))
     _claim_drop_guild(record.get("id"))
     mark_guilds_dirty()
+    if save_guilds():
+        # A plain save rotates the pre-dissolve record into .1, where open
+        # would restore it and pay its vault a second time (#1885).
+        _GUILDS_STORE.purge_backup()
 
 
 def _guild_info_payload(player, record, online):

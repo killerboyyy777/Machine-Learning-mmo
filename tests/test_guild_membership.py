@@ -446,6 +446,25 @@ async def main():
             assert srv._guild_for_member(reed.name) is srv._guild_for_name("Beta")
             srv._pending_guild_invites.clear()
             print("BARE_JOIN_OK")
+
+            # --- a disband is not undone by its own backup recovery (#1885)
+            beta = record("Beta")
+            beta["vault_gold"] = 100
+            beta["vault_items"] = ["torch"]
+            assert srv.save_guilds()
+            assert srv.save_guilds()
+            purse = moss.gold
+            await srv.cmd_guild(moss, {"action": "disband"})
+            assert record("Beta") is None
+            assert moss.gold == purse + 100, moss.gold
+            with open(srv.GUILDS_FILE, "w", encoding="utf-8") as handle:
+                handle.write("{")
+            srv.GUILDS, srv.GUILD_TOMBSTONES = srv.load_guilds()
+            srv._rebuild_guild_index()
+            assert record("Beta") is None, "a disbanded guild came back from .1"
+            await srv.cmd_guild(moss, {"action": "disband"})
+            assert moss.gold == purse + 100, "the vault was paid twice"
+            print("DISBAND_BACKUP_RECOVERY_OK")
         finally:
             for pl in players:
                 unplayer(pl)
