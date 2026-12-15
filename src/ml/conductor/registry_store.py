@@ -259,7 +259,10 @@ class RegistryStore:
             goal = {}
         try:
             with open(d / "parent_id", encoding="utf-8", errors="surrogateescape") as f:
-                parent_id = f.read().strip() or None
+                # Only a line ending is trimmed: a leading space is a legal
+                # part of an agent id, and strip() would point the lineage
+                # link at a different agent (#2155).
+                parent_id = f.read().rstrip("\r\n") or None
         except OSError:
             parent_id = None
         ckpt = d / "ckpt"

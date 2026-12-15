@@ -2148,6 +2148,80 @@ def test_startup_wave_stops_at_a_full_shared_registry(tmp):
     print("STARTUP_WAVE_CAP_OK")
 
 
+def test_redis_contained_checkpoint_on_every_read(tmp):
+    """A tampered row must not leak an out-of-tree checkpoint (#2128)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(os.path.join(tmp, "contain"), max_agents=5, client=client)
+    backend.register("a0", "linear")
+    row = json.loads(client.hget(backend._agents_key, "a0"))
+    row["checkpoint"] = os.path.join(tmp, "victim.pt")
+    client.hset(backend._agents_key, "a0", json.dumps(row))
+    assert backend.get("a0").checkpoint_path is None
+    assert backend.set_agent_type("a0", "linear").checkpoint_path is None
+    assert backend.snapshot()["agents"][0]["checkpoint"] is None
+    print("REDIS_CONTAINED_READS_OK")
+
+
+def test_redis_legacy_created_at_is_stable(tmp):
+    """A row without created_at must not look like a new incarnation (#2151)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(
+        os.path.join(tmp, "legacy-created"), max_agents=5, client=client
+    )
+    row = {
+        "agent_id": "legacy",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 40,
+        "total_reward": 10.0,
+        "alive": True,
+    }
+    client.hset(backend._agents_key, "legacy", json.dumps(row))
+    client.rpush(backend._order_key, "legacy")
+    first = backend.snapshot()["agents"][0]["created_at"]
+    second = backend.snapshot()["agents"][0]["created_at"]
+    assert first == second, (first, second)
+    print("REDIS_LEGACY_CREATED_AT_STABLE_OK")
+
+
+def test_redis_torn_hash_value_is_retired(tmp):
+    """A hash value that is not JSON leaves with its order entry (#2152)."""
+    from ml.conductor import registry as registry_mod
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(os.path.join(tmp, "torn-hash"), max_agents=5, client=client)
+    saved_cap = registry_mod.REGISTRY_HISTORY_CAP
+    registry_mod.REGISTRY_HISTORY_CAP = 2
+    try:
+        client.hset(backend._agents_key, "junk", "[not json")
+        client.rpush(backend._order_key, "junk")
+        for i in range(3):
+            backend.register(f"d{i}", "linear")
+            backend.mark_dead(f"d{i}")
+        assert "junk" not in client.hgetall(backend._agents_key)
+        assert "junk" not in client.lrange(backend._order_key, 0, -1)
+    finally:
+        registry_mod.REGISTRY_HISTORY_CAP = saved_cap
+    print("REDIS_TORN_HASH_RETIRED_OK")
+
+
+def test_lineage_parent_id_keeps_leading_space(tmp):
+    """A legal id with a leading space must round-trip unchanged (#2155)."""
+    reg = Registry(os.path.join(tmp, "lineage-space"), max_agents=5)
+    reg.register(" root", "linear")
+    reg.register("root", "linear")
+    reg.register("child", "linear", parent_id=" root")
+    reg.save()
+    assert reg._store.load_lineage("child")["parent_id"] == " root"
+    print("LINEAGE_PARENT_ID_ROUNDTRIP_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -2209,4 +2283,8 @@ if __name__ == "__main__":
     test_peer_owned_row_is_not_reloaded(tempfile.mkdtemp())
     test_file_backend_keeps_non_finite_reward_row(tempfile.mkdtemp())
     test_redis_backend_keeps_non_finite_reward_row(tempfile.mkdtemp())
+    test_redis_contained_checkpoint_on_every_read(tempfile.mkdtemp())
+    test_redis_legacy_created_at_is_stable(tempfile.mkdtemp())
+    test_redis_torn_hash_value_is_retired(tempfile.mkdtemp())
+    test_lineage_parent_id_keeps_leading_space(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")
