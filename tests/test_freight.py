@@ -836,6 +836,17 @@ def _recovery_keeps_large_escrow():
         "bonus": 0,
         "refund": 0,
     }
+    # A non-numeric refund is untrusted but still yields every key, or
+    # _recover_freight_row would raise KeyError on a terminal row.
+    for forged in (None, "forged", True, 10**400):
+        money = srv._freight_recovery_money(
+            {"fee": 20, "deposit": 5, "bonus": 0, "refund": forged}
+        )
+        assert set(money) == {"fee", "deposit", "bonus", "refund"}, (forged, money)
+        if forged == 10**400:
+            assert money["fee"] == 20 and money["refund"] == 25, money
+        else:
+            assert money["fee"] == 0, (forged, money)
     print("FREIGHT_RECOVERY_ESCROW_OK")
 
 
