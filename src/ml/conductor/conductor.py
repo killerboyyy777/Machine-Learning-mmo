@@ -6,6 +6,7 @@ holdout-gated promotion, market-volume hour soak.
 
 import asyncio
 import time
+import uuid
 from pathlib import Path
 
 from .churn import ChurnManager, wave_startup
@@ -147,7 +148,11 @@ class Conductor:
         self.registry = create_registry_backend(
             self.base_dir, max_agents, backend=registry_backend
         )
+        # One id per conductor instance. Shared registry rows carry it, so
+        # a peer conductor never adopts this process's live agents (#1807).
+        self._owner_id = uuid.uuid4().hex
         self._pending_resume = []
+        self._unclaimed = []
         if resume:
             # Resume-by-default (#293, slice 4/6): pick up the previous
             # run's population (entries, goals, parents) instead of
@@ -326,6 +331,9 @@ class Conductor:
         so alive-without-task ghosts would inflate `alive` forever.
         """
         try:
+            if not self.registry.claim_agent(agent_id, self._owner_id):
+                # A peer conductor runs this row; it is not ours to start.
+                return False
             slot = self._next_slot()
             if slot is None:
                 self.registry.mark_dead(agent_id)
@@ -469,25 +477,80 @@ class Conductor:
         the cap and the startup wave then fails with "Registry full".
         Rehydrate each one with its goal, character, checkpoint and a fresh
         episode lifetime, then let run() spawn only the missing slots.
+        Rows a peer owns stay queued in `_unclaimed`: its lease may lapse or
+        be released later in this run (#1807).
         """
         pending, self._pending_resume = self._pending_resume, []
         for agent_id in pending:
-            entry = self.registry.get(agent_id)
-            if entry is None or not entry.alive:
+            if not await self._resume_one(agent_id):
+                self._unclaimed.append(agent_id)
+
+    async def _resume_one(self, agent_id):
+        """Resume one restored row. False while a peer conductor owns it."""
+        entry = self.registry.get(agent_id)
+        if entry is None or not entry.alive:
+            return True
+        if not self.registry.claim_agent(agent_id, self._owner_id):
+            # Running it here would charge the same agent twice (#1807).
+            return False
+        self.churn.seed_lifetime(agent_id)
+        if not await self._maybe_start(agent_id, episode_offset=entry.episodes):
+            return True
+        self.metrics.log_agent_spawn(agent_id, entry.agent_type, entry.branch)
+        self.mixer.assign_one(agent_id)
+        if not entry.checkpoint_path or not Path(entry.checkpoint_path).is_file():
+            return True
+        # The slot's plugin loads its own checkpoint; the agent's saved
+        # weights live at entry.checkpoint_path and need a rebuild.
+        if not await self.supervisor.restart_agent(agent_id):
+            self.registry.mark_dead(agent_id)
+            await self.supervisor.stop_agent(agent_id)
+            self.mixer.remove_agent(agent_id)
+        return True
+
+    async def _retry_unclaimed(self):
+        """Retry peer-owned rows; a lapsed or released lease frees them.
+
+        The scan adds rows a peer created after this conductor's startup
+        snapshot, so a survivor adopts them once that peer exits (#1807).
+        """
+        for agent_id in self.registry.claimable_agents():
+            if agent_id in self._agent_slots or agent_id in self._unclaimed:
                 continue
-            self.churn.seed_lifetime(agent_id)
-            if not await self._maybe_start(agent_id, episode_offset=entry.episodes):
+            self._unclaimed.append(agent_id)
+        retry, self._unclaimed = self._unclaimed, []
+        for agent_id in retry:
+            if not await self._resume_one(agent_id):
+                self._unclaimed.append(agent_id)
+
+    async def _owner_heartbeat(self, interval):
+        """Keep this conductor's registry lease alive for the whole run.
+
+        Runs beside the main loop, so a startup wave or a pause cannot let
+        the lease lapse. A lapsed lease is reclaimed per running agent; a
+        row a peer took over meanwhile is stopped here rather than charged
+        twice (#1807).
+        """
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if self.registry.refresh_owner(self._owner_id) is False:
+                    await self._reclaim_lease()
+            except Exception as e:
+                self.metrics.log("owner_refresh_error", error=str(e)[-300:])
+
+    async def _reclaim_lease(self):
+        """After a lapsed lease, keep only rows no peer has claimed."""
+        for agent_id in list(self._agent_slots):
+            if self.registry.claim_agent(agent_id, self._owner_id):
                 continue
-            self.metrics.log_agent_spawn(agent_id, entry.agent_type, entry.branch)
-            self.mixer.assign_one(agent_id)
-            if not entry.checkpoint_path or not Path(entry.checkpoint_path).is_file():
-                continue
-            # The slot's plugin loads its own checkpoint; the agent's saved
-            # weights live at entry.checkpoint_path and need a rebuild.
-            if not await self.supervisor.restart_agent(agent_id):
-                self.registry.mark_dead(agent_id)
+            self.metrics.log("owner_lost", agent_id=agent_id)
+            try:
                 await self.supervisor.stop_agent(agent_id)
+            finally:
                 self.mixer.remove_agent(agent_id)
+                self._agent_slots.pop(agent_id, None)
+                self._agent_saves.pop(agent_id, None)
 
     def report_fitness(self, agent_id, fitness, episodes=1, vector=None):
         """Feed an evaluation result into the PBT population (no-op when
@@ -563,6 +626,10 @@ class Conductor:
         """
         self.lifecycle.start()
         self._start_time = time.time()
+        heartbeat = None
+        interval = self.registry.owner_refresh_interval
+        if interval:
+            heartbeat = asyncio.create_task(self._owner_heartbeat(interval))
         try:
             await self._run_loop(duration_seconds, wave_size, wave_delay)
         except asyncio.CancelledError:
@@ -591,6 +658,14 @@ class Conductor:
                 # A second Ctrl-C can cancel stop_all itself: the record is
                 # written even then.
                 self.registry.save()
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    try:
+                        await heartbeat
+                    except asyncio.CancelledError:
+                        pass
+                # Tasks are stopped, so a peer may resume these rows now.
+                self.registry.release_owner(self._owner_id)
                 self.metrics.flush()
                 self.lifecycle.finish()
         elapsed = time.time() - self._start_time
@@ -653,12 +728,20 @@ class Conductor:
         rebalance_interval = 60.0  # seconds between rebalance checks
         last_rebalance = time.time()
         last_pbt = time.time()
+        retry_interval = 30.0  # how often peer-owned resume rows are retried
+        last_retry = time.time()
 
         while not self.lifecycle.stopping and time.time() < end_time:
             await asyncio.sleep(1.0)
             if self.lifecycle.paused:
                 continue
             now = time.time()
+            if now - last_retry >= retry_interval:
+                try:
+                    await self._retry_unclaimed()
+                except Exception as e:
+                    self.metrics.log("resume_retry_error", error=str(e)[-300:])
+                last_retry = now
 
             # Churn: spawn new agents, kill expired ones
             arrived = self.churn.tick(1.0)

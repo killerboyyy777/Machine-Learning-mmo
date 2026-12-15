@@ -49,12 +49,19 @@ def _safe_entry(row):
 
 
 def _alive_rows(rows):
-    """Count only rows with a boolean alive flag; a torn string is not alive."""
-    return [
-        row
-        for row in rows.values()
-        if isinstance(row, dict) and row.get("alive", True) is True
-    ]
+    """Rows that decode to a live entry.
+
+    A torn or poisoned row is not a running agent: counting it would hold a
+    capacity slot that nothing can release (#1809).
+    """
+    alive = []
+    for row in rows.values():
+        if not isinstance(row, dict):
+            continue
+        entry = _safe_entry(row)
+        if entry is not None and entry.alive:
+            alive.append(row)
+    return alive
 
 
 def _taken_characters(rows):
@@ -105,6 +112,67 @@ class RedisRegistry(RegistryBackend):
 
     def _lock(self):
         return self._client.lock(self._lock_name, timeout=10, blocking_timeout=10)
+
+    # A conductor keeps its claim on live rows through this lease. The key
+    # outlives a crashed process by OWNER_TTL seconds, so a peer can adopt
+    # its rows only after it is really gone (#1807).
+    OWNER_TTL = 120
+    owner_refresh_interval = OWNER_TTL / 4
+
+    def _owner_key(self, owner_id):
+        return f"{self.prefix}:owner:{owner_id}"
+
+    def claim_agent(self, agent_id, owner_id):
+        """Reserve a row for one conductor.
+
+        False while a peer holds it, and false for a row that no longer
+        exists: either way there is nothing to start here.
+        """
+        with self._lock():
+            row = self._row_or_none(agent_id)
+            if row is None:
+                return False
+            owner = row.get("owner")
+            if (
+                owner
+                and owner != owner_id
+                and self._client.exists(self._owner_key(owner))
+            ):
+                return False
+            row["owner"] = owner_id
+            self._put(agent_id, row)
+            self._client.set(self._owner_key(owner_id), "1", ex=self.OWNER_TTL)
+            return True
+
+    def refresh_owner(self, owner_id):
+        """Renew this conductor's lease; False once it has lapsed."""
+        renewed = self._client.set(
+            self._owner_key(owner_id), "1", ex=self.OWNER_TTL, xx=True
+        )
+        return bool(renewed)
+
+    def claimable_agents(self):
+        """Live ids whose recorded owner holds no lease.
+
+        A row can be left behind by a peer that crashed or exited after this
+        conductor started, so the conductor rescans instead of trusting its
+        startup snapshot (#1807).
+        """
+        claimable = []
+        for agent_id, row in self._rows().items():
+            if not isinstance(row, dict):
+                continue
+            owner = row.get("owner")
+            if not owner or self._client.exists(self._owner_key(owner)):
+                continue
+            entry = _safe_entry(row)
+            if entry is not None and entry.alive:
+                claimable.append(agent_id)
+        return claimable
+
+    def release_owner(self, owner_id):
+        """Drop this conductor's lease so the next one resumes its rows."""
+        self._client.delete(self._owner_key(owner_id))
 
     def _rows(self):
         raw = self._client.hgetall(self._agents_key) or {}
@@ -215,7 +283,9 @@ class RedisRegistry(RegistryBackend):
             if row is None:
                 return
             row["episodes"] = row.get("episodes", 0) + 1
-            row["total_reward"] = row.get("total_reward", 0) + reward
+            row["total_reward"] = _registry._accumulate_reward(
+                row.get("total_reward", 0), reward
+            )
             row["last_active"] = time.time()
             self._put(agent_id, row)
 
