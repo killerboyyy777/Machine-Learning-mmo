@@ -41,7 +41,8 @@ def dashboard_post_json_check():
     methods = [
         n
         for n in handler.body
-        if isinstance(n, ast.FunctionDef) and n.name in ("do_POST", "_read_body")
+        if isinstance(n, ast.FunctionDef)
+        and n.name in ("do_POST", "_read_body", "_content_lengths")
     ]
     module = ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[]))
     ns = dict(srv.__dict__)
@@ -53,6 +54,7 @@ def dashboard_post_json_check():
         client_address = ("127.0.0.1", 12345)
         close_connection = False
         _read_body = ns["_read_body"]
+        _content_lengths = ns["_content_lengths"]
 
         def __init__(self, raw):
             self.headers = {
