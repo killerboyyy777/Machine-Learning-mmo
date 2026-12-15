@@ -153,6 +153,10 @@ class Conductor:
         self._owner_id = uuid.uuid4().hex
         self._pending_resume = []
         self._unclaimed = []
+        # Rows this conductor claimed but could not start because a peer held
+        # the registry lock. The lease keeps them out of the retry scan, so
+        # the retry pass reads them from here (#2014).
+        self._deferred_starts = set()
         self._resume_taken = False
         if resume:
             # Resume-by-default (#293, slice 4/6): pick up the previous
@@ -367,6 +371,7 @@ class Conductor:
         (#230): without a task their episode-based lifetime never ages,
         so alive-without-task ghosts would inflate `alive` forever.
         """
+        claimed = False
         try:
             if not self._cycle:
                 # Track-only mode has no task to start, and a refused start
@@ -375,6 +380,7 @@ class Conductor:
             if not self.registry.claim_agent(agent_id, self._owner_id):
                 # A peer conductor runs this row; it is not ours to start.
                 return False
+            claimed = True
             slot = self._next_slot()
             if slot is None:
                 self._retire_agent(agent_id)
@@ -441,7 +447,11 @@ class Conductor:
             self._agent_slots[agent_id] = env_factory
         except RegistryBusy:
             # A peer's save holds the lock. The row stays for the retry
-            # pass; retiring a healthy agent over contention is worse.
+            # pass; retiring a healthy agent over contention is worse. A
+            # claim already taken keeps the row out of that scan, so hold
+            # it here instead.
+            if claimed:
+                self._deferred_starts.add(agent_id)
             return False
         except Exception as e:
             try:
@@ -607,6 +617,25 @@ class Conductor:
         for agent_id in retry:
             if not await self._resume_one(agent_id):
                 self._unclaimed.append(agent_id)
+        for agent_id in list(self._deferred_starts):
+            if agent_id in self._agent_slots:
+                self._deferred_starts.discard(agent_id)
+                continue
+            if await self._maybe_start(agent_id):
+                self._deferred_starts.discard(agent_id)
+                entry = self.registry.get(agent_id)
+                if entry is not None:
+                    self._log_metric(
+                        self.metrics.log_agent_spawn,
+                        agent_id,
+                        entry.agent_type,
+                        entry.branch,
+                    )
+                    self.mixer.assign_one(agent_id)
+                continue
+            entry = self.registry.get(agent_id)
+            if entry is None or not entry.alive:
+                self._deferred_starts.discard(agent_id)
 
     async def _owner_heartbeat(self, interval):
         """Keep this conductor's registry lease alive for the whole run.

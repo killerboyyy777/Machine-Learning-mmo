@@ -121,6 +121,22 @@ class BlockingLock(FakeLock):
         return False
 
 
+class LimitedLock(BlockingLock):
+    """Lock that grants at most `limit` acquisitions until the limit moves."""
+
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+        self.grants = 0
+
+    def acquire(self, blocking=True, blocking_timeout=None):
+        if self.owner is None and self.grants < self.limit:
+            self.grants += 1
+            self.owner = object()
+            return True
+        return False
+
+
 class FakeRedis:
     """Small in-memory stand-in for the redis-py calls the backend uses."""
 
@@ -2002,7 +2018,7 @@ def test_record_episode_survives_a_held_registry_lock(tmp):
 
 
 def test_maybe_start_defers_instead_of_retiring(tmp):
-    """#2014: contention during a start keeps the row for the retry pass."""
+    """#2014: contention after a claim keeps the row for the retry pass."""
     from ml.conductor.redis_registry import RedisRegistry
 
     client = FakeRedis()
@@ -2021,15 +2037,18 @@ def test_maybe_start_defers_instead_of_retiring(tmp):
         resume=False,
     )
     backend.register("a", "linear")
-    lock = BlockingLock()
+    lock = LimitedLock(limit=1)  # the claim gets the lock, the next call does not
     client.locks[backend._lock_name] = lock
-    assert lock.acquire()
-    try:
-        started = asyncio.run(cond._maybe_start("a"))
-    finally:
-        lock.release()
+    started = asyncio.run(cond._maybe_start("a"))
     assert started is False
+    assert "a" in cond._deferred_starts
     assert backend.get("a").alive is True, "a busy start retired a healthy row"
+    # The lease keeps the row out of claimable_agents, so the deferred set is
+    # what lets the retry pass find it again.
+    assert backend.claimable_agents() == []
+    lock.limit = 100
+    asyncio.run(cond._retry_unclaimed())
+    assert "a" not in cond._deferred_starts
     print("MAYBE_START_DEFERS_OK")
 
 
