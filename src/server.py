@@ -20896,7 +20896,14 @@ def _install_stop_handlers(loop, stop):
         except (NotImplementedError, ValueError, OSError, RuntimeError):
             pass
     if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, lambda *_: loop.call_soon_threadsafe(stop.set))
+        try:
+            signal.signal(
+                signal.SIGBREAK, lambda *_: loop.call_soon_threadsafe(stop.set)
+            )
+        except (ValueError, OSError):
+            # signal.signal refuses off the main thread; the KeyboardInterrupt
+            # fallback in __main__ still covers that case.
+            pass
 
 
 async def main():
