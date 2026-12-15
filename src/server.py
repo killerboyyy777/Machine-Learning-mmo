@@ -20232,6 +20232,9 @@ async def npc_apply(npc, intent, ctx, now):
         return
     LAST_HIT[victim.id] = (npc["name"], npc["room"], dmg, victim.hp)
     victim.hp -= dmg
+    # The same damage window a player's attack opens (#1831): without it the
+    # victim regenerates between hits from a mob that is still attacking.
+    victim.last_damage_ts = now
     # Retaliation (#544 owner call A): a hit on the owner is an
     # owner-initiated fight, so the pet may answer it.
     _companion_retaliate(victim, npc["id"], now)
