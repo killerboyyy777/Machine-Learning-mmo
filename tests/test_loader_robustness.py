@@ -408,7 +408,9 @@ def test_score_rows_survive_login(tmp):
                             "inputs": {"iron_ore": INF},
                         }
                     ],
-                    "craft_pending": [{"qty": INF, "gathered": "oops"}],
+                    "craft_pending": [
+                        {"result": "iron_plate", "qty": INF, "gathered": "oops"}
+                    ],
                 },
                 "carol": {"level": 1, "history": [], "rooms_visited": []},
             },
