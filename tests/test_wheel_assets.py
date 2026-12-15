@@ -95,8 +95,12 @@ def test_manifest_includes_assets():
 
 
 def _ignore_parts(directory, names):
+    # test-tmp is the CI job's TMPDIR inside the workspace (tests.yml), so the
+    # offline suites leave transient files there before this copy runs.
     return {
-        n for n in names if n in {".git", "balance", "build"} or n.endswith(".egg-info")
+        n
+        for n in names
+        if n in {".git", "balance", "build", "test-tmp"} or n.endswith(".egg-info")
     }
 
 
