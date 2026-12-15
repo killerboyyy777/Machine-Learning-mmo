@@ -1073,6 +1073,19 @@ def stop_handlers_check():
     assert len(plain) == 1 and plain[0][1] == Signal.SIGBREAK, calls
     plain[0][2](Signal.SIGBREAK, None)
     assert stop.sets == 1, stop.sets
+
+    # #1928: off the main thread signal.signal refuses, and startup must
+    # still reach the KeyboardInterrupt fallback instead of raising.
+    class OffMainSignal(Signal):
+        @staticmethod
+        def signal(sig, callback):
+            raise ValueError("signal only works in main thread")
+
+    srv.signal = OffMainSignal
+    try:
+        srv._install_stop_handlers(Loop(), Stop())
+    finally:
+        srv.signal = real
     print("STOP_HANDLERS_OK")
 
 
