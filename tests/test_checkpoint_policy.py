@@ -314,6 +314,88 @@ if HAVE_TORCH:
         assert not os.path.exists(target)
         print("SAVE_TMP_CLEANUP_ON_SERIALIZE_FAILURE_OK")
 
+    def test_save_retries_a_locked_destination(tmp):
+        # #2017: on Windows a reader holding the checkpoint open makes
+        # os.replace raise PermissionError; the save retries instead of
+        # ending the farm.
+        path = os.path.join(tmp, "retried.pt")
+        checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+        real_replace = os.replace
+        remaining = [2]
+
+        def busy_replace(src, dst):
+            if remaining[0]:
+                remaining[0] -= 1
+                raise PermissionError(13, "Access is denied")
+            return real_replace(src, dst)
+
+        os.replace = busy_replace
+        try:
+            checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+        finally:
+            os.replace = real_replace
+        assert remaining[0] == 0, remaining
+        assert checkpoint.load(TorchDQNAgent(rnd_lambda=0.0), path)
+        print("SAVE_RETRY_ON_LOCK_OK")
+
+    def test_startup_resume_uses_the_best_file(tmp):
+        # #2016: a crash between primary saves leaves only the best file.
+        # Startup must resume it like the farm does, not adopt its peak
+        # while running random weights.
+        from unittest.mock import patch
+
+        import dqn_agent
+
+        primary = os.path.join(tmp, "primary-startup.pt")
+        best = os.path.join(tmp, "best-startup.pt")
+        peak = TorchDQNAgent(rnd_lambda=0.0)
+        peak.best_score = 500.0
+        peak.t_step = 4321
+        with torch.no_grad():
+            peak.q.q_head.bias.fill_(0.25)
+        checkpoint.save(peak, best)
+
+        agent = TorchDQNAgent(rnd_lambda=0.0)
+        with (
+            patch.object(checkpoint, "default_weights_path", lambda: primary),
+            patch.object(dqn_agent, "BEST_WEIGHTS", best),
+        ):
+            assert dqn_agent.load_startup_weights(agent)
+        assert agent.best_score == 500.0
+        assert agent.t_step == 4321
+        assert torch.equal(agent.q.q_head.bias.detach(), peak.q.q_head.bias.detach())
+        print("STARTUP_RESUME_BEST_OK")
+
+    def test_torch_checkpoint_names_do_not_collide(tmp):
+        # #2013: the torch agent and the linear trainers must not share
+        # ml_weights.json / ml_best.json.
+        assert checkpoint.WEIGHTS_NAME != checkpoint.LEGACY_WEIGHTS_NAME
+        assert checkpoint.BEST_NAME != checkpoint.LEGACY_BEST_NAME
+        legacy = os.path.join(tmp, checkpoint.LEGACY_WEIGHTS_NAME)
+        new = os.path.join(tmp, checkpoint.WEIGHTS_NAME)
+        agent = TorchDQNAgent(rnd_lambda=0.0)
+        agent.t_step = 7
+        checkpoint.save(agent, legacy)
+        with open(legacy, "rb") as handle:
+            before = handle.read()
+
+        fresh = TorchDQNAgent(rnd_lambda=0.0)
+        # The pre-split file still resumes when the new one is absent...
+        assert checkpoint.load(fresh, new)
+        assert fresh.t_step == 7
+        # ...but a save writes the new name and leaves it untouched.
+        checkpoint.save(agent, new)
+        with open(legacy, "rb") as handle:
+            assert handle.read() == before
+
+        best_new = os.path.join(tmp, checkpoint.BEST_NAME)
+        best_legacy = os.path.join(tmp, checkpoint.LEGACY_BEST_NAME)
+        peak = TorchDQNAgent(rnd_lambda=0.0)
+        peak.best_score = 12.5
+        checkpoint.save(peak, best_legacy)
+        assert checkpoint.read_best_score(best_new) == 12.5
+        print("TORCH_CHECKPOINT_NAMES_OK")
+
     def _partial(agent, **overrides):
         ckpt = {
             "q_state_dict": agent.q.state_dict(),
@@ -725,6 +807,9 @@ with tempfile.TemporaryDirectory() as folder:
         test_save_fsyncs_before_replace(folder)
         test_save_removes_tmp_when_replace_fails(folder)
         test_save_removes_tmp_when_serialize_fails(folder)
+        test_save_retries_a_locked_destination(folder)
+        test_startup_resume_uses_the_best_file(folder)
+        test_torch_checkpoint_names_do_not_collide(folder)
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
         test_compatibility_matrix(folder)

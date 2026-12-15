@@ -455,8 +455,30 @@ class Runner:
                         self.farm.last_best_score = self.score
                         self.farm.agent.best_score = self.score
                         if _dist(self.farm).should_write_checkpoints:
-                            self.farm.agent.save_weights(self.farm.args.best_weights)
-                await self.farm.checkpoint()
+                            try:
+                                self.farm.agent.save_weights(
+                                    self.farm.args.best_weights
+                                )
+                            except OSError as e:
+                                # A reader holds the file open on Windows. The
+                                # last good snapshot stays, and the next peak
+                                # retries; losing this save is not a reason to
+                                # end the farm (#2017).
+                                print(
+                                    f"[torch-farm] {self.name}: best checkpoint "
+                                    f"skipped: {e}",
+                                    flush=True,
+                                )
+                try:
+                    await self.farm.checkpoint()
+                except OSError as e:
+                    # Same open-reader race for the boundary save. The weights
+                    # on disk are the last good ones, so skip this boundary
+                    # and keep the runners alive (#2017).
+                    print(
+                        f"[torch-farm] {self.name}: checkpoint skipped: {e}",
+                        flush=True,
+                    )
 
                 if done:
                     if not await self._reset_or_stop():
