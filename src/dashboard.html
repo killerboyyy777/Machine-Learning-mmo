@@ -1624,7 +1624,9 @@ function actStreamAllowed() {
   // poll tick forever (#1793). The snapshot poll still fills the panel.
   const host = String(location.hostname || "")
     .replace(/^\[|\]$/g, "")
-    .toLowerCase();
+    .toLowerCase()
+    // The DNS root dot is the same host, matching the server (#1900, #1959).
+    .replace(/\.$/, "");
   return (
     host === "localhost" ||
     host === "::1" ||
