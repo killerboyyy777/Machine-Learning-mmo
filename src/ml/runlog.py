@@ -30,8 +30,10 @@ import uuid
 from urllib.parse import parse_qsl
 
 try:
+    from .root_paths import data_dir as _data_dir
     from .root_paths import repo_root as _find_repo_root
 except ImportError:  # flat import from server and trainers
+    from root_paths import data_dir as _data_dir
     from root_paths import repo_root as _find_repo_root
 
 RUNS_DIRNAME = "runs"
@@ -81,7 +83,13 @@ def repo_root():
 
 
 def default_root():
-    return os.path.join(repo_root(), RUNS_DIRNAME)
+    """Where run records live: the mutable data dir, never the package.
+
+    On a wheel install repo_root() falls back to site-packages, so a pip
+    upgrade would delete the history and a read-only install would make
+    start_run fail at trainer startup (#1932, #2041).
+    """
+    return os.path.join(_data_dir(), RUNS_DIRNAME)
 
 
 def field_tokens(field):
