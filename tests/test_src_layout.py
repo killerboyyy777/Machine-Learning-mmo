@@ -63,8 +63,22 @@ def test_checkout_roots():
     print("CHECKOUT_ROOTS_OK")
 
 
+def _temp_outside_checkout():
+    """Temporary directory with no checkout above it.
+
+    CI points TMPDIR into the workspace so a failed run can upload its temp
+    files (#1817). A tree copied under the checkout would resolve its root to
+    the checkout instead of itself, which is not the installed or bundled
+    layout this test is about, so fall back to the checkout's parent there.
+    """
+    base = Path(tempfile.gettempdir()).resolve()
+    if base.is_relative_to(ROOT.resolve()):
+        base = ROOT.resolve().parent
+    return tempfile.TemporaryDirectory(dir=base)
+
+
 def test_copied_tree_has_no_checkout_above_it():
-    with tempfile.TemporaryDirectory() as tmp:
+    with _temp_outside_checkout() as tmp:
         for name in ("site-packages", "bundle"):
             tree = Path(tmp) / name
             shutil.copytree(SRC, tree, ignore=shutil.ignore_patterns("__pycache__"))
