@@ -390,7 +390,8 @@ def read_run(root, run_id):
             # A manifest written before #1702 may still hold NaN/Infinity;
             # sanitize on read so one old file cannot break the Runs tab.
             return _finite(json.load(fh))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # Deeply nested JSON is one bad file, skipped like a torn line (#2042).
         return None
 
 
@@ -406,10 +407,25 @@ def read_samples(root, run_id):
                     continue
                 try:
                     out.append(json.loads(line))
-                except ValueError:
-                    continue  # a torn final line from a killed writer
+                except (ValueError, RecursionError):
+                    continue  # a torn final line or a deeply nested one
     except OSError:
         return []
+    return out
+
+
+def _finite_samples(samples):
+    """Sanitize samples, dropping only the ones the walk cannot handle.
+
+    json.loads accepts deeper nesting than _finite can walk, so a line that
+    survives the reader can still raise here (#2042).
+    """
+    out = []
+    for sample in samples:
+        try:
+            out.append(_finite(sample))
+        except RecursionError:
+            continue
     return out
 
 
@@ -552,7 +568,5 @@ def runs_payload(root=None, ids=None):
         wanted = [i for i in ids if valid_run_id(i)][:MAX_RUN_IDS]
         # The samples stay raw on disk for the loss gate; the copy that goes
         # to the browser is sanitized like the manifest (#1702).
-        payload["series"] = {
-            i: [_finite(sample) for sample in read_samples(root, i)] for i in wanted
-        }
+        payload["series"] = {i: _finite_samples(read_samples(root, i)) for i in wanted}
     return payload
