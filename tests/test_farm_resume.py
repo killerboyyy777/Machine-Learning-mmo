@@ -199,10 +199,31 @@ if HAVE_TORCH:
             assert stale.steps == 100, stale.steps
             print("TORCHFARM_RESERVED_AHEAD_OK")
 
+    def test_torchfarm_ignores_malformed_sidecar():
+        # Non-finite counters and deeply nested JSON raise OverflowError and
+        # RecursionError, not ValueError, and must not abort startup (#1888).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            farm = TorchFarm(_torch_args(w, b))
+            farm.agent.t_step = 7
+            asyncio.run(farm.checkpoint(force=True))
+            for bad in (
+                '{"steps": Infinity, "last_save_step": 5, "model_steps": 10}',
+                "[" * 200000,
+            ):
+                with open(w + ".farm.json", "w") as f:
+                    f.write(bad)
+                resumed = TorchFarm(_torch_args(w, b))
+                assert resumed.steps == 7, resumed.steps
+                assert resumed.last_save_step == -1, resumed.last_save_step
+            print("TORCHFARM_MALFORMED_SIDECAR_OK")
+
     test_torchfarm_resume()
     test_torchfarm_keeps_sidecar_ahead_by_lost_steps()
     test_torchfarm_ignores_sidecar_without_weights()
     test_torchfarm_model_lifetime_is_a_floor()
     test_torchfarm_resume_keeps_best_peak()
+    test_torchfarm_ignores_malformed_sidecar()
 
 print("ALL_FARM_RESUME_OK")
