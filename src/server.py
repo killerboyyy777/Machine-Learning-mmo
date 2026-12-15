@@ -1977,6 +1977,8 @@ def _saved_recovery_claims():
 
 def _recovery_after_scores_save():
     """Drop the sidecars whose claims the saved scores payload now holds."""
+    # The bank clock waits on this save too, whether or not a sidecar exists.
+    _release_bank_clock()
     if not _RECOVERY_APPLIED:
         return
     saved = _saved_recovery_claims()
@@ -6190,15 +6192,18 @@ def _decode_bank(data, source, path):
     return (saved if saved is not None and saved > 0 else 0.0), None
 
 
+def _bank_payload():
+    """The bank file: the interest clock, never ahead of the saved credits."""
+    clock = _bank_clock_saved if _bank_clock_pending else _last_bank_interest_ts
+    return {"version": BANK_VERSION, "last_interest_ts": round(clock, 3)}
+
+
 _BANK_STORE = DURABLE.register(
     durable_state.Adapter(
         name="bank",
         path=lambda: BANK_FILE,
         decode=_decode_bank,
-        encode=lambda: {
-            "version": BANK_VERSION,
-            "last_interest_ts": round(_last_bank_interest_ts, 3),
-        },
+        encode=_bank_payload,
         empty=lambda: 0.0,
         versions=(BANK_VERSION,),
         blocked=durable_state.Ref(lambda: _BANK_FILE_BLOCKED, _set_bank_blocked),
@@ -6226,13 +6231,54 @@ async def bank_save_loop():
 _saved_bank_ts = load_bank()
 
 
-def _bank_clock(saved, now=None):
-    """The interest clock to start from: never ahead of the wall clock."""
+def _bank_clock(saved, now=None, stamps=()):
+    """The interest clock to start from, never ahead of what was paid.
+
+    The saved clock lives in bank.json and the payout stamps in scores.json,
+    and the two files save apart. A clock ahead of every stamp means the last
+    payout's credit did not reach disk, so starting from the stamps pays it
+    once instead of skipping a period that was never paid (#1781).
+    """
     now = time.time() if now is None else now
-    return min(saved, now) if saved > 0 else now
+    if saved <= 0:
+        # No bank file: a fresh server, so the clock starts now.
+        return now
+    # A stamp from the future is no payment record (clock rollback or a
+    # corrupt value) and must not mask a real older one.
+    newest = max((stamp for stamp in stamps if 0 < stamp <= now), default=None)
+    clock = min(saved, now)
+    return min(clock, newest) if newest is not None else clock
 
 
-_last_bank_interest_ts = _bank_clock(_saved_bank_ts)
+def _bank_payout_stamps():
+    """Saved per-account payout stamps."""
+    for entry in SCORES.values():
+        if not isinstance(entry, dict):
+            continue
+        stamp = _finite_number(entry.get("bank_interest_ts", 0))
+        if stamp is not None and stamp > 0:
+            yield stamp
+
+
+_last_bank_interest_ts = _bank_clock(_saved_bank_ts, stamps=_bank_payout_stamps())
+# A paid tick may not persist its clock before the scores save that carries the
+# credit, or a crash between the two files skips the period (#1781).
+# _bank_clock_saved is the last clock backed by a scores save; while
+# _bank_clock_pending is set, bank.json keeps writing it.
+_bank_clock_pending = 0.0
+_bank_clock_saved = _last_bank_interest_ts
+
+
+def _release_bank_clock():
+    """Let a paid tick's clock reach bank.json once scores holds its credits."""
+    global _bank_clock_pending, _bank_clock_saved
+    if not _bank_clock_pending:
+        return
+    _bank_clock_saved = _bank_clock_pending
+    _bank_clock_pending = 0.0
+    mark_bank_dirty()
+
+
 # Lifetime interest accounting since process start (#1489). A sampled bank
 # balance cannot tell interest from a deposit or any other bank credit, so the
 # tick records what it paid and which source funded it.
@@ -8024,6 +8070,7 @@ async def tick_bank_interest(now=None, force=False):
     global _last_bank_interest_ts, tax_treasury
     global _bank_interest_ticks, _bank_interest_paid
     global _bank_interest_paid_treasury, _bank_interest_paid_mint
+    global _bank_clock_pending, _bank_clock_saved
     now = time.time() if now is None else now
     if not force and now - _last_bank_interest_ts < BANK_INTEREST_SECONDS:
         return []
@@ -8040,6 +8087,17 @@ async def tick_bank_interest(now=None, force=False):
     for key, entry in sorted(SCORES.items(), key=payout_order):
         balance = entry.get("gold_bank", 0)
         if not isinstance(balance, int) or isinstance(balance, bool) or balance <= 0:
+            continue
+        # The tick clock lives in bank.json, the payout stamp in scores.json
+        # with the balance it paid into. A crash between the two saves leaves
+        # the clock a period behind, so the stamp is the authority on whether
+        # this account was already paid (#1781).
+        stamp = _finite_number(entry.get("bank_interest_ts", 0))
+        if stamp is not None and stamp > now:
+            # The clock moved back or the value is corrupt. Trusting it would
+            # lock the account out until it passes, so it counts as stale.
+            stamp = 0.0
+        if not force and stamp is not None and now - stamp < BANK_INTEREST_SECONDS:
             continue
         due = bank_interest_amount(balance)
         if due <= 0:
@@ -8067,6 +8125,9 @@ async def tick_bank_interest(now=None, force=False):
             }
         )
     if payments:
+        # bank.json may not claim this tick until scores.json holds its
+        # credits; _release_bank_clock runs after that save (#1781).
+        _bank_clock_pending = now
         mark_scores_dirty()
         await broadcast_gm(
             {
@@ -8075,6 +8136,9 @@ async def tick_bank_interest(now=None, force=False):
                 "treasury": round(tax_treasury, 2),
             }
         )
+    elif not _bank_clock_pending:
+        # Nothing is waiting on a scores save, so the clock can move.
+        _bank_clock_saved = now
     return payments
 
 
