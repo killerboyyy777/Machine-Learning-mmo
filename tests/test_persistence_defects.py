@@ -389,6 +389,52 @@ def test_disconnect_drops_last_hit():
     print("PERSIST_DISCONNECT_LAST_HIT_OK")
 
 
+class _CarriedLootWS:
+    remote_address = ("127.0.0.1", 4501)
+
+    def __init__(self, item):
+        self.item = item
+
+    def __aiter__(self):
+        async def frames():
+            yield json.dumps({"cmd": "login", "name": "CarriedLootProbe"})
+            player = next(
+                p for p in srv.players.values() if p.name == "CarriedLootProbe"
+            )
+            player.inventory.append(self.item)
+            player.gold = 25
+
+        return frames()
+
+    async def send(self, payload):
+        pass
+
+    async def close(self):
+        pass
+
+
+def test_disconnect_banks_carried_items():
+    item = sorted(srv.ITEM_DEFS)[0]
+    saved = (srv._scores_dirty, srv.activity_seq, list(srv.command_log))
+    saved_track = srv.track_log.pop("CarriedLootProbe", None)
+    try:
+        asyncio.run(
+            asyncio.wait_for(srv.handle_connection(_CarriedLootWS(item)), timeout=5)
+        )
+        entry = srv.SCORES.get("carriedlootprobe", {})
+        assert entry.get("gold_bank") == 25, entry
+        assert entry.get("item_bank") == [item], entry
+    finally:
+        (srv._scores_dirty, srv.activity_seq, command_log) = saved
+        srv.command_log[:] = command_log
+        if saved_track is None:
+            srv.track_log.pop("CarriedLootProbe", None)
+        else:
+            srv.track_log["CarriedLootProbe"] = saved_track
+        srv.SCORES.pop("carriedlootprobe", None)
+    print("PERSIST_DISCONNECT_BANKS_ITEMS_OK")
+
+
 class _OneLoginWS:
     remote_address = ("127.0.0.1", 4500)
 
@@ -697,6 +743,7 @@ def main():
     test_empty_session_maps_drop_their_keys()
     test_deleted_dungeon_drops_instance_keys()
     test_disconnect_drops_last_hit()
+    test_disconnect_banks_carried_items()
     test_login_track_log_bounded()
     test_banked_item_marks_scores_dirty()
     print("ALL_PERSISTENCE_DEFECTS_OK")
