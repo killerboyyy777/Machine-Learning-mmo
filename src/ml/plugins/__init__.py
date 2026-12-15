@@ -638,24 +638,53 @@ def _split_params(text):
     Reward formulas (#68) legitimately contain commas -- ``min(a, b)`` --
     and a blind split would shred them into junk slots, so track
     parenthesis depth. Escaped commas (= a literal comma in a config
-    value from the dashboard) are copied through without splitting.
-    Unbalanced parens are passed through un-split rather than rejected
-    here: the formula parser reports that far better than this splitter
-    can (#68).
+    value from the dashboard) are copied through without splitting, and a
+    JSON string literal is opaque: its parens and commas are text, not
+    slot syntax (#2043). Unbalanced parens are passed through un-split
+    rather than rejected here: the formula parser reports that far better
+    than this splitter can (#68).
     """
     out, buf, depth, i = [], [], 0, 0
+    quoted = False
+    json_escape = False
     while i < len(text):
         ch = text[i]
         if ch == "\\" and i + 1 < len(text):
             buf.append(ch)
             buf.append(text[i + 1])
+            if quoted:
+                # Slot escapes hide the JSON-level text of a quoted value:
+                # \\ is one backslash, \X is X or \X. Decode the pair and
+                # feed it to the quote scanner, so a JSON \" (the dashboard
+                # writes it as \\") never closes the literal.
+                pair = text[i + 1]
+                for decoded in pair if pair in "\\,=" else "\\" + pair:
+                    if json_escape:
+                        json_escape = False
+                    elif decoded == "\\":
+                        json_escape = True
+                    elif decoded == '"':
+                        quoted = False
             i += 2
             continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        if ch == "," and depth == 0:
+        if ch == '"':
+            if not quoted:
+                quoted = True
+            elif json_escape:
+                json_escape = False
+            else:
+                quoted = False
+        elif quoted:
+            # A JSON escape covers exactly one character, whatever it is:
+            # \uXXXX and \n must consume it too, or the closing quote looks
+            # escaped and the literal never ends.
+            json_escape = False
+        else:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+        if ch == "," and depth == 0 and not quoted:
             out.append("".join(buf))
             buf = []
             i += 1
