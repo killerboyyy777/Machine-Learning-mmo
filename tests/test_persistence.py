@@ -60,6 +60,13 @@ def linear_bad_checkpoint_check(folder):
             "bias": [0, 0],
             "training_steps": "not-an-int",
         },
+        {
+            "weights": [[0, 0, 0], [0, 0, 0]],
+            "bias": [0, 0],
+            # Epsilon decay divides this by the decay length, and an int
+            # beyond float precision overflows the division (#2046).
+            "training_steps": 10**400,
+        },
         [],
     ]
     for data in cases:
@@ -73,6 +80,20 @@ def linear_bad_checkpoint_check(folder):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("{")
     assert not LinearQAgent(3, 2).load(path)
+
+    # The bound is exclusive and exact: 2**53 loads, one more is refused.
+    from ml_client import MAX_TRAINING_STEPS
+
+    for steps, expected in (
+        (MAX_TRAINING_STEPS, True),
+        (MAX_TRAINING_STEPS + 1, False),
+    ):
+        bounded = LinearQAgent(3, 2)
+        bounded.training_steps = steps
+        bounded.save(path)
+        reloaded = LinearQAgent(3, 2)
+        assert reloaded.load(path) is expected, steps
+        assert reloaded.training_steps == (steps if expected else 0), steps
     print("LINEAR_BAD_CHECKPOINT_OK")
 
 
