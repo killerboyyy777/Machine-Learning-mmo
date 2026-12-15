@@ -529,6 +529,14 @@ async def main():
             assert srv.TRUST_ROWS == trusted
             print("OUTCOME_RESTART_DEDUPE_OK")
 
+            # Reported ids for claims that no longer exist are pruned, so
+            # trust.json cannot grow without bound (#1887).
+            srv._REPORTED_OUTCOMES = {("aria", 10**6), ("aria", 1)}
+            assert srv.save_trust()
+            assert srv._REPORTED_OUTCOMES == {("aria", 1)}, srv._REPORTED_OUTCOMES
+            assert ["aria", 10**6] not in read_json(trust_db)["reported"]
+            print("REPORTED_OUTCOMES_PRUNED_OK")
+
             # Instanced dungeon rooms are not static world rooms: refuse the
             # send before the fee, refuse the query, and never persist a row
             # that the loader would discard on reload.
