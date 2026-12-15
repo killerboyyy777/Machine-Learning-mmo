@@ -118,8 +118,12 @@ class FakeQueueWS:
             self.push({"type": "room", "id": "fresh"})
             self.push(stats_view())
         elif msg.get("cmd") == "attack":
-            # A landed hit may answer with combat text alone (#1771).
-            self.push({"type": "combat", "text": "You hit the rat for 2."})
+            # A landed hit may answer with combat text alone; a no-op with a
+            # message only (#1771).
+            if msg.get("target") == "noop":
+                self.push({"type": "message", "text": "nothing to hit"})
+            else:
+                self.push({"type": "combat", "text": "You hit the rat for 2."})
         elif msg.get("cmd") in ("rest", "heal", "use"):
             # A successful no-op answers with a message only (#1340).
             self.push({"type": "message", "text": "no-op"})
@@ -629,28 +633,18 @@ async def test_mcp_noop_message_settles():
 
 
 async def test_mcp_attack_combat_settles():
-    """#1771: an attack answered only by a combat frame must settle."""
+    """#1771: an attack answered by combat or a message alone must settle."""
     bridge = GameBridge("ws://127.0.0.1:1", "CombatTest", command_timeout=0.5)
     bridge._ws = FakeQueueWS()
-    result = await McpServer(bridge)._tools_call(
-        {"name": "game_attack", "arguments": {"target": "rat"}}
-    )
-    assert result["isError"] is False, result
-    payload = json.loads(result["content"][0]["text"])
-    assert any(row["type"] == "combat" for row in payload["events"]), payload
-    print("HARNESS_MCP_ATTACK_COMBAT_OK")
-
-
-async def test_bridge_dead_attack_settles():
-    """#1771: the server drops a dead character's attack, so do not wait."""
-    bridge = GameBridge("ws://127.0.0.1:1", "DeadTest", command_timeout=30)
-    bridge.cache["stats"] = {"hp": 0, "max_hp": 20}
-    result = await asyncio.wait_for(
-        bridge.command("attack", {"target": "rat"}, expect=("room", "combat")), 5
-    )
-    assert result["ok"] is False, result
-    assert "dead" in result["error"], result
-    print("HARNESS_BRIDGE_DEAD_ATTACK_OK")
+    server = McpServer(bridge)
+    for target, kind in (("rat", "combat"), ("noop", "message")):
+        result = await server._tools_call(
+            {"name": "game_attack", "arguments": {"target": target}}
+        )
+        assert result["isError"] is False, (target, result)
+        payload = json.loads(result["content"][0]["text"])
+        assert any(row["type"] == kind for row in payload["events"]), payload
+    print("HARNESS_MCP_ATTACK_SETTLES_OK")
 
 
 async def test_mcp_stdio_batch_and_resource_errors():
@@ -775,16 +769,27 @@ async def test_mcp_stdio_caps_stdin_line():
 
 
 async def test_mcp_stdio_line_cap_parity():
-    """#1773: a line at exactly the cap is accepted on both stdin paths."""
+    """#1773: both stdin paths agree at, and one past, the cap."""
     valid = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
     line = json.dumps(valid).encode()
     assert len(line) < 64, len(line)
-    payload = line + b" " * (64 - len(line)) + b"\n"
-
-    for stdin in (_FakeStdin(payload, "utf-8", "strict"), _pipe_stdin(payload)):
-        got = await _stdio_replies(stdin, 64)
-        stdin.buffer.close()
-        assert got == [{"jsonrpc": "2.0", "id": 7, "result": {}}], got
+    parse_error = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "parse error"},
+    }
+    cases = (
+        (
+            line + b" " * (64 - len(line)) + b"\n",
+            [{"jsonrpc": "2.0", "id": 7, "result": {}}],
+        ),
+        (b"x" * 65 + b"\n", [parse_error]),
+    )
+    for payload, expected in cases:
+        for stdin in (_FakeStdin(payload, "utf-8", "strict"), _pipe_stdin(payload)):
+            got = await _stdio_replies(stdin, 64)
+            stdin.buffer.close()
+            assert got == expected, (payload[:8], got)
     print("HARNESS_STDIO_CAP_PARITY_OK")
 
 
@@ -881,7 +886,6 @@ async def main():
     await test_mcp_stdio_reads_utf8()
     await test_mcp_noop_message_settles()
     await test_mcp_attack_combat_settles()
-    await test_bridge_dead_attack_settles()
     await test_mcp_stdio_batch_and_resource_errors()
     await test_mcp_stdio_caps_stdin_line()
     await test_mcp_stdio_line_cap_parity()

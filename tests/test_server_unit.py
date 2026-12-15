@@ -2964,6 +2964,30 @@ async def main():
     unplayer(doomed)
     print("DEAD_NO_RE_ATTACK_OK")
 
+    # --- A dead attack is answered, not dropped (#1771): the harness settles
+    # on the error frame instead of waiting out its command timeout.
+    corpse = mkplayer("Corpse", 60029, room="town_square", hp=0, max_hp=20)
+    corpse_frames = []
+    saved_send4 = srv.send
+
+    async def capture_corpse(p, payload):
+        if p is corpse:
+            corpse_frames.append(payload)
+        else:
+            await saved_send4(p, payload)
+
+    srv.send = capture_corpse
+    try:
+        await srv.cmd_attack(corpse, {"target": "guard"})
+    finally:
+        srv.send = saved_send4
+    assert any(
+        row.get("type") == "error" and "dead" in str(row.get("text", "")).lower()
+        for row in corpse_frames
+    ), corpse_frames
+    unplayer(corpse)
+    print("DEAD_ATTACK_REPLY_OK")
+
     # --- Training-mode damage dampening (#416a): flag-gated fraction of
     # incoming damage; default 1.0 (off, civilian runs identical).
     assert srv.TRAINING_DAMAGE_FRACTION == 1.0
