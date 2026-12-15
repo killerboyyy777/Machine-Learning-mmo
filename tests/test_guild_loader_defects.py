@@ -165,6 +165,24 @@ def test_out_of_range_audit_ts(tmp):
     print("GUILD_AUDIT_TS_VALIDATED_OK")
 
 
+def test_torn_members_map(tmp):
+    path = os.path.join(tmp, "guilds.json")
+    record = srv.new_guild_record(1, "Torn Guild", "Aria", 1.0)
+    record["vault_gold"] = 75
+    record["vault_items"] = ["rusty_sword"]
+    record["members"] = None
+    _write(path, _payload({"1": record}))
+    srv.SCORES.pop("aria", None)
+    loaded, _ = srv.load_guilds(path)
+    # A memberless guild would keep its vault locked forever, so the row is
+    # settled like a duplicate: the vault goes to the founder (#2023).
+    assert loaded == {}, loaded
+    entry = srv.get_score_entry("Aria")
+    assert entry["gold_bank"] == 75, entry
+    assert entry["item_bank"] == ["rusty_sword"], entry
+    print("GUILD_TORN_MEMBERS_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,6 +191,7 @@ def main():
             test_bad_vault_items(tmp)
             test_infinite_audit_seq(tmp)
             test_out_of_range_audit_ts(tmp)
+            test_torn_members_map(tmp)
     finally:
         _restore()
     print("ALL_GUILD_LOADER_DEFECTS_OK")

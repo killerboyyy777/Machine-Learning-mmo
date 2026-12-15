@@ -123,6 +123,19 @@ def _read_state_file(path):
         return None, e
 
 
+def _torn_league(data):
+    """True when a nested league record is present with the wrong type.
+
+    Version 1 kept the league fields at the top level, so only a record that
+    claims version 2 or later and carries the key must nest an object (#2021).
+    A missing key is a partial legacy record and still migrates.
+    """
+    version = data.get("version", 1)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 2:
+        return False
+    return "league" in data and not isinstance(data["league"], dict)
+
+
 def load_state(path=None):
     """Load a state file, or return an empty one.
 
@@ -158,6 +171,16 @@ def load_state(path=None):
                 f"Warning: tournament state {path} version {version} is newer; "
                 "starting fresh"
             )
+            return new_state()
+    if _torn_league(data):
+        # _migrate would hand the torn record to LeagueBook, which starts a
+        # fresh season and loses every standing (#2021).
+        print(f"Warning: tournament state {path} league has the wrong type")
+        backup, _ = _read_state_file(path + ".1")
+        if isinstance(backup, dict) and not _torn_league(backup):
+            print(f"Warning: tournament state {path} recovered from {path}.1")
+            data = backup
+        else:
             return new_state()
     return _migrate(data)
 
@@ -197,10 +220,10 @@ def save_state(state, path=None):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if isinstance(existing, dict):
+        if isinstance(existing, dict) and not _torn_league(existing):
             # Rotate only a readable primary: after a backup recovery the
             # primary is still torn, and copying it over .1 would destroy the
-            # only good copy (#1968).
+            # only good copy (#1968, #2021).
             backup_tmp = path + ".1.tmp"
             try:
                 with open(path, "rb") as source, open(backup_tmp, "wb") as target:

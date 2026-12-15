@@ -594,6 +594,24 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
     with open(junk_path, "w", encoding="utf-8") as handle:
         handle.write("[]")
     assert t.SeasonRecord(path=junk_path).state["league"]["season"] == 1
+
+    # #2021: a version 2 record whose nested league is null is torn too, so
+    # the standings survive and the next save does not rotate the good
+    # backup away.
+    with open(path + ".1", encoding="utf-8") as handle:
+        backup_payload = json.load(handle)
+    torn = dict(backup_payload)
+    torn["league"] = None
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(torn, handle)
+    recovered = t.SeasonRecord(path=path, matches_per_season=8)
+    assert (
+        recovered.state["league"]["season_matches"]
+        == backup_payload["league"]["season_matches"]
+    )
+    assert recovered.record(["A"], ["E"], 1)["saved"] is True
+    with open(path + ".1", encoding="utf-8") as handle:
+        assert json.load(handle) == backup_payload, "the torn league overwrote .1"
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

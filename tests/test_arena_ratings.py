@@ -229,6 +229,20 @@ async def main():
         assert srv.load_arena(future) == ({}, [], 0)
         print("STORE_CORRUPT_OK")
 
+        # A torn history field is a torn file: the backup keeps the match log
+        # instead of the empty list being persisted over it (#2022).
+        good = {
+            "version": srv.ARENA_VERSION,
+            "ratings": {},
+            "history": [{"match_id": 7}],
+            "clamps": 0,
+        }
+        write_text(path + ".1", json.dumps(good))
+        write_text(path, json.dumps(dict(good, history=None)))
+        _, torn_history, _ = srv.load_arena(path)
+        assert torn_history == [{"match_id": 7}], torn_history
+        print("TORN_HISTORY_RECOVERS_OK")
+
         # --- Non-finite stored values cost their field, not the startup ---
         # json.load accepts NaN and Infinity, so a bad file reaches the
         # normalizer as floats; int(nan) raises and an inf rating would win

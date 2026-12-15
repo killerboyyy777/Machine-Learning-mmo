@@ -80,6 +80,11 @@ def test_oversized_player_metadata(tmp):
 
 def test_non_list_companions(tmp):
     path = os.path.join(tmp, "companions.json")
+    good = {
+        "version": srv.COMPANION_VERSION,
+        "players": {"alice": {"companions": [_rec()], "active": 0}},
+    }
+    _write(path + ".1", good)
     _write(
         path,
         {
@@ -91,7 +96,13 @@ def test_non_list_companions(tmp):
             },
         },
     )
-    assert set(srv.load_companions(path)) == {"alice"}
+    # A torn roster is a torn file: loading it as empty would let the next
+    # save persist the loss over the readable backup (#2020).
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        loaded = srv.load_companions(path)
+    assert set(loaded) == {"alice"}, loaded
+    assert "trying backup" in out.getvalue(), out.getvalue()
     print("COMPANION_NON_LIST_OK")
 
 

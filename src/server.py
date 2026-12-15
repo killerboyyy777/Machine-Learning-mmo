@@ -2778,6 +2778,14 @@ def _decode_companions(data, source, path):
             break
         if not isinstance(row, dict):
             continue
+        if "companions" in row and not isinstance(row["companions"], list):
+            # A torn roster would load as empty and the next save would
+            # persist that over the readable backup (#2020).
+            print(
+                f"Warning: {os.path.basename(source)} player {key!r} companions "
+                "has the wrong type; trying backup"
+            )
+            return durable_state.RETRY
         raw_companions = row.get("companions")
         if not isinstance(raw_companions, list):
             continue
@@ -4097,6 +4105,7 @@ def _decode_guilds(data, source, path):
         return durable_state.RETRY
     guilds = {}
     duplicates = []
+    torn_members = []
     raw_guilds = data.get("guilds")
     if isinstance(raw_guilds, dict):
         for key, rec in raw_guilds.items():
@@ -4106,6 +4115,16 @@ def _decode_guilds(data, source, path):
                 continue
             record = _normalize_guild_record(guild_id, rec)
             if record is None:
+                continue
+            if (
+                isinstance(rec, dict)
+                and "members" in rec
+                and not isinstance(rec["members"], dict)
+            ):
+                # Kept, it would be a guild nobody can invite to or open, with
+                # its vault locked forever. Bank that vault like a duplicate
+                # row's and free the slot (#2023).
+                torn_members.append(record)
                 continue
             if guild_id in guilds:
                 # The first key wins. The later record is cleaned from
@@ -4118,6 +4137,11 @@ def _decode_guilds(data, source, path):
         print(
             f"Warning: {os.path.basename(source)} has guild keys that "
             f"normalize to the same id; keeping the first row and banking the rest"
+        )
+    if torn_members:
+        print(
+            f"Warning: {os.path.basename(source)} has guild rows with a torn "
+            "members map; banking their vaults"
         )
     raw_tombstones = data.get("tombstones")
     tombstones = []
@@ -4192,11 +4216,11 @@ def _decode_guilds(data, source, path):
         if isinstance(gold, (int, float)) and not isinstance(gold, bool) and gold >= 0:
             GUILD_GOLD_TRANSFERRED = gold
     recovery = None
-    if duplicates:
+    if duplicates or torn_members:
         clean = dict(data)
         clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
         # An identical row is the same persisted vault, not a second one.
-        rows = _distinct_recovery(duplicates, guilds)
+        rows = _distinct_recovery(duplicates + torn_members, guilds)
         recovery = _journaled_recovery(
             "guilds",
             source,
@@ -17125,6 +17149,10 @@ def _decode_arena(data, source, path):
                 continue
             ratings[folded] = row
     raw_history = data.get("history")
+    if _torn_collection(data, "history", list, source):
+        # Coercing it to [] would let the next save persist the empty
+        # history over the readable backup (#2022).
+        return durable_state.RETRY
     history = (
         [row for row in raw_history if isinstance(row, dict)][-ARENA_HISTORY_MAX:]
         if isinstance(raw_history, list)
