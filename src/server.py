@@ -10,6 +10,7 @@ import copy
 import glob
 import hashlib
 import hmac
+import ipaddress
 import itertools
 import json
 import math
@@ -18946,9 +18947,12 @@ def _loopback_peer(host):
     text = text.removesuffix(".")
     if text == "localhost":
         return True
-    if ":" in text:
-        return text in ("::1", "0:0:0:0:0:0:0:1")
-    return text.startswith("127.") and text.count(".") == 3
+    try:
+        # Parse, never prefix-match: "127.0.evil.com" starts with 127. but is
+        # an attacker-owned name, and Host/Origin feed this a hostname.
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
 
 
 def _loopback_origin(origin, port=None):
@@ -19244,16 +19248,18 @@ def _train_payload():
 
 def _trainers_payload(peer):
     """Schema, presets and pickable checkpoints for the Start Training panel."""
-    root = dirname(abspath(__file__))
+    package_root = dirname(abspath(__file__))
     payload = {"editable": bool(_loopback_peer(peer)), "ws_url": _train_ws_url()}
     try:
-        if join(root, "ml") not in sys.path:
-            sys.path.insert(0, join(root, "ml"))
+        if join(package_root, "ml") not in sys.path:
+            sys.path.insert(0, join(package_root, "ml"))
         import launcher
 
         payload.update(launcher.describe())
         payload["defaults"] = launcher.defaults()
-        payload["checkpoints"] = launcher.checkpoints(root)
+        # Checkpoints are caller state, not package state: a wheel install
+        # must not look for or write them inside site-packages (#1866).
+        payload["checkpoints"] = launcher.checkpoints(DATA_DIR)
     except Exception:  # noqa: BLE001 - the panel degrades instead of 500ing
         payload["error"] = "launcher unavailable"
     return payload
@@ -19264,19 +19270,21 @@ def _train_start(body):
     global _train_proc, _train_meta
     if not isinstance(body, dict):
         return 400, {"ok": False, "error": "body must be a JSON object"}
-    root = dirname(abspath(__file__))
+    package_root = dirname(abspath(__file__))
     try:
-        if join(root, "ml") not in sys.path:
-            sys.path.insert(0, join(root, "ml"))
+        if join(package_root, "ml") not in sys.path:
+            sys.path.insert(0, join(package_root, "ml"))
         import launcher
     except ImportError:
         return 500, {"ok": False, "error": "launcher unavailable"}
 
-    values, error = launcher.validate(body, root)
+    # Weights and cwd are caller state: a wheel install must not write into
+    # site-packages, so only the trainer script resolves against the package.
+    values, error = launcher.validate(body, DATA_DIR)
     if error:
         return 400, {"ok": False, "error": error}
 
-    argv = launcher.build_argv(values, root, _train_ws_url())
+    argv = launcher.build_argv(values, package_root, _train_ws_url())
     script = argv[0]
     if not os.path.exists(script):
         return 500, {"ok": False, "error": "trainer script not found"}
@@ -19289,7 +19297,7 @@ def _train_start(body):
                 "status": _train_payload(),
             }
         popen_kwargs = {
-            "cwd": root,
+            "cwd": DATA_DIR,
             # Detach the child's stdio from the server: a chatty trainer would
             # otherwise spam the server log, and under a piped stdout (CI,
             # systemd) a full pipe buffer would stall the trainer mid-run.
@@ -19649,8 +19657,18 @@ def start_dashboard():
                 # parsed as the next request.
                 self.close_connection = True
                 return None, "chunked bodies are not supported"
+            lengths = [
+                value
+                for name, value in self.headers.items()
+                if name.lower() == "content-length"
+            ]
+            if len(set(lengths)) > 1:
+                # Two different lengths make the message boundary ambiguous
+                # (RFC 9112 6.3); a proxy may honour the other one (#1871).
+                self.close_connection = True
+                return None, "conflicting Content-Length"
             try:
-                length = int(self.headers.get("Content-Length") or 0)
+                length = int(lengths[0]) if lengths else 0
             except (TypeError, ValueError):
                 self.close_connection = True
                 return None, "bad Content-Length"

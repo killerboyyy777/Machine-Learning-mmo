@@ -871,6 +871,50 @@ def training_launch_check(folder):
         assert ROOT not in json.dumps(payload), "training payload leaks a host path"
     assert loop["ws_url"].startswith("ws://") and loop["presets"], loop
 
+    # --- #1866: training state lives under DATA_DIR, not the package --------
+    with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as pkg:
+        os.makedirs(os.path.join(pkg, "torch_agents"))
+        open(os.path.join(pkg, "torch_agents", "ml_farm_weights.pt"), "wb").close()
+        open(os.path.join(pkg, "torch_agents", "torch_farm.py"), "wb").close()
+        os.makedirs(os.path.join(data, "torch_agents"))
+        open(os.path.join(data, "torch_agents", "picked.pt"), "wb").close()
+        saved_state = (srv.DATA_DIR, srv.__file__, srv.subprocess.Popen)
+        saved_train = (srv._train_proc, srv._train_meta)
+        seen = {}
+
+        class RootProc:
+            pid = 5151
+            returncode = None
+
+            def poll(self):
+                return None
+
+        def fake_root_popen(argv, **kwargs):
+            seen["argv"], seen["kwargs"] = argv, kwargs
+            return RootProc()
+
+        try:
+            srv.DATA_DIR = data
+            srv.__file__ = os.path.join(pkg, "server.py")
+            srv._train_proc, srv._train_meta = None, {}
+            payload = srv._trainers_payload("127.0.0.1")
+            names = [item["name"] for item in payload["checkpoints"]]
+            assert "picked.pt" in names, names
+            assert "ml_farm_weights.pt" not in names, names
+            srv.subprocess.Popen = fake_root_popen
+            code, body = srv._train_start({})
+            assert code == 200, (code, body)
+            assert seen["kwargs"]["cwd"] == data, seen["kwargs"]
+            for flag in ("--weights", "--best-weights"):
+                value = seen["argv"][seen["argv"].index(flag) + 1]
+                assert os.path.normcase(
+                    os.path.commonpath([value, data])
+                ) == os.path.normcase(data), (flag, value)
+        finally:
+            srv.DATA_DIR, srv.__file__, srv.subprocess.Popen = saved_state
+            srv._train_proc, srv._train_meta = saved_train
+    print("TRAIN_STATE_ROOT_OK")
+
     # --- the process lifecycle, against a mocked Popen ----------------------
     # Real spawn/exit is proven live; here we pin the state machine and the two
     # safety properties the review measured: the child must not share the
