@@ -751,6 +751,54 @@ if HAVE_TORCH:
         fresh.update_rnd(torch.zeros(4, OBS_SIZE))
         print("OPTIMIZER_GROUP_KEYS_OK")
 
+    def test_optimizer_group_unusable_value_is_replaced(tmp):
+        # #2036: a None value survived setdefault and crashed the next update;
+        # a tuple param_groups skipped reconciliation and raised KeyError.
+        agent = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        payload = checkpoint._payload(agent)
+        main_state = payload["optimizer_state_dict"]
+        main_group = dict(main_state["param_groups"][0])
+        main_group["lr"] = None
+        main_group["betas"] = (None, 0.999)
+        payload["optimizer_state_dict"] = {
+            "state": main_state["state"],
+            "param_groups": [main_group],
+        }
+        rnd_state = payload["rnd_opt_state_dict"]
+        rnd_group = dict(rnd_state["param_groups"][0])
+        rnd_group.pop("lr")
+        payload["rnd_opt_state_dict"] = {
+            "state": rnd_state["state"],
+            "param_groups": tuple([rnd_group]),
+        }
+        path = os.path.join(tmp, "unusable.pt")
+        torch.save(payload, path)
+        fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        assert checkpoint.load(fresh, path)
+        assert fresh.optimizer.param_groups[0]["lr"] == (
+            agent.optimizer.param_groups[0]["lr"]
+        )
+        assert fresh.optimizer.param_groups[0]["betas"] == (
+            agent.optimizer.param_groups[0]["betas"]
+        )
+        assert (
+            fresh.rnd_opt.param_groups[0]["lr"] == agent.rnd_opt.param_groups[0]["lr"]
+        )
+        for _ in range(16):
+            fresh.store(
+                {
+                    "state": [0.1] * OBS_SIZE,
+                    "action": 0,
+                    "reward": 1.0,
+                    "next_state": [0.1] * OBS_SIZE,
+                    "next_mask": [1] * N_ACTIONS,
+                    "done": False,
+                }
+            )
+        fresh.learn()
+        assert fresh.learn_step > 0, "learn did not reach the optimizer"
+        print("OPTIMIZER_GROUP_VALUES_OK")
+
     def test_optional_metadata_does_not_discard_checkpoint(tmp):
         """#1945/#1946: a warning-only field must not reset the agent."""
         source = _matrix_agent()
@@ -839,5 +887,6 @@ with tempfile.TemporaryDirectory() as folder:
         test_legacy_json_resume_with_torch(folder)
         test_failed_load_leaves_agent_untouched(folder)
         test_optimizer_group_missing_key_is_filled(folder)
+        test_optimizer_group_unusable_value_is_replaced(folder)
         test_optional_metadata_does_not_discard_checkpoint(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
