@@ -1620,6 +1620,23 @@ def test_scale_evidence_cli_writes_json():
     print("SCALE_EVIDENCE_CLI_OK")
 
 
+def test_farm_defaults_live_in_data_dir():
+    """#1799: farm weights default beside the server's data, not the package."""
+    from unittest.mock import patch
+
+    from server import DATA_DIR
+    from torch_farm import parse_args
+
+    with patch.object(sys, "argv", ["torch_farm.py"]):
+        args = parse_args()
+    data = os.path.abspath(DATA_DIR)
+    assert os.path.dirname(os.path.abspath(args.weights)) == data, args.weights
+    assert (
+        os.path.dirname(os.path.abspath(args.best_weights)) == data
+    ), args.best_weights
+    print("FARM_DEFAULTS_DATA_DIR_OK")
+
+
 def main():
     test_default_path_ignores_torchrun_env()
     test_enabled_rank_derivation()
@@ -1653,6 +1670,7 @@ def main():
         test_sidecar_ahead_by_lost_steps_resumes_one_budget()
         test_small_step_budgets_stop_instead_of_running_forever()
         test_small_distributed_steps_rejected_by_cli()
+        test_farm_defaults_live_in_data_dir()
         test_non_primary_best_score_is_saved_by_rank_zero()
         test_misaligned_shutdown_still_saves_checkpoint()
         test_final_step_best_is_flushed_in_distributed_mode()

@@ -279,6 +279,15 @@ def torch_transactional_load_check(folder):
     torch.save(dict(good, training_steps="not-an-int"), bad_meta)
     assert not agent.load_weights(bad_meta)
     _assert_torch_state_equal(agent, before)
+
+    # A saved negative variance is refused, not loaded into a later crash.
+    for bad_value in (-1.0, float("nan"), float("inf")):
+        bad_rnd = os.path.join(folder, f"transactional-bad-rnd-{bad_value}.pt")
+        torch.save(dict(good, rnd_var=bad_value), bad_rnd)
+        assert agent.load_weights(bad_rnd)
+        assert agent._rnd_var == 1.0, (bad_value, agent._rnd_var)
+        assert isinstance(agent.rnd_bonus([0.0] * OBS_SIZE), float)
+    print("TORCH_BAD_RND_VAR_OK")
     print("TORCH_TRANSACTIONAL_LOAD_OK")
 
 

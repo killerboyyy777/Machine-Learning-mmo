@@ -74,6 +74,8 @@ def _load_agent(policy, checkpoint, her=False):
     so the caller stops instead of evaluating random weights.
     """
     if policy == "linear":
+        if her:
+            raise ValueError("--her needs --policy torch")
         from ml.ml_client import LinearQAgent
         from ml.ml_env import N_ACTIONS, OBS_SIZE
 
@@ -419,6 +421,10 @@ def main():
     args = p.parse_args()
     if args.seeds < 1:
         p.error("--seeds must be >= 1")
+    if args.her and args.policy != "torch":
+        # The linear policy has no goal input; a record saying her: true
+        # would describe conditioning that never happened (#1791).
+        p.error("--her needs --policy torch")
 
     seeds = list(range(args.seeds))
     print(

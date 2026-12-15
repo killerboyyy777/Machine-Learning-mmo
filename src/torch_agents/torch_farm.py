@@ -788,16 +788,10 @@ def parse_args():
             compile_formula(args.reward_formula)
         except RewardFormulaError as e:
             parser.error(f"--reward-formula: {e}")
-    here = os.path.dirname(os.path.abspath(__file__))
-    args.weights = (
-        os.path.abspath(args.weights)
-        if args.weights
-        else os.path.join(here, checkpoint.FARM_WEIGHTS_NAME)
-    )
+    farm_weights, farm_best = checkpoint.default_farm_paths()
+    args.weights = os.path.abspath(args.weights) if args.weights else farm_weights
     args.best_weights = (
-        os.path.abspath(args.best_weights)
-        if args.best_weights
-        else os.path.join(here, checkpoint.FARM_BEST_NAME)
+        os.path.abspath(args.best_weights) if args.best_weights else farm_best
     )
     # Seed before any network is built: torch_farm constructs the shared DQN
     # from args, so seeding after main_async would be one init too late.

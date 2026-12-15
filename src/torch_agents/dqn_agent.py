@@ -428,7 +428,9 @@ class TorchDQNAgent:
         raw = float(self._rnd_error(x).item())
         self._rnd_mean += self.rnd_ema * (raw - self._rnd_mean)
         self._rnd_var += self.rnd_ema * ((raw - self._rnd_mean) ** 2 - self._rnd_var)
-        std = max(1e-4, self._rnd_var**0.5)
+        # Cancellation (or an old checkpoint) can push the running variance
+        # below zero, where the square root is complex (#1790).
+        std = max(1e-4, max(0.0, self._rnd_var) ** 0.5)
         return max(0.0, (raw - self._rnd_mean) / std)
 
     def update_rnd(self, states: torch.Tensor) -> float:
@@ -445,12 +447,16 @@ class TorchDQNAgent:
 
     def store(self, transition: dict) -> None:
         old = self.replay[self.replay_idx]
-        if old is not None:
+        # The per-episode index only serves the HER rescan (#1623); keeping
+        # it on the default path costs an O(replay_size) shift per step
+        # (#1792).
+        if self.her and old is not None:
             self._episode_index_remove(old)
         self.replay[self.replay_idx] = transition
         self.replay_idx = (self.replay_idx + 1) % self.replay_size
         self.replay_filled = min(self.replay_filled + 1, self.replay_size)
-        self._episode_index_add(transition)
+        if self.her:
+            self._episode_index_add(transition)
 
     def _episode_index_add(self, transition):
         steps, items = self._episode_index.setdefault(

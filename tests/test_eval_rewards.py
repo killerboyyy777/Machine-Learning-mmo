@@ -277,6 +277,39 @@ def test_load_agent_refuses_unloaded_and_honors_her():
     print("EVAL_LOAD_GUARD_OK")
 
 
+def test_load_agent_rejects_her_for_linear():
+    """--her with the linear policy is refused, not silently ignored (#1791)."""
+    try:
+        ev._load_agent("linear", "whatever.json", her=True)
+    except ValueError as exc:
+        assert "--her needs --policy torch" in str(exc), exc
+    else:
+        raise AssertionError("linear + her must be refused")
+    print("EVAL_LINEAR_HER_REFUSED_OK")
+
+
+def test_main_rejects_her_for_linear():
+    """The CLI refuses --her with the linear policy (#1791)."""
+    saved_argv = sys.argv
+    sys.argv = [
+        "eval.py",
+        "--checkpoint",
+        "whatever.json",
+        "--policy",
+        "linear",
+        "--her",
+    ]
+    try:
+        ev.main()
+    except SystemExit as exc:
+        assert exc.code == 2, exc.code
+    else:
+        raise AssertionError("linear + --her must be refused by the CLI")
+    finally:
+        sys.argv = saved_argv
+    print("EVAL_CLI_LINEAR_HER_REFUSED_OK")
+
+
 def test_main_threads_her_to_evaluate():
     saved_eval = ev.evaluate
     saved_report = ev.report
@@ -396,6 +429,8 @@ if __name__ == "__main__":
     test_evaluate_collects_parallel_score_and_reward_lists()
     test_main_writes_rewards_and_formula_to_run_record()
     test_load_agent_refuses_unloaded_and_honors_her()
+    test_load_agent_rejects_her_for_linear()
+    test_main_rejects_her_for_linear()
     test_main_threads_her_to_evaluate()
     test_main_gives_champion_and_baseline_distinct_tags()
     test_evaluate_pairs_identical_goal_per_seed()

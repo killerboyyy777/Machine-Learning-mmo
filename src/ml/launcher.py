@@ -39,8 +39,10 @@ from os.path import (
 TRAINER = "torch_farm"
 TRAINER_SCRIPT = ("torch_agents", "torch_farm.py")
 
-# Must match torch_farm.py's own fallback names, or a dashboard fleet and a
-# CLI fleet write different files and cannot resume each other by default.
+# The launch panel's own checkpoint home, confined to the repo allowlist
+# below because --weights is overwritten on save. torch_farm.py falls back
+# to DATA_DIR when no --weights is given (#1799), so a dashboard fleet and a
+# CLI fleet share files only through an explicit --weights.
 DEFAULT_WEIGHTS = join("torch_agents", "ml_farm_weights.pt")
 DEFAULT_BEST_WEIGHTS = join("torch_agents", "ml_farm_best.pt")
 
