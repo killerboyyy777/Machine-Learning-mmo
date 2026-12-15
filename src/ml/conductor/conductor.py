@@ -275,7 +275,8 @@ class Conductor:
         if saved:
             if self._watcher is not None:
                 self._watcher.note_write(entry.checkpoint_path)
-            self.metrics.log(
+            self._log_metric(
+                self.metrics.log,
                 "pbt_checkpoint",
                 agent_id=agent_id,
                 path=entry.checkpoint_path,
@@ -556,7 +557,9 @@ class Conductor:
         self.churn.seed_lifetime(agent_id)
         if not await self._maybe_start(agent_id, episode_offset=entry.episodes):
             return True
-        self.metrics.log_agent_spawn(agent_id, entry.agent_type, entry.branch)
+        self._log_metric(
+            self.metrics.log_agent_spawn, agent_id, entry.agent_type, entry.branch
+        )
         self.mixer.assign_one(agent_id)
         if not entry.checkpoint_path or not Path(entry.checkpoint_path).is_file():
             return True
@@ -597,14 +600,16 @@ class Conductor:
                 if self.registry.refresh_owner(self._owner_id) is False:
                     await self._reclaim_lease()
             except Exception as e:
-                self.metrics.log("owner_refresh_error", error=str(e)[-300:])
+                self._log_metric(
+                    self.metrics.log, "owner_refresh_error", error=str(e)[-300:]
+                )
 
     async def _reclaim_lease(self):
         """After a lapsed lease, keep only rows no peer has claimed."""
         for agent_id in list(self._agent_slots):
             if self.registry.claim_agent(agent_id, self._owner_id):
                 continue
-            self.metrics.log("owner_lost", agent_id=agent_id)
+            self._log_metric(self.metrics.log, "owner_lost", agent_id=agent_id)
             try:
                 await self.supervisor.stop_agent(agent_id)
             finally:
@@ -634,7 +639,9 @@ class Conductor:
         try:
             changed = self._watcher.poll()
         except Exception as e:
-            self.metrics.log("checkpoint_reload_error", error=str(e)[-300:])
+            self._log_metric(
+                self.metrics.log, "checkpoint_reload_error", error=str(e)[-300:]
+            )
             return
         for path, digest in changed:
             applied = True
@@ -664,7 +671,8 @@ class Conductor:
                         restarted = await self.supervisor.restart_agent(entry.agent_id)
                 except Exception as e:
                     applied = False
-                    self.metrics.log(
+                    self._log_metric(
+                        self.metrics.log,
                         "checkpoint_reload_error",
                         agent_id=entry.agent_id,
                         path=path,
@@ -673,7 +681,8 @@ class Conductor:
                     continue
                 if not restarted:
                     applied = False
-                self.metrics.log(
+                self._log_metric(
+                    self.metrics.log,
                     "checkpoint_reload",
                     agent_id=entry.agent_id,
                     path=path,
@@ -691,6 +700,18 @@ class Conductor:
                 # The watcher already committed this file as seen; put it
                 # back so the next poll retries the refused restart (#1353).
                 self._watcher.requeue(path)
+
+    def _log_metric(self, write, *args, **kwargs):
+        """Write one metric event, ignoring a failing writer.
+
+        A full disk, a permission error or a rotated segment held open
+        must not end the run: buffered events stay for a later retry, and
+        teardown already treats the writer as best effort (#1949, #1953).
+        """
+        try:
+            return write(*args, **kwargs)
+        except Exception:
+            return None
 
     async def run(self, duration_seconds=3600, wave_size=10, wave_delay=5.0):
         """Run the conductor for a fixed duration.
@@ -795,13 +816,20 @@ class Conductor:
             # Log + assign only for agents that actually started
             # (_maybe_start kills failed starts outright, #230).
             if entry and await self._maybe_start(agent_id):
-                self.metrics.log_agent_spawn(agent_id, entry.agent_type, entry.branch)
+                self._log_metric(
+                    self.metrics.log_agent_spawn,
+                    agent_id,
+                    entry.agent_type,
+                    entry.branch,
+                )
                 self.mixer.assign_one(agent_id)
             wave_count += 1
             if wave_count % wave_size == 0:
                 alive = len(self.registry.alive_agents())
                 print(f"[conductor] Wave complete: {alive}/{target} agents alive")
-                self.metrics.log_wave(wave_count // wave_size, wave_size, alive)
+                self._log_metric(
+                    self.metrics.log_wave, wave_count // wave_size, wave_size, alive
+                )
                 if self.structured_log is not None:
                     self.structured_log.log(
                         "wave",
@@ -849,7 +877,9 @@ class Conductor:
                 try:
                     await self._retry_unclaimed()
                 except Exception as e:
-                    self.metrics.log("resume_retry_error", error=str(e)[-300:])
+                    self._log_metric(
+                        self.metrics.log, "resume_retry_error", error=str(e)[-300:]
+                    )
                 last_retry = now
 
             if not track_only:
@@ -858,8 +888,11 @@ class Conductor:
                 for aid in arrived:
                     entry = self.registry.get(aid)
                     if entry and await self._maybe_start(aid):
-                        self.metrics.log_agent_spawn(
-                            aid, entry.agent_type, entry.branch
+                        self._log_metric(
+                            self.metrics.log_agent_spawn,
+                            aid,
+                            entry.agent_type,
+                            entry.branch,
                         )
                         self.mixer.assign_one(aid)
 
@@ -870,9 +903,10 @@ class Conductor:
                 moves = self.mixer.rebalance()
                 if moves:
                     applied = await self._apply_moves(moves)
-                    self.metrics.log_rebalance(moves)
+                    self._log_metric(self.metrics.log_rebalance, moves)
                     if applied:
-                        self.metrics.log(
+                        self._log_metric(
+                            self.metrics.log,
                             "rebalance_applied",
                             moves=[
                                 {"agent": a, "from": f, "to": t} for a, f, t in applied

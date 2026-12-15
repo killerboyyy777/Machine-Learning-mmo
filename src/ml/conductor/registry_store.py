@@ -17,7 +17,16 @@ _WINDOWS_DEVICE_NAMES = frozenset(
     ["con", "prn", "aux", "nul"]
     + [f"com{index}" for index in range(1, 10)]
     + [f"lpt{index}" for index in range(1, 10)]
+    # Windows reserves the superscript 1-3 forms (COM\u00b9, LPT\u00b3, ...)
+    # as devices too (#2029).
+    + [f"com{suffix}" for suffix in "\u00b9\u00b2\u00b3"]
+    + [f"lpt{suffix}" for suffix in "\u00b9\u00b2\u00b3"]
 )
+
+# One lineage directory holds temp siblings named after it
+# (<id>.<pid>.<tid>.tmp), so a long id overruns the 255-unit Windows
+# component limit even when the registry tree is shallow (#2029).
+_MAX_AGENT_ID_LENGTH = 128
 
 # Characters Windows refuses in a file or directory name. A lineage
 # directory is named after the id, so an id with one can never be written
@@ -39,6 +48,8 @@ def is_safe_agent_id(agent_id):
     reserved too (#1943).
     """
     if not isinstance(agent_id, str) or not agent_id:
+        return False
+    if len(agent_id) > _MAX_AGENT_ID_LENGTH:
         return False
     if agent_id in (".", ".."):
         return False

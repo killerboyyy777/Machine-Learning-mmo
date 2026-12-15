@@ -598,6 +598,36 @@ async def _snapshot_error_does_not_end_run(tmpdir):
     print("CONDUCTOR_SNAPSHOT_ERROR_OK")
 
 
+async def _metrics_error_does_not_end_run(tmpdir):
+    """#2032: a failing metrics writer ends no run."""
+    base = os.path.join(tmpdir, "metrics-error")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    failures = []
+
+    def boom(*args, **kwargs):
+        failures.append(1)
+        raise OSError(28, "No space left on device")
+
+    cond.metrics.log = boom
+    await cond.run(duration_seconds=2, wave_size=1, wave_delay=0)
+    assert failures, "the metrics writer was never called"
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("CONDUCTOR_METRICS_ERROR_OK")
+
+
 async def _track_only_keeps_rows(tmpdir):
     """#1950: no slots means nothing is supervised, not that rows die."""
     base = os.path.join(tmpdir, "track-only")
@@ -675,6 +705,7 @@ async def main():
     await _conductor_second_run_restarts(tmpdir)
     await _conductor_snapshot_mid_run(tmpdir)
     await _snapshot_error_does_not_end_run(tmpdir)
+    await _metrics_error_does_not_end_run(tmpdir)
     await _track_only_keeps_rows(tmpdir)
     await _reap_precedes_arrivals(tmpdir)
 

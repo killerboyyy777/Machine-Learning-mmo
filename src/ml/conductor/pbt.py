@@ -19,6 +19,7 @@ import random
 import shutil
 
 from ml.ml_env import goal_reward
+from torch_agents.checkpoint import read_format_metadata
 
 # Hyperparameters the shipped plugins and trainers expose, with the range
 # that keeps them meaningful. A blind multiplicative step is how gamma=0.99
@@ -229,6 +230,25 @@ class PBTManager:
                 pass
             return False
 
+    def _same_checkpoint_format(self, winner_id, loser_id):
+        """False when both checkpoints are readable and their formats differ.
+
+        A PBT copy replaces the loser's file, so a winner saved under
+        another contract (HER on, another obs width) would leave the loser
+        unable to rebuild from what is now its own checkpoint (#2052). An
+        unreadable file is no evidence of a mismatch and keeps the copy.
+        """
+        winner = self.registry.get(winner_id)
+        loser = self.registry.get(loser_id)
+        if winner is None or loser is None:
+            return True
+        src, dst = winner.checkpoint_path, loser.checkpoint_path
+        if not src or not dst or not (os.path.isfile(src) and os.path.isfile(dst)):
+            return True
+        src_meta = read_format_metadata(src)
+        dst_meta = read_format_metadata(dst)
+        return src_meta is None or dst_meta is None or src_meta == dst_meta
+
     def step(self):
         """One exploit/explore round. Returns the list of exploit ops:
         [{"loser": id, "winner": id, "hparams": {...}, "weights_copied": bool}]."""
@@ -260,6 +280,11 @@ class PBTManager:
                 # A mixed population ranks across plugins, but copying a
                 # torch checkpoint onto a linear row (or back) corrupts the
                 # loser's file until its next save (#1951).
+                continue
+            if not self._same_checkpoint_format(winner_id, loser_id):
+                # Two torch rows can still carry incompatible contracts
+                # (#2052): the copy would overwrite the loser's checkpoint
+                # with one its plugin refuses.
                 continue
             new_hparams = self.mutate(winner["hparams"])
             copied = self._copy_weights(winner_id, loser_id)
