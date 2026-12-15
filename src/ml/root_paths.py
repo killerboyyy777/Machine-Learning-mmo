@@ -32,3 +32,12 @@ def asset_root():
     root = repo_root()
     src = os.path.join(root, "src")
     return src if os.path.isfile(os.path.join(src, "server.py")) else root
+
+
+def data_dir():
+    """Where mutable runtime files live: TEXTMMO_DATA_DIR or the cwd.
+
+    Never the installed package: a wheel in site-packages is read-only and a
+    pip upgrade deletes what a trainer wrote there (#1614, #1866, #1932).
+    """
+    return os.path.abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd())
