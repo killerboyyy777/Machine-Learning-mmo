@@ -2503,6 +2503,25 @@ def _torn_score_entry(entry, source, path):
     return retry
 
 
+def _backup_table(path, versions):
+    """The newest saved backup's mapping, or None when it is missing or torn.
+
+    A retry for a torn row is worth it only when a later generation can be
+    read: durable_state falls back to an empty state when every candidate
+    fails, which would cost the whole file instead of one field.
+    """
+    try:
+        with open(path + ".1", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") not in versions:
+        return None
+    return data
+
+
 def _decode_scores(data, source, path):
     entries = data.get("scores")
     if entries is None and "version" not in data:
@@ -2777,6 +2796,21 @@ def _decode_companions(data, source, path):
         if len(loaded) >= COMPANION_MAX_PLAYERS:
             break
         if not isinstance(row, dict):
+            continue
+        if "companions" in row and not isinstance(row["companions"], list):
+            # A torn roster would load as empty and the next save would
+            # persist that over the readable backup (#2020). A retry is only
+            # worth it when a later generation can be read; otherwise the
+            # row is dropped so the rest of the file survives.
+            retry = os.path.abspath(source) == os.path.abspath(path) and (
+                _backup_table(path, COMPANION_LOADABLE_VERSIONS) is not None
+            )
+            print(
+                f"Warning: {os.path.basename(source)} player {key!r} companions "
+                f"has the wrong type; {'trying backup' if retry else 'dropping it'}"
+            )
+            if retry:
+                return durable_state.RETRY
             continue
         raw_companions = row.get("companions")
         if not isinstance(raw_companions, list):
@@ -4097,6 +4131,7 @@ def _decode_guilds(data, source, path):
         return durable_state.RETRY
     guilds = {}
     duplicates = []
+    torn_members = []
     raw_guilds = data.get("guilds")
     if isinstance(raw_guilds, dict):
         for key, rec in raw_guilds.items():
@@ -4106,6 +4141,31 @@ def _decode_guilds(data, source, path):
                 continue
             record = _normalize_guild_record(guild_id, rec)
             if record is None:
+                continue
+            if (
+                isinstance(rec, dict)
+                and "members" in rec
+                and not isinstance(rec["members"], dict)
+            ):
+                # Kept, it would be a guild nobody can invite to or open, with
+                # its vault locked forever. Bank that vault like a duplicate
+                # row's and free the slot (#2023), but only when an owner
+                # resolves: deleting the row would delete the vault with it.
+                if _guild_recovery_owner(record):
+                    torn_members.append(record)
+                    continue
+                if guild_id in guilds:
+                    print(
+                        f"Warning: {os.path.basename(source)} guild {guild_id} has a "
+                        "torn members map, no founder and a kept id; its vault "
+                        "cannot be returned"
+                    )
+                    continue
+                print(
+                    f"Warning: {os.path.basename(source)} guild {guild_id} has a "
+                    "torn members map and no founder; keeping its vault"
+                )
+                guilds[guild_id] = record
                 continue
             if guild_id in guilds:
                 # The first key wins. The later record is cleaned from
@@ -4118,6 +4178,11 @@ def _decode_guilds(data, source, path):
         print(
             f"Warning: {os.path.basename(source)} has guild keys that "
             f"normalize to the same id; keeping the first row and banking the rest"
+        )
+    if torn_members:
+        print(
+            f"Warning: {os.path.basename(source)} has guild rows with a torn "
+            "members map; banking their vaults"
         )
     raw_tombstones = data.get("tombstones")
     tombstones = []
@@ -4192,11 +4257,11 @@ def _decode_guilds(data, source, path):
         if isinstance(gold, (int, float)) and not isinstance(gold, bool) and gold >= 0:
             GUILD_GOLD_TRANSFERRED = gold
     recovery = None
-    if duplicates:
+    if duplicates or torn_members:
         clean = dict(data)
         clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
         # An identical row is the same persisted vault, not a second one.
-        rows = _distinct_recovery(duplicates, guilds)
+        rows = _distinct_recovery(duplicates + torn_members, guilds)
         recovery = _journaled_recovery(
             "guilds",
             source,
@@ -17125,6 +17190,19 @@ def _decode_arena(data, source, path):
                 continue
             ratings[folded] = row
     raw_history = data.get("history")
+    if "version" in data and "history" in data and not isinstance(raw_history, list):
+        # Coercing it to [] would let the next save persist the empty
+        # history over the readable backup (#2022). Without a readable
+        # backup, keep the rest of the file and drop only the history.
+        retry = os.path.abspath(source) == os.path.abspath(path) and (
+            _backup_table(path, (ARENA_VERSION,)) is not None
+        )
+        print(
+            f"Warning: {os.path.basename(source)} history has the wrong type; "
+            f"{'trying backup' if retry else 'dropping it'}"
+        )
+        if retry:
+            return durable_state.RETRY
     history = (
         [row for row in raw_history if isinstance(row, dict)][-ARENA_HISTORY_MAX:]
         if isinstance(raw_history, list)
