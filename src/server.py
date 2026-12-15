@@ -8666,6 +8666,9 @@ async def cmd_attack(player, msg):
     # respawn_player restores HP only after its awaits; a dead player must
     # not re-enter here and charge the same death a second time (#893).
     if player.hp <= 0:
+        # The harness settles a command on a frame, so a silent return reads
+        # as a timeout after a hit that never happened (#1771).
+        await send(player, {"type": "error", "text": "You are dead."})
         return
     target_name = msg.get("target", "")
     npc = find_npc_in_room(player.room, target_name)

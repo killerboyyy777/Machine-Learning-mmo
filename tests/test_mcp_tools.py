@@ -29,7 +29,7 @@ CALLS = {
     ),
     "game_attack": (
         {"target": "rat"},
-        ("attack", {"target": "rat"}, ("room", "stats", "death")),
+        ("attack", {"target": "rat"}, ("room", "stats", "death", "combat", "message")),
     ),
     "game_take": (
         {"item": "herb"},
