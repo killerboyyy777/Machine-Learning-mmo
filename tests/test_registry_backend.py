@@ -1056,6 +1056,92 @@ def test_redis_lineage_stays_inside(tmp):
     print("REDIS_LINEAGE_CONTAINMENT_OK")
 
 
+def test_lineage_copy_is_atomic(tmp):
+    """#1810: a torn copy cannot replace the last good lineage checkpoint."""
+    from ml.conductor import registry_store as store_mod
+
+    reg = Registry(os.path.join(tmp, "registry"), max_agents=5)
+    entry = reg.register("a", "linear", goal={"w_score": 1.0})
+    os.makedirs(os.path.dirname(entry.checkpoint_path), exist_ok=True)
+    with open(entry.checkpoint_path, "wb") as f:
+        f.write(b"v1-weights")
+    reg.save()
+    assert open(reg.load_lineage("a")["ckpt"], "rb").read() == b"v1-weights"
+
+    with open(entry.checkpoint_path, "wb") as f:
+        f.write(b"v2-weights-long")
+    real_copy = store_mod.shutil.copyfile
+
+    def torn_copy(src, dst):
+        with open(dst, "wb") as handle:
+            handle.write(b"v2")
+        raise OSError("simulated crash during copy")
+
+    store_mod.shutil.copyfile = torn_copy
+    try:
+        expect_raises(OSError, reg.save)
+    finally:
+        store_mod.shutil.copyfile = real_copy
+    lineage = reg.load_lineage("a")
+    assert open(lineage["ckpt"], "rb").read() == b"v1-weights"
+    leftovers = [
+        name
+        for name in os.listdir(os.path.dirname(lineage["ckpt"]))
+        if name.endswith(".tmp")
+    ]
+    assert leftovers == [], leftovers
+
+    os.remove(entry.checkpoint_path)
+    reg.save()
+    assert reg.load_lineage("a")["ckpt"] is None, "stale lineage copy kept"
+    print("LINEAGE_ATOMIC_OK")
+
+
+def test_windows_device_names_are_rejected(tmp):
+    """#1811: device names and trailing-dot aliases are not safe ids."""
+    from ml.conductor.registry_store import is_safe_agent_id
+
+    for bad in (
+        "con",
+        "CON",
+        "aux",
+        "nul",
+        "com1",
+        "lpt9",
+        "con.txt",
+        "a.",
+        "a ",
+        "a..",
+    ):
+        assert not is_safe_agent_id(bad), bad
+    for good in ("a", "con1", "console", "agent_1", "com10"):
+        assert is_safe_agent_id(good), good
+
+    base = os.path.join(tmp, "device")
+    os.makedirs(base)
+    row = {
+        "agent_id": "con",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 1,
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    keeper = dict(row, agent_id="keeper")
+    with open(os.path.join(base, "registry.json"), "w") as f:
+        json.dump({"agents": [row, keeper]}, f)
+    reg = Registry(base, max_agents=5)
+    reg.load()
+    assert [entry.agent_id for entry in reg.alive_agents()] == ["keeper"]
+    reg.save()
+
+    reg2 = Registry(os.path.join(tmp, "alias"), max_agents=5)
+    reg2.register("a", "linear", goal={"w_score": 1.0})
+    expect_raises(ValueError, lambda: reg2.register("a.", "linear"))
+    print("WINDOWS_DEVICE_NAMES_OK")
+
+
 def _reset_shapes():
     """Registry shapes that used to crash reset_state before load (#1277)."""
     return (
@@ -1367,6 +1453,8 @@ if __name__ == "__main__":
     test_decoder_rejects_unsafe_agent_id()
     test_file_backend_lineage_stays_inside(tempfile.mkdtemp())
     test_redis_lineage_stays_inside(tempfile.mkdtemp())
+    test_lineage_copy_is_atomic(tempfile.mkdtemp())
+    test_windows_device_names_are_rejected(tempfile.mkdtemp())
     test_reset_survives_torn_agent_shapes(tempfile.mkdtemp())
     test_conductor_reset_survives_torn_registry(tempfile.mkdtemp())
     test_shared_registry_resume_is_owned(tempfile.mkdtemp())
