@@ -463,7 +463,12 @@ class Conductor:
             if not restarted:
                 self._agent_slots.pop(aid, None)
                 self.mixer.remove_agent(aid)
-                self.mixer.assign_one(aid, floor=old)
+                entry = self.registry.get(aid)
+                if entry is not None and entry.alive:
+                    # Restore the old floor only while the agent still exists:
+                    # a failed relaunch retires its entry, and re-adding it
+                    # would keep a dead id on a floor forever.
+                    self.mixer.assign_one(aid, floor=old)
                 continue
             self.mixer.remove_agent(aid)
             self.mixer.assign_one(aid, floor=new)

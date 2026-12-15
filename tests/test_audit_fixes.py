@@ -355,7 +355,7 @@ def test_failed_move_rolls_back():
         moves = cond.mixer.rebalance()
         assert len(moves) == 1, moves
         assert cond.mixer._floor_agents != before
-        cond.registry.mark_dead(moves[0][0])
+        cond.supervisor._drop_specs((moves[0][0],))
         assert await cond._apply_moves(moves) == []
         assert cond.mixer._floor_agents == before
         assert len(envs) == 4
@@ -363,6 +363,40 @@ def test_failed_move_rolls_back():
 
     asyncio.run(scenario())
     print("FAILED_MOVE_ROLLBACK_OK")
+
+
+def test_failed_restart_drops_dead_agent():
+    """A failed restart must not keep a dead, taskless agent on a floor."""
+    fail = {"on": False}
+
+    def make_env(aid):
+        if fail["on"]:
+            raise RuntimeError("spawn failed")
+        return _StepEnv()
+
+    cond = Conductor(
+        _tmp("rollback-dead"),
+        max_agents=4,
+        resume=False,
+        floors=["f1", "f2"],
+        runners=[{"env_factory": make_env, "policy_fn": lambda o, a: 0}],
+    )
+
+    async def scenario():
+        for aid in ("d1", "d2"):
+            cond.registry.register(aid, "linear")
+            assert await cond._maybe_start(aid)
+        cond.mixer._floor_agents["f1"] = ["d1"]
+        cond.mixer._floor_agents["f2"] = ["d2"]
+        fail["on"] = True
+        assert await cond._apply_moves([("d1", "f1", "f2")]) == []
+        ids = [aid for agents in cond.mixer._floor_agents.values() for aid in agents]
+        await cond.supervisor.stop_all()
+        return ids
+
+    ids = asyncio.run(scenario())
+    assert "d1" not in ids, ids
+    print("FAILED_RESTART_DROPS_DEAD_AGENT_OK")
 
 
 def test_rebalance_survives_non_finite_reward():
@@ -387,4 +421,5 @@ if __name__ == "__main__":
     test_torch_mask_batch_compat()
     test_rebalance_moves_are_applied()
     test_failed_move_rolls_back()
+    test_failed_restart_drops_dead_agent()
     print("ALL_AUDIT_FIXES_OK")
