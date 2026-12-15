@@ -12,14 +12,30 @@ import shutil
 from pathlib import Path
 
 
+_WINDOWS_DEVICE_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{index}" for index in range(1, 10)]
+    + [f"lpt{index}" for index in range(1, 10)]
+)
+
+
 def is_safe_agent_id(agent_id):
-    """True when an id is one path component that cannot escape a directory."""
-    return (
-        isinstance(agent_id, str)
-        and bool(agent_id)
-        and agent_id not in (".", "..")
-        and not any(char in agent_id for char in ("/", "\\", ":", "\0"))
-    )
+    """True when an id is one path component that cannot escape a directory.
+
+    Windows also refuses its device names (with or without an extension)
+    and strips a trailing dot or space, so those forms would crash a
+    lineage write or alias another agent's directory (#1811).
+    """
+    if not isinstance(agent_id, str) or not agent_id:
+        return False
+    if agent_id in (".", ".."):
+        return False
+    if any(char in agent_id for char in ("/", "\\", ":", "\0")):
+        return False
+    if agent_id != agent_id.rstrip(" ."):
+        return False
+    base = agent_id.split(".")[0].rstrip(" ")
+    return base.lower() not in _WINDOWS_DEVICE_NAMES
 
 
 def lineage_dir(base_dir, agent_id):
@@ -118,17 +134,33 @@ class RegistryStore:
     def save_lineage(self, agent_id, goal=None, parent_id=None, checkpoint_path=None):
         """Write one lineage record: goal, parent link and checkpoint copy.
 
-        Overwrites in place, so each lineage holds the latest snapshot only.
+        Every file lands through a temp file and a rename, so a crash keeps
+        the previous complete record instead of a torn one (#1810). A
+        checkpoint that vanished since the row was read clears the stale
+        copy instead of keeping it forever.
         """
         d = self.lineage_dir(agent_id)
         d.mkdir(parents=True, exist_ok=True)
-        with open(d / "goal.json", "w") as f:
+        goal_tmp = d / "goal.json.tmp"
+        with open(goal_tmp, "w") as f:
             json.dump(goal or {}, f, indent=2)
-        with open(d / "parent_id", "w") as f:
+        os.replace(goal_tmp, d / "goal.json")
+        parent_tmp = d / "parent_id.tmp"
+        with open(parent_tmp, "w") as f:
             f.write(parent_id or "")
+        os.replace(parent_tmp, d / "parent_id")
         ckpt = self._contained_checkpoint(checkpoint_path)
-        if ckpt is not None and ckpt.is_file():
-            shutil.copyfile(ckpt, d / "ckpt")
+        if ckpt is None:
+            return
+        if not ckpt.is_file():
+            try:
+                os.remove(d / "ckpt")
+            except OSError:
+                pass
+            return
+        ckpt_tmp = d / "ckpt.tmp"
+        shutil.copyfile(ckpt, ckpt_tmp)
+        os.replace(ckpt_tmp, d / "ckpt")
 
     def load_lineage(self, agent_id):
         """Read back a lineage record, or None when there is none."""
