@@ -5,8 +5,9 @@ on:
     # agent/**: contributor pushes otherwise trigger nothing (push CI
     # reads workflow files from the pushed branch, and agent branches
     # predate every CI addition). fix/** added 09-27: seat fix branches
-    # had zero CI signal.
-    branches: [master, "review/**", "agent/**", "fix/**", "test/**"]
+    # had zero CI signal. feature/** is the other prefix CONTRIBUTING.md
+    # recommends (#2135).
+    branches: [master, "review/**", "agent/**", "fix/**", "test/**", "feature/**"]
   pull_request:
     branches: [master]
   # release.yml calls this workflow on v* tags so a tag runs the same suite as

@@ -5,7 +5,7 @@ on:
     # Mirror tests.yml: agent/review pushes otherwise get no CI signal
     # (push CI reads workflow files from the pushed branch). fix/**
     # added 09-27 for seat fix branches.
-    branches: [master, "review/**", "agent/**", "fix/**", "test/**"]
+    branches: [master, "review/**", "agent/**", "fix/**", "test/**", "feature/**"]
   pull_request:
     branches: [master]
   schedule:
