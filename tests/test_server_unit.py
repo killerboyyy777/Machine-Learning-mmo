@@ -3174,8 +3174,9 @@ async def main():
     unplayer(damp)
     print("DAMPEN_OK")
 
-    # --- Floor-1 reset farming delay (#195.2): leaving an uncleared
-    # descent stamps re-entry delay; cleared/unstamped leaves don't.
+    # --- Floor-1 reset farming delay (#195.2): leaving a descent stamps
+    # re-entry delay; a party with no dungeon stamps nothing. A cleared
+    # instance stamps too (#2170).
     farmer = mkplayer("Farmer", 60006, room="graveyard")
     await srv._enter_dungeon(farmer)
     assert srv.dungeon_for_room(farmer.room) is not None
@@ -3252,6 +3253,32 @@ async def main():
             srv._delete_party(p)
     unplayer(reentry)
     print("REENTER_DELAY_RESET_OK")
+
+    # --- A cleared floor stamps on leave too (#2170): the instance has no
+    # live guards left, but leaving still deletes it and the next entry mints
+    # a fresh rewarded Floor 1.
+    refarm = mkplayer("Refarm", 60026, hp=200, max_hp=200, room="graveyard")
+    await srv._enter_dungeon(refarm)
+    for _ in range(60):
+        guard = next((g for g in srv.npcs_in_room(refarm.room) if g["alive"]), None)
+        if guard is None:
+            break
+        await srv.cmd_attack(refarm, {"target": guard["id"]})
+    assert not any(g["alive"] for g in srv.npcs_in_room(refarm.room))
+    await srv.cmd_party_leave(refarm, {})
+    rfarm = srv.get_score_entry("Refarm")
+    assert rfarm.get("dungeon_left_ts", 0) > 0, "cleared leave must stamp"
+    room_before = refarm.room
+    await srv._enter_dungeon(refarm)
+    assert (
+        inbox[-1]["type"] == "error" and "archway rejects" in inbox[-1]["text"]
+    ), inbox[-1]
+    assert refarm.room == room_before
+    for p in list(srv.parties.values()):
+        if refarm.id in p.member_ids:
+            srv._delete_party(p)
+    unplayer(refarm)
+    print("CLEARED_LEAVE_STAMP_OK")
 
     # --- Disconnect stamps like leave (#195.2 review): quitting to title
     # with live guards in the instance delays re-entry after relog.
