@@ -6255,8 +6255,8 @@ def _refund_commission_row(row, claim=None):
         # The excess was never real escrow the command path could hold, so
         # say what is dropped instead of minting it.
         print(
-            f"Warning: commission #{row.get('id')} escrow {escrow} is past the "
-            f"cap; refunding {COMMISSION_MAX_GOLD}",
+            f"Warning: commission #{row.get('id')} escrow {str(escrow)[:40]} is "
+            f"past the cap; refunding {COMMISSION_MAX_GOLD}",
             flush=True,
         )
         escrow = COMMISSION_MAX_GOLD
@@ -8286,8 +8286,15 @@ def _treasury_refund(amount):
     global tax_treasury, tax_sunk_lifetime
     # A persisted amount past the double range would raise OverflowError in
     # round(); it cannot be real principal, so treat it as unusable.
-    amount = _finite_number(amount)
-    if amount is None or amount <= 0:
+    raw = amount
+    amount = _finite_number(raw)
+    if amount is None:
+        print(
+            f"Warning: treasury refund {str(raw)[:40]!r} is not a usable number",
+            flush=True,
+        )
+        return
+    if amount <= 0:
         return
     banked = min(amount, max(0.0, TREASURY_RESERVE - tax_treasury))
     sunk = round(amount - banked, 2)

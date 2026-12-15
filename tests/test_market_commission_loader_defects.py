@@ -462,13 +462,15 @@ def test_commission_refund_bound(tmp):
         805,
         poster="Guild",
         standing="rat",
-        reward_gold=srv.COMMISSION_MAX_GOLD + 1,
-        escrow=srv.COMMISSION_MAX_GOLD + 1,
+        reward_gold=10**400,
+        escrow=10**400,
     )
     _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [standing]})
     before = srv.tax_treasury
     assert srv.load_commissions(path) == {}
     assert srv.tax_treasury >= before
+    # The treasury helper itself never raises on a past-double amount.
+    srv._treasury_refund(10**400)
     print("COMMISSION_REFUND_BOUND_OK")
 
 
