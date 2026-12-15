@@ -1449,6 +1449,8 @@ class TextMMOEnv:
         # only refreshes when the next step's market_list reply lands, so
         # without this two cancels in a row target the same id (#1903).
         self._cancelled_order_ids = set()
+        # The last cancel sent, so the server's rejection can free it again.
+        self._last_cancel_id = None
         # Per-step death economics (#68). The server already sends the whole
         # accounting on the death event; the env read only the counter, so a
         # formula had no way to ask what a death cost.
@@ -1768,6 +1770,13 @@ class TextMMOEnv:
             self._pending_xp_lost += _as_float(event.get("xp_lost"))
         elif t == "error":
             text = event.get("text", "")
+            if self._last_cancel_id is not None and (
+                "No order #" in text or "Bids are managed" in text
+            ):
+                # The server refused the cancel, so the order is still
+                # listed and must stay cancelable (#1971).
+                self._cancelled_order_ids.discard(self._last_cancel_id)
+                self._last_cancel_id = None
             if "Login rejected" in text or "already in use" in text:
                 self._login_error = text
             elif "disbanded recently" in text:
@@ -1858,6 +1867,10 @@ class TextMMOEnv:
         # not to the fresh one (#1899).
         self._pending_market_list = False
         self._pending_arena = None
+        # A cancel the old episode sent may never have reached the server;
+        # the fresh episode must be able to cancel that order again (#1971).
+        self._cancelled_order_ids.clear()
+        self._last_cancel_id = None
         # No death yet this episode, so this equals steps (both start at
         # 0 and advance in lockstep until the first death resets it).
         # A bare 0 is ambiguous with "died this step", so disambiguate
@@ -1947,6 +1960,8 @@ class TextMMOEnv:
                 episode_done = True
         action = ACTIONS[action_idx]
         cmd = self._action_to_cmd(action)
+        if cmd and cmd.get("cmd") == "market_cancel":
+            self._last_cancel_id = cmd["id"]
         gold_before = self._state["gold"]
         inv_before = list(self._state["inv_names"] or [])
         credits_before = dict(self._state.get("gathered_units") or {})
@@ -1961,6 +1976,10 @@ class TextMMOEnv:
             try:
                 await self._send(**cmd)
             except CONNECTION_ERRORS:
+                if cmd.get("cmd") == "market_cancel":
+                    # The cancel never reached the server, so the order is
+                    # still ours to cancel (#1971).
+                    self._cancelled_order_ids.discard(cmd["id"])
                 # Either side can end the connection (server restart/kick,
                 # clean handshake, dropped socket). End the episode instead
                 # of crashing the whole farm process -- a trainer's
@@ -1991,6 +2010,7 @@ class TextMMOEnv:
                 gold_dropped=self._pending_gold_dropped,
                 xp_lost=self._pending_xp_lost,
                 steps_since_death=steps_since_death,
+                party_before=party_before,
             )
         reward = self._compute_reward(
             self._pending_reward,
@@ -2085,7 +2105,7 @@ class TextMMOEnv:
             "tax_rate": self._state["tax_rate"],
             "tax_min": self._state["tax_min"],
             # Buy fill detected this step (or None): {"side": "buy", "cost": N}.
-            "market_fill": self._detect_fill(action, gold_before, inv_before),
+            "market_fill": self._detect_fill(action, gold_before, inv_before, cmd),
             # Our standing sell orders with exact after-tax net. Snapshot may
             # be stale until the next market_list; trainers should diff ids
             # across steps to spot completed sales.
@@ -2273,13 +2293,16 @@ class TextMMOEnv:
         gold_dropped,
         xp_lost,
         steps_since_death,
+        party_before=None,
     ):
         """The per-step signal dict a custom reward sees (#68).
 
         `social` and `formation` are the exact terms the "score" mode would
         have paid, computed here so a formula can opt back into them rather
         than silently losing group-play shaping. Computing does not consume
-        the formation cooldown; see _consume_formation_pulse.
+        the formation cooldown; see _consume_formation_pulse. `formation`
+        is a join pulse, so it needs the pre-step party size and pays
+        nothing without it.
         """
         state = self._state
         social = 0.0
@@ -2288,7 +2311,9 @@ class TextMMOEnv:
             social = SOCIAL_PER_ALLY * allies * diminish_factor(state.get("score", 0.0))
         formation = 0.0
         if (
-            state.get("party_size", 1) > 1
+            party_before is not None
+            and party_before <= 1
+            and state.get("party_size", 1) > 1
             and self._step_count - self._last_formation_step >= FORMATION_COOLDOWN_STEPS
         ):
             formation = FORMATION_BONUS * diminish_factor(state.get("score", 0.0))
@@ -2500,7 +2525,7 @@ class TextMMOEnv:
             )
         self._flip_table = rows
 
-    def _detect_fill(self, action, gold_before, inv_before):
+    def _detect_fill(self, action, gold_before, inv_before, cmd=None):
         """Heuristic fill detection for our own market_buy / market_buy_order:
         gold left the purse => we bought at gold_before - gold_after (bid
         fills include the sunk broker fee). A gain can be a new name or one
@@ -2517,7 +2542,19 @@ class TextMMOEnv:
         # At the display cap a bought item can be invisible (#1608), but a
         # bid only escrows gold: no item is acquired, so leaving the purse
         # is not a fill and must not book a negative market P&L (#1904).
-        if gained or (action == "market_buy" and len(inv_before) >= INV_NAMES_CAP):
+        if action == "market_buy_order":
+            # A resting bid escrows exactly its price plus fee. When a bid
+            # sweeps an ask, the server refunds price - ask, so less gold
+            # left than the escrow is the evidence of a purchase (#1970).
+            # The ask book is a stale snapshot and cannot tell them apart.
+            price = (cmd or {}).get("price")
+            if price is None:
+                return {"side": "buy", "cost": spent} if gained else None
+            escrow = float(price) + broker_fee(float(price))
+            if gained or spent < escrow - 1e-9:
+                return {"side": "buy", "cost": spent}
+            return None
+        if gained or len(inv_before) >= INV_NAMES_CAP:
             return {"side": "buy", "cost": spent}
         return None
 
