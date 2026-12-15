@@ -567,6 +567,33 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
     assert record.flush() is False, "a failed write must keep retrying"
     record.path = good_path
     assert record.flush() is True
+
+    # #1968: a torn write falls back to the previous copy instead of
+    # silently starting a new season, and the write is fsynced.
+    with open(path + ".1", encoding="utf-8") as handle:
+        backup_payload = json.load(handle)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write('{"version": 2, "league": {')
+    recovered = t.SeasonRecord(path=path, matches_per_season=8)
+    assert (
+        recovered.state["league"]["season_matches"]
+        == backup_payload["league"]["season_matches"]
+    )
+    synced = []
+    real_fsync = t.os.fsync
+    t.os.fsync = lambda fd: synced.append(fd) or real_fsync(fd)
+    try:
+        assert recovered.record(["A"], ["E"], 1)["saved"] is True
+    finally:
+        t.os.fsync = real_fsync
+    assert synced, "the season write was not fsynced"
+    with open(path + ".1", encoding="utf-8") as handle:
+        assert json.load(handle) == backup_payload, "the torn primary overwrote .1"
+    # A non-object file starts fresh instead of crashing the snapshot path.
+    junk_path = os.path.join(tmp, "junk.json")
+    with open(junk_path, "w", encoding="utf-8") as handle:
+        handle.write("[]")
+    assert t.SeasonRecord(path=junk_path).state["league"]["season"] == 1
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

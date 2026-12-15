@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import shutil
 from os.path import abspath, join
 
 from ml.league import DEFAULT_SEASON_MATCHES, RATING_FLOOR, LeagueBook
@@ -108,6 +109,20 @@ def _migrate(data):
     return state
 
 
+def _read_state_file(path):
+    """(data, error): a missing file is (None, None), a bad one (None, error)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle), None
+    except FileNotFoundError:
+        return None, None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+        # json.load overflows the stack on deeply nested input, and the server
+        # reads this file on every snapshot: a crash here would freeze the
+        # whole dashboard, not just the arena panel.
+        return None, e
+
+
 def load_state(path=None):
     """Load a state file, or return an empty one.
 
@@ -115,19 +130,20 @@ def load_state(path=None):
     at, so a downgrade cannot write a half-understood record back to disk.
     """
     path = path or STATE_FILE
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except FileNotFoundError:
-        return new_state()
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
-        # json.load overflows the stack on deeply nested input, and the server
-        # reads this file on every snapshot: a crash here would freeze the
-        # whole dashboard, not just the arena panel.
-        print(f"Warning: could not load tournament state {path}: {e}")
-        return new_state()
+    data, error = _read_state_file(path)
+    if error is None and data is not None and not isinstance(data, dict):
+        error = f"not an object ({type(data).__name__})"
+    if error is not None:
+        print(f"Warning: could not load tournament state {path}: {error}")
+        backup, _ = _read_state_file(path + ".1")
+        if isinstance(backup, dict):
+            # A torn primary keeps the standings only in the previous copy;
+            # starting a new season would discard them (#1968).
+            print(f"Warning: tournament state {path} recovered from {path}.1")
+            data = backup
+        else:
+            data = None
     if not isinstance(data, dict):
-        print(f"Warning: tournament state {path} is not an object; starting fresh")
         return new_state()
     if "version" in data:
         version = data["version"]
@@ -179,6 +195,24 @@ def save_state(state, path=None):
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if isinstance(existing, dict):
+            # Rotate only a readable primary: after a backup recovery the
+            # primary is still torn, and copying it over .1 would destroy the
+            # only good copy (#1968).
+            backup_tmp = path + ".1.tmp"
+            try:
+                with open(path, "rb") as source, open(backup_tmp, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.replace(backup_tmp, path + ".1")
+            except OSError:
+                try:
+                    os.remove(backup_tmp)
+                except OSError:
+                    pass
         os.replace(tmp, path)
     except OSError as e:
         print(f"Warning: could not save tournament state {path}: {e}")

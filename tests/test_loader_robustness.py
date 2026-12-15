@@ -683,6 +683,17 @@ def test_torn_collections_try_backup(tmp):
         assert decode(torn, path, path) is srv.durable_state.RETRY, name
         # A missing key is a legacy file and still decodes.
         assert decode({"version": 1}, path, path) is not srv.durable_state.RETRY, name
+    # Secondary collections of a versioned envelope are torn too (#1967):
+    # a wrong type must try the backup instead of loading empty.
+    for name, decode, key in (
+        ("guild tombstones", srv._decode_guilds, "tombstones"),
+        ("guild transfers", srv._decode_guilds, "transfers"),
+        ("guild transfer stats", srv._decode_guilds, "transfer_stats"),
+        ("guild transfer incoming", srv._decode_guilds, "transfer_incoming"),
+        ("trust reported", srv._decode_trust, "reported"),
+    ):
+        torn = {"version": 1, "guilds": {}, "receivers": {}, key: "torn"}
+        assert decode(torn, path, path) is srv.durable_state.RETRY, name
     # End to end for one store: the readable backup is what loads, not empty.
     guilds_path = os.path.join(tmp, "guilds.json")
     _write(guilds_path, {"version": srv.GUILD_VERSION, "guilds": None})

@@ -813,7 +813,45 @@ def _loader_keeps_newest_rows():
         srv._freight_dirty = dirty
 
 
+def _recovery_keeps_large_escrow():
+    # #1964: a fee up to FREIGHT_MAX_GOLD is legitimate and must be refunded.
+    for fee in (999, 1000, 1001, 5000):
+        row = {
+            "fee": fee,
+            "deposit": max(1, fee * srv.FREIGHT_DEPOSIT_PCT // 100),
+            "bonus": 0,
+            "refund": 0,
+        }
+        money = srv._freight_recovery_money(row)
+        assert money["fee"] == fee, (fee, money)
+        assert money["deposit"] == row["deposit"], (fee, money)
+    # A lost contract refunds fee + deposit + bonus, past one field's bound.
+    rich = {"fee": 100000, "deposit": 25000, "bonus": 100000, "refund": 225000}
+    money = srv._freight_recovery_money(rich)
+    assert money["refund"] == 225000, money
+    # A row whose deposit does not match its fee still recovers nothing.
+    assert srv._freight_recovery_money({"fee": 5000, "deposit": 1}) == {
+        "fee": 0,
+        "deposit": 0,
+        "bonus": 0,
+        "refund": 0,
+    }
+    # A non-numeric refund is untrusted but still yields every key, or
+    # _recover_freight_row would raise KeyError on a terminal row.
+    for forged in (None, "forged", True, 10**400):
+        money = srv._freight_recovery_money(
+            {"fee": 20, "deposit": 5, "bonus": 0, "refund": forged}
+        )
+        assert set(money) == {"fee", "deposit", "bonus", "refund"}, (forged, money)
+        if forged == 10**400:
+            assert money["fee"] == 20 and money["refund"] == 25, money
+        else:
+            assert money["fee"] == 0, (forged, money)
+    print("FREIGHT_RECOVERY_ESCROW_OK")
+
+
 _gathered_marker_reserved()
 _loader_keeps_newest_rows()
+_recovery_keeps_large_escrow()
 
 print("FREIGHT_CONSERVATION_OK")

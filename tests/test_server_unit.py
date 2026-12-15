@@ -5027,6 +5027,38 @@ async def main():
         unplayer(p)
     print("PARTY_SWITCH_RELOCATE_OK")
 
+    # ...and a switch made from an arena match must not restore into the old
+    # party's dungeon either (#1978)
+    leadC = mkplayer("LeadC", 50033)
+    leadD = mkplayer("LeadD", 50034)
+    fighter = mkplayer("Fighter", 50035)
+    partyC = srv._auto_create_party(leadC)
+    dC = srv.Dungeon(party_id=partyC.id)
+    srv.dungeons[dC.id] = dC
+    partyC.dungeon_id = dC.id
+    partyC.member_ids.add(fighter.id)
+    fighter.party_id = partyC.id
+    srv.remove_member(fighter)
+    fighter.room = dC.room_id(2)
+    srv.add_member(fighter)
+    partyD = srv._auto_create_party(leadD)
+    srv._pending_party_invites[fighter.id] = {
+        "party": partyD,
+        "ts": _time.time(),
+        "inviter": leadD.id,
+    }
+    await srv.cmd_party_accept(fighter, {})
+    assert fighter.party_id == partyD.id
+    await srv._arena_restore(fighter, {"entry_room": dC.room_id(2), "entry_hp": 10})
+    assert fighter.room == srv.DUNGEON_ENTRANCE_ROOM, fighter.room
+    for p in (partyC, partyD):
+        if p.id in srv.parties:
+            srv._delete_party(p)
+    srv.dungeons.pop(dC.id, None)
+    for p in (leadC, leadD, fighter):
+        unplayer(p)
+    print("ARENA_PARTY_SWITCH_RESTORE_OK")
+
     # re-accepting an invite to the party you are already in must not eject
     # you from the dungeon or stamp a re-entry delay (#878)
     re_lead = mkplayer("ReLead", 50040)
