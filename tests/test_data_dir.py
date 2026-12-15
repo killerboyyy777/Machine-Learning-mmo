@@ -267,6 +267,27 @@ def test_serve_flags_survive_subcommand():
     print("SERVE_FLAGS_OK")
 
 
+def test_serve_rejects_out_of_range_ports():
+    # #1937: bind() raises OverflowError outside 0-65535, so argparse must
+    # refuse the value up front with its usage message and exit 2.
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    for argv in (
+        ["serve", "--port", "70000"],
+        ["serve", "--http-port", "-1"],
+        ["--gm-port", "65536"],
+    ):
+        try:
+            start.parse_args(argv)
+        except SystemExit as exc:
+            assert exc.code == 2, (argv, exc.code)
+        else:
+            raise AssertionError(argv)
+    assert start.parse_args(["serve", "--port", "65535"]).port == 65535
+    print("PORT_RANGE_OK")
+
+
 if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
@@ -274,4 +295,5 @@ if __name__ == "__main__":
     test_console_launcher_uses_caller_cwd()
     test_repo_root_checkpoints_are_ignored()
     test_serve_flags_survive_subcommand()
+    test_serve_rejects_out_of_range_ports()
     print("DATA_DIR_OK")
