@@ -236,6 +236,48 @@ def test_interest_clock_persists():
             srv._last_bank_interest_ts, srv._bank_dirty = saved
 
 
+def test_backup_recovery_does_not_rotate():
+    """#1962: a save after recovering the clock from .1 must not rotate it."""
+    import durable_state
+
+    saved = (
+        srv._last_bank_interest_ts,
+        srv._bank_dirty,
+        srv._BANK_RECOVERED_FROM_BACKUP,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "bank.json")
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{")
+            with open(path + ".1", "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "last_interest_ts": 1234567.0}, fh)
+            assert srv.load_bank(path) == 1234567.0
+            assert srv._BANK_RECOVERED_FROM_BACKUP is True
+            real_replace = durable_state.os.replace
+
+            def failing_replace(src, dst, *args, **kwargs):
+                if os.path.basename(dst) == "bank.json":
+                    raise OSError("simulated crash before the final replace")
+                return real_replace(src, dst, *args, **kwargs)
+
+            durable_state.os.replace = failing_replace
+            try:
+                assert srv.save_bank(path) is False
+            finally:
+                durable_state.os.replace = real_replace
+            # The readable backup is still there for the next start.
+            with open(path + ".1", encoding="utf-8") as fh:
+                assert json.load(fh)["last_interest_ts"] == 1234567.0
+            print("BANK_BACKUP_RECOVERY_OK")
+        finally:
+            (
+                srv._last_bank_interest_ts,
+                srv._bank_dirty,
+                srv._BANK_RECOVERED_FROM_BACKUP,
+            ) = saved
+
+
 def test_interest_pays_oldest_first():
     keys = (
         "BANK_INTEREST_RATES",
@@ -658,6 +700,7 @@ if __name__ == "__main__":
     test_interest_mint_is_opt_in()
     test_interest_counters_in_snapshot()
     test_interest_clock_persists()
+    test_backup_recovery_does_not_rotate()
     test_interest_pays_oldest_first()
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()

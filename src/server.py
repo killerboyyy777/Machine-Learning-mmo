@@ -2017,6 +2017,10 @@ def _recovery_after_scores_save():
     for batch, (sidecar, claims) in list(_RECOVERY_APPLIED.items()):
         if not all(claim in saved for claim in claims):
             continue
+        if _market_row_saved(sidecar):
+            # The market save has not dropped the sold row yet, so a crash
+            # would restore it and sell it again. Retry after that save.
+            continue
         if not _recovery_clear(sidecar):
             # Still on disk: keep the batch pending so the claim cap cannot
             # evict a claim its sidecar would pay again, and retry next save.
@@ -6342,6 +6346,7 @@ tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
 BANK_SAVE_SECONDS = 30.0
 _BANK_FILE_BLOCKED = False
+_BANK_RECOVERED_FROM_BACKUP = False
 _bank_dirty = False
 
 
@@ -6352,6 +6357,17 @@ def mark_bank_dirty():
 def _set_bank_blocked(value):
     global _BANK_FILE_BLOCKED
     _BANK_FILE_BLOCKED = value
+
+
+def _set_bank_recovered(value):
+    global _BANK_RECOVERED_FROM_BACKUP
+    _BANK_RECOVERED_FROM_BACKUP = value
+
+
+def _bank_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _BANK_RECOVERED_FROM_BACKUP else 1
 
 
 def _set_bank_dirty(value):
@@ -6379,6 +6395,10 @@ _BANK_STORE = DURABLE.register(
         empty=lambda: 0.0,
         versions=(BANK_VERSION,),
         blocked=durable_state.Ref(lambda: _BANK_FILE_BLOCKED, _set_bank_blocked),
+        recovered=durable_state.Ref(
+            lambda: _BANK_RECOVERED_FROM_BACKUP, _set_bank_recovered
+        ),
+        generations=_bank_generations,
         dirty=durable_state.Ref(lambda: _bank_dirty, _set_bank_dirty),
         clear_dirty_on_save=True,
     )
@@ -15768,25 +15788,56 @@ def _read_market_fill(path):
     return entry
 
 
+def _market_row_matches(held, row):
+    """True when held is the same market row as row (id, item, ts, owner)."""
+    if not isinstance(held, dict) or not isinstance(row, dict):
+        return False
+    if held.get("id") != row.get("id"):
+        return False
+    if held.get("item") != row.get("item"):
+        return False
+    # Not the price: a modified bid changed it in memory while the file
+    # still holds the old one. ts identifies the row's lifetime.
+    if held.get("ts") != row.get("ts"):
+        return False
+    owner = "buyer" if "buyer" in row else "seller"
+    return held.get(owner) == row.get(owner)
+
+
 def _market_drop_row(row, rows):
     """Drop the journaled row, never a different one that reused its id."""
     if not isinstance(row, dict):
         return
-    oid = row.get("id")
-    owner = "buyer" if "buyer" in row else "seller"
     for index, held in enumerate(rows):
-        if not isinstance(held, dict) or held.get("id") != oid:
-            continue
-        if held.get("item") != row.get("item"):
-            continue
-        # Not the price: a modified bid changed it in memory while the file
-        # still holds the old one. ts identifies the row's lifetime.
-        if held.get("ts") != row.get("ts"):
-            continue
-        if held.get(owner) != row.get(owner):
-            continue
-        del rows[index]
-        return
+        if _market_row_matches(held, row):
+            del rows[index]
+            return
+
+
+def _market_row_saved(path):
+    """True while the fill's row is still in the saved market file.
+
+    The fill sidecar may clear only after the market save drops the row: a
+    crash in between restores the ask and sells it a second time (#1961).
+    """
+    entry = _read_market_fill(path)
+    if entry is None:
+        return False
+    row, key = entry.get("order"), "orders"
+    if row is None:
+        row, key = entry.get("bid"), "bids"
+    if not isinstance(row, dict):
+        return False
+    try:
+        with open(MARKET_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        # Cannot prove the row is gone: keep the sidecar.
+        return True
+    rows = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return True
+    return any(_market_row_matches(held, row) for held in rows)
 
 
 def _replay_market_fill(path, entry):
@@ -15825,6 +15876,58 @@ def _replay_market_fill_rows(path, entry):
     mark_market_dirty()
     _RECOVERY_APPLIED[entry["claims"]["seller"]] = (path, satisfied)
     return 1
+
+
+def _bank_fill_claims(entry, player):
+    """Record fill claims for payouts moving from the session into the bank.
+
+    A pack and a purse are session state, so _settle_market_fill records no
+    claim for them. The disconnect bank makes them durable, and the claims
+    have to become durable with them or a surviving fill sidecar pays them
+    again (#1960).
+    """
+    carried = list(player.inventory)
+    pattern = glob.escape(MARKET_FILE) + MARKET_FILL_SUFFIX + ".*"
+    recorded = False
+    for path in sorted(glob.glob(pattern)):
+        journal = _read_market_fill(path)
+        if journal is None:
+            continue
+        claims = []
+        if journal["seller"].lower() == player.name.lower():
+            claims.append(journal["claims"]["seller"])
+        delivered = journal["claims"]["delivered"]
+        if (
+            journal["buyer"].lower() == player.name.lower()
+            and journal["item"] in carried
+            and not _recovery_claimed(entry, delivered)
+        ):
+            carried.remove(journal["item"])
+            claims.append(delivered)
+        for claim in claims:
+            if _recovery_claimed(entry, claim):
+                continue
+            _recovery_settle_begin((claim,))
+            try:
+                _recovery_record(entry, claim)
+            finally:
+                _recovery_settle_end((claim,))
+            recorded = True
+    return recorded
+
+
+def _bank_carried(player):
+    """Park carried gold and items in the bank on disconnect."""
+    entry = get_score_entry(player.name)
+    banked = _bank_fill_claims(entry, player)
+    if player.gold > 0:
+        entry["gold_bank"] = entry.get("gold_bank", 0) + player.gold
+        banked = True
+    if player.inventory:
+        entry.setdefault("item_bank", []).extend(player.inventory)
+        banked = True
+    if banked:
+        mark_scores_dirty()
 
 
 def _replay_market_fills():
@@ -20840,13 +20943,7 @@ async def handle_connection(ws):
                 # would otherwise destroy them. Park them in the bank, where
                 # offline refunds and GM grants already land; login drains the
                 # item bank back into the pack.
-                if player.gold > 0 or player.inventory:
-                    entry = get_score_entry(player.name)
-                    if player.gold > 0:
-                        entry["gold_bank"] = entry.get("gold_bank", 0) + player.gold
-                    if player.inventory:
-                        entry.setdefault("item_bank", []).extend(player.inventory)
-                    mark_scores_dirty()
+                _bank_carried(player)
                 lvl = get_score_entry(player.name)["level"]
                 vlog(f"player {player.name} (lv{lvl}) disconnected")
             else:
