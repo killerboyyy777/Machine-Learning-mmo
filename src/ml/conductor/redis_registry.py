@@ -193,6 +193,50 @@ class RedisRegistry(RegistryBackend):
         except (TypeError, ValueError):
             return None
 
+    def _mutable_row(self, agent_id):
+        """A row a mutation can edit, or None when it is missing or torn."""
+        row = self._row_or_none(agent_id)
+        return row if isinstance(row, dict) else None
+
+    def _order_ids(self):
+        return [_text(value) for value in self._client.lrange(self._order_key, 0, -1)]
+
+    def _push_order(self, agent_id):
+        """Append the id once; a stale order entry must not duplicate (#1814)."""
+        if agent_id not in self._order_ids():
+            self._client.rpush(self._order_key, agent_id)
+
+    def _retire_history(self):
+        """Drop the oldest dead rows once the table outgrows the history cap.
+
+        The in-process backend bounds churn history (#1358); the shared hash
+        needs the same bound or every agent ever spawned stays forever
+        (#1765). Live rows are never dropped. Caller holds the lock.
+        """
+        ids = self._order_ids()
+        overflow = len(ids) - _registry.REGISTRY_HISTORY_CAP
+        if overflow <= 0:
+            return
+        rows = self._rows()
+        # Bound one sweep to a cap's worth: a long backlog must not hold the
+        # shared lock (10s TTL) for hundreds of round trips.
+        retired = 0
+        for agent_id in ids:
+            if overflow <= 0 or retired >= _registry.REGISTRY_HISTORY_CAP:
+                break
+            if agent_id not in rows:
+                self._client.lrem(self._order_key, 1, agent_id)
+                overflow -= 1
+                retired += 1
+                continue
+            row = rows[agent_id]
+            if isinstance(row, dict) and row.get("alive", True) is True:
+                continue
+            self._client.hdel(self._agents_key, agent_id)
+            self._client.lrem(self._order_key, 1, agent_id)
+            overflow -= 1
+            retired += 1
+
     def _put(self, agent_id, row):
         self._client.hset(self._agents_key, agent_id, json.dumps(row))
 
@@ -240,7 +284,8 @@ class RedisRegistry(RegistryBackend):
             )
             data = _row(entry)
             self._put(agent_id, data)
-            self._client.rpush(self._order_key, agent_id)
+            self._push_order(agent_id)
+            self._retire_history()
             return _entry(data)
 
     def alloc_character(self):
@@ -279,7 +324,7 @@ class RedisRegistry(RegistryBackend):
 
     def record_episode(self, agent_id, reward):
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None:
                 return
             row["episodes"] = row.get("episodes", 0) + 1
@@ -291,7 +336,7 @@ class RedisRegistry(RegistryBackend):
 
     def promote(self, agent_id):
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None or row.get("branch") != "experimental":
                 return False
             row["branch"] = "stable"
@@ -300,7 +345,7 @@ class RedisRegistry(RegistryBackend):
 
     def demote(self, agent_id):
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None or row.get("branch") != "stable":
                 return False
             row["branch"] = "experimental"
@@ -309,7 +354,7 @@ class RedisRegistry(RegistryBackend):
 
     def set_agent_type(self, agent_id, agent_type):
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None:
                 return None
             row["agent_type"] = agent_type
@@ -318,7 +363,7 @@ class RedisRegistry(RegistryBackend):
 
     def remove(self, agent_id):
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None:
                 return None
             self._client.hdel(self._agents_key, agent_id)
@@ -330,17 +375,24 @@ class RedisRegistry(RegistryBackend):
 
     def mark_dead(self, agent_id):
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None:
                 return None
             row["alive"] = False
             self._put(agent_id, row)
+            self._retire_history()
             return _safe_entry(row)
 
     def snapshot(self):
         rows = self._rows()
-        ids = [_text(value) for value in self._client.lrange(self._order_key, 0, -1)]
-        ids.extend(agent_id for agent_id in rows if agent_id not in ids)
+        ids = []
+        seen = set()
+        for agent_id in self._order_ids():
+            if agent_id in seen:
+                continue
+            seen.add(agent_id)
+            ids.append(agent_id)
+        ids.extend(agent_id for agent_id in rows if agent_id not in seen)
         agents = []
         for agent_id in ids:
             if agent_id in rows:
@@ -371,6 +423,7 @@ class RedisRegistry(RegistryBackend):
             return
         with self._lock():
             rows = self._rows()
+            order = set(self._order_ids())
             for row in agents:
                 try:
                     entry = _entry(row)
@@ -384,10 +437,15 @@ class RedisRegistry(RegistryBackend):
                     self._store, entry, os.path.basename(path)
                 )
                 agent_id = entry.agent_id
-                if agent_id in rows:
+                if agent_id not in order:
+                    # A row whose order entry was lost must be listed again.
+                    self._client.rpush(self._order_key, agent_id)
+                    order.add(agent_id)
+                if agent_id in rows and _safe_entry(rows[agent_id]) is not None:
                     continue
+                # A torn row must not mask the snapshot's good copy (#1813).
                 self._put(agent_id, _row(entry))
-                self._client.rpush(self._order_key, agent_id)
+            self._retire_history()
 
     def lineage_dir(self, agent_id):
         return self._store.lineage_dir(agent_id)
