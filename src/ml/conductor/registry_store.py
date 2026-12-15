@@ -12,6 +12,8 @@ import shutil
 import threading
 from pathlib import Path
 
+from durable_state import fsync_dir, fsync_file
+
 
 _WINDOWS_DEVICE_NAMES = frozenset(
     ["con", "prn", "aux", "nul"]
@@ -92,6 +94,25 @@ def _tmp_beside(target):
     return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
 
 
+def _replace_durable(tmp, path):
+    """Flush the temp file's bytes, publish it, then flush the rename.
+
+    A crash can make the rename durable while the data is not, and the
+    registry snapshot is the only resume record (#2018). A failed write
+    removes its temp file so a later read never finds a torn payload.
+    """
+    try:
+        fsync_file(tmp)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    fsync_dir(os.path.dirname(path) or ".")
+
+
 def lineage_dir(base_dir, agent_id):
     """Resolve a lineage dir under base_dir, refusing ids that escape it."""
     if not is_safe_agent_id(agent_id):
@@ -157,7 +178,7 @@ class RegistryStore:
         tmp = _tmp_beside(Path(path))
         with open(tmp, "w") as f:
             json.dump(snapshot, f, indent=2)
-        os.replace(tmp, path)
+        _replace_durable(tmp, path)
 
     def read_snapshot(self, path=None):
         """Return the persisted agent rows, or None after warning on a bad file."""
@@ -198,13 +219,13 @@ class RegistryStore:
         goal_tmp = _tmp_beside(d / "goal.json")
         with open(goal_tmp, "w", encoding="utf-8") as f:
             json.dump(goal or {}, f, indent=2)
-        os.replace(goal_tmp, d / "goal.json")
+        _replace_durable(goal_tmp, d / "goal.json")
         parent_tmp = _tmp_beside(d / "parent_id")
         # UTF-8 like goal.json; surrogateescape keeps a record written in
         # the old locale encoding byte-exact instead of corrupting it (#2030).
         with open(parent_tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(parent_id or "")
-        os.replace(parent_tmp, d / "parent_id")
+        _replace_durable(parent_tmp, d / "parent_id")
         ckpt = self._contained_checkpoint(checkpoint_path)
         if ckpt is None:
             return
@@ -218,7 +239,7 @@ class RegistryStore:
         ckpt_tmp = _tmp_beside(d / "ckpt")
         try:
             shutil.copyfile(ckpt, ckpt_tmp)
-            os.replace(ckpt_tmp, d / "ckpt")
+            _replace_durable(ckpt_tmp, d / "ckpt")
         except OSError:
             try:
                 os.remove(ckpt_tmp)
@@ -297,7 +318,7 @@ class RegistryStore:
                 tmp = _tmp_beside(reg_path)
                 with open(tmp, "w") as f:
                     json.dump(data, f, indent=2)
-                os.replace(tmp, reg_path)
+                _replace_durable(tmp, reg_path)
         except (OSError, ValueError, TypeError, RecursionError):
             pass
 

@@ -18,6 +18,7 @@ import websockets
 from ml.transcript import TranscriptWriter
 
 from .lifecycle import AgentLifecycle, LaunchSpec, _PolicyExecutor
+from .registry_backend import RegistryBusy
 
 # Reconnect backoff for dropped server connections (#290, slice 6/6):
 # exponential per consecutive failure, capped, plus a deterministic
@@ -757,6 +758,13 @@ class Supervisor:
             at.task = asyncio.ensure_future(self._run_with_recovery(at))
             return True
 
+    def _retire(self, agent_id):
+        """Mark a row dead, tolerating a peer's registry lock (#2014)."""
+        try:
+            self.registry.mark_dead(agent_id)
+        except RegistryBusy:
+            pass
+
     async def _run_with_recovery(self, at):
         """Run an agent task, handling crashes gracefully."""
         expired = False
@@ -782,7 +790,7 @@ class Supervisor:
                     # Keep the idle task registered so reap() still closes
                     # its env and accounts the churn death.
                     if entry is not None:
-                        self.registry.mark_dead(at.agent_id)
+                        self._retire(at.agent_id)
                     expired = True
                     at.done.set()
                 if self._mixer is not None:
@@ -799,13 +807,13 @@ class Supervisor:
             # is attributed to the plugin so a repeat retires it (#176).
             entry = self.registry.get(at.agent_id)
             if entry:
-                self.registry.mark_dead(at.agent_id)
+                self._retire(at.agent_id)
             self._log_death(at.agent_id, at.episodes, at.total_reward, error=str(exc))
             self._record_policy_fault(fault_policy, str(exc))
         except Exception:
             entry = self.registry.get(at.agent_id)
             if entry:
-                self.registry.mark_dead(at.agent_id)
+                self._retire(at.agent_id)
             self._log_death(
                 at.agent_id, at.episodes, at.total_reward, error=traceback.format_exc()
             )
@@ -962,7 +970,7 @@ class Supervisor:
             # cap. Retire it so the next churn tick can replace it.
             entry = self.registry.get(agent_id)
             if entry is not None and entry.alive:
-                self.registry.mark_dead(agent_id)
+                self._retire(agent_id)
             self._drop_specs((agent_id,))
         return started
 
