@@ -72,9 +72,20 @@ def _active_lines(text):
 
 
 def _missing_test_scripts(text):
-    """Test scripts with no active CI step in the given workflow text."""
+    """Test scripts with no active CI run step in the given workflow text.
+
+    Only a plain run step counts: matching the script name anywhere let a
+    step with an env prefix or a suffix pass the guard while the offline
+    runner silently dropped it (#1788).
+    """
     scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
-    wired = set(re.findall(r"python tests/(test_[\w]+\.py)", _active_lines(text)))
+    wired = set(
+        re.findall(
+            r"^      - run: python tests/(test_[\w]+\.py)(?: [^\s&|;<>()$#`{}]+)*$",
+            _active_lines(text),
+            re.MULTILINE,
+        )
+    )
     return sorted(scripts - wired)
 
 
@@ -327,6 +338,17 @@ def test_every_test_script_is_wired():
         commented
     ), "a commented-out step still counts as wired"
 
+    # #1788: an env prefix is not a plain run step, so the offline runner
+    # would drop it; the guard must report the suite as unwired.
+    prefixed = raw.replace(
+        "      - run: python tests/test_equal_cost.py",
+        "      - run: FOO=1 python tests/test_equal_cost.py",
+    )
+    assert prefixed != raw, "probe setup: test_equal_cost step not found"
+    assert "test_equal_cost.py" in _missing_test_scripts(
+        prefixed
+    ), "an env-prefixed step still counts as wired"
+
     node_scripts = {p.name for p in (ROOT / "tests").glob("*.cjs")}
     node_wired = set(re.findall(r"node tests/([\w.-]+\.cjs)", workflow))
     missing_node = sorted(node_scripts - node_wired)
@@ -362,9 +384,23 @@ def test_offline_runner_matches_workflow():
     parts = workflow.split("  offline:", 1)
     assert len(parts) == 2, "tests.yml has no offline job"
     offline = parts[1].split("\n  live:", 1)[0]
-    expected = re.findall(r"^      - run: (python tests/\S+)$", offline, re.MULTILINE)
+    expected = re.findall(
+        r"^      - run: (python tests/[^\s&|;<>()$#`{}]+(?: [^\s&|;<>()$#`{}]+)*)$",
+        offline,
+        re.MULTILINE,
+    )
     assert expected, "the offline job runs no test commands"
     assert run_offline_tests.offline_commands(workflow) == expected
+    # #1788: a suffixed step still runs in CI, so the runner must keep it.
+    suffixed = workflow.replace(
+        "      - run: python tests/test_equal_cost.py",
+        "      - run: python tests/test_equal_cost.py --probe",
+    )
+    assert suffixed != workflow, "probe setup: test_equal_cost step not found"
+    assert (
+        "python tests/test_equal_cost.py --probe"
+        in run_offline_tests.offline_commands(suffixed)
+    ), ("a suffixed step is dropped from the offline runner")
     # Every other run step is setup (dependency install or a prepared temp
     # dir); anything else would silently not run locally.
     setup = [
@@ -950,6 +986,17 @@ def test_soak_gate_follows_agents():
     print("SOAK_GATE_OK")
 
 
+def test_automerge_uses_a_public_repo_trigger():
+    """#1820: pull_request_target is blocked, and PR code must not run."""
+    text = _active_lines(_workflow("automerge.yml"))
+    assert "pull_request_target" not in text, "blocked trigger is back"
+    assert re.search(r"^  workflow_run:$", text, re.MULTILINE), "trigger missing"
+    # workflow_run holds a write token: never check out or execute the PR.
+    assert "actions/checkout" not in text, "automerge checks out PR code"
+    assert "gh pr merge --auto" in text, "auto-merge step missing"
+    print("AUTOMERGE_TRIGGER_OK")
+
+
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
@@ -963,6 +1010,7 @@ if __name__ == "__main__":
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
+    test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
     test_docs_normalization_matches_yaml()
