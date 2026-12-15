@@ -1178,6 +1178,91 @@ def expired_bid_refunded_once():
             srv._RECOVERY_APPLIED.update(saved_applied)
 
 
+def expired_ask_returned_once():
+    """Expiry returns an ask's item once across a lost save and a replay."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.market_bids,
+            srv.market_orders,
+            srv._last_market_prune,
+            srv._market_dirty,
+            srv._MARKET_PENDING_CLEANUP,
+        )
+        saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
+        saved_scores_dirty = srv._scores_dirty
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        item = _item()
+        try:
+            srv.MARKET_FILE = path
+            srv.SCORES_FILE = scores_path
+            srv.market_bids = []
+            srv.market_orders = []
+            srv._MARKET_PENDING_CLEANUP = None
+            srv._last_market_prune = 0.0
+            srv._market_dirty = False
+            srv.SCORES.clear()
+            srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            assert srv.save_scores() is True
+            now = time.time()
+            ask = {
+                "id": 601,
+                "seller": "ExpiredSeller",
+                "item": item,
+                "price": 5,
+                "ts": now - srv.MARKET_ORDER_TTL_SECONDS - 100,
+            }
+            srv.market_orders.append(ask)
+            assert srv.save_market(path) is True
+            with open(path, "rb") as fh:
+                with_ask = fh.read()
+
+            asyncio.run(srv.prune_market_orders(now=now))
+            entry = srv.get_score_entry("ExpiredSeller")
+            assert entry["item_bank"].count(item) == 1, entry
+            assert len(entry.get(srv.RECOVERY_CLAIMS_KEY, [])) == 1, entry
+            assert _read(path)["orders"] == [], _read(path)
+
+            # Crash before the scores flush: the sidecar replay returns it once.
+            _crash_before_flush({})
+            assert srv._replay_recovery_path(path) == 1
+            assert srv.get_score_entry("ExpiredSeller")["item_bank"].count(item) == 1
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+
+            # Crash before the market save: the ask is back on disk while the
+            # return is in the saved scores, so the next expiry returns nothing.
+            with open(path, "wb") as fh:
+                fh.write(with_ask)
+            srv.market_orders, srv.market_bids = srv.load_market(path)
+            srv._market_dirty = False
+            srv._last_market_prune = 0.0
+            asyncio.run(srv.prune_market_orders(now=now + 1000))
+            assert (
+                srv.get_score_entry("ExpiredSeller")["item_bank"].count(item) == 1
+            ), "returned twice"
+            print("EXPIRED_ASK_RETURN_ONCE_OK")
+        finally:
+            (
+                srv.MARKET_FILE,
+                srv.market_bids,
+                srv.market_orders,
+                srv._last_market_prune,
+                srv._market_dirty,
+                srv._MARKET_PENDING_CLEANUP,
+            ) = saved
+            srv.SCORES_FILE = saved_scores_file
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._scores_dirty = saved_scores_dirty
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+
+
 def bid_refund_retried_once():
     """A failed market write keeps a bid refund pending, not lost (#1829)."""
     with tempfile.TemporaryDirectory() as d:
@@ -1345,6 +1430,7 @@ if __name__ == "__main__":
     guild_transfer_round_trip()
     no_double_refund_after_crash()
     expired_bid_refunded_once()
+    expired_ask_returned_once()
     bid_refund_retried_once()
     terminal_commission_escrow_refunded()
     freight_recovery_survives_crash()
