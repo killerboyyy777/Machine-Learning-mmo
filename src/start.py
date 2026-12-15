@@ -115,14 +115,14 @@ def stop(proc):
             proc.wait()
 
 
-def run_child(script, args, env_extra=None, banner_lines=()):
+def run_child(script, args, env_extra=None, banner_lines=(), cwd=None):
     """Run a repo script once, echoing its exit code (bat parity)."""
     for line in banner_lines:
         print(line)
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     env.update(env_extra or {})
-    proc = subprocess.Popen([PYTHON, script] + args, cwd=HERE, env=env)
+    proc = subprocess.Popen([PYTHON, script] + args, cwd=cwd or os.getcwd(), env=env)
     try:
         code = proc.wait()
     except KeyboardInterrupt:
@@ -206,7 +206,7 @@ def cmd_serve(args):
                 farm_cmd += ["--bots", str(args.bots)]
             env = dict(os.environ)
             env["PYTHONUNBUFFERED"] = "1"
-            farm = subprocess.Popen(farm_cmd, cwd=HERE, env=env)
+            farm = subprocess.Popen(farm_cmd, cwd=os.getcwd(), env=env)
             print(f"bot farm starting (roles={args.roles})")
         server.wait()
         print()
@@ -240,6 +240,9 @@ def cmd_tui(args):
     return run_child(
         "-m",
         ["tui"] + args.extra,
+        # tui is a package beside this script, not an installed one: the
+        # child needs src/ as its working directory to import it.
+        cwd=HERE,
         banner_lines=(
             "=" * 60,
             " Text MMO Terminal UI",
@@ -331,7 +334,7 @@ def _spawn_dqn_child(name, steps, url, pid_file=None):
             "--url",
             url,
         ],
-        cwd=HERE,
+        cwd=os.getcwd(),
         env=env,
     )
     if pid_file:
@@ -393,7 +396,7 @@ def _spawn_torch_batch_worker(name, steps, done, url, log):
                 "--url",
                 url,
             ],
-            cwd=HERE,
+            cwd=os.getcwd(),
             stdout=lf,
             stderr=subprocess.STDOUT,
             **_torch_worker_popen_kwargs(),

@@ -32,6 +32,7 @@ import random
 
 try:
     from .ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
+    from .root_paths import data_dir
     from .runlog import seed_everything, start_run
     from .versioning import (
         CHECKPOINT_FORMAT_VERSION,
@@ -42,6 +43,7 @@ except ImportError:
     # Running as a script (python src/ml/ml_client.py) or imported as a
     # top-level module (tests/test_persistence.py): no parent package.
     from ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
+    from root_paths import data_dir
     from runlog import seed_everything, start_run
     from versioning import (
         CHECKPOINT_FORMAT_VERSION,
@@ -51,7 +53,7 @@ except ImportError:
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
-WEIGHTS_FILE = os.path.join(_HERE, "ml_weights.json")
+WEIGHTS_FILE = os.path.join(data_dir(), "ml_weights.json")
 
 
 class LinearQAgent:

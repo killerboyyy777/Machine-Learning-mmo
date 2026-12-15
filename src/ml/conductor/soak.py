@@ -29,7 +29,7 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from root_paths import asset_root, repo_root  # noqa: E402
+from root_paths import asset_root, data_dir, repo_root  # noqa: E402
 
 sys.path.insert(0, asset_root())
 
@@ -191,7 +191,7 @@ def parse_args():
     p.add_argument(
         "--checkpoint",
         default=None,
-        help="linear weights (default: src/ml/ml_best.json when present)",
+        help="linear weights (default: ml_best.json in the data dir when present)",
     )
     p.add_argument(
         "--slot",
@@ -508,6 +508,12 @@ def gate_failures(report, min_agents):
     return fails
 
 
+def default_checkpoint():
+    """Linear weights to start from: the data dir's best, when saved."""
+    cand = os.path.join(data_dir(), "ml_best.json")
+    return cand if os.path.isfile(cand) else None
+
+
 async def main():
     args = parse_args()
     logf = setup_file_logging(args.base_dir)
@@ -536,11 +542,7 @@ async def main():
         logf.flush()
 
     loop.set_exception_handler(_async_handler)
-    ckpt = args.checkpoint
-    if ckpt is None:
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cand = os.path.join(here, "ml_best.json")
-        ckpt = cand if os.path.isfile(cand) else None
+    ckpt = args.checkpoint if args.checkpoint is not None else default_checkpoint()
     from ml.plugins import load_plugins, parse_slot
 
     admitted, rejected = load_plugins(args.plugin_dir)

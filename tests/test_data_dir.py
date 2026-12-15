@@ -114,6 +114,27 @@ else:
 """
 
 
+ML_PROBE = r"""
+import json
+import os
+
+import ml.ml_botfarm as botfarm
+import ml.ml_client as client
+from ml.conductor import soak
+
+print("PROBE " + json.dumps({
+    "paths": [
+        botfarm.WEIGHTS_FILE,
+        botfarm.BEST_FILE,
+        client.WEIGHTS_FILE,
+        soak.default_checkpoint(),
+    ],
+    "data": os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd(),
+    "package": os.path.dirname(os.path.dirname(os.path.abspath(botfarm.__file__))),
+}))
+"""
+
+
 def _probe(cwd, data_dir=None):
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
@@ -233,6 +254,12 @@ def test_console_launcher_uses_caller_cwd():
                 )
                 assert start.cmd_serve(args) == 0
                 assert recorded["cwd"] == os.path.abspath(tmp)
+                # The role farm is a trainer too: it runs in the caller's cwd.
+                args = SimpleNamespace(
+                    port=18765, http_port=18766, gm_port=18767, roles="farm", bots=2
+                )
+                assert start.cmd_serve(args) == 0
+                assert recorded["cwd"] == os.path.abspath(tmp)
             finally:
                 os.chdir(old_cwd)
     finally:
@@ -242,11 +269,44 @@ def test_console_launcher_uses_caller_cwd():
     print("LAUNCHER_CWD_OK")
 
 
+def test_tui_child_runs_from_src():
+    # tui is a package beside start.py, not an installed one, so that child
+    # alone keeps src/ as its working directory.
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    recorded = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(argv, **kwargs):
+        recorded["cwd"] = kwargs.get("cwd")
+        return FakeProc()
+
+    old_popen = start.subprocess.Popen
+    start.subprocess.Popen = fake_popen
+    try:
+        assert start.cmd_tui(SimpleNamespace(extra=[])) == 0
+    finally:
+        start.subprocess.Popen = old_popen
+    assert recorded["cwd"] == start.HERE, recorded
+    print("TUI_CHILD_CWD_OK")
+
+
 def test_repo_root_checkpoints_are_ignored():
     # DATA_DIR defaults to the current directory, so a run from the repo root
     # writes the JSON checkpoints beside this file (#1891). Ask git instead of
     # matching pattern lines: a later negation keeps the lines but un-ignores.
-    for name in ("ml_weights.json", "ml_best.json"):
+    for name in (
+        "ml_weights.json",
+        "ml_best.json",
+        os.path.join("src", "ml_weights.json"),
+        os.path.join("src", "ml_best.json"),
+    ):
         result = subprocess.run(
             ["git", "check-ignore", "-q", name],
             cwd=ROOT.parent,
@@ -254,6 +314,73 @@ def test_repo_root_checkpoints_are_ignored():
         )
         assert result.returncode == 0, f"git does not ignore {name}"
     print("CHECKPOINT_IGNORE_OK")
+
+
+def test_trainer_defaults_live_in_data_dir():
+    # #1932: botfarm, ml_client and soak must resolve their weights under
+    # TEXTMMO_DATA_DIR or the cwd, never inside the installed package.
+    with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as data:
+        for override in (None, data):
+            want = os.path.abspath(override or cwd)
+            with open(os.path.join(want, "ml_best.json"), "w") as f:
+                f.write("{}")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+            if override is None:
+                env.pop("TEXTMMO_DATA_DIR", None)
+            else:
+                env["TEXTMMO_DATA_DIR"] = override
+            proc = subprocess.run(
+                [sys.executable, "-c", ML_PROBE],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            lines = [
+                line for line in proc.stdout.splitlines() if line.startswith("PROBE ")
+            ]
+            assert len(lines) == 1, proc.stdout
+            info = json.loads(lines[0][len("PROBE ") :])
+            for path in info["paths"]:
+                assert path is not None, info
+                assert os.path.dirname(path) == want, (path, want)
+                assert not path.startswith(info["package"]), (path, info["package"])
+    print("TRAINER_DATA_DIR_OK")
+
+
+def test_run_child_uses_caller_cwd():
+    # #1981: the trainers inherit the caller's cwd like the server does.
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    recorded = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(argv, **kwargs):
+        recorded["cwd"] = kwargs.get("cwd")
+        return FakeProc()
+
+    old_popen = start.subprocess.Popen
+    start.subprocess.Popen = fake_popen
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                assert start.run_child("probe.py", []) == 0
+            finally:
+                os.chdir(old_cwd)
+    finally:
+        start.subprocess.Popen = old_popen
+    assert recorded["cwd"] == os.path.abspath(tmp), recorded
+    print("RUN_CHILD_CWD_OK")
 
 
 def test_serve_flags_survive_subcommand():
@@ -299,6 +426,9 @@ if __name__ == "__main__":
     test_frozen_config_lives_in_data_dir()
     test_console_launcher_uses_caller_cwd()
     test_repo_root_checkpoints_are_ignored()
+    test_trainer_defaults_live_in_data_dir()
+    test_run_child_uses_caller_cwd()
+    test_tui_child_runs_from_src()
     test_serve_flags_survive_subcommand()
     test_serve_rejects_out_of_range_ports()
     print("DATA_DIR_OK")
