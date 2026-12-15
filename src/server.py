@@ -3670,13 +3670,10 @@ def _freight_recovery_money(row):
     if any(value is None for value in money.values()):
         return {key: 0 for key in ("fee", "deposit", "bonus", "refund")}
     # A lost contract refunds fee + deposit + bonus, past one field's bound.
-    money["refund"] = _finite_int(
-        row.get("refund"),
-        minimum=0,
-        maximum=money["fee"] + money["deposit"] + money["bonus"],
-    )
-    if money["refund"] is None:
+    refund = _finite_int(row.get("refund"), minimum=0)
+    if refund is None:
         return {key: 0 for key in money}
+    money["refund"] = min(refund, money["fee"] + money["deposit"] + money["bonus"])
     expected = max(1, money["fee"] * FREIGHT_DEPOSIT_PCT // 100) if money["fee"] else 0
     if money["deposit"] != expected:
         return {key: 0 for key in money}
