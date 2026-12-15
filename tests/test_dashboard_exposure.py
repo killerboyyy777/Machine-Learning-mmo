@@ -283,11 +283,16 @@ def _with_dashboard(probe):
     )
     srv.HTTP_HOST, srv.HTTP_PORT = "127.0.0.1", port
     srv.DASHBOARD_REQUEST_TIMEOUT = 1
-    srv.start_dashboard()
+    httpd = srv.start_dashboard()
     try:
         probe(port)
     finally:
         srv.HTTP_HOST, srv.HTTP_PORT, srv.DASHBOARD_REQUEST_TIMEOUT = saved
+        # Each call binds a fresh port; leaving it up leaks the listener and
+        # its serve_forever thread for the rest of the process (#1787).
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 def test_dashboard_framing_host_origin():
