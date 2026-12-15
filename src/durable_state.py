@@ -165,11 +165,30 @@ class Opened:
     recovery: object = None
 
 
+def _fsync_file(path):
+    """Flush one file's bytes before a rename can publish it."""
+    with open(path, "r+b") as handle:
+        os.fsync(handle.fileno())
+
+
+def _fsync_dir(path):
+    """Flush a rename's directory entry, where the platform supports it."""
+    if os.name == "nt":
+        # Windows refuses to open a directory, so there is no fd to flush.
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic_write(path, payload, generations=0, json_kwargs=None):
     """Write one payload through tmp+fsync, rotate copies, then replace.
 
     Backups are copied, never moved: the live path must stay present even if
-    the final replace or a backup copy fails.
+    the final replace or a backup copy fails. A False return after the final
+    rename means only that the directory entry could not be flushed.
     """
     tmp = path + ".tmp"
     try:
@@ -186,6 +205,9 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                     # Copy aside first: a torn copy over dst would destroy
                     # the last readable generation.
                     shutil.copyfile(src, backup_tmp)
+                    # A rename can survive a power loss while the copied
+                    # bytes do not, and recovery reads exactly this copy.
+                    _fsync_file(backup_tmp)
                     os.replace(backup_tmp, dst)
                 except OSError:
                     try:
@@ -193,6 +215,7 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                     except OSError:
                         pass
         os.replace(tmp, path)
+        _fsync_dir(os.path.dirname(path) or ".")
     except (OSError, TypeError, ValueError):
         try:
             os.remove(tmp)

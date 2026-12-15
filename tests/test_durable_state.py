@@ -1,5 +1,6 @@
 """The durable-state module interface: round trip, rotation, recovery,
-blocked files, dirty batching, explicit load order and the settlement step.
+blocked files, dirty batching, explicit load order, the settlement step and
+the fsync ordering of atomic writes.
 
 Run from the repo root:  python tests/test_durable_state.py
 """
@@ -292,6 +293,85 @@ def test_failed_rotation_copy_keeps_backup():
     print("ROTATION_COPY_FAILURE_OK")
 
 
+def test_atomic_write_fsyncs_backups_and_directory():
+    # #1965: recovery reads the rotated copies, so their bytes must reach
+    # the disk before the rename publishes them, and the renames must reach
+    # it before save() reports success.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        assert ds.atomic_write(path, {"version": 1, "value": 0}, generations=2) is True
+        assert ds.atomic_write(path, {"version": 1, "value": 1}, generations=2) is True
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def name_of(fd):
+            stat = os.fstat(fd)
+            for name in ["."] + os.listdir(tmp):
+                full = os.path.join(tmp, name)
+                try:
+                    other = os.stat(full)
+                except OSError:
+                    continue
+                if (other.st_dev, other.st_ino) == (stat.st_dev, stat.st_ino):
+                    return os.path.basename(tmp) if name == "." else name
+            return "?"
+
+        def traced_fsync(fd):
+            events.append(("fsync", name_of(fd)))
+            return real_fsync(fd)
+
+        def traced_replace(src, dst):
+            events.append(("replace", os.path.basename(src), os.path.basename(dst)))
+            return real_replace(src, dst)
+
+        os.fsync, os.replace = traced_fsync, traced_replace
+        try:
+            assert (
+                ds.atomic_write(path, {"version": 1, "value": 2}, generations=2) is True
+            )
+        finally:
+            os.fsync, os.replace = real_fsync, real_replace
+
+        replaced = {
+            event[2]: i for i, event in enumerate(events) if event[0] == "replace"
+        }
+        synced = {event[1]: i for i, event in enumerate(events) if event[0] == "fsync"}
+        for backup in ("state.json.2", "state.json.1"):
+            assert backup + ".tmp" in synced, events
+            assert synced[backup + ".tmp"] < replaced[backup], (backup, events)
+        if os.name != "nt":
+            directory = os.path.basename(tmp)
+            assert directory in synced, events
+            assert synced[directory] > replaced["state.json"], events
+    print("ATOMIC_WRITE_FSYNC_OK")
+
+
+def test_failed_backup_fsync_keeps_backup():
+    # A backup that cannot be flushed is skipped like a failed copy: the
+    # old generation stays readable and the save still succeeds.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        keeper = {"version": 1, "rows": [{"id": 1}]}
+        _write(path, {"version": 1, "rows": [{"id": 2}]})
+        _write(path + ".1", keeper)
+        real = ds._fsync_file
+
+        def failing_fsync(target):
+            raise OSError(28, "No space left on device")
+
+        ds._fsync_file = failing_fsync
+        try:
+            assert (
+                ds.atomic_write(path, {"version": 1, "rows": []}, generations=1) is True
+            )
+        finally:
+            ds._fsync_file = real
+        assert _read(path + ".1") == keeper
+        assert not os.path.exists(path + ".1.tmp")
+        assert _read(path) == {"version": 1, "rows": []}
+    print("BACKUP_FSYNC_FAILURE_OK")
+
+
 def test_on_saved_hook():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -351,5 +431,7 @@ if __name__ == "__main__":
     test_settle_refuses_newer_file()
     test_atomic_write_failure()
     test_failed_rotation_copy_keeps_backup()
+    test_atomic_write_fsyncs_backups_and_directory()
+    test_failed_backup_fsync_keeps_backup()
     test_on_saved_hook()
     print("ALL_DURABLE_STATE_OK")
