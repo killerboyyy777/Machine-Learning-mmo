@@ -161,6 +161,18 @@ def check_dashboard():
     status, _ = http_get(HTTP_PORT, "/uplot.min.js")
     if status != 200:
         raise RuntimeError("bundled uplot asset did not load")
+    # The ml modules behind these routes are imported lazily, so only a route
+    # probe proves PyInstaller froze them (#1936).
+    for path in ("/api/runs", "/api/trainers"):
+        status, body = http_get(HTTP_PORT, path)
+        payload = json.loads(body)
+        if status != 200 or "error" in payload:
+            raise RuntimeError(f"{path} is broken in the bundle: {payload}")
+    status, body = http_get(HTTP_PORT, "/api/plugins")
+    # The inventory child cannot run in a frozen bundle, so this only proves
+    # plugin_inventory itself loaded: its keys are absent when it did not.
+    if status != 200 or "plugin_dir" not in json.loads(body):
+        raise RuntimeError(f"/api/plugins is broken in the bundle: {body!r}")
 
 
 def wait_until_ready(proc):
