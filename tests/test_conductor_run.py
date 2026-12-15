@@ -628,6 +628,65 @@ async def _metrics_error_does_not_end_run(tmpdir):
     print("CONDUCTOR_METRICS_ERROR_OK")
 
 
+async def _teardown_survives_owner_errors(tmpdir):
+    """#2033: a failing release_owner or heartbeat still flushes and finishes."""
+    for name in ("release", "heartbeat"):
+        base = os.path.join(tmpdir, f"teardown-{name}")
+        cond = Conductor(
+            base,
+            max_agents=0,
+            arrivals_per_minute=0,
+            runners=[
+                {
+                    "env_factory": lambda i: FakeEnv(),
+                    "policy_fn": lambda o, a: 0,
+                    "weight": 1,
+                }
+            ],
+            url="ws://localhost:9",
+            resume=False,
+        )
+        releases = []
+        real_release = cond.registry.release_owner
+        if name == "release":
+
+            def boom(owner, releases=releases):
+                releases.append(owner)
+                raise OSError(28, "No space left on device")
+
+            cond.registry.release_owner = boom
+        else:
+
+            def release(owner, releases=releases, real_release=real_release):
+                releases.append(owner)
+                return real_release(owner)
+
+            cond.registry.release_owner = release
+
+            async def dead_heartbeat(interval):
+                raise OSError(28, "No space left on device")
+
+            cond._owner_heartbeat = dead_heartbeat
+            cond.registry.owner_refresh_interval = 0.001
+        flushed = []
+        real_flush = cond.metrics.flush
+
+        def flush(flushed=flushed, real_flush=real_flush):
+            flushed.append(1)
+            return real_flush()
+
+        cond.metrics.flush = flush
+        await cond.run(duration_seconds=1, wave_size=1, wave_delay=0)
+        assert cond.lifecycle.state == "stopped", (name, cond.lifecycle.state)
+        assert flushed, (name, "metrics were not flushed")
+        assert releases, (name, "release_owner was skipped")
+        with open(cond.metrics.path) as fh:
+            events = [json.loads(line) for line in fh if line.strip()]
+        expected = "release_owner_error" if name == "release" else "heartbeat_error"
+        assert any(r.get("event") == expected for r in events), (name, events)
+    print("CONDUCTOR_TEARDOWN_ERRORS_OK")
+
+
 async def _startup_wave_tolerates_full_registry(tmpdir):
     """#2035: a peer filling the registry mid-wave does not abort startup."""
     base = os.path.join(tmpdir, "startup-full")
@@ -779,6 +838,7 @@ async def main():
     await _conductor_snapshot_mid_run(tmpdir)
     await _snapshot_error_does_not_end_run(tmpdir)
     await _metrics_error_does_not_end_run(tmpdir)
+    await _teardown_survives_owner_errors(tmpdir)
     await _startup_wave_tolerates_full_registry(tmpdir)
     await _startup_reaps_before_spawning(tmpdir)
     await _track_only_keeps_rows(tmpdir)
