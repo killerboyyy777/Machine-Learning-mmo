@@ -418,6 +418,122 @@ def test_identical_duplicates_not_refunded(tmp):
     print("COMMISSION_DUPLICATE_REFUND_OK")
 
 
+def test_bounded_recovery_values(tmp):
+    """A rejected row refunds at most what the command path could hold (#2010, #2060)."""
+    market_path = os.path.join(tmp, "market.json")
+    now = time.time()
+    _write(
+        market_path,
+        {
+            "version": srv.MARKET_VERSION,
+            "orders": [],
+            "bids": [
+                {
+                    "id": 801,
+                    "buyer": "HugeBidder",
+                    "item": ITEM,
+                    "price": 10**400,
+                    "ts": now,
+                }
+            ],
+        },
+    )
+    srv.SCORES.pop("hugebidder", None)
+    orders, bids = srv.load_market(market_path)
+    assert bids == [], bids
+    assert srv.get_score_entry("HugeBidder")["gold_bank"] == srv.MARKET_PRICE_MAX
+    commission_path = os.path.join(tmp, "commissions.json")
+    over = _commission(
+        802,
+        poster="GoldPoster",
+        reward_gold=srv.COMMISSION_MAX_GOLD + 1,
+        escrow=srv.COMMISSION_MAX_GOLD + 1,
+    )
+    _write(
+        commission_path,
+        {"version": srv.COMMISSIONS_VERSION, "commissions": [over]},
+    )
+    srv.SCORES.pop("goldposter", None)
+    assert srv.load_commissions(commission_path) == {}
+    assert srv.get_score_entry("GoldPoster")["gold_bank"] == srv.COMMISSION_MAX_GOLD
+    poster = srv.Player(
+        ws=None,
+        id=9310,
+        name="RichPoster",
+        logged_in=True,
+        hp=20,
+        max_hp=20,
+        room=srv.GUILD_ROOM,
+        gold=10**13,
+        inventory=[],
+    )
+    srv.players[poster.id] = poster
+    try:
+        SENT.clear()
+        asyncio.run(
+            srv.cmd_commission_post(
+                poster,
+                {
+                    "target": "rat",
+                    "required_kills": 1,
+                    "reward_gold": srv.COMMISSION_MAX_GOLD + 1,
+                    "reward_xp": 0,
+                },
+            )
+        )
+        assert poster.gold == 10**13, poster.gold
+        assert any(
+            "capped" in p.get("text", "") for p in SENT if p.get("type") == "error"
+        ), SENT
+    finally:
+        srv.players.pop(poster.id, None)
+    print("MARKET_COMMISSION_RECOVERY_BOUND_OK")
+
+
+def test_commission_progress_shape(tmp):
+    """A persisted progress map must not crash kill attribution (#2061)."""
+    path = os.path.join(tmp, "commissions.json")
+    _write(
+        path,
+        {
+            "version": srv.COMMISSIONS_VERSION,
+            "commissions": [
+                _commission(803, poster="TornPoster", progress=["not", "a", "dict"]),
+                _commission(804, poster="CountPoster", progress={"hunter": "junk"}),
+            ],
+        },
+    )
+    srv.SCORES.pop("tornposter", None)
+    srv.SCORES.pop("countposter", None)
+    assert srv.load_commissions(path) == {}
+    assert srv.get_score_entry("TornPoster")["gold_bank"] == 10
+    assert srv.get_score_entry("CountPoster")["gold_bank"] == 10
+    saved = srv._commissions
+    try:
+        srv._commissions = {
+            1: {
+                "id": 1,
+                "status": "open",
+                "poster": "Someone",
+                "target": "rat",
+                "progress": ["bad"],
+            },
+            2: {
+                "id": 2,
+                "status": "open",
+                "poster": "Someone",
+                "target": "rat",
+                "progress": {"hunter": "5"},
+            },
+        }
+        srv._attribute_commission_progress("Hunter", "giant rat")
+        assert srv._commissions[1]["progress"] == {"hunter": 1}
+        assert srv._commissions[2]["progress"] == {"hunter": 1}
+    finally:
+        srv._commissions = saved
+    print("COMMISSION_PROGRESS_SHAPE_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -428,6 +544,8 @@ def main():
             test_future_market_rows(tmp)
             test_commission_runtime_fields(tmp)
             test_identical_duplicates_not_refunded(tmp)
+            test_bounded_recovery_values(tmp)
+            test_commission_progress_shape(tmp)
     finally:
         _restore()
     print("ALL_MARKET_COMMISSION_DEFECTS_OK")

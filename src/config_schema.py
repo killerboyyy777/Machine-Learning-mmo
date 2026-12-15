@@ -205,6 +205,9 @@ SERVER_SCHEMA = {
         "COMMISSION_MAX_XP": _i(
             0, 100000, "Largest XP reward a single commission may offer."
         ),
+        "COMMISSION_MAX_GOLD": _i(
+            0, 100000000000000, "Largest gold reward a single commission may offer."
+        ),
         "COMMISSION_MAX_KILLS": _i(
             0, 10000, "Largest kill count a single commission may require."
         ),
