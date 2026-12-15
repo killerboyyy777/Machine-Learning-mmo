@@ -646,15 +646,34 @@ def _split_params(text):
     """
     out, buf, depth, i = [], [], 0, 0
     quoted = False
+    json_escape = False
     while i < len(text):
         ch = text[i]
         if ch == "\\" and i + 1 < len(text):
             buf.append(ch)
             buf.append(text[i + 1])
+            if quoted:
+                # Slot escapes hide the JSON-level text of a quoted value:
+                # \\ is one backslash, \X is X or \X. Decode the pair and
+                # feed it to the quote scanner, so a JSON \" (the dashboard
+                # writes it as \\") never closes the literal.
+                pair = text[i + 1]
+                for decoded in pair if pair in "\\,=" else "\\" + pair:
+                    if json_escape:
+                        json_escape = False
+                    elif decoded == "\\":
+                        json_escape = True
+                    elif decoded == '"':
+                        quoted = False
             i += 2
             continue
         if ch == '"':
-            quoted = not quoted
+            if not quoted:
+                quoted = True
+            elif json_escape:
+                json_escape = False
+            else:
+                quoted = False
         elif not quoted:
             if ch == "(":
                 depth += 1

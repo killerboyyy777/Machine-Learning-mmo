@@ -1009,6 +1009,13 @@ def _slot_quoted_delimiters_2043():
     # A quoted formula is a string, not a formula: no paren tracking inside.
     slot = parse_slot('probe:f="clamp(0, 1",n=2')
     assert slot["config"] == {"f": "clamp(0, 1", "n": 2}, slot
+    # The dashboard encoder doubles backslashes before the JSON literal, so
+    # a value containing a quote arrives as \\" and must not flip parity.
+    slot = parse_slot(r'probe:k="a\\"b",n=2')
+    assert slot["config"] == {"k": 'a"b', "n": 2}, slot
+    # A hand-written slot-level \" is one escaped quote too.
+    slot = parse_slot(r'probe:k="a\"b",n=2')
+    assert slot["config"] == {"k": 'a"b', "n": 2}, slot
     print("SLOT_QUOTED_OK")
 
 
