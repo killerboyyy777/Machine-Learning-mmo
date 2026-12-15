@@ -304,6 +304,11 @@ def _load_rnd(agent, ckpt, path):
         except (RuntimeError, AttributeError, TypeError) as e:
             agent.rnd_pred.load_state_dict(pred_before)
             print(f"rnd_pred_state_dict unusable, starting fresh: {e}")
+    if not rnd_pred_ok:
+        # The target was adopted above, but the predictor that pairs with it
+        # was not: keeping the file's target against the live predictor is a
+        # matched-shape, mismatched feature space (#2038).
+        agent.rnd_target.load_state_dict(target_before)
     if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
         # The optimizer state carries its own lr; keep the user's --rnd-lr
         # from being discarded without a word (#1908).
