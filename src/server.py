@@ -655,6 +655,10 @@ CLAIM_SEND_FEE_PCT = 5.0
 CLAIM_SEND_WORTH_MAX = 10**12
 CLAIM_TTL_SECONDS = 21600
 CLAIM_MAX_ENTRIES = 2000
+# One claim is a sentence, not a payload: the entry cap alone would let 2000
+# rows hold gigabytes, and every send rewrites the file (#1806).
+CLAIM_VALUE_MAX = 200
+CLAIM_SUBJECT_MAX = 64
 CLAIM_QUERY_DEFAULT_N = 10
 CLAIM_QUERY_MAX_N = 50
 # Private RNG: enabling claims must not shift the global world stream (#627).
@@ -5545,10 +5549,12 @@ def _valid_claim_row(row, seen):
     if room not in ROOMS:
         return False
     value = row.get("value")
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or len(value) > CLAIM_VALUE_MAX:
         return False
     subject = row.get("subject")
-    if subject is not None and (not isinstance(subject, str) or not subject):
+    if subject is not None and (
+        not isinstance(subject, str) or not subject or len(subject) > CLAIM_SUBJECT_MAX
+    ):
         return False
     ts = _finite_number(row.get("ts"))
     if ts is None or ts > time.time() + SCORE_TIME_SKEW_SECONDS:
@@ -5624,6 +5630,17 @@ def load_claims(path=None):
 
 def save_claims(path=None):
     return _CLAIMS_STORE.save(path)
+
+
+def _claim_drop_guild(guild):
+    """Drop one guild's claims: a recharter can reuse its id (#1805)."""
+    before = len(CLAIM_ROWS)
+    CLAIM_ROWS[:] = [row for row in CLAIM_ROWS if row.get("guild") != guild]
+    dropped = before - len(CLAIM_ROWS)
+    if dropped and not save_claims():
+        # The rows are gone for this run; the next send rewrites the file.
+        print("Warning: claims could not be saved after a guild dissolved", flush=True)
+    return dropped
 
 
 def _valid_trust_receiver(receiver, record):
@@ -11014,6 +11031,7 @@ def _guild_dissolve(record, now):
     _guild_index_drop(record)
     _guild_add_tombstone(record, now)
     _intel_drop_guild(record.get("id"))
+    _claim_drop_guild(record.get("id"))
     mark_guilds_dirty()
 
 
@@ -12839,6 +12857,16 @@ async def _claim_send(player, msg):
     value = str(msg.get("value") or "").strip()
     if not value:
         await _claim_refuse(player, "A claim needs a value.")
+        return
+    if len(value) > CLAIM_VALUE_MAX:
+        await _claim_refuse(
+            player, f"A claim value can be at most {CLAIM_VALUE_MAX} characters."
+        )
+        return
+    if subject is not None and len(subject) > CLAIM_SUBJECT_MAX:
+        await _claim_refuse(
+            player, f"A claim subject can be at most {CLAIM_SUBJECT_MAX} characters."
+        )
         return
     # The claim names a decision the receiver already makes, so a route is a
     # room exit and a price names a traded item. Neither grants a bonus.

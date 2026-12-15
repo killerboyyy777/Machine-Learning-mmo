@@ -292,6 +292,94 @@ async def main():
                 unplayer(dana)
             print("QUERY_GUILD_SCOPE_OK")
 
+            # A dissolved guild's claims go with it: the id is recycled, so a
+            # successor must not read the dead guild's intel (#1805).
+            eve = mkplayer("Eve", 62705, "market", gold=100)
+            dead_id = max(srv.GUILDS) + 1
+            first = srv.new_guild_record(dead_id, "First Charter", "Eve", time.time())
+            srv.GUILDS[dead_id] = first
+            srv._rebuild_guild_index()
+            try:
+                inbox.clear()
+                await srv.cmd_claim(
+                    eve,
+                    {"action": "send", "kind": "loot", "value": "secret", "worth": 0},
+                )
+                assert inbox[-1]["action"] == "send", inbox[-1]
+                srv._guild_dissolve(first, time.time())
+                assert not [
+                    row for row in srv.CLAIM_ROWS if row.get("guild") == dead_id
+                ], srv.CLAIM_ROWS
+                successor = srv.new_guild_record(
+                    dead_id, "Second Charter", "Eve", time.time()
+                )
+                srv.GUILDS[dead_id] = successor
+                srv._rebuild_guild_index()
+                inbox.clear()
+                await srv.cmd_claim(eve, {"action": "query", "room": "market"})
+                assert not [
+                    row for row in inbox[-1]["rows"] if row["value"] == "secret"
+                ], inbox[-1]
+            finally:
+                srv.GUILDS.pop(dead_id, None)
+                unplayer(eve)
+                srv._rebuild_guild_index()
+            print("DISSOLVED_GUILD_CLAIMS_OK")
+
+            # A claim is bounded: an oversized value or subject is refused
+            # before the fee, and the loader drops one already on disk
+            # (#1806).
+            inbox.clear()
+            gold_before = aria.gold
+            rows_before = len(srv.CLAIM_ROWS)
+            for msg, expected in (
+                (
+                    {
+                        "action": "send",
+                        "kind": "loot",
+                        "value": "x" * (srv.CLAIM_VALUE_MAX + 1),
+                    },
+                    f"A claim value can be at most {srv.CLAIM_VALUE_MAX} characters.",
+                ),
+                (
+                    {
+                        "action": "send",
+                        "kind": "loot",
+                        "value": "ok",
+                        "subject": "y" * (srv.CLAIM_SUBJECT_MAX + 1),
+                    },
+                    f"A claim subject can be at most {srv.CLAIM_SUBJECT_MAX} characters.",
+                ),
+            ):
+                await srv.cmd_claim(aria, msg)
+                assert texts(inbox) == [expected], texts(inbox)
+                inbox.clear()
+            assert aria.gold == gold_before, aria.gold
+            assert len(srv.CLAIM_ROWS) == rows_before
+            huge_db = os.path.join(tmp, "huge_claims.json")
+            with open(huge_db, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "version": srv.CLAIM_VERSION,
+                        "seq": 1,
+                        "claims": [
+                            {
+                                "id": 1,
+                                "sender": "aria",
+                                "kind": "loot",
+                                "room": "market",
+                                "value": "x" * (srv.CLAIM_VALUE_MAX + 1),
+                                "ts": time.time(),
+                                "cost": 1,
+                                "nonce": 1,
+                            }
+                        ],
+                    },
+                    handle,
+                )
+            assert srv.load_claims(huge_db) == ([], 1)
+            print("CLAIM_SIZE_CAP_OK")
+
             # Receiver trust is keyed by receiver and source, never global.
             srv._trust_update("aria", "bob", True)
             assert srv._trust_score("aria", "bob") == 1.0
