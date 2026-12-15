@@ -347,20 +347,34 @@ def test_timed_out_worker_is_not_replaced():
                 break
             await asyncio.sleep(0.01)
         assert "wedge-a" not in sup._tasks
+        # A long budget: b must queue behind a's abandoned call, not time out.
         assert await sup.start_agent(
-            "wedge-b", lambda aid: FakeEnv(), shared, policy_timeout=0.05
+            "wedge-b", lambda aid: FakeEnv(), shared, policy_timeout=10.0
         )
         # The replacement call must queue behind the abandoned one instead
         # of entering the same plugin on a second thread.
-        await asyncio.sleep(0.2)
-        overlap = len(calls)
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and len(calls) < 2:
+            await asyncio.sleep(0.01)
+        overlap = list(calls)
         gate.set()
-        await asyncio.sleep(0.2)
+        for _ in range(200):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await sup.stop_agent("wedge-b")
+        for _ in range(200):
+            if not sup._policy_executors:
+                break
+            await asyncio.sleep(0.01)
+        executors = dict(sup._policy_executors)
         await sup.stop_all()
-        return overlap
+        return overlap, calls, executors
 
-    overlap = asyncio.run(main())
-    assert overlap == 1, "a second thread entered the shared policy"
+    overlap, calls, executors = asyncio.run(main())
+    assert overlap == ["wedge-a"], "a second thread entered the shared policy"
+    assert calls[:2] == ["wedge-a", "wedge-b"], calls
+    assert not executors, executors
     assert peak[0] == 1, peak
     print("POLICY_BUDGET_TIMEOUT_NO_OVERLAP_OK")
 

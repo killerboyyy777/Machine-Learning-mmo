@@ -27,7 +27,7 @@ class _PolicyExecutor:
     but it can no longer put a bound on process exit. The queue keeps one
     call in flight per closure, as the single-worker pool did.
 
-    The worker also outlives its last user while a call still runs: a
+    The worker can outlive its last user while a call still runs: a
     replacement thread would enter the same plugin beside the abandoned
     call (#1823). ``on_idle`` lets the lifecycle retire it afterwards.
     """
@@ -68,12 +68,26 @@ class _PolicyExecutor:
                     self._active -= 1
                     idle = self._active == 0
                     stop = idle and self._closed
-                callback = self.on_idle if idle else None
+                    callback = self.on_idle if idle else None
+                    if callback is not None:
+                        self.on_idle = None
                 if callback is not None:
-                    self.on_idle = None
                     callback(self)
             if stop:
                 return
+
+    def request_retire(self, callback):
+        """Arrange callback(self) once the last in-flight call returns.
+
+        Returns False when the worker is already idle, so the caller can
+        retire it at once. The check and the assignment share the lock the
+        worker decrements under, so the last call cannot return unseen.
+        """
+        with self._lock:
+            if self._active:
+                self.on_idle = callback
+                return True
+        return False
 
     def submit(self, fn, *args, **kwargs):
         with self._lock:
@@ -266,9 +280,6 @@ class AgentLifecycle:
                 if executor is None:
                     executor = _PolicyExecutor()
                     self._policy_executors[policy_fn] = executor
-                else:
-                    # A task took the worker over; a pending retirement is off.
-                    executor.on_idle = None
                 self._policy_users[policy_fn] = self._policy_users.get(policy_fn, 0) + 1
                 return executor
             except TypeError:
@@ -281,7 +292,9 @@ class AgentLifecycle:
         the count includes tearing-down tasks: a shared closure keeps its
         worker until the last task using it has finished teardown. A task
         cancelled before its first step never runs its own teardown, hence
-        the idempotent flag: shutdown releases it instead.
+        the idempotent flag: shutdown releases it instead. A worker still
+        running an abandoned call is retired only after that call returns,
+        so its plugin never runs on two threads (#1823).
         """
         if at._policy_released:
             return
@@ -297,13 +310,12 @@ class AgentLifecycle:
                 executor = self._policy_executors.get(policy_fn)
                 if executor is None:
                     return
-                if executor.active:
+                if executor.request_retire(
+                    lambda done: self._retire_executor(policy_fn, done)
+                ):
                     # A timed-out call still runs inside the shared plugin, so
                     # a replacement worker would enter it at the same time.
                     # Keep this one and retire it once the call returns (#1823).
-                    executor.on_idle = lambda done: self._retire_executor(
-                        policy_fn, done
-                    )
                     return
                 self._policy_executors.pop(policy_fn, None)
                 executor.shutdown(wait=False)
