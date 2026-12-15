@@ -753,6 +753,29 @@ def test_bid_at_inventory_cap_is_not_a_buy_fill():
     print("BID_CAP_NOT_BUY_OK")
 
 
+def test_own_identity_folds_case():
+    # #2050: the server strips the login name and folds case when it matches
+    # identities, so the env's own-order mirror and the login name must too.
+    assert TextMMOEnv(" MLBot ", step_delay=0).name == "MLBot"
+    own = TextMMOEnv("mlbot1", step_delay=0)
+    own._state["room_id"] = "market"
+    own._state["market_state"] = {
+        "orders": [{"id": 5, "seller": "MLBot1", "item": "Healing Herb", "price": 10}],
+        "bids": [{"id": 7, "buyer": "MLBOT1", "item": "Healing Herb", "price": 4}],
+    }
+    assert [o["id"] for o in own._own_orders()] == [5]
+    assert own._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 5}
+    own._state["market_state"]["orders"] = []
+    assert own._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    own._state["market_state"]["bids"] = []
+    own._state["market_state"]["orders"] = [
+        {"id": 9, "seller": "OtherBot", "item": "Healing Herb", "price": 10}
+    ]
+    assert own._own_orders() == []
+    assert own._action_to_cmd("market_cancel") is None
+    print("OWN_NAMES_OK")
+
+
 def test_dead_socket_ends_masked_step():
     # #1776: a closed connection ends the episode even when the chosen
     # action maps to no command, so nothing is sent and no send can fail.
@@ -1523,5 +1546,6 @@ test_formation_signal_needs_a_join()
 test_party_roster_updates_size()
 test_flee_counts_only_in_room_party()
 test_bid_at_inventory_cap_is_not_a_buy_fill()
+test_own_identity_folds_case()
 test_dead_socket_ends_masked_step()
 print("ALL_ENV_PARSE_OK")
