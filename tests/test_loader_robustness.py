@@ -750,6 +750,35 @@ def test_freight_over_cap_journal(tmp):
     print("FREIGHT_OVER_CAP_JOURNAL_OK")
 
 
+def test_breeding_journal_bad_names(tmp):
+    path = os.path.join(tmp, "breeding_journal.json")
+    _write(
+        path,
+        {
+            "version": srv.BREED_JOURNAL_VERSION,
+            "entries": [
+                {
+                    "id": "tx1",
+                    "state": "pending",
+                    "sender": 5,
+                    "target": "bob",
+                    "sender_cost": 1,
+                    "target_cost": 1,
+                }
+            ],
+        },
+    )
+    saved = srv.BREED_JOURNAL_FILE
+    srv.BREED_JOURNAL_FILE = path
+    try:
+        assert srv._load_breeding_journal() == []
+        # Startup replayed the row through get_score_entry and died on the int.
+        assert srv.reconcile_breeding_journal() == 0
+    finally:
+        srv.BREED_JOURNAL_FILE = saved
+    print("BREED_JOURNAL_BAD_NAMES_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -759,6 +788,7 @@ def main():
             test_score_rows_survive_login(tmp)
             test_torn_collections_try_backup(tmp)
             test_freight_over_cap_journal(tmp)
+            test_breeding_journal_bad_names(tmp)
             test_startup_recovery_order()
             test_market_startup_recovery_order()
             test_gm_seed_env_guard()
