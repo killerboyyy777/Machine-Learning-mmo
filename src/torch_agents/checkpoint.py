@@ -240,16 +240,20 @@ def _restore(agent, snapshot):
 
 
 def _reconcile_optimizer_state(optimizer, state):
-    """Fill keys a saved param group omits from the live optimizer.
+    """Fill keys a saved param group omits or leaves unusable.
 
     ``Optimizer.load_state_dict`` replaces each saved group wholesale and
-    only re-points ``params``, so a group saved without e.g. ``lr`` leaves
-    Adam.step() reading None and crashing on the first update after a load
-    that looked successful (#1980). Missing keys take the live value.
+    only re-points ``params``, so a group saved without e.g. ``lr``, or with
+    ``lr=None``, leaves Adam.step() reading None and crashing on the first
+    update after a load that looked successful (#1980, #2036). Missing keys
+    and None values, including a None inside a tuple such as ``betas``, take
+    the live value. A tuple ``param_groups`` is reconciled as a list.
     """
     if not isinstance(state, dict):
         return state
     groups = state.get("param_groups")
+    if isinstance(groups, tuple):
+        groups = state["param_groups"] = list(groups)
     if not isinstance(groups, list):
         return state
     live = optimizer.param_groups
@@ -257,8 +261,13 @@ def _reconcile_optimizer_state(optimizer, state):
         if index >= len(live) or not isinstance(group, dict):
             continue
         for key, value in live[index].items():
-            if key != "params":
-                group.setdefault(key, value)
+            if key == "params":
+                continue
+            saved = group.get(key)
+            if saved is None or (
+                isinstance(saved, (tuple, list)) and any(v is None for v in saved)
+            ):
+                group[key] = value
     return state
 
 
