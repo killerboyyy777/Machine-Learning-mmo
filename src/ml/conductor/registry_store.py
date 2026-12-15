@@ -196,11 +196,13 @@ class RegistryStore:
         d = self.lineage_dir(agent_id)
         d.mkdir(parents=True, exist_ok=True)
         goal_tmp = _tmp_beside(d / "goal.json")
-        with open(goal_tmp, "w") as f:
+        with open(goal_tmp, "w", encoding="utf-8") as f:
             json.dump(goal or {}, f, indent=2)
         os.replace(goal_tmp, d / "goal.json")
         parent_tmp = _tmp_beside(d / "parent_id")
-        with open(parent_tmp, "w") as f:
+        # UTF-8 like goal.json; surrogateescape keeps a record written in
+        # the old locale encoding byte-exact instead of corrupting it (#2030).
+        with open(parent_tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(parent_id or "")
         os.replace(parent_tmp, d / "parent_id")
         ckpt = self._contained_checkpoint(checkpoint_path)
@@ -235,7 +237,7 @@ class RegistryStore:
         except (OSError, ValueError, RecursionError):
             goal = {}
         try:
-            with open(d / "parent_id") as f:
+            with open(d / "parent_id", encoding="utf-8", errors="surrogateescape") as f:
                 parent_id = f.read().strip() or None
         except OSError:
             parent_id = None
