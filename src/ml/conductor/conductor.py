@@ -286,6 +286,11 @@ class Conductor:
                 restarted = await self.supervisor.restart_agent(
                     op["loser"], hparams=op.get("hparams")
                 )
+                # The old task is gone, so the replacement may report and
+                # save at once; waiting for the whole round would drop its
+                # first episodes (#1861 review). The finally below still
+                # covers ops a failure stops before.
+                self.pbt.exploit_done(op["loser"])
                 try:
                     self.metrics.log(
                         "pbt_reload",
@@ -578,6 +583,12 @@ class Conductor:
                 self.mixer.remove_agent(agent_id)
                 self._agent_slots.pop(agent_id, None)
                 self._agent_saves.pop(agent_id, None)
+                # The peer owns the row now. Leaving it in these books would
+                # let a later PBT round rank it and copy weights over the
+                # peer's checkpoint (#1862).
+                self.churn.forget(agent_id)
+                if self.pbt is not None:
+                    self.pbt.drop(agent_id)
 
     def report_fitness(self, agent_id, fitness, episodes=1, vector=None):
         """Feed an evaluation result into the PBT population (no-op when
@@ -765,8 +776,15 @@ class Conductor:
             now = time.time()
             if now - last_snapshot >= snapshot_interval:
                 # Keep persisting while paused too: live tasks still record
-                # episodes into the registry.
-                self.registry.save_snapshot()
+                # episodes into the registry. A transient disk error skips
+                # this snapshot instead of ending the run (#1867).
+                try:
+                    self.registry.save_snapshot()
+                except Exception as e:
+                    try:
+                        self.metrics.log("snapshot_error", error=str(e)[-300:])
+                    except Exception:
+                        pass
                 last_snapshot = now
             if self.lifecycle.paused:
                 continue

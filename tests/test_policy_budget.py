@@ -628,4 +628,47 @@ test_policy_raising_timeout_is_not_a_budget_expiry()
 test_aclose_retires_plugin_state_for_its_env()
 test_a_raising_policy_is_retired_after_the_fault_limit()
 test_a_completed_episode_resets_the_fault_count()
+
+
+def test_queued_policy_call_does_not_burn_its_budget():
+    # #1880: the budget starts when the worker runs the call, not when the
+    # call is queued behind a slow neighbour.
+    gate = threading.Event()
+    calls = []
+
+    def shared(obs, agent_id):
+        calls.append(agent_id)
+        if agent_id == "slow":
+            gate.wait(10)
+        return 0
+
+    async def queued_main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=8)
+        assert await sup.start_agent(
+            "slow", lambda aid: FakeEnv(), shared, policy_timeout=10.0
+        )
+        for _ in range(500):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["slow"], calls
+        for i in range(3):
+            assert await sup.start_agent(
+                f"q{i}", lambda aid: FakeEnv(), shared, policy_timeout=0.2
+            )
+        await asyncio.sleep(0.4)
+        queued = sorted(a for a in sup._tasks if a != "slow")
+        disabled = sup.disabled_policies()
+        gate.set()
+        await asyncio.sleep(0.3)
+        await sup.stop_all()
+        return queued, disabled
+
+    queued, disabled = asyncio.run(queued_main())
+    assert queued == ["q0", "q1", "q2"], queued
+    assert not disabled, disabled
+    print("POLICY_BUDGET_QUEUE_WAIT_OK")
+
+
+test_queued_policy_call_does_not_burn_its_budget()
 print("ALL_POLICY_BUDGET_OK")

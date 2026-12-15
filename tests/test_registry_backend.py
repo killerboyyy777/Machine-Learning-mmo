@@ -1359,9 +1359,12 @@ def test_owner_lease_reconciles_after_lapse(tmp):
             runners=[_runner()],
             registry_backend=first,
             resume=False,
+            pbt={},
         )
         aid = cond1.churn._spawn_one()
         assert await cond1._maybe_start(aid) is True
+        assert aid in cond1.pbt.snapshot()
+        assert aid in cond1.churn._lifetimes
         # The lease lapses and a peer claims the row before the heartbeat
         # notices.
         client.delete(first._owner_key(cond1._owner_id))
@@ -1369,6 +1372,10 @@ def test_owner_lease_reconciles_after_lapse(tmp):
         await cond1._reclaim_lease()
         assert aid not in cond1.supervisor._tasks
         assert aid not in cond1._agent_slots
+        # #1862: the peer's row leaves this conductor's PBT and churn books,
+        # so a later exploit cannot overwrite the peer's checkpoint.
+        assert aid not in cond1.pbt.snapshot()
+        assert aid not in cond1.churn._lifetimes
         # Once the peer releases it, the retry scan picks the row up again.
         second.release_owner("peer-owner")
         await cond1._retry_unclaimed()

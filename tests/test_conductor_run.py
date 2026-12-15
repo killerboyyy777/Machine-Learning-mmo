@@ -491,6 +491,51 @@ async def _conductor_snapshot_mid_run(tmpdir):
     print("CONDUCTOR_MIDRUN_SNAPSHOT_OK")
 
 
+async def _snapshot_error_does_not_end_run(tmpdir):
+    """#1867: a transient snapshot OSError skips one snapshot, not the run."""
+    import ml.conductor.conductor as conductor_module
+
+    base = os.path.join(tmpdir, "snapshot-error")
+    cond = Conductor(
+        base,
+        max_agents=0,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise OSError(28, "No space left on device")
+
+    cond.registry.save_snapshot = boom
+    clock = {"t": 1.0}
+    real_time = conductor_module.time.time
+
+    def fake_time():
+        clock["t"] += 400.0
+        return clock["t"]
+
+    conductor_module.time.time = fake_time
+    try:
+        # The jump per call makes the loop take one iteration: long enough
+        # to hit the 300 s snapshot interval, short enough to end.
+        await cond.run(duration_seconds=2500, wave_size=1, wave_delay=0)
+    finally:
+        conductor_module.time.time = real_time
+    assert calls, "the periodic snapshot never ran"
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("CONDUCTOR_SNAPSHOT_ERROR_OK")
+
+
 async def main():
     tmpdir = tempfile.mkdtemp()
     await _supervisor_flow(tmpdir)
@@ -507,6 +552,7 @@ async def main():
         await _conductor_resume_restarts_tasks(tmpdir)
     await _conductor_second_run_restarts(tmpdir)
     await _conductor_snapshot_mid_run(tmpdir)
+    await _snapshot_error_does_not_end_run(tmpdir)
 
 
 asyncio.run(main())

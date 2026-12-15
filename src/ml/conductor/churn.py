@@ -146,6 +146,10 @@ class ChurnManager:
             self.registry.mark_dead(agent_id)
         return True
 
+    def forget(self, agent_id):
+        """Drop a row this conductor no longer owns (#1862)."""
+        self._lifetimes.pop(agent_id, None)
+
     def seed_lifetime(self, agent_id):
         """Give an agent a fresh episode lifetime (also used on resume)."""
         self._lifetimes[agent_id] = geometric_lifetime(self.mean_lifetime_episodes)

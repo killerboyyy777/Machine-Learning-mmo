@@ -384,16 +384,16 @@ async def gm_tables_snapshot(gm_url, timeout=10.0):
 
 
 def count_server_errors(log_path):
-    """Cheap log scan: handler-error one-liners + tracebacks. Missing file
-    (or no --server-log) yields None, not zero -- absence of evidence is
-    not evidence of absence."""
+    """Cheap log scan: handler-error one-liners + tracebacks. No --server-log
+    yields None. A named file that cannot be read is reported as unreadable
+    so the gate fails it: absence of evidence is not evidence of absence."""
     if not log_path:
         return None
     try:
         with open(log_path, errors="replace") as f:
             text = f.read()
-    except OSError:
-        return None
+    except OSError as e:
+        return {"unreadable": os.path.basename(log_path), "error": str(e)[-300:]}
     return {
         "handler_errors": text.count("handler error on"),
         "tracebacks": text.count("Traceback (most recent call last)"),
@@ -454,10 +454,13 @@ def gate_failures(report, min_agents):
     tables = report.get("tables") or {}
     if isinstance(tables, dict) and "error" in tables:
         fails.append(f"tables snapshot failed: {tables['error']}")
-    errors = report.get("server_log_errors") or {}
-    bad = errors.get("handler_errors", 0) + errors.get("tracebacks", 0)
-    if bad:
-        fails.append(f"server log has {bad} error(s)")
+    errors = report.get("server_log_errors")
+    if isinstance(errors, dict):
+        if errors.get("unreadable"):
+            fails.append(f"server log unreadable: {errors['unreadable']}")
+        bad = errors.get("handler_errors", 0) + errors.get("tracebacks", 0)
+        if bad:
+            fails.append(f"server log has {bad} error(s)")
     if report["alive"] > 0 and report.get("supervisor_running", 0) == 0:
         fails.append("supervisor not running with agents alive")
     return fails

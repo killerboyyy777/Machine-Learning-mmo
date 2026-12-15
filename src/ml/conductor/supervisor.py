@@ -95,6 +95,7 @@ class AgentTask:
         reward_hook=None,
         transcript_writer=None,
         episode_offset=0,
+        step_offset=0,
         telemetry=None,
         fault_policy_fn=None,
     ):
@@ -158,7 +159,10 @@ class AgentTask:
         self._policy_arity = None  # probed from the fn signature once
         self.task = None
         self.total_reward = 0.0
-        self.steps = 0
+        # A restart rebuilds this task for the same agent, so carry the steps
+        # it already ran: the soak gate reads this field and a reset would
+        # report a working agent as having done nothing (#1881).
+        self.steps = step_offset
         # PBT restarts rebuild this task for the same agent. Carry the
         # episode count so the shared transcript keeps a monotonic key
         # instead of starting a second episode-1 sequence (#703 review).
@@ -191,9 +195,24 @@ class AgentTask:
         """
         if self.policy_timeout is None:
             return self.policy_fn(*args)
-        fut = asyncio.get_running_loop().run_in_executor(
-            self.policy_executor(), self.policy_fn, *args
-        )
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def call():
+            # The budget bounds the policy's own execution, so mark the
+            # moment the worker picks the call up: time spent queued behind
+            # another agent's slow call is not this policy's fault (#1880).
+            loop.call_soon_threadsafe(started.set)
+            return self.policy_fn(*args)
+
+        fut = loop.run_in_executor(self.policy_executor(), call)
+        try:
+            await started.wait()
+        except asyncio.CancelledError:
+            # Still queued: cancelling the future makes the worker skip it,
+            # so an abandoned agent does not run its policy later.
+            fut.cancel()
+            raise
         done, _pending = await asyncio.wait({fut}, timeout=self.policy_timeout)
         if not done:
             # Cancels the future, not the thread: Python cannot interrupt a
@@ -606,6 +625,7 @@ class Supervisor:
         learn_hook=None,
         reward_hook=None,
         episode_offset=0,
+        step_offset=0,
         transcript_incarnation=None,
         transcript_started=None,
         telemetry=None,
@@ -686,6 +706,7 @@ class Supervisor:
                 reward_hook=reward_hook,
                 transcript_writer=writer,
                 episode_offset=episode_offset,
+                step_offset=step_offset,
                 telemetry=telemetry,
                 fault_policy_fn=fault_policy_fn,
             )
@@ -840,6 +861,9 @@ class Supervisor:
         # took it here (resume, floor move, reload, PBT): a reset to 0 would
         # repeat episode numbers in metrics and timeout messages (#1825).
         episode_offset = at.episodes if at is not None else 0
+        # Steps continue for the same reason (#1881): the soak gate and its
+        # report read the live task's count.
+        step_offset = at.steps if at is not None else 0
         # A PBT restart reuses the agent's transcript file. Carry its
         # incarnation and start clock so the next generation extends one
         # timeline instead of overwriting the key space (#703 review).
@@ -888,6 +912,7 @@ class Supervisor:
             learn_hook=learn_hook,
             reward_hook=reward_hook,
             episode_offset=episode_offset,
+            step_offset=step_offset,
             transcript_incarnation=incarnation,
             transcript_started=transcript_started,
             telemetry=telemetry,
