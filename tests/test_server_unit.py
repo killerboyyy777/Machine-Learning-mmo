@@ -4232,6 +4232,29 @@ async def main():
     qentry["guard_charm_crafted"] = False
     print("QUEST_OK")
 
+    # A dungeon guard's name contains "guard", but it is not the quest giver
+    # (#1902).
+    dungeon = srv.Dungeon(party_id=424242)
+    srv.dungeons[dungeon.id] = dungeon
+    try:
+        guard = dungeon.floor(1).guards[0]
+        assert guard["alive"] and "guard" in guard["name"].lower(), guard
+        srv.remove_member(qtester)
+        qtester.room = dungeon.room_id(1)
+        srv.add_member(qtester)
+        srv._set_quest_active(qentry, "guard_charm", False)
+        inbox.clear()
+        await srv.cmd_quest(qtester, {"action": "accept", "quest": "guard_charm"})
+        err_msgs = [m for m in inbox if m.get("type") == "error"]
+        assert err_msgs and "isn't here" in err_msgs[-1]["text"], err_msgs
+        assert not qentry.get("quest_guard_active")
+    finally:
+        srv.dungeons.pop(dungeon.id, None)
+    srv.remove_member(qtester)
+    qtester.room = "town_square"
+    srv.add_member(qtester)
+    print("QUEST_GIVER_EXACT_OK")
+
     # wash trade (#188): explicit-id self-buy rejected, listing survives,
     # legit buy pays score/XP exactly once per side
     srv.buffs["xp"] = 0
