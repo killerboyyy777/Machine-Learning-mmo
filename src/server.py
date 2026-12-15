@@ -19564,6 +19564,15 @@ def _content_lengths(headers):
     ]
 
 
+def _has_transfer_encoding(headers):
+    """True when any Transfer-Encoding header is present.
+
+    Message.get returns only the first value, so an empty header would hide a
+    later chunked one (#1958). Every value counts, like _content_lengths.
+    """
+    return any(name.lower() == "transfer-encoding" for name, _ in headers.items())
+
+
 def start_dashboard():
     import threading
 
@@ -19658,7 +19667,7 @@ def start_dashboard():
             the connection because the unread bytes would otherwise be parsed
             as the next keep-alive request (#1580).
             """
-            if self.headers.get("Transfer-Encoding"):
+            if _has_transfer_encoding(self.headers):
                 # Chunked framing is never read here, so the chunks would be
                 # parsed as the next request.
                 self.close_connection = True
@@ -19691,7 +19700,7 @@ def start_dashboard():
                 return
             if any(
                 value != "0" for value in _content_lengths(self.headers)
-            ) or self.headers.get("Transfer-Encoding"):
+            ) or _has_transfer_encoding(self.headers):
                 # No GET route reads a body; leaving one in rfile would let it
                 # be parsed as the next request (#1580). Every declared length
                 # counts, not just the first (#1871).
