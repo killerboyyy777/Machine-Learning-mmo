@@ -611,6 +611,33 @@ def test_redis_history_is_capped(tmp):
     print("REDIS_HISTORY_CAP_OK")
 
 
+def test_redis_history_retires_invalid_live_row(tmp):
+    """#2051: a row that cannot decode is retired past the cap, not kept."""
+    from ml.conductor import registry as registry_mod
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    cap = registry_mod.REGISTRY_HISTORY_CAP
+    try:
+        registry_mod.REGISTRY_HISTORY_CAP = 3
+        client.hset(
+            backend._agents_key,
+            "torn",
+            json.dumps({"agent_id": "torn", "agent_type": 123, "alive": True}),
+        )
+        client.rpush(backend._order_key, "torn")
+        for i in range(5):
+            backend.register(f"d{i}", "linear")
+            backend.mark_dead(f"d{i}")
+        assert "torn" not in client.hgetall(backend._agents_key)
+        entry = backend.register("torn", "linear")
+        assert entry is not None and entry.agent_id == "torn", entry
+    finally:
+        registry_mod.REGISTRY_HISTORY_CAP = cap
+    print("REDIS_HISTORY_TORN_OK")
+
+
 def test_redis_load_replaces_torn_row(tmp):
     """#1813: a torn row must not mask the snapshot's good copy."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -2120,6 +2147,7 @@ if __name__ == "__main__":
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
     test_redis_history_is_capped(tempfile.mkdtemp())
+    test_redis_history_retires_invalid_live_row(tempfile.mkdtemp())
     test_redis_load_replaces_torn_row(tempfile.mkdtemp())
     test_redis_mutations_skip_torn_rows(tempfile.mkdtemp())
     test_redis_deeply_nested_rows_are_skipped(tempfile.mkdtemp())

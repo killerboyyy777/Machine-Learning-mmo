@@ -384,7 +384,8 @@ class RedisRegistry(RegistryBackend):
                 retired += 1
                 continue
             row = rows[agent_id]
-            if isinstance(row, dict) and row.get("alive", True) is True:
+            entry = _safe_entry(row) if isinstance(row, dict) else None
+            if entry is not None and entry.alive:
                 continue
             self._client.hdel(self._agents_key, agent_id)
             self._client.lrem(self._order_key, 1, agent_id)
