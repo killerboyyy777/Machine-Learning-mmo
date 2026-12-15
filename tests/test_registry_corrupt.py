@@ -225,6 +225,46 @@ def test_unhashable_identity_fields_are_skipped():
     print("REGISTRY_IDENTITY_TYPES_OK")
 
 
+def test_deeply_nested_registry_is_unreadable():
+    """#1939: a stack overflow while decoding is a failed read, not a crash."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _write(tmp, "[" * 200000)
+        reg = Registry(os.path.dirname(path), max_agents=5)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            reg.load()
+        assert "unreadable" in out.getvalue(), out.getvalue()
+        assert reg.snapshot()["total"] == 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            reg.reset_state("lineage")
+    print("REGISTRY_DEEPLY_NESTED_OK")
+
+
+def test_deeply_nested_goal_cannot_wedge_saves():
+    """#1939: a goal that loads but cannot be re-serialized is skipped."""
+    with tempfile.TemporaryDirectory() as tmp:
+        nested = "[" * 1000 + "]" * 1000
+        row = (
+            '{"agent_id": "deep", "agent_type": "linear", '
+            '"goal": {"w": ' + nested + "}, "
+            '"episodes": 1, "total_reward": 1.0, "alive": true}'
+        )
+        path = _write(tmp, '{"agents": [' + row + "]}")
+        reg = Registry(os.path.dirname(path), max_agents=5)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            reg.load()
+        assert "goal is nested too deeply" in out.getvalue(), out.getvalue()
+        assert reg.snapshot()["total"] == 0
+        reg.save()
+
+        lineage = os.path.join(os.path.dirname(path), "lineages", "deep")
+        os.makedirs(lineage)
+        with open(os.path.join(lineage, "goal.json"), "w") as f:
+            f.write("[" * 200000)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert reg.load_lineage("deep")["goal"] == {}
+    print("REGISTRY_DEEPLY_NESTED_GOAL_OK")
+
+
 if __name__ == "__main__":
     test_valid_registry_restores_entries_exactly()
     test_missing_registry_is_a_silent_noop()
@@ -232,4 +272,6 @@ if __name__ == "__main__":
     test_unexpected_shape_and_bad_rows_are_skipped()
     test_string_numeric_fields_are_skipped()
     test_unhashable_identity_fields_are_skipped()
+    test_deeply_nested_registry_is_unreadable()
+    test_deeply_nested_goal_cannot_wedge_saves()
     print("ALL_REGISTRY_CORRUPT_OK")

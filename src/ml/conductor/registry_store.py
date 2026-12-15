@@ -19,24 +19,51 @@ _WINDOWS_DEVICE_NAMES = frozenset(
     + [f"lpt{index}" for index in range(1, 10)]
 )
 
+# Characters Windows refuses in a file or directory name. A lineage
+# directory is named after the id, so an id with one can never be written
+# there (#1940).
+_WINDOWS_INVALID_CHARS = frozenset('<>:"/\\|?*')
+
+# Names the registry tree itself uses. An agent id that matches one would
+# collide with the snapshot file or the lineage root (#1943).
+_RESERVED_AGENT_IDS = frozenset(["registry.json", "lineages"])
+
 
 def is_safe_agent_id(agent_id):
-    """True when an id is one path component that cannot escape a directory.
+    """True when an id can be one directory name inside a registry tree.
 
-    Windows also refuses its device names (with or without an extension)
-    and strips a trailing dot or space, so those forms would crash a
-    lineage write or alias another agent's directory (#1811).
+    Windows also refuses its device names (with or without an extension),
+    strips a trailing dot or space, and rejects a set of punctuation and
+    control characters, so those forms would crash a lineage write or alias
+    another agent's directory (#1811, #1940). The tree's own names are
+    reserved too (#1943).
     """
     if not isinstance(agent_id, str) or not agent_id:
         return False
     if agent_id in (".", ".."):
         return False
-    if any(char in agent_id for char in ("/", "\\", ":", "\0")):
+    if any(char in _WINDOWS_INVALID_CHARS or ord(char) < 32 for char in agent_id):
         return False
     if agent_id != agent_id.rstrip(" ."):
         return False
+    if agent_id.casefold() in _RESERVED_AGENT_IDS:
+        return False
     base = agent_id.split(".")[0].rstrip(" ")
     return base.lower() not in _WINDOWS_DEVICE_NAMES
+
+
+def case_variant_of(agent_id, known_ids):
+    """The known id that differs from this one only by case, or None.
+
+    NTFS and APFS fold case, so two such ids would share one lineage
+    directory and overwrite each other; the registry refuses the second
+    (#1941).
+    """
+    folded = agent_id.casefold()
+    for other in known_ids:
+        if other != agent_id and other.casefold() == folded:
+            return other
+    return None
 
 
 def _tmp_beside(target):
@@ -119,7 +146,7 @@ class RegistryStore:
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RecursionError) as e:
             print(
                 f"Warning: {os.path.basename(path)} is unreadable ({e}); "
                 "starting with an empty registry"
@@ -184,7 +211,7 @@ class RegistryStore:
         try:
             with open(d / "goal.json", encoding="utf-8") as f:
                 goal = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             goal = {}
         try:
             with open(d / "parent_id") as f:
@@ -204,8 +231,11 @@ class RegistryStore:
         if not base.is_dir():
             return 0
         pruned = 0
+        known = {str(agent_id).casefold() for agent_id in known_ids}
         for child in base.iterdir():
-            if child.name not in known_ids:
+            # Compare folded: a re-registered variant writes the same
+            # directory under its old on-disk case (#1941).
+            if child.name.casefold() not in known:
                 shutil.rmtree(child, ignore_errors=True)
                 pruned += 1
         return pruned
@@ -245,7 +275,7 @@ class RegistryStore:
                 with open(tmp, "w") as f:
                     json.dump(data, f, indent=2)
                 os.replace(tmp, reg_path)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             pass
 
     def remove_checkpoint(self, checkpoint_path):
