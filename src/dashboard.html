@@ -2939,7 +2939,7 @@ function renderArena(a) {
   setHTML("arenaRecent", recent.length ? recent.slice().reverse().map(row => {
     const t1 = (row.teams && row.teams.team1) || [];
     const t2 = (row.teams && row.teams.team2) || [];
-    const head = row.winner ? `team ${row.winner} won` : "draw";
+    const head = row.winner ? `team ${esc(row.winner)} won` : "draw";
     const rs = row.scores || {};
     return `<div class="dim" style="padding:2px 0">#${esc(row.match_id)} &middot; ${esc(row.team_size)}v${esc(row.team_size)} &middot; ${head} ${esc(rs.team1)}-${esc(rs.team2)} &middot; ${esc(t1.join(", "))} vs ${esc(t2.join(", "))}</div>`;
   }).join("") : `<p class="empty">No rated matches yet.</p>`);

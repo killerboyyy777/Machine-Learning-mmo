@@ -291,6 +291,15 @@ if (!els["arenaPastSeasons"]._html.includes("closed after 24 matches")) {
 if (!els["arenaTournamentLegend"]._text.includes("season 3")) {
   failed++; console.error("FAIL tournament legend: " + els["arenaTournamentLegend"]._text);
 }
+// #2150: arena history rows are stored verbatim, so a winner carrying HTML
+// must render as text, never as an element.
+vm.runInContext("renderArena", sandbox)({
+  recent: [{ match_id: 9, winner: '<img src=x onerror=alert(1)>', team_size: 1 }],
+});
+const recentHtml = els["arenaRecent"]._html;
+if (recentHtml.includes("<img") || !recentHtml.includes("&lt;img")) {
+  failed++; console.error("FAIL arena winner not escaped: " + recentHtml);
+}
 // Breeding widgets (#317): depth rows ascend, prolific rows rank by
 // count, a parent name cannot inject markup, and missing data is safe.
 const LINEAGE_FIXTURE = {
