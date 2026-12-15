@@ -579,7 +579,7 @@ def check_version(file_id, data, label=None):
     label = label or FILES[file_id]["label"]
     version = data.get("version", 0)
     if isinstance(version, bool) or not isinstance(version, int):
-        raise ConfigError(f"{label}: version must be an integer, " f"got {version!r}")
+        raise ConfigError(f"{label}: version must be an integer, got {version!r}")
     if version < 0 or version > CONFIG_VERSION:
         raise ConfigError(
             f"{label}: version {version} is not supported "
