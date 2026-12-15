@@ -54,6 +54,9 @@ except ImportError:
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 WEIGHTS_FILE = os.path.join(data_dir(), "ml_weights.json")
+# training_steps only feeds float epsilon decay. Past 2**53 an int is not
+# exact as a float, and the decay division overflows (#2046).
+MAX_TRAINING_STEPS = 2**53
 
 
 class LinearQAgent:
@@ -186,7 +189,7 @@ class LinearQAgent:
             and all(finite_number(value) for value in bias)
             and isinstance(steps, int)
             and not isinstance(steps, bool)
-            and steps >= 0
+            and 0 <= steps <= MAX_TRAINING_STEPS
             and (version is None or isinstance(version, dict))
         )
         if not valid:
