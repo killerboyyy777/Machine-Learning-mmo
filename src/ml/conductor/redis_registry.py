@@ -218,12 +218,16 @@ class RedisRegistry(RegistryBackend):
         if overflow <= 0:
             return
         rows = self._rows()
+        # Bound one sweep to a cap's worth: a long backlog must not hold the
+        # shared lock (10s TTL) for hundreds of round trips.
+        retired = 0
         for agent_id in ids:
-            if overflow <= 0:
+            if overflow <= 0 or retired >= _registry.REGISTRY_HISTORY_CAP:
                 break
             if agent_id not in rows:
                 self._client.lrem(self._order_key, 1, agent_id)
                 overflow -= 1
+                retired += 1
                 continue
             row = rows[agent_id]
             if isinstance(row, dict) and row.get("alive", True) is True:
@@ -231,6 +235,7 @@ class RedisRegistry(RegistryBackend):
             self._client.hdel(self._agents_key, agent_id)
             self._client.lrem(self._order_key, 1, agent_id)
             overflow -= 1
+            retired += 1
 
     def _put(self, agent_id, row):
         self._client.hset(self._agents_key, agent_id, json.dumps(row))
@@ -432,15 +437,14 @@ class RedisRegistry(RegistryBackend):
                     self._store, entry, os.path.basename(path)
                 )
                 agent_id = entry.agent_id
+                if agent_id not in order:
+                    # A row whose order entry was lost must be listed again.
+                    self._client.rpush(self._order_key, agent_id)
+                    order.add(agent_id)
                 if agent_id in rows and _safe_entry(rows[agent_id]) is not None:
                     continue
                 # A torn row must not mask the snapshot's good copy (#1813).
-                data = _row(entry)
-                self._put(agent_id, data)
-                rows[agent_id] = data
-                if agent_id not in order:
-                    self._client.rpush(self._order_key, agent_id)
-                    order.add(agent_id)
+                self._put(agent_id, _row(entry))
             self._retire_history()
 
     def lineage_dir(self, agent_id):

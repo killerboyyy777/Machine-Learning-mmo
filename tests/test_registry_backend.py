@@ -511,20 +511,25 @@ def test_redis_history_is_capped(tmp):
     from ml.conductor.redis_registry import RedisRegistry
 
     client = FakeRedis()
-    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    backend = RedisRegistry(tmp, max_agents=3, client=client)
     cap = registry_mod.REGISTRY_HISTORY_CAP
     try:
         registry_mod.REGISTRY_HISTORY_CAP = 5
+        backend.register("live", "linear")
         for cycle in range(4):
             for i in range(2):
                 backend.register(f"a{cycle}_{i}", "linear")
                 backend.mark_dead(f"a{cycle}_{i}")
     finally:
         registry_mod.REGISTRY_HISTORY_CAP = cap
+    order = client.lrange(backend._order_key, 0, -1)
+    assert len(order) == 5, order
+    assert "live" in order, order
+    assert "a0_0" not in order and "a1_1" not in order, order
+    assert "a2_0" in order and "a3_1" in order, order
     assert len(client.hashes[backend._agents_key]) == 5
-    assert len(client.lists[backend._order_key]) == 5
     snap = backend.snapshot()
-    assert snap["total"] == 5 and snap["alive"] == 0, snap
+    assert snap["total"] == 5 and snap["alive"] == 1, snap
     print("REDIS_HISTORY_CAP_OK")
 
 
