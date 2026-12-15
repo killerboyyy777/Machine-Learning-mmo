@@ -183,7 +183,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         steps = load_transcript(args.path, agent_id=args.agent)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         print(f"claim_regret: cannot read transcript: {exc}", file=sys.stderr)
         return 1
     report = evaluate(

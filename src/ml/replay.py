@@ -227,7 +227,7 @@ def main(argv=None):
             episode=args.episode,
             incarnation=args.incarnation,
         )
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         print(f"replay: cannot read transcript: {exc}", file=sys.stderr)
         return 1
     emitted = []
