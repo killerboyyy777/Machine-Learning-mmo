@@ -435,7 +435,12 @@ async def evaluator(farm):
         if run is not None:
             stack.enter_context(run)
         while not farm.stop.is_set():
-            await asyncio.sleep(farm.args.eval_every)
+            # Wait on the stop event, not a bare sleep, so shutdown does not
+            # hang for the rest of --eval-every (#1819).
+            try:
+                await asyncio.wait_for(farm.stop.wait(), timeout=farm.args.eval_every)
+            except TimeoutError:
+                pass
             if farm.steps >= farm.next_checkpoint:
                 # Scripted baselines never update the shared agent, so their
                 # reward must not set the RL best checkpoint.
@@ -570,7 +575,23 @@ async def main():
 
     loop = asyncio.get_running_loop()
 
+    interrupted = False
+
+    async def _settle(aws):
+        """Await shutdown work even if another signal cancels us again."""
+        nonlocal interrupted
+        while True:
+            try:
+                return await asyncio.gather(*aws, return_exceptions=True)
+            except asyncio.CancelledError:
+                interrupted = True
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+
     def stop_setter():
+        nonlocal interrupted
+        interrupted = True
         farm.stop.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -585,19 +606,31 @@ async def main():
     for i, b in enumerate(farm.bots):
 
         async def start_delayed(bot=b, idx=i):
-            await asyncio.sleep(2 * idx)  # 2-second delay per bot index
+            if idx:
+                # Interruptible delay: a stop during startup must not wait out
+                # every remaining stagger (#2126).
+                try:
+                    await asyncio.wait_for(farm.stop.wait(), timeout=2 * idx)
+                except TimeoutError:
+                    pass
+                if farm.stop.is_set():
+                    return
             await bot.run()
 
         bot_tasks.append(asyncio.create_task(start_delayed(), name=b.name))
     eval_task = asyncio.create_task(evaluator(farm))
     print(f"[farm] {args.bots} bots training on {args.url} - Ctrl+C to stop.")
 
-    interrupted = False
     failed = None
     try:
         await asyncio.gather(*bot_tasks)
     except KeyboardInterrupt:
         print("\nStopping (KeyboardInterrupt)...")
+        interrupted = True
+    except asyncio.CancelledError:
+        # Windows turns Ctrl-C into cancellation of this task, and a
+        # CancelledError is not a KeyboardInterrupt (#1815).
+        print("\nStopping (interrupt)...")
         interrupted = True
     except Exception as exc:
         failed = exc
@@ -605,8 +638,17 @@ async def main():
         print(f"\nStopping (runner failure: {exc!r})...")
     finally:
         farm.stop.set()
-        await asyncio.gather(*bot_tasks, return_exceptions=True)
-        await asyncio.gather(eval_task, return_exceptions=True)
+        await _settle(bot_tasks)
+        eval_results = await _settle([eval_task])
+
+    # A crashed evaluator used to be discarded, leaving exit code 0 (#1818).
+    eval_error = eval_results[0]
+    if isinstance(eval_error, BaseException) and not isinstance(
+        eval_error, asyncio.CancelledError
+    ):
+        failed = failed or eval_error
+        farm.failed = failed
+        print(f"\nStopping (evaluator failure: {eval_error!r})...")
 
     print("\n--- Farm summary ---")
     for b in farm.bots:
