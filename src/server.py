@@ -19987,6 +19987,20 @@ def _has_transfer_encoding(headers):
     return any(name.lower() == "transfer-encoding" for name, _ in headers.items())
 
 
+def _bad_header_spacing(raw_headers):
+    """True when a header line has whitespace before its colon.
+
+    http.client.parse_headers silently drops such a line and every line after
+    it, so the handler never sees a Transfer-Encoding a front end would honour
+    (#2063).
+    """
+    for line in bytes(raw_headers).splitlines()[1:]:
+        name, colon, _ = line.partition(b":")
+        if colon and name != name.rstrip(b" \t"):
+            return True
+    return False
+
+
 def start_dashboard():
     import socket
     import threading
@@ -20068,19 +20082,6 @@ def start_dashboard():
             self._raw_done = False
             super().handle_one_request()
 
-        def _bad_header_spacing(self):
-            """True when a header line has whitespace before its colon.
-
-            http.client.parse_headers silently drops such a line and every
-            line after it, so the handler never sees a Transfer-Encoding a
-            front end would honour (#2063).
-            """
-            for line in bytes(self._raw_headers).splitlines()[1:]:
-                name, colon, _ = line.partition(b":")
-                if colon and name != name.rstrip(b" \t"):
-                    return True
-            return False
-
         def log_message(self, fmt, *args):
             if VERBOSE:
                 print(f"[http] {self.address_string()}: {fmt % args}")
@@ -20145,7 +20146,7 @@ def start_dashboard():
             return self.rfile.read(length), ""
 
         def do_GET(self):
-            if self._bad_header_spacing():
+            if _bad_header_spacing(self._raw_headers):
                 self.close_connection = True
                 self.send_error(400, "whitespace before a header colon")
                 return
@@ -20273,7 +20274,7 @@ def start_dashboard():
             # Config writes (#63) and training launches (#64). The first POST
             # routes in the repo: every other mutating path goes over the GM
             # WebSocket.
-            if self._bad_header_spacing():
+            if _bad_header_spacing(self._raw_headers):
                 self.close_connection = True
                 self.send_error(400, "whitespace before a header colon")
                 return
