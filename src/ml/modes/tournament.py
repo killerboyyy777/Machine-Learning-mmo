@@ -145,6 +145,11 @@ def load_state(path=None):
     """
     path = path or STATE_FILE
     data, error = _read_state_file(path)
+    if error is None and os.path.isfile(path) and data in (None, {}):
+        # A file that parses to null or {} is a torn write, not a state: the
+        # same values a missing file gives, but the file is there, so the
+        # previous copy still holds the standings (#2045).
+        error = "empty document"
     if error is None and data is not None and not isinstance(data, dict):
         error = f"not an object ({type(data).__name__})"
     if error is not None:
@@ -221,10 +226,10 @@ def save_state(state, path=None):
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if isinstance(existing, dict) and not _torn_league(existing):
-            # Rotate only a readable primary: after a backup recovery the
-            # primary is still torn, and copying it over .1 would destroy the
-            # only good copy (#1968, #2021).
+        if isinstance(existing, dict) and existing and not _torn_league(existing):
+            # Rotate only a readable, non-empty primary: after a backup
+            # recovery the primary is still torn (or empty), and copying it
+            # over .1 would destroy the only good copy (#1968, #2021, #2045).
             backup_tmp = path + ".1.tmp"
             try:
                 with open(path, "rb") as source, open(backup_tmp, "wb") as target:

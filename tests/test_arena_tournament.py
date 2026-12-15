@@ -622,6 +622,23 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
             assert (
                 json.load(handle) == backup_payload
             ), f"the torn league ({drop}) overwrote .1"
+    # #2045: a primary that parses to null or an empty object is torn too,
+    # so the standings in .1 survive and the next save keeps the backup.
+    for junk in ("null", "{}"):
+        with open(path + ".1", encoding="utf-8") as handle:
+            backup_payload = json.load(handle)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(junk)
+        recovered = t.SeasonRecord(path=path, matches_per_season=8)
+        assert (
+            recovered.state["league"]["season_matches"]
+            == backup_payload["league"]["season_matches"]
+        ), junk
+        assert recovered.record(["A"], ["E"], 1)["saved"] is True
+        with open(path + ".1", encoding="utf-8") as handle:
+            assert (
+                json.load(handle) == backup_payload
+            ), f"the empty primary ({junk}) overwrote .1"
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")
