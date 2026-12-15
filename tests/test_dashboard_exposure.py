@@ -6,12 +6,15 @@ test compiles the stream method out of server.py with a gated queue.
 """
 
 import ast
+import contextlib
 import http.client
 import io
+import json
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -548,8 +551,114 @@ def test_dashboard_unread_body_closes():
             assert b'"status": "ok"' not in data, (length, data)
             assert b"bad Content-Length" in data, (length, data)
 
+        # #2011: a digit string past the interpreter's int limit is a 400, not
+        # a handler crash with no response at all.
+        huge = (
+            b"POST /api/train/stop HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + b"9" * 5000 + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+            b"{}"
+        )
+        data = _raw_exchange(port, huge)
+        assert data.startswith(b"HTTP/1.1 400"), data[:120]
+        assert b"bad Content-Length" in data, data
+
+        # #2063: whitespace before a header colon is refused, because the
+        # stdlib parser silently drops that line and every line after it, so
+        # a Transfer-Encoding could vanish while a front end still honours it.
+        spaced = (
+            b"POST /api/config HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 2\r\n"
+            b"Transfer-Encoding : chunked\r\n"
+            b"\r\n"
+            b"{}"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, spaced)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+        assert b'"status": "ok"' not in data, data
+        assert data.startswith(b"HTTP/1.1 400"), data[:120]
+
     _with_dashboard(probe)
     print("DASHBOARD_UNREAD_BODY_OK")
+
+
+def test_dashboard_config_encoding():
+    """#2064: a config file that is not UTF-8 is reported, not a dropped peer."""
+
+    def probe(port):
+        bad = os.path.join(tempfile.mkdtemp(), "server_config.json")
+        with open(bad, "wb") as fh:
+            fh.write(b'{"version": 1, "_comment": "caf\xe9"}')
+        saved = srv.CONFIG_FILE
+        try:
+            srv.CONFIG_FILE = bad
+            assert srv._config_read(bad) == (None, "unreadable (not UTF-8)")
+            status, _, body = _http(port, "GET", "/api/config")
+            assert status == 200, (status, body)
+            payload = json.loads(body)
+            errors = [
+                row.get("error")
+                for row in payload["files"]
+                if row.get("id") == "server"
+            ]
+            assert errors == ["unreadable (not UTF-8)"], payload
+        finally:
+            srv.CONFIG_FILE = saved
+
+    _with_dashboard(probe)
+    print("DASHBOARD_CONFIG_ENCODING_OK")
+
+
+def test_dashboard_client_hangup():
+    """#2065: a client that hangs up mid-response logs nothing."""
+
+    def probe(port):
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):
+            for _ in range(5):
+                conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+                conn.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                conn.recv(200)
+                conn.close()
+                time.sleep(0.2)
+            time.sleep(0.5)
+        log = captured.getvalue()
+        assert "Traceback (most recent call last)" not in log, log
+        assert "ConnectionResetError" not in log, log
+        assert "ConnectionAbortedError" not in log, log
+
+    _with_dashboard(probe)
+    print("DASHBOARD_CLIENT_HANGUP_OK")
+
+
+def test_dashboard_ipv6_host():
+    """#2066: an IPv6 --http-host binds instead of leaving the dashboard down."""
+    try:
+        probe = socket.socket(socket.AF_INET6)
+        probe.bind(("::1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+    except OSError as exc:
+        print(f"DASHBOARD_IPV6_SKIPPED ({exc})")
+        return
+    saved = (srv.HTTP_HOST, srv.HTTP_PORT)
+    srv.HTTP_HOST, srv.HTTP_PORT = "::1", port
+    httpd = None
+    try:
+        httpd = srv.start_dashboard()
+        assert httpd is not None, "dashboard did not bind an IPv6 host"
+    finally:
+        srv.HTTP_HOST, srv.HTTP_PORT = saved
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+    print("DASHBOARD_IPV6_OK")
 
 
 def test_dashboard_slow_request_timeout():
@@ -608,5 +717,8 @@ if __name__ == "__main__":
     test_gate_helpers()
     test_dashboard_framing_host_origin()
     test_dashboard_unread_body_closes()
+    test_dashboard_config_encoding()
+    test_dashboard_client_hangup()
+    test_dashboard_ipv6_host()
     test_dashboard_slow_request_timeout()
     print("DASHBOARD_EXPOSURE_OK")
