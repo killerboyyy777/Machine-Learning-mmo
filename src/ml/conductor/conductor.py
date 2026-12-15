@@ -286,6 +286,11 @@ class Conductor:
                 restarted = await self.supervisor.restart_agent(
                     op["loser"], hparams=op.get("hparams")
                 )
+                # The old task is gone, so the replacement may report and
+                # save at once; waiting for the whole round would drop its
+                # first episodes (#1861 review). The finally below still
+                # covers ops a failure stops before.
+                self.pbt.exploit_done(op["loser"])
                 try:
                     self.metrics.log(
                         "pbt_reload",
