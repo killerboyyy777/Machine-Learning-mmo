@@ -6243,7 +6243,9 @@ def _bank_clock(saved, now=None, stamps=()):
     if saved <= 0:
         # No bank file: a fresh server, so the clock starts now.
         return now
-    newest = max((stamp for stamp in stamps if stamp > 0), default=None)
+    # A stamp from the future is no payment record (clock rollback or a
+    # corrupt value) and must not mask a real older one.
+    newest = max((stamp for stamp in stamps if 0 < stamp <= now), default=None)
     clock = min(saved, now)
     return min(clock, newest) if newest is not None else clock
 

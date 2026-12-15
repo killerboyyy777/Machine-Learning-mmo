@@ -513,6 +513,50 @@ def test_ml_bank_state_mask_and_observation():
     print("ML_BANK_MASK_OK")
 
 
+def test_interest_clock_holds_for_scores():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "SCORES",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    try:
+        srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+        srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+        srv.BANK_INTEREST_CAP = 500
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 10000.0
+        srv.SCORES = {}
+        srv._last_bank_interest_ts = 1000.0
+        srv._bank_clock_saved = 1000.0
+        srv._bank_clock_pending = 0.0
+        entry = srv.get_score_entry("HeldClock")
+        entry["gold_bank"] = 10000
+        paid = asyncio.run(
+            srv.tick_bank_interest(1000.0 + srv.BANK_INTEREST_SECONDS + 1)
+        )
+        assert [row["amount"] for row in paid] == [200], paid
+        assert srv._bank_clock_pending > 0, srv._bank_clock_pending
+        # An idle tick, nothing due and no treasury, must not move the held
+        # clock past a credit the scores save has not carried yet.
+        srv.tax_treasury = 0.0
+        assert (
+            asyncio.run(srv.tick_bank_interest(2000.0 + 2 * srv.BANK_INTEREST_SECONDS))
+            == []
+        )
+        assert srv._bank_clock_saved == 1000.0, srv._bank_clock_saved
+        print("BANK_INTEREST_HELD_CLOCK_OK")
+    finally:
+        for key, value in saved.items():
+            setattr(srv, key, value)
+
+
 def test_interest_restart_no_double_pay():
     keys = (
         "BANK_INTEREST_RATES",
@@ -557,12 +601,6 @@ def test_interest_restart_no_double_pay():
             paid = asyncio.run(srv.tick_bank_interest(now))
             assert [row["amount"] for row in paid] == [200], paid
             assert entry["gold_bank"] == 10200, entry
-
-            # A tick that pays nothing must not move the held clock either.
-            srv.tax_treasury = 0.0
-            assert asyncio.run(srv.tick_bank_interest(now + 1)) == []
-            srv.tax_treasury = 10000.0
-            assert srv._bank_clock_saved == 1000.0, srv._bank_clock_saved
 
             # While the credit is unsaved, a bank save keeps the old clock.
             assert srv.save_bank()
@@ -624,6 +662,7 @@ if __name__ == "__main__":
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()
     test_bank_persistence_old_and_current()
+    test_interest_clock_holds_for_scores()
     test_interest_restart_no_double_pay()
     test_snapshot_and_gm_stream()
     test_ml_bank_state_mask_and_observation()
