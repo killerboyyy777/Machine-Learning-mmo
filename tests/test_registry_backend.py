@@ -505,6 +505,96 @@ def test_redis_torn_rows_are_skipped(tmp):
     print("REDIS_TORN_ROWS_OK")
 
 
+def test_redis_history_is_capped(tmp):
+    """#1765: the shared hash retires dead rows like the file backend."""
+    from ml.conductor import registry as registry_mod
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    cap = registry_mod.REGISTRY_HISTORY_CAP
+    try:
+        registry_mod.REGISTRY_HISTORY_CAP = 5
+        for cycle in range(4):
+            for i in range(2):
+                backend.register(f"a{cycle}_{i}", "linear")
+                backend.mark_dead(f"a{cycle}_{i}")
+    finally:
+        registry_mod.REGISTRY_HISTORY_CAP = cap
+    assert len(client.hashes[backend._agents_key]) == 5
+    assert len(client.lists[backend._order_key]) == 5
+    snap = backend.snapshot()
+    assert snap["total"] == 5 and snap["alive"] == 0, snap
+    print("REDIS_HISTORY_CAP_OK")
+
+
+def test_redis_load_replaces_torn_row(tmp):
+    """#1813: a torn row must not mask the snapshot's good copy."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    torn = {"agent_id": "a", "agent_type": 123, "episodes": 1, "total_reward": 1.0}
+    client.hset(backend._agents_key, "a", json.dumps(torn))
+    client.rpush(backend._order_key, "a")
+    good = {
+        "agent_id": "a",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 7,
+        "total_reward": 9.0,
+        "alive": True,
+    }
+    path = os.path.join(tmp, "snapshot.json")
+    with open(path, "w") as f:
+        json.dump({"agents": [good]}, f)
+    backend.load(path)
+    entry = backend.get("a")
+    assert entry is not None and entry.episodes == 7, entry
+    assert client.lrange(backend._order_key, 0, -1) == ["a"]
+    print("REDIS_TORN_SNAPSHOT_OK")
+
+
+def test_redis_mutations_skip_torn_rows(tmp):
+    """#1813: mutations skip a torn row the way reads do."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    client.hset(backend._agents_key, "bad-shape", json.dumps([1, 2, 3]))
+    results = (
+        backend.record_episode("bad-shape", 1.0),
+        backend.mark_dead("bad-shape"),
+        backend.promote("bad-shape"),
+        backend.demote("bad-shape"),
+        backend.set_agent_type("bad-shape", "torch"),
+        backend.remove("bad-shape"),
+    )
+    assert results == (None, None, False, False, None, None), results
+    assert client.hget(backend._agents_key, "bad-shape") is not None
+    print("REDIS_TORN_MUTATIONS_OK")
+
+
+def test_redis_order_has_no_duplicates(tmp):
+    """#1814: a stale order entry must not list one agent twice."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    backend.register("a", "linear")
+    client.hdel(backend._agents_key, "a")  # crash between hdel and lrem
+    backend.register("a", "linear")
+    assert client.lrange(backend._order_key, 0, -1) == ["a"]
+    snap = backend.snapshot()
+    assert snap["total"] == 1 and snap["alive"] == 1, snap
+    path = os.path.join(tmp, "snap.json")
+    backend.save(path)
+    with open(path) as f:
+        assert [row["agent_id"] for row in json.load(f)["agents"]] == ["a"]
+    print("REDIS_ORDER_UNIQUE_OK")
+
+
 def test_redis_uses_shared_row_decoder(tmp):
     """Both backends decode rows through one function (#1179)."""
     from ml.conductor import registry
@@ -1251,6 +1341,10 @@ if __name__ == "__main__":
     test_redis_load_validates_rows(tempfile.mkdtemp())
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
+    test_redis_history_is_capped(tempfile.mkdtemp())
+    test_redis_load_replaces_torn_row(tempfile.mkdtemp())
+    test_redis_mutations_skip_torn_rows(tempfile.mkdtemp())
+    test_redis_order_has_no_duplicates(tempfile.mkdtemp())
     test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
     test_redis_register_torn_row_is_skipped(tempfile.mkdtemp())
     test_redis_save_skips_non_dict_rows(tempfile.mkdtemp())
