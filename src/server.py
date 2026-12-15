@@ -19700,7 +19700,7 @@ def start_dashboard():
             # RFC 9112 6.3 allows only 1*DIGIT. int() also takes 1_0, +5,
             # surrounding space and non-ASCII digits, which an intermediary
             # framing strictly would read differently (#1966).
-            text = lengths[0].strip() if lengths else "0"
+            text = lengths[0].strip(" \t") if lengths else "0"
             if not text.isascii() or not text.isdigit():
                 self.close_connection = True
                 return None, "bad Content-Length"

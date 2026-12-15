@@ -533,7 +533,7 @@ def test_dashboard_unread_body_closes():
 
         # #1966: Content-Length is 1*DIGIT. int() also takes these spellings,
         # while a strictly framing proxy reads a different length.
-        for length in (b"1_0", b"+10"):
+        for length in (b"1_0", b"+10", b"\xa010", b"10 20"):
             ambiguous = (
                 b"POST /api/config HTTP/1.1\r\n"
                 b"Host: 127.0.0.1\r\n"
