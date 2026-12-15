@@ -425,6 +425,19 @@ def test_dashboard_unread_body_closes():
         assert data.count(b"HTTP/1.1 ") == 1, data
         assert b'"status": "ok"' not in data, data
 
+        # The GET guard counts every declared length too: a first 0 must not
+        # hide a second 40 (#1871).
+        get_conflict = (
+            b"GET /health HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 0\r\n"
+            b"Content-Length: 40\r\n"
+            b"\r\n"
+            b"GET /health HTTP/1.1\r\nHost: y\r\n\r\n"
+        )
+        data = _raw_exchange(port, get_conflict)
+        assert data.count(b"HTTP/1.1 ") == 1, data
+
         # #1802: a zero or negative declared length is refused the same way,
         # so the bytes a disagreeing intermediary thinks are a body are never
         # parsed as the next request.

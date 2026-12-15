@@ -19644,6 +19644,13 @@ def start_dashboard():
         def _send_json(self, obj, status=200):
             self._send(json.dumps(obj).encode(), "application/json", status)
 
+        def _content_lengths(self):
+            return [
+                value
+                for name, value in self.headers.items()
+                if name.lower() == "content-length"
+            ]
+
         def _read_body(self, cap):
             """(raw, error) for a POST body, read under a hard cap.
 
@@ -19657,11 +19664,7 @@ def start_dashboard():
                 # parsed as the next request.
                 self.close_connection = True
                 return None, "chunked bodies are not supported"
-            lengths = [
-                value
-                for name, value in self.headers.items()
-                if name.lower() == "content-length"
-            ]
+            lengths = self._content_lengths()
             if len(set(lengths)) > 1:
                 # Two different lengths make the message boundary ambiguous
                 # (RFC 9112 6.3); a proxy may honour the other one (#1871).
@@ -19687,12 +19690,12 @@ def start_dashboard():
                 self.close_connection = True
                 self.send_error(403)
                 return
-            if self.headers.get("Content-Length") not in (
-                None,
-                "0",
+            if any(
+                value != "0" for value in self._content_lengths()
             ) or self.headers.get("Transfer-Encoding"):
                 # No GET route reads a body; leaving one in rfile would let it
-                # be parsed as the next request (#1580).
+                # be parsed as the next request (#1580). Every declared length
+                # counts, not just the first (#1871).
                 self.close_connection = True
             path = self.path.split("?")[0]
             if path == "/api/state":
