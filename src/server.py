@@ -19344,38 +19344,49 @@ def start_dashboard():
         # socket, and handle_one_request drops the connection on timeout.
         timeout = DASHBOARD_REQUEST_TIMEOUT
 
-        def handle_one_request(self):
-            # The socket timeout is per recv, so a peer that trickles one byte
-            # at a time never trips it and keeps its thread and semaphore slot
-            # forever. The timer closes the read side at the deadline of the
-            # whole request; a normal request cancels it when it ends (#1801).
+        def setup(self):
+            import io
+
+            super().setup()
             self._request_started = time.monotonic()
-            timer = threading.Timer(
-                DASHBOARD_REQUEST_TIMEOUT,
-                self._expire_request,
-                (self._request_started,),
+            sock = self.connection
+            handler = self
+
+            class DeadlineRaw(io.RawIOBase):
+                """Arms the request deadline before every socket read (#1801).
+
+                The handler timeout is per recv, so a peer that trickles one
+                byte at a time never trips it and keeps its thread and
+                semaphore slot forever. The buffered reader keeps partial
+                lines, and an expired deadline raises TimeoutError, which
+                handle_one_request treats as a dropped connection.
+                """
+
+                def readable(self):
+                    return True
+
+                def readinto(self, buffer):
+                    left = DASHBOARD_REQUEST_TIMEOUT - (
+                        time.monotonic() - handler._request_started
+                    )
+                    if left <= 0:
+                        raise TimeoutError("dashboard request timed out")
+                    sock.settimeout(left)
+                    return sock.recv_into(buffer)
+
+            # Detach the plain socket reader so only the deadline-aware one
+            # is left on this socket.
+            self.rfile.detach()
+            self.rfile = io.BufferedReader(
+                DeadlineRaw(),
+                io.DEFAULT_BUFFER_SIZE if self.rbufsize < 0 else self.rbufsize,
             )
-            timer.daemon = True
-            timer.start()
-            try:
-                super().handle_one_request()
-            except ConnectionError:
-                # The deadline shutdown, or a peer that vanished mid-request,
-                # aborts a blocked read on Windows instead of returning EOF.
-                self.close_connection = True
-            finally:
-                timer.cancel()
 
-        def _expire_request(self, started):
-            import socket
-
-            # The previous request's timer must not cut the next one short.
-            if self._request_started != started:
-                return
-            try:
-                self.connection.shutdown(socket.SHUT_RD)
-            except OSError:
-                pass
+        def handle_one_request(self):
+            # A keep-alive connection starts a fresh request here, so the
+            # deadline resets per request rather than per connection.
+            self._request_started = time.monotonic()
+            super().handle_one_request()
 
         def log_message(self, fmt, *args):
             if VERBOSE:
