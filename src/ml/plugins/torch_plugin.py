@@ -4,7 +4,9 @@ Torch stays a lazy import so the plugin package (and discovery) works
 without it; instantiating this plugin without torch raises a clear error.
 """
 
+import asyncio
 import threading
+import time
 from contextlib import contextmanager
 
 from . import AgentPlugin, register
@@ -22,6 +24,12 @@ GOAL_DIM = len(GOAL_AXES)
 # Event-loop callers must never wait on that worker: a wedged act would
 # otherwise block learn, close and the whole conductor.
 _LOCK_BUDGET_S = 0.05
+# A reset must not be lost because a policy step took longer than the
+# event-loop budget: it retries while yielding for this long, then falls
+# back to the next boundary. A wedged worker is still never waited on
+# forever.
+_RESET_RETRY_S = 2.0
+_RESET_RETRY_DELAY_S = 0.01
 
 
 class PluginBusy(RuntimeError):
@@ -101,16 +109,16 @@ class TorchPlugin(AgentPlugin):
             )
 
     @contextmanager
-    def _held(self, operation, bounded=True):
+    def _held(self, operation, bounded=True, timeout=_LOCK_BUDGET_S):
         """Hold the agent lock, with a budget for event-loop callers.
 
         Policy calls run on the slot worker and keep their unbounded wait:
         the supervisor's policy timeout already bounds that path. Every
         caller on the event loop gets a short budget so a stuck worker can
-        never freeze the loop.
+        never freeze the loop. A caller that polls passes timeout=0.
         """
         if bounded:
-            acquired = self._lock.acquire(timeout=_LOCK_BUDGET_S)
+            acquired = self._lock.acquire(timeout=timeout)
         else:
             self._lock.acquire()
             acquired = True
@@ -126,13 +134,13 @@ class TorchPlugin(AgentPlugin):
         finally:
             self._lock.release()
 
-    def reset_episode(self, env):
+    def reset_episode(self, env, timeout=_LOCK_BUDGET_S):
         """Drop per-episode HER state and draw a fresh goal for the new life.
 
         Timeouts and connection loss end an episode without a done step, so
         the reset path cannot rely on learn() seeing done=True.
         """
-        with self._held("reset_episode"):
+        with self._held("reset_episode", timeout=timeout):
             key = id(env)
             state = self._episodes.get(key) or {"episode": 0, "step": 0, "id": ""}
             state["episode"] += 1
@@ -175,13 +183,22 @@ class TorchPlugin(AgentPlugin):
 
             async def reset(*args, **kwargs):
                 result = await original_reset(*args, **kwargs)
-                try:
-                    self.reset_episode(env)
-                except PluginBusy:
-                    # A learn() holding the lock past its budget is not a
-                    # reason to kill the agent; the next episode boundary
-                    # retries the state drop.
-                    pass
+                deadline = time.monotonic() + _RESET_RETRY_S
+                while True:
+                    try:
+                        # A non-blocking probe: the retry loop must keep the
+                        # event loop free between attempts.
+                        self.reset_episode(env, timeout=0)
+                        break
+                    except PluginBusy:
+                        # A learn() holding the lock past its budget is not a
+                        # reason to kill the agent, but the new episode must
+                        # not inherit the old HER id, goal or shaper (#2044).
+                        # A wedged worker still gets a bounded wait, and a
+                        # done boundary retries the drop later.
+                        if time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(_RESET_RETRY_DELAY_S)
                 return result
 
             env.reset = reset

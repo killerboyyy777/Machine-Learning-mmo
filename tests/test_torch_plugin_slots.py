@@ -395,6 +395,81 @@ def test_learn_stores_shaping_targets():
     print("TORCH_PLUGIN_SHAPING_TARGETS_OK")
 
 
+def test_busy_reset_retries_instead_of_reusing_state():
+    """#2044: a busy lock at reset must not keep the previous episode state."""
+
+    class Env:
+        def __init__(self):
+            self.goal = None
+
+        async def reset(self):
+            return {}
+
+        async def step(self, action):
+            return {}, 0.0, False, {}
+
+        async def close(self):
+            pass
+
+    goals = ({"w_score": 0.5}, {"w_gold": 0.7})
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            with patch.object(torch_plugin, "sample_goal", side_effect=goals):
+                plugin = torch_plugin.TorchPlugin(her=True)
+                env = Env()
+                policy = plugin.make_policy()
+                policy({}, "a", None, env)
+                plugin._shapers[id(env)] = object()
+                episode = plugin._episodes[id(env)]["episode"]
+                held = threading.Event()
+                release = threading.Event()
+
+                def holder():
+                    with plugin._lock:
+                        held.set()
+                        release.wait(5.0)
+
+                thread = threading.Thread(target=holder)
+                thread.start()
+                assert held.wait(2.0), "holder never took the lock"
+                timer = threading.Timer(0.15, release.set)
+                timer.start()
+
+                async def scenario():
+                    ticks = {"count": 0}
+
+                    async def tick():
+                        while True:
+                            await asyncio.sleep(0.01)
+                            ticks["count"] += 1
+
+                    ticker = asyncio.create_task(tick())
+                    try:
+                        await env.reset()
+                    finally:
+                        ticker.cancel()
+                        await asyncio.gather(ticker, return_exceptions=True)
+                    return ticks["count"]
+
+                try:
+                    ticks = asyncio.run(scenario())
+                finally:
+                    release.set()
+                    thread.join(2.0)
+                    timer.join(2.0)
+
+                # A blocking acquire per attempt would starve this ticker;
+                # the probe must yield between attempts.
+                assert ticks >= 5, ticks
+
+                state = plugin._episodes[id(env)]
+                assert state["episode"] == episode + 1, state
+                assert state["step"] == 0, state
+                assert id(env) not in plugin._shapers
+                assert env.goal == goals[1], env.goal
+    print("TORCH_PLUGIN_BUSY_RESET_OK")
+
+
 def main():
     test_independent_slot_cadences()
     test_checkpoint_refusal_fails_closed()
@@ -402,6 +477,7 @@ def main():
     test_closing_envs_releases_per_env_state()
     test_inference_and_learning_never_overlap()
     test_wedged_worker_does_not_block_event_loop()
+    test_busy_reset_retries_instead_of_reusing_state()
     test_act_waits_for_the_policy_lock()
     test_social_goal_opt_in()
     test_learn_stores_shaping_targets()
