@@ -372,11 +372,16 @@ class Store:
         """Clean the file, then settle once. A failed clean defers both."""
         adapter = self.adapter
         pending = self._pending()
+        if pending is not None and pending is not recovery:
+            # One pending slot per store: retire the older recovery first, or
+            # this one would replace it and lose its payout.
+            if not self._settle(pending):
+                return False
         if recovery.write():
             recovery.settle()
-            # The old cleanup cleared the pending record and the blocked flag
-            # only when the pending path was the one it had just cleaned.
-            if pending is not None and pending.path == recovery.path:
+            # Only the recovery that is pending may clear the slot: another
+            # one for the same path settled nothing it owns.
+            if pending is recovery:
                 self._set_pending(None)
                 if adapter.block_on_pending_failure:
                     self._set_blocked(False)
