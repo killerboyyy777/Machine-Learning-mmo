@@ -799,6 +799,107 @@ if HAVE_TORCH:
         assert fresh.learn_step > 0, "learn did not reach the optimizer"
         print("OPTIMIZER_GROUP_VALUES_OK")
 
+    def test_optimizer_group_malformed_value_is_replaced(tmp):
+        # #2136: only None was reconciled; a scalar betas or a string lr
+        # survived the load and crashed the first update.
+        agent = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        payload = checkpoint._payload(agent)
+        main_state = payload["optimizer_state_dict"]
+        main_group = dict(main_state["param_groups"][0])
+        main_group["betas"] = 0.9
+        main_group["lr"] = "0.001"
+        payload["optimizer_state_dict"] = {
+            "state": main_state["state"],
+            "param_groups": [main_group],
+        }
+        rnd_state = payload["rnd_opt_state_dict"]
+        rnd_group = dict(rnd_state["param_groups"][0])
+        rnd_group["betas"] = (0.9,)
+        rnd_group["eps"] = "1e-8"
+        rnd_group["weight_decay"] = "0.1"
+        payload["rnd_opt_state_dict"] = {
+            "state": rnd_state["state"],
+            "param_groups": [rnd_group],
+        }
+        path = os.path.join(tmp, "malformed.pt")
+        torch.save(payload, path)
+        fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        assert checkpoint.load(fresh, path)
+        for key in ("betas", "lr"):
+            assert (
+                fresh.optimizer.param_groups[0][key]
+                == agent.optimizer.param_groups[0][key]
+            ), key
+        for key in ("betas", "eps", "weight_decay"):
+            assert (
+                fresh.rnd_opt.param_groups[0][key] == agent.rnd_opt.param_groups[0][key]
+            ), key
+        for _ in range(16):
+            fresh.store(
+                {
+                    "state": [0.1] * OBS_SIZE,
+                    "action": 0,
+                    "reward": 1.0,
+                    "next_state": [0.1] * OBS_SIZE,
+                    "next_mask": [1] * N_ACTIONS,
+                    "done": False,
+                }
+            )
+        fresh.learn()
+        assert fresh.learn_step > 0, "learn did not reach the optimizer"
+        fresh.update_rnd(torch.zeros(4, OBS_SIZE))
+        print("OPTIMIZER_GROUP_MALFORMED_OK")
+
+    def test_train_survives_a_locked_best_save(tmp):
+        # #2137: a reader holding the best checkpoint open raised out of
+        # train() and ended the run; the farm already guards this (#2017).
+        import asyncio
+        from unittest.mock import patch
+
+        import dqn_agent
+        from ml_env import TextMMOEnv
+
+        obs = TextMMOEnv("stub")._build_obs()
+        obs.update(gold_raw=0.0, inv_names=[], own_orders=[], score_raw=10.0)
+
+        class _ScoringEnv:
+            async def reset(self):
+                return dict(obs)
+
+            async def step(self, action):
+                return dict(obs), 1.0, False, {}
+
+            def valid_action_mask(self):
+                return [1] * N_ACTIONS
+
+            async def close(self):
+                pass
+
+        async def run():
+            best = os.path.join(tmp, "locked_best.pt")
+            weights = os.path.join(tmp, "weights.pt")
+            agent = dqn_agent.TorchDQNAgent(rnd_lambda=0.0)
+            checkpoint.save(agent, best)
+            real_replace = os.replace
+
+            def busy_best(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(best):
+                    raise PermissionError(13, "Access is denied")
+                return real_replace(src, dst)
+
+            with (
+                patch.object(dqn_agent, "BEST_WEIGHTS", best),
+                patch.object(checkpoint, "default_weights_path", lambda: weights),
+                patch.object(dqn_agent, "TextMMOEnv", lambda *a, **k: _ScoringEnv()),
+                patch.object(checkpoint.time, "sleep", lambda seconds: None),
+                patch.object(checkpoint.os, "replace", busy_best),
+            ):
+                await agent.train(total_steps=1, save_every=1)
+            assert os.path.isfile(weights), "the run stopped at the locked best save"
+
+        asyncio.run(run())
+        print("TRAIN_SURVIVES_LOCKED_BEST_OK")
+
     def test_optional_metadata_does_not_discard_checkpoint(tmp):
         """#1945/#1946: a warning-only field must not reset the agent."""
         source = _matrix_agent()
@@ -913,6 +1014,8 @@ with tempfile.TemporaryDirectory() as folder:
         test_failed_load_leaves_agent_untouched(folder)
         test_optimizer_group_missing_key_is_filled(folder)
         test_optimizer_group_unusable_value_is_replaced(folder)
+        test_optimizer_group_malformed_value_is_replaced(folder)
+        test_train_survives_a_locked_best_save(folder)
         test_implausible_counters_are_refused(folder)
         test_optional_metadata_does_not_discard_checkpoint(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
