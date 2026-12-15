@@ -212,13 +212,18 @@ def test_redteam_plugin_contract():
     assert plugin.reward({"gold_delta": 2.0, "profit": 1.0}) is None
     assert plugin.findings() == []
     assert plugin.reward({"gold_delta": 99.0, "profit": 0.0}) is None
+    # The triggering transition reaches the buffer in learn(), and the
+    # finding's repro is completed there (#2130).
+    plugin.learn({"hp": 8}, 0, 0.5, {"hp": 7}, False)
     findings = plugin.findings()
     assert len(findings) == 1 and findings[0]["defect_class"] == "gold_spike"
     assert findings[0]["value"] == 99.0
-    assert findings[0]["repro"]["n_steps"] == 2
+    assert findings[0]["repro"]["n_steps"] == 3
     assert findings[0]["trigger"]["gold_delta"] == 99.0
     assert plugin.reward({"gold_delta": 0.0, "profit": 55.0}) is None
+    plugin.learn({"hp": 7}, 1, 0.25, {"hp": 6}, False)
     assert plugin.findings()[1]["defect_class"] == "profit_spike"
+    assert plugin.findings()[1]["repro"]["n_steps"] == 4
     assert len(plugin.drain_findings()) == 2 and plugin.findings() == []
     print("REDTEAM_PLUGIN_OK")
 
@@ -246,17 +251,19 @@ def test_redteam_writes_retrievable_findings_to_out_dir():
         plugin = redteam.RedTeam(out_dir=tmp, gold_spike=10.0)
         plugin.learn({"hp": 10}, 1, 0.0, {"hp": 9}, False)
         assert plugin.reward({"gold_delta": 20.0}) is None
+        plugin.learn({"hp": 9}, 2, 0.0, {"hp": 8}, False)
         names = sorted(os.listdir(tmp))
         assert len(names) == 1, names
         assert names[0].endswith(".json")
         saved = read_repro(os.path.join(tmp, names[0]))
         assert saved["defect_class"] == "gold_spike"
         assert saved["value"] == 20.0
-        assert saved["repro"]["n_steps"] == 1
+        assert saved["repro"]["n_steps"] == 2
         assert os.path.basename(saved["path"]) == names[0]
 
         # An identical finding gets a distinct file, not an overwrite.
         plugin.reward({"gold_delta": 20.0})
+        plugin.learn({"hp": 8}, 3, 0.0, {"hp": 7}, False)
         names = sorted(os.listdir(tmp))
         assert len(names) == 2 and names[0] != names[1], names
         before = {name: open(os.path.join(tmp, name), "rb").read() for name in names}
@@ -265,6 +272,7 @@ def test_redteam_writes_retrievable_findings_to_out_dir():
         restarted = redteam.RedTeam(out_dir=tmp, gold_spike=10.0)
         restarted.learn({"hp": 10}, 1, 0.0, {"hp": 9}, False)
         restarted.reward({"gold_delta": 20.0})
+        restarted.learn({"hp": 9}, 2, 0.0, {"hp": 8}, False)
         after = {name: open(os.path.join(tmp, name), "rb").read() for name in names}
         assert after == before, "earlier finding files must be untouched"
         assert len(os.listdir(tmp)) == 3, sorted(os.listdir(tmp))
@@ -426,6 +434,33 @@ def test_runlog_manifest_stays_strict_json():
     print("RUNLOG_STRICT_JSON_OK")
 
 
+def test_redteam_repro_has_trigger_transition():
+    # The finding's repro must include the transition whose reward tripped it,
+    # not only the steps buffered before the reward hook ran (#2130).
+    plugin = redteam.RedTeam(gold_spike=10.0)
+    plugin.learn({"hp": 10}, 1, 0.0, {"hp": 9}, False)
+    plugin.reward({"gold_delta": 99.0})
+    plugin.learn({"hp": 9}, 2, 0.0, {"hp": 8}, False)
+    repro = plugin.findings()[0]["repro"]
+    assert repro["n_steps"] == 2, repro
+    assert repro["steps"][-1]["action"] == 2, repro
+    print("REDTEAM_TRIGGER_REPRO_OK")
+
+
+def test_redteam_write_failure_leaves_no_path():
+    # A swallowed OSError must not leave a path that names no file (#2131).
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = os.path.join(tmp, "not-a-dir")
+        open(out_dir, "w").close()
+        plugin = redteam.RedTeam(out_dir=out_dir, gold_spike=10.0)
+        plugin.reward({"gold_delta": 99.0})
+        plugin.learn({"hp": 10}, 1, 0.0, {"hp": 9}, False)
+        finding = plugin.findings()[0]
+        assert "path" not in finding, finding
+        assert finding["repro"]["n_steps"] == 1, finding
+    print("REDTEAM_WRITE_FAILURE_OK")
+
+
 def main():
     test_runlog_list_runs_skips_invalid_started()
     test_repro_ignores_oversized_numeric_fields()
@@ -439,6 +474,8 @@ def main():
     test_redteam_plugin_contract()
     test_redteam_finding_buffer_is_bounded()
     test_redteam_writes_retrievable_findings_to_out_dir()
+    test_redteam_repro_has_trigger_transition()
+    test_redteam_write_failure_leaves_no_path()
     print("ALL_REPRO_OK")
 
 

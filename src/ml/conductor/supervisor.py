@@ -7,6 +7,7 @@ without affecting other agents.
 
 import asyncio
 import inspect
+import math
 import os
 import sys
 import time
@@ -49,6 +50,24 @@ def _env_floor(env):
     if s.get("is_dungeon"):
         return f"d{s.get('dungeon_floor', 0) or 0}"
     return s.get("room_id") or "unknown"
+
+
+def _accumulate_reward(total, value):
+    """Add one reward, ignoring values the accumulator cannot keep.
+
+    An env can return NaN or inf. Keeping it would make the episode and task
+    totals NaN for the rest of the run and write the invalid JSON token NaN
+    into metrics.jsonl; the registry, mixer and PBT already drop such values
+    (#2124).
+    """
+    try:
+        reward = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return total
+    if not math.isfinite(reward):
+        return total
+    candidate = total + reward
+    return candidate if math.isfinite(candidate) else total
 
 
 class PolicyTimeout(Exception):
@@ -364,7 +383,7 @@ class AgentTask:
                             f"(episode {self.episodes + 1})"
                         )
                         break
-                    episode_reward += reward
+                    episode_reward = _accumulate_reward(episode_reward, reward)
                     # Per-step axes ride in info from the env; summing them
                     # here lets selection rank by goal-weighted fitness.
                     vector = (
@@ -421,7 +440,9 @@ class AgentTask:
                     if done:
                         break
                 self.episodes += 1
-                self.total_reward += episode_reward
+                self.total_reward = _accumulate_reward(
+                    self.total_reward, episode_reward
+                )
                 event = {
                     "agent_id": self.agent_id,
                     "episode": self.episodes,

@@ -139,6 +139,18 @@ def test_pbt_event_counts_are_session_scoped():
     print("SOAK_PBT_EVENT_SCOPING_OK")
 
 
+def test_metric_event_counts_skip_bad_lines():
+    """Non-object, unhashable and deeply nested lines are skipped (#2117)."""
+    base = tempfile.mkdtemp()
+    with open(os.path.join(base, "metrics.jsonl"), "w") as f:
+        f.write("123\n")
+        f.write(json.dumps({"event": [], "session_id": "s"}) + "\n")
+        f.write("[" * 100000 + "]" * 100000 + "\n")
+        f.write(json.dumps({"event": "pbt_exploit", "session_id": "s"}) + "\n")
+    assert soak.count_metric_events(base, ("pbt_exploit",), "s") == {"pbt_exploit": 1}
+    print("SOAK_METRIC_BAD_LINES_OK")
+
+
 def test_help_documents_opt_in_pbt():
     with (
         mock.patch.object(soak, "seed_everything") as seed,
@@ -444,6 +456,7 @@ if __name__ == "__main__":
     test_pbt_is_opt_in()
     test_bad_slot_prints_a_console_error()
     test_pbt_event_counts_are_session_scoped()
+    test_metric_event_counts_skip_bad_lines()
     test_help_documents_opt_in_pbt()
     test_setup_file_logging_mirrors_the_console()
     test_gate_reads_the_report_evidence()
