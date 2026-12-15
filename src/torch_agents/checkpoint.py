@@ -15,8 +15,18 @@ import json
 import math
 import os
 import threading
+import time
 
-WEIGHTS_NAME = "ml_weights.json"
+# The torch agent's own names. They must not match the linear trainers'
+# (ml_client and ml_botfarm use ml_weights.json / ml_best.json): each
+# loader refuses the other format and the next save overwrites it (#2013).
+WEIGHTS_NAME = "ml_torch_weights.pt"
+BEST_NAME = "ml_torch_best.pt"
+# The pre-split names the torch agent shared with the linear trainers. Read
+# once when the new file is absent; every save targets the new name.
+LEGACY_WEIGHTS_NAME = "ml_weights.json"
+LEGACY_BEST_NAME = "ml_best.json"
+
 FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
 FARM_BEST_NAME = "ml_farm_best.pt"
 SIDECAR_SUFFIX = ".farm.json"
@@ -32,6 +42,13 @@ def default_weights_path():
     from server import DATA_DIR
 
     return os.path.join(DATA_DIR, WEIGHTS_NAME)
+
+
+def default_best_path():
+    """The single agent's peak snapshot, beside its weights."""
+    from server import DATA_DIR
+
+    return os.path.join(DATA_DIR, BEST_NAME)
 
 
 def default_farm_paths():
@@ -63,6 +80,27 @@ def weights_present(weights):
     if not weights:
         return False
     return os.path.exists(weights) or _legacy_weights_path(weights) is not None
+
+
+def resolve_read_path(path):
+    """The file to read for a checkpoint name, including the pre-split name.
+
+    Before the torch agent got its own checkpoint names it wrote the linear
+    trainers' ml_weights.json / ml_best.json. When the new file is absent,
+    read the old one once; a load never writes it back (#2013). Paths with
+    any other name are returned unchanged.
+    """
+    if not path or weights_present(path):
+        return path
+    name = os.path.basename(str(path))
+    legacy_name = {
+        WEIGHTS_NAME: LEGACY_WEIGHTS_NAME,
+        BEST_NAME: LEGACY_BEST_NAME,
+    }.get(name)
+    if legacy_name is None:
+        return path
+    legacy = os.path.join(os.path.dirname(str(path)), legacy_name)
+    return legacy if os.path.exists(legacy) else path
 
 
 def resolve_device(override=None, config=None):
@@ -120,6 +158,26 @@ def _payload(agent):
     }
 
 
+def _replace_with_retry(src, dst, attempts=10, delay=0.2):
+    """os.replace, waiting out a reader that holds the destination open.
+
+    On Windows the rename needs delete access on the destination, so a
+    reader (the conductor's checkpoint watcher, eval, a dashboard) makes it
+    raise PermissionError for as long as its handle lives (#2017). The
+    destination stays intact until the rename lands, so retrying is safe.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            # A directory destination or a missing parent never clears up by
+            # waiting; only an existing file can be released by its reader.
+            if attempt + 1 >= attempts or not os.path.isfile(dst):
+                raise
+            time.sleep(delay)
+
+
 def save(agent, path=None):
     """Write the agent's full checkpoint atomically."""
     if path is None:
@@ -133,7 +191,7 @@ def save(agent, path=None):
         # the contents reach the disk before the live path is replaced (#1797).
         with open(tmp, "rb+") as handle:
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
     except BaseException:
         # The serialize step can fail too (a full disk, a bad tensor), and a
         # partial .tmp beside the weights is exactly what recovery must not
@@ -421,6 +479,7 @@ def load(agent, path=None):
     """
     if path is None:
         path = default_weights_path()
+    path = resolve_read_path(path)
     if not weights_present(path):
         print(f"No weights file at {path}, starting fresh.")
         return False
@@ -500,6 +559,7 @@ def read_best_score(path, agent=None):
     With an agent, a best file that refuses this policy shape is ignored:
     a leftover from another run must not pin the peak forever.
     """
+    path = resolve_read_path(path)
     if not weights_present(path):
         return float("-inf")
     if not os.path.exists(path):
@@ -530,6 +590,8 @@ def resume(agent, weights, best_weights=None):
     fresh primary is never masked by an older peak. Its recorded peak still
     counts when the primary loads: the primary may predate the best save.
     """
+    weights = resolve_read_path(weights)
+    best_weights = resolve_read_path(best_weights)
     if load(agent, weights):
         agent.best_score = max(agent.best_score, read_best_score(best_weights, agent))
         return True, False
