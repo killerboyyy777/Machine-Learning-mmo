@@ -2451,6 +2451,25 @@ def _torn_collection(data, key, kind, source):
     return True
 
 
+def _torn_score_entry(entry, source):
+    """True when an entry carries a property field with the wrong type.
+
+    Decoding it as empty would let the next save persist the loss: a dropped
+    recovery claim lets a fill sidecar pay the delivered item again (#2019).
+    Cosmetic lists still degrade to empty, the way a junk field in one entry
+    never took the whole entry down. A missing field is a legacy entry and
+    stays fine.
+    """
+    for key in ("item_bank", RECOVERY_CLAIMS_KEY):
+        if key in entry and not isinstance(entry[key], list):
+            print(
+                f"Warning: {os.path.basename(source)} entry {key} has the "
+                "wrong type; trying backup"
+            )
+            return True
+    return False
+
+
 def _decode_scores(data, source, path):
     entries = data.get("scores")
     if entries is None and "version" not in data:
@@ -2473,6 +2492,8 @@ def _decode_scores(data, source, path):
                 f"Warning: {os.path.basename(source)} duplicate score key "
                 f"{folded!r} from {key!r}; last entry wins"
             )
+        if _torn_score_entry(entry, source):
+            return durable_state.RETRY
         normal = _normalize_score_entry(entry)
         if normal is not None:
             loaded[folded] = normal
@@ -16010,9 +16031,11 @@ def _bank_fill_claims(entry, player):
     A pack and a purse are session state, so _settle_market_fill records no
     claim for them. The disconnect bank makes them durable, and the claims
     have to become durable with them or a surviving fill sidecar pays them
-    again (#1960).
+    again (#1960). The delivered claim is recorded whether or not the item is
+    still carried: a buyer who consumed or sold it before disconnecting still
+    received the fill, and skipping the claim there let a replay mint a second
+    copy (#2012).
     """
-    carried = list(player.inventory)
     pattern = glob.escape(MARKET_FILE) + MARKET_FILL_SUFFIX + ".*"
     recorded = False
     for path in sorted(glob.glob(pattern)):
@@ -16023,12 +16046,9 @@ def _bank_fill_claims(entry, player):
         if journal["seller"].lower() == player.name.lower():
             claims.append(journal["claims"]["seller"])
         delivered = journal["claims"]["delivered"]
-        if (
-            journal["buyer"].lower() == player.name.lower()
-            and journal["item"] in carried
-            and not _recovery_claimed(entry, delivered)
+        if journal["buyer"].lower() == player.name.lower() and not _recovery_claimed(
+            entry, delivered
         ):
-            carried.remove(journal["item"])
             claims.append(delivered)
         for claim in claims:
             if _recovery_claimed(entry, claim):
