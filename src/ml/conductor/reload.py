@@ -19,8 +19,12 @@ def canonical_path(path):
     The watcher builds keys with os.path.join from the raw watch root, so a
     root of ``C:/...`` or ``./...`` produced mixed keys that never matched
     the normalized checkpoint paths from pathlib (#1976).
+
+    A junction root or a differently cased spelling names the same file,
+    so the path is resolved to its real target and case-folded too: two
+    spellings must never become two keys (#2031).
     """
-    return os.path.normpath(os.path.abspath(str(path)))
+    return os.path.normcase(os.path.realpath(str(path)))
 
 
 def _hash_file(path):

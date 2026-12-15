@@ -628,6 +628,76 @@ async def _metrics_error_does_not_end_run(tmpdir):
     print("CONDUCTOR_METRICS_ERROR_OK")
 
 
+async def _startup_wave_tolerates_full_registry(tmpdir):
+    """#2035: a peer filling the registry mid-wave does not abort startup."""
+    base = os.path.join(tmpdir, "startup-full")
+    cond = Conductor(
+        base,
+        max_agents=3,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    real_register = cond.registry.register
+    calls = []
+
+    def register(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("Registry full (3 agents)")
+        return real_register(*args, **kwargs)
+
+    cond.registry.register = register
+    await cond.run(duration_seconds=1.5, wave_size=1, wave_delay=0)
+    assert calls, "the wave never spawned"
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("STARTUP_WAVE_FULL_OK")
+
+
+async def _startup_reaps_before_spawning(tmpdir):
+    """#2055: the startup wave reaps expired tasks before it counts capacity."""
+    base = os.path.join(tmpdir, "startup-reap")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    order = []
+    real_reap = cond.supervisor.reap
+    real_start = cond._maybe_start
+
+    async def traced_reap():
+        order.append("reap")
+        return await real_reap()
+
+    async def traced_start(agent_id, episode_offset=0):
+        order.append("start")
+        return await real_start(agent_id, episode_offset=episode_offset)
+
+    cond.supervisor.reap = traced_reap
+    cond._maybe_start = traced_start
+    await cond.run(duration_seconds=1.2, wave_size=1, wave_delay=0)
+    assert "start" in order, order
+    assert order.index("reap") < order.index("start"), order
+    print("STARTUP_REAP_FIRST_OK")
+
+
 async def _track_only_keeps_rows(tmpdir):
     """#1950: no slots means nothing is supervised, not that rows die."""
     base = os.path.join(tmpdir, "track-only")
@@ -682,7 +752,10 @@ async def _reap_precedes_arrivals(tmpdir):
     cond.supervisor.reap = traced_reap
     cond.churn.tick = traced_tick
     await cond.run(duration_seconds=1.5, wave_size=1, wave_delay=0)
-    assert order[:2] == ["reap", "tick"], order
+    ticks = [index for index, step in enumerate(order) if step == "tick"]
+    assert ticks, order
+    for index in ticks:
+        assert order[index - 1 : index] == ["reap"], order
     print("REAP_BEFORE_ARRIVALS_OK")
 
 
@@ -706,6 +779,8 @@ async def main():
     await _conductor_snapshot_mid_run(tmpdir)
     await _snapshot_error_does_not_end_run(tmpdir)
     await _metrics_error_does_not_end_run(tmpdir)
+    await _startup_wave_tolerates_full_registry(tmpdir)
+    await _startup_reaps_before_spawning(tmpdir)
     await _track_only_keeps_rows(tmpdir)
     await _reap_precedes_arrivals(tmpdir)
 
