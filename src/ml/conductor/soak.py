@@ -568,10 +568,16 @@ def count_metric_events(base_dir, names, session_id):
                 for line in f:
                     try:
                         event = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(event, dict):
                         continue
                     name = event.get("event")
-                    if name in counts and event.get("session_id") == session_id:
+                    if (
+                        isinstance(name, str)
+                        and name in counts
+                        and event.get("session_id") == session_id
+                    ):
                         counts[name] += 1
         except OSError:
             continue

@@ -77,26 +77,30 @@ _fingerprints = {}
 
 
 def _fingerprint(folder):
-    """Names, sizes and mtimes of the drop-in files in `folder`.
+    """Names, sizes and mtimes of every Python file under `folder`.
 
     Cheap enough to compute on every dashboard read. A change here means the
-    cached admission may no longer describe the folder.
+    cached admission may no longer describe the folder. Packages are
+    discovered through their directory, so the walk has to enter them; a
+    top-level-only scan kept serving a stale inventory after an edit inside
+    one (#2122).
     """
     if not os.path.isdir(folder):
         return ()
     rows = []
-    for name in sorted(os.listdir(folder)):
-        if not name.endswith(".py"):
-            continue
-        path = os.path.join(folder, name)
-        try:
-            if not os.path.isfile(path):
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        for name in sorted(files):
+            if not name.endswith(".py"):
                 continue
-            st = os.stat(path)
-        except OSError:
-            rows.append((name, None, None))
-            continue
-        rows.append((name, st.st_size, st.st_mtime_ns))
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, folder).replace(os.sep, "/")
+            try:
+                st = os.stat(path)
+            except OSError:
+                rows.append((rel, None, None))
+                continue
+            rows.append((rel, st.st_size, st.st_mtime_ns))
     return tuple(rows)
 
 

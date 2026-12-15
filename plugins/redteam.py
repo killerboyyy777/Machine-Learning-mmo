@@ -91,6 +91,7 @@ class RedTeam(AgentPlugin):
         self._out_dir = str(self.out_dir or "").strip() or None
         self._buffer = []
         self._findings = []
+        self._pending = None
         self._finding_counter = 0
         self._agent_id = None
         self._episode = 1
@@ -130,13 +131,25 @@ class RedTeam(AgentPlugin):
                 key: signals.get(key)
                 for key in ("gold_delta", "profit", "score_delta", "deaths")
             },
-            "repro": compact_repro(list(self._buffer), defect_class=kind),
         }
         if len(self._findings) < self._max_findings:
             self._findings.append(finding)
+        # The transition whose reward triggered this finding reaches learn()
+        # after this hook, so the repro is attached there (#2130).
+        self._pending = finding
+        return None
+
+    def _finish_pending(self):
+        """Attach a pending finding's repro and persist it."""
+        finding = self._pending
+        if finding is None:
+            return
+        self._pending = None
+        finding["repro"] = compact_repro(
+            list(self._buffer), defect_class=finding["defect_class"]
+        )
         if self._out_dir is not None:
             self._persist(finding)
-        return None
 
     def _persist(self, finding):
         """Write one finding under a unique name; never overwrite a file.
@@ -178,7 +191,9 @@ class RedTeam(AgentPlugin):
         try:
             write_repro(finding, destination)
         except OSError:
-            pass
+            # No file, no path: the finding must not claim evidence that a
+            # later reader cannot open (#2131).
+            finding.pop("path", None)
 
     def learn(self, prev_obs, action, reward, next_obs, done):
         """Keep a bounded transition buffer for the next finding's repro."""
@@ -200,6 +215,7 @@ class RedTeam(AgentPlugin):
         if done:
             self._episode += 1
             self._step = 0
+        self._finish_pending()
         return None
 
     def findings(self):

@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(ROOT, "ml"))
 sys.path.insert(0, os.path.join(ROOT, "torch_agents"))
 
 from ml.conductor.conductor import Conductor  # noqa: E402
+from ml.conductor.metrics import MetricsLogger  # noqa: E402
 from ml.conductor.mixer import Mixer  # noqa: E402
 from ml.conductor.registry import Registry  # noqa: E402
 from ml.conductor.supervisor import AgentTask, Supervisor, _env_floor  # noqa: E402
@@ -51,6 +52,18 @@ class _StepEnv:
 
     def valid_action_mask(self):
         return [1, 1, 0]
+
+
+class _NanEnv(_StepEnv):
+    def __init__(self):
+        super().__init__()
+        self._n = 0
+
+    async def step(self, action):
+        await asyncio.sleep(0)
+        self._n += 1
+        reward = float("nan") if self._n == 1 else 1.0
+        return ({"obs": self._n}, reward, True, {})
 
 
 def test_floor_keys_match_supervisor():
@@ -423,10 +436,33 @@ def test_rebalance_survives_non_finite_reward():
     print("REBALANCE_NON_FINITE_OK")
 
 
+def test_supervisor_drops_non_finite_reward():
+    # #2124: a NaN env reward must not poison the task total or metrics.
+    async def scenario():
+        reg = Registry(_tmp("nonfinite-sup"), max_agents=5)
+        reg.register("a0", "linear")
+        path = os.path.join(_tmp("nonfinite-metrics"), "metrics.jsonl")
+        mlog = MetricsLogger(path)
+        sup = Supervisor(reg, metrics=mlog)
+        await sup.start_agent("a0", lambda aid: _NanEnv(), lambda o, a: 0, max_steps=1)
+        await asyncio.sleep(0.3)
+        row = sup.status()["agents"]["a0"]
+        assert row["reward"] == row["reward"], row
+        await sup.stop_all()
+        mlog.flush()
+        with open(path) as fh:
+            text = fh.read()
+        assert "NaN" not in text, text
+
+    asyncio.run(scenario())
+    print("SUPERVISOR_NON_FINITE_REWARD_OK")
+
+
 if __name__ == "__main__":
     test_floor_keys_match_supervisor()
     test_rebalance_sign_and_mixed_control()
     test_rebalance_survives_non_finite_reward()
+    test_supervisor_drops_non_finite_reward()
     test_checkpoint_sidecar_step()
     test_learn_hooks_receive_next_mask()
     test_torch_mask_batch_compat()

@@ -277,6 +277,26 @@ with tempfile.TemporaryDirectory() as tmp:
         row = next(r for r in rows if r["name"] == "freshdropin1088")
         assert row["config_schema"]["speed"]["help"] == "new pace", row
 
+        # A package drop-in is discovered through its directory, so an edit
+        # inside it must invalidate the cache too (#2122).
+        pkg = os.path.join(tmp, "pkgdropin")
+        os.makedirs(pkg)
+        pkg_init = os.path.join(pkg, "__init__.py")
+        with open(pkg_init, "w", encoding="utf-8") as fh:
+            fh.write(
+                body.replace("FreshDropin1088", "PkgDropin").replace(
+                    "freshdropin1088", "pkgdropin"
+                )
+            )
+        assert "pkgdropin" in _dashboard_names()
+        with open(pkg_init, "w", encoding="utf-8") as fh:
+            fh.write(
+                body.replace("FreshDropin1088", "PkgDropin2").replace(
+                    "freshdropin1088", "pkgdropin2"
+                )
+            )
+        assert "pkgdropin2" in _dashboard_names()
+
         class FakePopen1088:
             def __init__(self, argv, **kwargs):
                 self.pid = 4242
