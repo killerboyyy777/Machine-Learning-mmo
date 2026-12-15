@@ -58,6 +58,49 @@ def test_save_resumes_epsilon():
 
 test_save_resumes_epsilon()
 
+
+def test_best_meta_is_auxiliary():
+    # #1944: the best file is a hint, not a contract. A malformed one must
+    # not abort startup or poison the evaluator's peak comparison.
+    with tempfile.TemporaryDirectory() as tmp:
+        w = os.path.join(tmp, "ml_weights.json")
+        best = os.path.join(tmp, "ml_best.json")
+        ml_botfarm.WEIGHTS_FILE = w
+        ml_botfarm.BEST_FILE = best
+        Farm(_args(w)).save_weights()
+        for bad in (
+            "[1]",
+            "[" * 200000,
+            '{"fitness": "high"}',
+            '{"fitness": NaN}',
+            '{"fitness": %s}' % ("9" * 400),
+            '{"fitness": true, "best_score": false}',
+            '{"best_score": "high"}',
+        ):
+            with open(best, "w") as f:
+                f.write(bad)
+            farm = Farm(_args(w))
+            assert farm.best_fitness == float("-inf"), (bad, farm.best_fitness)
+            assert farm.best_score == float("-inf"), (bad, farm.best_score)
+            assert max([1.0]) > farm.best_fitness + 1e-6
+        with open(best, "wb") as f:
+            f.write(b"\x81")
+        assert Farm(_args(w)).best_fitness == float("-inf")
+        os.remove(best)
+        os.makedirs(best)
+        try:
+            assert Farm(_args(w)).best_fitness == float("-inf")
+        finally:
+            os.rmdir(best)
+        with open(best, "w") as f:
+            json.dump({"fitness": 1.5, "best_score": 3.0}, f)
+        farm = Farm(_args(w))
+        assert (farm.best_fitness, farm.best_score) == (1.5, 3.0)
+        print("FARM_BEST_META_OK")
+
+
+test_best_meta_is_auxiliary()
+
 # --- TorchFarm save/resume: steps + best_score survive restart ---
 # Torch-gated (HAVE_TORCH pattern like tests/test_training_loops.py):
 # importing torch_farm pulls in torch via dqn_agent, so skip cleanly
