@@ -1000,7 +1000,20 @@ def _slot_escapes_177():
     print("SLOT_ESCAPES_OK")
 
 
+def _slot_quoted_delimiters_2043():
+    """A quoted value's parens and commas are text, not slot syntax (#2043)."""
+    slot = parse_slot('probe:k="a(b",n=2')
+    assert slot["config"] == {"k": "a(b", "n": 2}, slot
+    slot = parse_slot('probe:msg="x,y",n=2')
+    assert slot["config"] == {"msg": "x,y", "n": 2}, slot
+    # A quoted formula is a string, not a formula: no paren tracking inside.
+    slot = parse_slot('probe:f="clamp(0, 1",n=2')
+    assert slot["config"] == {"f": "clamp(0, 1", "n": 2}, slot
+    print("SLOT_QUOTED_OK")
+
+
 _slot_escapes_177()
+_slot_quoted_delimiters_2043()
 _nonfinite_config_is_refused()
 _manifest_edges_68()
 _config_converters_1087()

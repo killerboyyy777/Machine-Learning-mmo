@@ -638,12 +638,14 @@ def _split_params(text):
     Reward formulas (#68) legitimately contain commas -- ``min(a, b)`` --
     and a blind split would shred them into junk slots, so track
     parenthesis depth. Escaped commas (= a literal comma in a config
-    value from the dashboard) are copied through without splitting.
-    Unbalanced parens are passed through un-split rather than rejected
-    here: the formula parser reports that far better than this splitter
-    can (#68).
+    value from the dashboard) are copied through without splitting, and a
+    JSON string literal is opaque: its parens and commas are text, not
+    slot syntax (#2043). Unbalanced parens are passed through un-split
+    rather than rejected here: the formula parser reports that far better
+    than this splitter can (#68).
     """
     out, buf, depth, i = [], [], 0, 0
+    quoted = False
     while i < len(text):
         ch = text[i]
         if ch == "\\" and i + 1 < len(text):
@@ -651,11 +653,14 @@ def _split_params(text):
             buf.append(text[i + 1])
             i += 2
             continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        if ch == "," and depth == 0:
+        if ch == '"':
+            quoted = not quoted
+        elif not quoted:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+        if ch == "," and depth == 0 and not quoted:
             out.append("".join(buf))
             buf = []
             i += 1
