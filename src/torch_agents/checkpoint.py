@@ -245,7 +245,7 @@ def _load_rnd(agent, ckpt, path):
             agent.rnd_opt.load_state_dict(
                 _reconcile_optimizer_state(agent.rnd_opt, ckpt["rnd_opt_state_dict"])
             )
-        except (RuntimeError, ValueError, KeyError):
+        except (RuntimeError, ValueError, KeyError, TypeError):
             pass
         else:
             loaded_lr = agent.rnd_opt.param_groups[0].get("lr")
@@ -274,6 +274,22 @@ def _load_rnd(agent, ckpt, path):
         agent._rnd_var = 1.0
 
 
+def _float_field(ckpt, key, path):
+    """A numeric metadata field, or None (with a warning) when unusable."""
+    raw = ckpt.get(key)
+    if raw is None:
+        return None
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        print(f"Checkpoint {path} has a non-numeric {key}={raw!r}; ignoring it.")
+        return None
+    if not math.isfinite(number):
+        print(f"Checkpoint {path} has a non-finite {key}={number}; ignoring it.")
+        return None
+    return number
+
+
 def _warn_objective_drift(agent, ckpt, path):
     """Warn when the weights were fit under different conditioning.
 
@@ -294,28 +310,24 @@ def _warn_objective_drift(agent, ckpt, path):
             f"but this run uses td_norm={bool(agent.td_norm)}; the loaded "
             f"weights were fit under a different TD conditioning."
         )
-    saved_clip = ckpt.get("td_clip")
-    if (
-        saved_clip is not None
-        and float(saved_clip) != float(agent.td_clip)
-        and agent.td_norm
-    ):
+    saved_clip = _float_field(ckpt, "td_clip", path)
+    if saved_clip is not None and saved_clip != float(agent.td_clip) and agent.td_norm:
         print(
-            f"Checkpoint {path} used td_clip={float(saved_clip)}, this run "
+            f"Checkpoint {path} used td_clip={saved_clip}, this run "
             f"uses {agent.td_clip}."
         )
-    saved_noop = ckpt.get("noop_penalty")
-    if saved_noop is None:
+    saved_noop = _float_field(ckpt, "noop_penalty", path)
+    if ckpt.get("noop_penalty") is None:
         if agent.noop_penalty:
             print(
                 f"Checkpoint {path} predates noop penalty provenance; it "
                 f"was fit unpenalized, this run uses "
                 f"noop_penalty={agent.noop_penalty}."
             )
-    elif float(saved_noop) != float(agent.noop_penalty):
+    elif saved_noop is not None and saved_noop != float(agent.noop_penalty):
         print(
             f"Checkpoint {path} was saved with "
-            f"noop_penalty={float(saved_noop)}, this run uses "
+            f"noop_penalty={saved_noop}, this run uses "
             f"{agent.noop_penalty}; the loaded weights were fit under a "
             f"different TD target."
         )
@@ -412,7 +424,24 @@ def load(agent, path=None):
             print(f"Checkpoint {path} version notes: " + "; ".join(notes))
         agent.t_step = int(ckpt.get("training_steps", 0))
         agent.learn_step = int(ckpt.get("learn_step", 0))
-        agent.best_score = float(ckpt.get("best_score", agent.best_score))
+        raw_best = ckpt.get("best_score")
+        if raw_best is not None:
+            try:
+                saved_best = float(raw_best)
+            except (TypeError, ValueError):
+                saved_best = None
+            # nan never compares greater and inf can never be beaten, so
+            # either one would stop the best file from ever being written
+            # again (#1946). -inf is the documented "no peak" value.
+            if saved_best is not None and (
+                math.isfinite(saved_best) or saved_best == float("-inf")
+            ):
+                agent.best_score = saved_best
+            else:
+                print(
+                    f"Checkpoint {path} has an unusable "
+                    f"best_score={raw_best!r}; ignoring it."
+                )
         _warn_objective_drift(agent, ckpt, path)
     except Exception as e:
         # Checkpoint bytes are untrusted: a shape mismatch, a truncated

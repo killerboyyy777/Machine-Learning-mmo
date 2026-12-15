@@ -646,6 +646,28 @@ if HAVE_TORCH:
         fresh.update_rnd(torch.zeros(4, OBS_SIZE))
         print("OPTIMIZER_GROUP_KEYS_OK")
 
+    def test_optional_metadata_does_not_discard_checkpoint(tmp):
+        """#1945/#1946: a warning-only field must not reset the agent."""
+        source = _matrix_agent()
+        full = checkpoint._payload(source)
+        cases = (
+            ("td_clip", "not-a-number"),
+            ("noop_penalty", [1]),
+            ("rnd_opt_state_dict", [1]),
+            ("version", torch.tensor([1, 2])),
+            ("best_score", float("nan")),
+            ("best_score", float("inf")),
+        )
+        for i, (field, bad) in enumerate(cases):
+            path = _matrix_save(tmp, f"optional-{i}", dict(full, **{field: bad}))
+            agent = _matrix_agent()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert checkpoint.load(agent, path) is True, (field, out.getvalue())
+            assert agent.t_step == source.t_step, (field, agent.t_step)
+            assert agent.best_score == 1.5, (field, agent.best_score)
+        print("OPTIONAL_METADATA_OK")
+
 
 def test_default_weights_path_is_not_in_the_package(tmp):
     """#1614: a pip install must not write its weights into site-packages.
@@ -697,4 +719,5 @@ with tempfile.TemporaryDirectory() as folder:
         test_legacy_json_resume_with_torch(folder)
         test_failed_load_leaves_agent_untouched(folder)
         test_optimizer_group_missing_key_is_filled(folder)
+        test_optional_metadata_does_not_discard_checkpoint(folder)
 print("ALL_CHECKPOINT_POLICY_OK")
