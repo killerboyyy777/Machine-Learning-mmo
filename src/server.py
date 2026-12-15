@@ -2517,7 +2517,7 @@ def _backup_table(path, versions):
         return None
     if not isinstance(data, dict):
         return None
-    if "version" in data and data["version"] not in versions:
+    if data.get("version") not in versions:
         return None
     return data
 
@@ -4154,10 +4154,19 @@ def _decode_guilds(data, source, path):
                 if _guild_recovery_owner(record):
                     torn_members.append(record)
                     continue
+                if guild_id in guilds:
+                    print(
+                        f"Warning: {os.path.basename(source)} guild {guild_id} has a "
+                        "torn members map, no founder and a kept id; its vault "
+                        "cannot be returned"
+                    )
+                    continue
                 print(
                     f"Warning: {os.path.basename(source)} guild {guild_id} has a "
                     "torn members map and no founder; keeping its vault"
                 )
+                guilds[guild_id] = record
+                continue
             if guild_id in guilds:
                 # The first key wins. The later record is cleaned from
                 # disk and its vault is banked to a real player.
