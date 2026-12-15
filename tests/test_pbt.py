@@ -210,6 +210,74 @@ with open(lm.checkpoint_path, "rb") as f:
 assert pbt_mixed._members["linear_lose"]["hparams"] == {"lr": 0.01}
 print("PBT_MIXED_TYPE_OK")
 
+
+# --- #2052: exploit never copies across incompatible checkpoint formats ---
+def _pbt_checkpoint_format_guard():
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        return
+    import torch
+
+    def write(path, her, width):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        torch.save(
+            {
+                "format_version": 2,
+                "obs_size": 100,
+                "n_actions": 7,
+                "policy_input_size": width,
+                "her": her,
+            },
+            path,
+        )
+
+    reg_fmt = Registry(os.path.join(tmpdir, "reg-fmt"), max_agents=4)
+    wf = reg_fmt.register("torch_her", "torch")
+    lf = reg_fmt.register("torch_plain", "torch")
+    write(wf.checkpoint_path, True, 104)
+    write(lf.checkpoint_path, False, 100)
+    with open(lf.checkpoint_path, "rb") as f:
+        before = f.read()
+    pbt_fmt = PBTManager(reg_fmt, None, min_episodes=1, min_delta=0.0, exploit_frac=0.5)
+    pbt_fmt.register("torch_her", {"lr": 0.01})
+    pbt_fmt.register("torch_plain", {"lr": 0.01})
+    pbt_fmt.report("torch_her", 10.0)
+    pbt_fmt.report("torch_plain", 1.0)
+    # Both rows are "torch", but the winner's HER-shaped checkpoint would be
+    # refused by the loser's plugin: the pair is skipped whole.
+    assert pbt_fmt.step() == []
+    with open(lf.checkpoint_path, "rb") as f:
+        assert f.read() == before
+    assert pbt_fmt._members["torch_plain"]["hparams"] == {"lr": 0.01}
+    # Matching metadata keeps the normal copy path.
+    write(wf.checkpoint_path, False, 100)
+    ops = pbt_fmt.step()
+    assert len(ops) == 1 and ops[0]["weights_copied"] is True, ops
+    print("PBT_CHECKPOINT_FORMAT_OK")
+
+
+_pbt_checkpoint_format_guard()
+
+
+# --- #2032: a failing metrics writer never ends a PBT round ---
+class _BoomMetrics:
+    def log(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+
+reg_boom = Registry(os.path.join(tmpdir, "reg-boom"), max_agents=4)
+for boom_id in ("b1", "b2"):
+    reg_boom.register(boom_id, "linear")
+pbt_boom = PBTManager(reg_boom, _BoomMetrics(), min_episodes=1, min_delta=0.0)
+pbt_boom.register("b1", {"lr": 0.01})
+pbt_boom.register("b2", {"lr": 0.01})
+pbt_boom.report("b1", 10.0)
+pbt_boom.report("b2", 1.0)
+assert pbt_boom.step()  # the round completes with its metric lost
+pbt_boom.prune([])  # the prune metric is lost too, no raise
+print("PBT_METRICS_FAILURE_OK")
+
 # --- #1742: a row checkpoint outside the registry root is never written ---
 reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
 we = reg_escape.register("we", "torch")

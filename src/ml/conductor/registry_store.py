@@ -17,7 +17,26 @@ _WINDOWS_DEVICE_NAMES = frozenset(
     ["con", "prn", "aux", "nul"]
     + [f"com{index}" for index in range(1, 10)]
     + [f"lpt{index}" for index in range(1, 10)]
+    # Windows reserves the superscript 1-3 forms (COM\u00b9, LPT\u00b3, ...)
+    # as devices too (#2029).
+    + [f"com{suffix}" for suffix in "\u00b9\u00b2\u00b3"]
+    + [f"lpt{suffix}" for suffix in "\u00b9\u00b2\u00b3"]
 )
+
+# One lineage directory holds temp siblings named after it
+# (<id>.<pid>.<tid>.tmp), so a long id overruns the 255-unit Windows
+# component limit even when the registry tree is shallow (#2029).
+_MAX_AGENT_ID_LENGTH = 128
+
+
+def _utf16_length(text):
+    """Windows measures a name in UTF-16 code units, not code points.
+
+    An astral character is one code point but two units, so a code-point
+    count would let 128 emoji through as 256 units (#2029).
+    """
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
 
 # Characters Windows refuses in a file or directory name. A lineage
 # directory is named after the id, so an id with one can never be written
@@ -33,12 +52,14 @@ def is_safe_agent_id(agent_id):
     """True when an id can be one directory name inside a registry tree.
 
     Windows also refuses its device names (with or without an extension),
-    strips a trailing dot or space, and rejects a set of punctuation and
-    control characters, so those forms would crash a lineage write or alias
-    another agent's directory (#1811, #1940). The tree's own names are
-    reserved too (#1943).
+    strips a trailing dot or space, rejects a set of punctuation and control
+    characters, and caps a name's length, so those forms would crash a
+    lineage write or alias another agent's directory (#1811, #1940, #2029).
+    The tree's own names are reserved too (#1943).
     """
     if not isinstance(agent_id, str) or not agent_id:
+        return False
+    if _utf16_length(agent_id) > _MAX_AGENT_ID_LENGTH:
         return False
     if agent_id in (".", ".."):
         return False

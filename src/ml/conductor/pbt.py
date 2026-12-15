@@ -19,6 +19,7 @@ import random
 import shutil
 
 from ml.ml_env import goal_reward
+from torch_agents.checkpoint import read_format_metadata
 
 # Hyperparameters the shipped plugins and trainers expose, with the range
 # that keeps them meaningful. A blind multiplicative step is how gamma=0.99
@@ -135,6 +136,19 @@ class PBTManager:
                 m["fitness"] = mean
         m["episodes"] = done + episodes
 
+    def _log(self, event, **fields):
+        """Write one population metric, best effort.
+
+        A full disk or a locked segment must not end a PBT round; the
+        conductor loop around it is guarded for the same reason (#2032).
+        """
+        if self.metrics is None:
+            return
+        try:
+            self.metrics.log(event, **fields)
+        except Exception:
+            pass
+
     def prune(self, alive_ids):
         """Drop members whose agent is gone; return the removed ids.
 
@@ -146,8 +160,8 @@ class PBTManager:
         for aid in dropped:
             del self._members[aid]
             self._pending.discard(aid)
-        if dropped and self.metrics is not None:
-            self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
+        if dropped:
+            self._log("pbt_prune", agents=dropped, session_id=self.session_id)
         return dropped
 
     def drop(self, agent_id):
@@ -229,6 +243,25 @@ class PBTManager:
                 pass
             return False
 
+    def _same_checkpoint_format(self, winner_id, loser_id):
+        """False when both checkpoints are readable and their formats differ.
+
+        A PBT copy replaces the loser's file, so a winner saved under
+        another contract (HER on, another obs width) would leave the loser
+        unable to rebuild from what is now its own checkpoint (#2052). An
+        unreadable file is no evidence of a mismatch and keeps the copy.
+        """
+        winner = self.registry.get(winner_id)
+        loser = self.registry.get(loser_id)
+        if winner is None or loser is None:
+            return True
+        src, dst = winner.checkpoint_path, loser.checkpoint_path
+        if not src or not dst or not (os.path.isfile(src) and os.path.isfile(dst)):
+            return True
+        src_meta = read_format_metadata(src)
+        dst_meta = read_format_metadata(dst)
+        return src_meta is None or dst_meta is None or src_meta == dst_meta
+
     def step(self):
         """One exploit/explore round. Returns the list of exploit ops:
         [{"loser": id, "winner": id, "hparams": {...}, "weights_copied": bool}]."""
@@ -261,6 +294,11 @@ class PBTManager:
                 # torch checkpoint onto a linear row (or back) corrupts the
                 # loser's file until its next save (#1951).
                 continue
+            if not self._same_checkpoint_format(winner_id, loser_id):
+                # Two torch rows can still carry incompatible contracts
+                # (#2052): the copy would overwrite the loser's checkpoint
+                # with one its plugin refuses.
+                continue
             new_hparams = self.mutate(winner["hparams"])
             copied = self._copy_weights(winner_id, loser_id)
             loser["hparams"] = new_hparams
@@ -277,8 +315,8 @@ class PBTManager:
             # Freeze this loser's checkpoint saves until its restart: the
             # copy above is the weights it must come back with.
             self._pending.add(loser_id)
-        if ops and self.metrics is not None:
-            self.metrics.log("pbt_exploit", ops=ops, session_id=self.session_id)
+        if ops:
+            self._log("pbt_exploit", ops=ops, session_id=self.session_id)
         return ops
 
     def snapshot(self):

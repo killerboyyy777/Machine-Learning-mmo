@@ -345,6 +345,37 @@ def _dim_int(value):
     return int(number)
 
 
+# The checkpoint contract a resume checks: the fields _refusal() names.
+# Two agents can share agent_type "torch" and still disagree on these.
+FORMAT_METADATA_KEYS = (
+    "format_version",
+    "obs_size",
+    "n_actions",
+    "policy_input_size",
+    "her",
+)
+
+
+def read_format_metadata(path):
+    """The format contract of a checkpoint, or None when it cannot be read.
+
+    PBT overwrites one agent's checkpoint with another's. Comparing these
+    fields first keeps a winner the loser's plugin would refuse from
+    replacing the loser's own weights (#2052).
+    """
+    try:
+        import torch
+
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        # No torch, or bytes that are not a torch checkpoint: the format is
+        # unknown, so the caller keeps the old copy path.
+        return None
+    if not isinstance(ckpt, dict):
+        return None
+    return {key: ckpt.get(key) for key in FORMAT_METADATA_KEYS}
+
+
 def _refusal(agent, ckpt):
     """The first named reason this checkpoint cannot resume the agent.
 

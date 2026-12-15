@@ -1370,7 +1370,7 @@ def test_concurrent_snapshot_saves_keep_one_snapshot(tmp):
 
 
 def test_windows_device_names_are_rejected(tmp):
-    """#1811: device names and trailing-dot aliases are not safe ids."""
+    """#1811, #2029: device names, aliases and over-long ids are not safe."""
     from ml.conductor.registry_store import is_safe_agent_id
 
     for bad in (
@@ -1380,13 +1380,21 @@ def test_windows_device_names_are_rejected(tmp):
         "nul",
         "com1",
         "lpt9",
+        # Windows reserves the superscript device forms too (#2029).
+        "COM\u00b9",
+        "com\u00b2.txt",
+        "LPT\u00b3",
         "con.txt",
         "a.",
         "a ",
         "a..",
+        # The lineage dir nests temp files named after the id (#2029).
+        "x" * 300,
+        # Windows counts UTF-16 units, so 128 astral chars are 256 units.
+        "\U0001F600" * 128,
     ):
         assert not is_safe_agent_id(bad), bad
-    for good in ("a", "con1", "console", "agent_1", "com10"):
+    for good in ("a", "con1", "console", "agent_1", "com10", "x" * 128, "\u4e2d" * 128):
         assert is_safe_agent_id(good), good
 
     base = os.path.join(tmp, "device")
