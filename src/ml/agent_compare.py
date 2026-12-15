@@ -358,6 +358,10 @@ def _finite(value):
             value = value.tolist()
         except (RuntimeError, TypeError, ValueError):
             return False
+        if not isinstance(value, (list, tuple)):
+            # A 0-dim tensor becomes a plain scalar, which must still go
+            # through the numeric check (#1984).
+            return _finite(value)
     if isinstance(value, (list, tuple)):
         return all(_finite(item) for item in value)
     return True

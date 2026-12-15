@@ -21,6 +21,7 @@ from ml.conductor.registry import Registry
 from ml.conductor.supervisor import AgentTask
 from ml.plugins import (
     REGISTRY,
+    AgentPlugin,
     discover,
     get,
     instantiate,
@@ -942,6 +943,46 @@ def _config_converters_1087():
     print("CONFIG_CONVERTERS_OK")
 
 
+def _nonfinite_config_is_refused():
+    """#1983: nan/inf never reach a numeric knob, and a bool stays a bool."""
+    linear = get("linear")
+    for text in ("nan", "inf", "-inf", '"nan"'):
+        value = parse_slot(f"linear:epsilon={text}")["config"]["epsilon"]
+        try:
+            linear(epsilon=value)
+        except ValueError as exc:
+            assert "finite" in str(exc), exc
+        else:
+            raise AssertionError(f"accepted non-finite epsilon {value!r}")
+
+    class Knobs(AgentPlugin):
+        name = "knobs"
+
+        @classmethod
+        def config_schema(cls):
+            return {
+                "count": {"type": int, "default": 1},
+                "flag": {"type": bool, "default": False},
+            }
+
+    for value, wants_finite in (
+        (float("inf"), True),
+        (float("nan"), True),
+        ("inf", False),
+    ):
+        try:
+            Knobs(count=value)
+        except ValueError as exc:
+            if wants_finite:
+                assert "finite" in str(exc), exc
+        else:
+            raise AssertionError(f"accepted non-finite count {value!r}")
+    # A quoted string keeps its text, but a bool knob still reads it.
+    assert Knobs(flag="false").flag is False
+    assert Knobs(flag="true").flag is True
+    print("NONFINITE_CONFIG_OK")
+
+
 def _slot_escapes_177():
     """Dashboard config values may contain the slot grammar's delimiters."""
     encoded = r"linear:msg=hello\, world,eq=a\=b,path=C:\\tmp\\new"
@@ -960,6 +1001,7 @@ def _slot_escapes_177():
 
 
 _slot_escapes_177()
+_nonfinite_config_is_refused()
 _manifest_edges_68()
 _config_converters_1087()
 

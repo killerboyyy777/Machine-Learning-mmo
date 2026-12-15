@@ -80,7 +80,7 @@ print("INVENTORY_REJECT_OK")
 slot = server._agent_slot(
     "linear", {"checkpoint": "X.pt", "epsilon": 0.2, "verbose": True}
 )
-assert slot == "linear:checkpoint=X.pt,epsilon=0.2,verbose=true", slot
+assert slot == 'linear:checkpoint="X.pt",epsilon=0.2,verbose=true', slot
 parsed = parse_slot(slot)
 assert parsed["plugin"] == "linear"
 assert parsed["config"]["checkpoint"] == "X.pt"
@@ -90,6 +90,18 @@ assert server._agent_slot("gather", {}) == "gather"
 tricky = {"msg": "hello, world", "eq": "a=b", "path": "C:\\tmp\\new"}
 slot = server._agent_slot("linear", tricky)
 assert parse_slot(slot)["config"] == tricky, (slot, parse_slot(slot))
+# #1983: a dashboard string that looks numeric or boolean must stay a string.
+typed = {
+    "looks_int": "00123",
+    "looks_bool": "true",
+    "padded": "  x  ",
+    "blank": " ",
+    "nan": "nan",
+    "inf": "inf",
+    "quoted": '"literal"',
+}
+slot = server._agent_slot("linear", typed)
+assert parse_slot(slot)["config"] == typed, (slot, parse_slot(slot))
 print("AGENT_SLOT_OK")
 
 # --- validation refuses before a child is spawned -------------------------
