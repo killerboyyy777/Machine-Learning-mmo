@@ -681,6 +681,38 @@ def test_redis_load_replaces_torn_row(tmp):
     print("REDIS_TORN_SNAPSHOT_OK")
 
 
+def test_redis_load_repair_keeps_the_owner(tmp):
+    """#2140: a repaired torn row keeps its owner, so no peer runs it twice."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    backend.register("a", "linear")
+    assert backend.claim_agent("a", "owner-1") is True
+    raw = json.loads(client.hget(backend._agents_key, "a"))
+    raw["episodes"] = "5"  # a torn property field, as an external writer leaves it
+    client.hset(backend._agents_key, "a", json.dumps(raw))
+    good = {
+        "agent_id": "a",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 7,
+        "total_reward": 9.0,
+        "alive": True,
+    }
+    path = os.path.join(tmp, "snapshot.json")
+    with open(path, "w") as f:
+        json.dump({"agents": [good]}, f)
+    backend.load(path)
+    assert backend.get("a").episodes == 7
+    repaired = json.loads(client.hget(backend._agents_key, "a"))
+    assert repaired.get("owner") == "owner-1", repaired
+    assert backend.claimable_agents() == []
+    assert backend.claim_agent("a", "owner-2") is False
+    print("REDIS_LOAD_REPAIR_KEEPS_OWNER_OK")
+
+
 def test_redis_mutations_skip_torn_rows(tmp):
     """#1813, #1942: mutations skip a torn row the way reads do."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -1489,6 +1521,10 @@ def test_windows_device_names_are_rejected(tmp):
         "COM\u00b9",
         "com\u00b2.txt",
         "LPT\u00b3",
+        # The console handles are devices as well (#2144).
+        "CONIN$",
+        "conout$",
+        "ConIn$.txt",
         "con.txt",
         "a.",
         "a ",
@@ -1524,6 +1560,8 @@ def test_windows_device_names_are_rejected(tmp):
     reg2 = Registry(os.path.join(tmp, "alias"), max_agents=5)
     reg2.register("a", "linear", goal={"w_score": 1.0})
     expect_raises(ValueError, lambda: reg2.register("a.", "linear"))
+    # The register itself refuses, so no later lineage write can abort a save.
+    expect_raises(ValueError, lambda: reg2.register("CONIN$", "linear"))
     print("WINDOWS_DEVICE_NAMES_OK")
 
 
@@ -2059,6 +2097,36 @@ def test_record_episode_survives_a_held_registry_lock(tmp):
     print("RECORD_EPISODE_CONTENTION_OK")
 
 
+def test_refused_churn_expiry_is_retried(tmp):
+    """#2141: a busy mark_dead keeps the lifetime row so tick retries it."""
+    from ml.conductor.churn import ChurnManager
+    from ml.conductor.registry import Registry
+    from ml.conductor.registry_backend import RegistryBusy
+
+    class BusyOnceRegistry(Registry):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.refused = 0
+
+        def mark_dead(self, agent_id):
+            if self.refused == 0:
+                self.refused += 1
+                raise RegistryBusy("registry lock is held by a peer")
+            return super().mark_dead(agent_id)
+
+    reg = BusyOnceRegistry(os.path.join(tmp, "busy-churn"), max_agents=2)
+    churn = ChurnManager(reg, arrivals_per_minute=0, top_up_per_tick=0)
+    reg.register("a", "linear")
+    churn._lifetimes["a"] = 1
+    assert churn.report_episode("a") is False
+    assert reg.get("a").alive is True, "a refused expiry marked the row dead"
+    assert "a" in churn._lifetimes, "the refused expiry dropped its lifetime row"
+    churn.tick(1.0)
+    assert reg.get("a").alive is False
+    assert "a" not in churn._lifetimes
+    print("CHURN_EXPIRY_RETRY_OK")
+
+
 def test_maybe_start_defers_instead_of_retiring(tmp):
     """#2014: contention after a claim keeps the row for the retry pass."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -2092,6 +2160,158 @@ def test_maybe_start_defers_instead_of_retiring(tmp):
     asyncio.run(cond._retry_unclaimed())
     assert "a" not in cond._deferred_starts
     print("MAYBE_START_DEFERS_OK")
+
+
+def test_resume_claim_busy_start_is_deferred(tmp):
+    """#2139: a busy start after the resume claim is retried, not stranded."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        backend = RedisRegistry(
+            os.path.join(tmp, "stranded"), max_agents=4, client=client
+        )
+        backend.register("a", "linear")
+        cond = Conductor(
+            tmp,
+            max_agents=4,
+            arrivals_per_minute=0,
+            runners=[_runner()],
+            registry_backend=backend,
+            url="ws://localhost:9",
+        )
+        lock = LimitedLock(limit=1)  # the resume claim only
+        client.locks[backend._lock_name] = lock
+        await cond._resume_live_entries()
+        assert "a" in cond._deferred_starts, cond._deferred_starts
+        entry = backend.get("a")
+        assert entry.alive and not cond.supervisor.has_agent("a")
+        lock.limit = 100
+        await cond._retry_unclaimed()
+        assert cond.supervisor.has_agent("a")
+        assert "a" not in cond._deferred_starts
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("RESUME_CLAIM_BUSY_DEFERRED_OK")
+
+
+def test_failed_start_retries_a_busy_retire(tmp):
+    """#2139: a claimed row whose retire was refused is retried, not stranded."""
+
+    def exploding_env(agent_id):
+        raise RuntimeError("env factory failed")
+
+    async def scenario():
+        from ml.conductor.redis_registry import RedisRegistry
+
+        client = FakeRedis()
+        backend = RedisRegistry(
+            os.path.join(tmp, "failed-start"), max_agents=4, client=client
+        )
+        cond = Conductor(
+            tmp,
+            max_agents=4,
+            arrivals_per_minute=0,
+            runners=[
+                {
+                    "env_factory": exploding_env,
+                    "policy_fn": lambda obs, aid: 0,
+                    "weight": 1,
+                }
+            ],
+            registry_backend=backend,
+            resume=False,
+            url="ws://localhost:9",
+        )
+        backend.register("a", "linear")
+        lock = LimitedLock(limit=2)  # claim and set_agent_type pass, mark_dead does not
+        client.locks[backend._lock_name] = lock
+        assert await cond._maybe_start("a") is False
+        assert "a" in cond._deferred_starts
+        assert backend.get("a").alive is True
+        lock.limit = 100
+        await cond._retry_unclaimed()
+        retired = backend.get("a")
+        assert retired is not None and retired.alive is False
+        assert "a" not in cond._deferred_starts
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("FAILED_START_BUSY_RETIRE_OK")
+
+
+def test_deferred_resume_keeps_offset_and_checkpoint(tmp):
+    """#2142: the retry path resumes the row's episodes and saved weights."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        base = os.path.join(tmp, "deferred-resume")
+        regdir = os.path.join(base, "shared")
+        backend = RedisRegistry(regdir, max_agents=4, client=client)
+        os.makedirs(regdir, exist_ok=True)
+        ckpt = os.path.join(regdir, "a.pt")
+        with open(ckpt, "w") as f:
+            f.write("saved weights")
+        backend.register("a", "linear", checkpoint=ckpt)
+        for _ in range(5):
+            backend.record_episode("a", 1.0)
+        cond = Conductor(
+            base,
+            max_agents=4,
+            arrivals_per_minute=0,
+            runners=[_runner()],
+            registry_backend=backend,
+            url="ws://localhost:9",
+        )
+        restarts = []
+        real_restart = cond.supervisor.restart_agent
+
+        async def counting_restart(agent_id, *args, **kwargs):
+            restarts.append(agent_id)
+            return await real_restart(agent_id, *args, **kwargs)
+
+        cond.supervisor.restart_agent = counting_restart
+        lock = LimitedLock(limit=1)  # the claim, then set_agent_type is refused
+        client.locks[backend._lock_name] = lock
+        await cond._resume_live_entries()
+        assert "a" in cond._deferred_starts
+        lock.limit = 100
+        await cond._retry_unclaimed()
+        task = cond.supervisor._tasks["a"]
+        assert task.episodes == 5, task.episodes
+        assert restarts == ["a"], restarts
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("DEFERRED_RESUME_KEEPS_OFFSET_OK")
+
+
+def test_startup_defers_a_busy_registry_lock(tmp):
+    """#2143: a peer's save at construction defers startup instead of ending it."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    base = os.path.join(tmp, "startup-busy")
+    seeder = RedisRegistry(os.path.join(base, "shared"), max_agents=2, client=client)
+    seeder.register("a", "linear")
+    seeder.save()
+    backend = RedisRegistry(os.path.join(base, "shared"), max_agents=2, client=client)
+    lock = BlockingLock()
+    client.locks[backend._lock_name] = lock
+    assert lock.acquire()  # a peer holds the registry lock
+    try:
+        cond = Conductor(base, max_agents=2, registry_backend=backend)
+        assert cond._startup_registry_pending is True
+        assert cond._pending_resume == []
+    finally:
+        lock.release()
+    # The run loop replays the startup sequence before any agent starts.
+    asyncio.run(cond.run(duration_seconds=0))
+    assert cond._startup_registry_pending is False
+    assert cond._pending_resume == ["a"]
+    print("STARTUP_BUSY_DEFERRED_OK")
 
 
 def test_startup_wave_stops_at_a_full_shared_registry(tmp):
@@ -2287,6 +2507,30 @@ def test_reclaim_stops_inflight_restart(tmp):
     print("RECLAIM_STOPS_RESTART_OK")
 
 
+def test_deferred_dead_row_is_not_restarted(tmp):
+    """#2139: a dead row left in the deferred queue gets no second task."""
+
+    async def scenario():
+        cond = Conductor(
+            tmp,
+            max_agents=2,
+            arrivals_per_minute=0,
+            runners=[_runner()],
+            resume=False,
+            url="ws://localhost:9",
+        )
+        cond.registry.register("a", "linear")
+        cond.registry.mark_dead("a")
+        cond._deferred_starts["a"] = 0
+        await cond._retry_unclaimed()
+        assert not cond.supervisor.has_agent("a")
+        assert "a" not in cond._deferred_starts
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("DEFERRED_DEAD_ROW_NOT_RESTARTED_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -2304,6 +2548,7 @@ if __name__ == "__main__":
     test_redis_history_is_capped(tempfile.mkdtemp())
     test_redis_history_retires_invalid_live_row(tempfile.mkdtemp())
     test_redis_load_replaces_torn_row(tempfile.mkdtemp())
+    test_redis_load_repair_keeps_the_owner(tempfile.mkdtemp())
     test_redis_mutations_skip_torn_rows(tempfile.mkdtemp())
     test_redis_deeply_nested_rows_are_skipped(tempfile.mkdtemp())
     test_redis_order_has_no_duplicates(tempfile.mkdtemp())
@@ -2332,7 +2577,13 @@ if __name__ == "__main__":
     test_snapshot_save_fsyncs_before_replace(tempfile.mkdtemp())
     test_churn_tick_survives_a_held_registry_lock(tempfile.mkdtemp())
     test_record_episode_survives_a_held_registry_lock(tempfile.mkdtemp())
+    test_refused_churn_expiry_is_retried(tempfile.mkdtemp())
     test_maybe_start_defers_instead_of_retiring(tempfile.mkdtemp())
+    test_resume_claim_busy_start_is_deferred(tempfile.mkdtemp())
+    test_failed_start_retries_a_busy_retire(tempfile.mkdtemp())
+    test_deferred_resume_keeps_offset_and_checkpoint(tempfile.mkdtemp())
+    test_startup_defers_a_busy_registry_lock(tempfile.mkdtemp())
+    test_deferred_dead_row_is_not_restarted(tempfile.mkdtemp())
     test_startup_wave_stops_at_a_full_shared_registry(tempfile.mkdtemp())
     test_windows_device_names_are_rejected(tempfile.mkdtemp())
     test_windows_invalid_characters_are_rejected(tempfile.mkdtemp())
