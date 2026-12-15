@@ -262,11 +262,31 @@ if HAVE_TORCH:
                 assert resumed.last_save_step == -1, resumed.last_save_step
             print("TORCHFARM_MALFORMED_SIDECAR_OK")
 
+    def test_torchfarm_ignores_nan_best():
+        # #1946: a nan peak makes every comparison false, so the best file
+        # would never be written again after a resume.
+        import checkpoint
+        from dqn_agent import TorchDQNAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            agent = TorchDQNAgent(rnd_lambda=1.0)
+            agent.best_score = float("nan")
+            checkpoint.save(agent, w)
+            resumed = TorchFarm(_torch_args(w, b))
+            assert resumed.last_best_score == float("-inf"), resumed.last_best_score
+            resumed._apply_best(999.0)
+            assert resumed.last_best_score == 999.0
+            assert os.path.exists(b), "best file never written after resume"
+            print("TORCHFARM_NAN_BEST_OK")
+
     test_torchfarm_resume()
     test_torchfarm_keeps_sidecar_ahead_by_lost_steps()
     test_torchfarm_ignores_sidecar_without_weights()
     test_torchfarm_model_lifetime_is_a_floor()
     test_torchfarm_resume_keeps_best_peak()
     test_torchfarm_ignores_malformed_sidecar()
+    test_torchfarm_ignores_nan_best()
 
 print("ALL_FARM_RESUME_OK")
