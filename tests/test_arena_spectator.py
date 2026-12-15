@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import os
+import random
 import sys
 import time
 
@@ -138,6 +139,23 @@ async def main():
         assert len(match.events) <= srv.ARENA_SPECTATOR_EVENTS
         assert "Round 1" in match.events[-1]
         assert last("SpecEye", "message") is not None
+        # A damage-reduction buff lowers arena damage like world damage
+        # (#1979): the same seeded roll with and without the buff differs by
+        # exactly the buff amount (or hits the floor).
+        saved_max_hp = duel_b.max_hp
+        duel_b.max_hp = duel_b.hp = 1000
+        random.seed(5)
+        await srv.arena_attack(duel_a, "SpecTwo")
+        plain = 1000 - duel_b.hp
+        duel_b.active_buffs["damage_reduction"] = {"amount": 5, "remaining": 10}
+        duel_b.hp = 1000
+        random.seed(5)
+        await srv.arena_attack(duel_a, "SpecTwo")
+        buffed = 1000 - duel_b.hp
+        assert buffed == max(1, plain - 5), (plain, buffed)
+        del duel_b.active_buffs["damage_reduction"]
+        duel_b.max_hp = saved_max_hp
+        print("ARENA_DAMAGE_REDUCTION_OK")
         duel_b.hp = 1
         await srv.arena_attack(duel_a, "SpecTwo")
         assert match.scores[1] == 1
