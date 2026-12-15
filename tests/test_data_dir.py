@@ -8,6 +8,7 @@ resolution is exercised with the real environment, not a reloaded module.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,20 @@ else:
 """
 
 
+WHEEL_PROBE = r"""
+import json
+import os
+import server as srv
+
+print("PROBE " + json.dumps({
+    "config": srv.CONFIG_FILE,
+    "ml_config": srv._ML_CONFIG_FILE,
+    "data": srv.DATA_DIR,
+    "package": os.path.dirname(os.path.abspath(srv.__file__)),
+}))
+"""
+
+
 ML_PROBE = r"""
 import json
 import os
@@ -190,6 +205,33 @@ def test_override_moves_state_not_inputs():
         for name, path in info["mutable"].items():
             assert not os.path.exists(os.path.join(cwd, os.path.basename(path))), name
     print("OVERRIDE_DIR_OK")
+
+
+def test_wheel_config_lives_in_data_dir():
+    # #2110: a wheel install must not read or write config in site-packages.
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as cwd:
+        site = os.path.join(tmp, "site-packages")
+        shutil.copytree(ROOT, site)
+        data = os.path.join(tmp, "data")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = site + os.pathsep + env.get("PYTHONPATH", "")
+        env["TEXTMMO_DATA_DIR"] = data
+        proc = subprocess.run(
+            [sys.executable, "-c", WHEEL_PROBE],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+        assert len(lines) == 1, proc.stdout
+        info = json.loads(lines[0][len("PROBE ") :])
+        assert info["package"] == site, info
+        assert info["config"] == os.path.join(data, "server_config.json"), info
+        assert info["ml_config"] == os.path.join(data, "ml", "ml_config.json"), info
+        assert os.path.isfile(info["config"]) and os.path.isfile(info["ml_config"])
+    print("WHEEL_CONFIG_DIR_OK")
 
 
 def test_frozen_config_lives_in_data_dir():
@@ -482,6 +524,7 @@ def test_serve_rejects_out_of_range_ports():
 if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
+    test_wheel_config_lives_in_data_dir()
     test_frozen_config_lives_in_data_dir()
     test_wait_healthy_probes_the_bound_host()
     test_console_launcher_uses_caller_cwd()

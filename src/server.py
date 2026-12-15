@@ -36,6 +36,7 @@ import durable_state
 import economy_rules
 from protocol import PROTOCOL_VERSION
 from ml import pet_breeding
+from ml import root_paths
 from ml.league import expected_score
 from ml.modes import (
     BaseMode,
@@ -47,8 +48,7 @@ from ml.modes import (
 )
 from ml.modes import tournament as arena_tournament
 
-# Mutable state must not land in site-packages for a wheel install. Bundled
-# inputs (world.json, server_config.json, ml config) stay with the package.
+# Mutable state must not land in site-packages for a wheel install.
 DATA_DIR = abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd())
 
 # Every persisted state file goes through this registry: one dirty set, one
@@ -685,26 +685,61 @@ LEVEL_ATK_PER_LEVEL = 1
 _FROZEN = bool(getattr(sys, "frozen", False))
 
 
+def _config_beside_code():
+    """True only for a source checkout, where src/ is the config home.
+
+    A wheel install sits in site-packages, which pip replaces on upgrade, and
+    a frozen bundle re-extracts on every start: neither is a destination for
+    an edit (#2110).
+    """
+    if _FROZEN:
+        return False
+    root = root_paths.repo_root()
+    if not os.path.isfile(join(root, "pyproject.toml")):
+        return False
+    return os.path.normcase(abspath(__file__)) == os.path.normcase(
+        abspath(join(root, "src", "server.py"))
+    )
+
+
 def _config_file(relative):
     """The config path this process reads and the editor writes.
 
-    A frozen bundle re-extracts into a new directory on every start, so its
-    bundled config is a template, not a destination: edits go to the
-    persistent data dir beside the executable (the runtime hook sets it),
-    seeded from the template on first run.
+    Only a source checkout keeps the config beside the code. A frozen bundle
+    re-extracts into a new directory on every start, and a wheel install is
+    replaced by the next pip upgrade, so both ship a template: edits go to
+    the persistent data dir (the runtime hook sets it for a bundle), seeded
+    from the template on first run.
     """
     bundled = join(dirname(abspath(__file__)), relative)
-    if not _FROZEN:
+    if _config_beside_code():
         return bundled
     persistent = join(DATA_DIR, relative)
     if not os.path.exists(persistent) and os.path.isfile(bundled):
-        os.makedirs(dirname(persistent), exist_ok=True)
-        tmp = persistent + ".tmp"
-        with open(bundled, "rb") as source, open(tmp, "wb") as target:
-            target.write(source.read())
-            target.flush()
-            os.fsync(target.fileno())
-        os.replace(tmp, persistent)
+        # Seed once. A unique temp name keeps concurrent first imports (the
+        # training farm starts children) from replacing each other's file, and
+        # a lost race is fine because the winner wrote the same bytes.
+        tmp = f"{persistent}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(dirname(persistent), exist_ok=True)
+            with open(bundled, "rb") as source, open(tmp, "wb") as target:
+                target.write(source.read())
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(tmp, persistent)
+            durable_state.fsync_dir(dirname(persistent))
+        except OSError as exc:
+            # A read-only data dir still starts on defaults; the editor then
+            # reports the write failure instead of the package being edited.
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            if not os.path.exists(persistent):
+                print(
+                    f"Warning: could not seed {persistent} ({exc}); "
+                    "using code defaults"
+                )
     return persistent
 
 
@@ -729,7 +764,10 @@ def _apply_config(required=False):
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+    except (ValueError, RecursionError, OSError, UnicodeDecodeError) as e:
+        # json.load raises plain ValueError for an integer literal past the
+        # digit limit and RecursionError for deep nesting, not only
+        # JSONDecodeError (#2105).
         raise config_schema.ConfigError(
             f"{os.path.basename(CONFIG_FILE)}: could not load ({e})"
         ) from e
@@ -15063,6 +15101,8 @@ try:
                 _value = globals().get(_key)
                 if isinstance(_value, (int, float)) and not isinstance(_value, bool):
                     CONFIG_DEFAULTS[_key] = _value
+                elif isinstance(_value, (list, tuple)):
+                    CONFIG_DEFAULTS[_key] = list(_value)
 except ImportError:
     pass
 
@@ -19386,6 +19426,24 @@ def _config_path(file_id):
     return _ML_CONFIG_FILE
 
 
+def _config_display_path(file_id):
+    """The edited file's name, never an absolute host path (#2111).
+
+    The default file keeps its repo-relative shape; a --config overlay is
+    reported by its own basename instead of the schema's default label.
+    """
+    meta = config_schema.FILES[file_id]
+    path = _config_path(file_id)
+    name = os.path.basename(path)
+    directory = os.path.dirname(meta["path"])
+    if (
+        directory
+        and os.path.basename(os.path.dirname(os.path.abspath(path))) == directory
+    ):
+        return f"{directory}/{name}"
+    return name
+
+
 # Seconds a dashboard connection may sit idle or half-sent before its thread
 # is released (#1582).
 DASHBOARD_REQUEST_TIMEOUT = 10
@@ -19522,9 +19580,14 @@ def _config_read(path):
     if not text.strip():
         return None, "file is empty"
     try:
-        return json.loads(text), ""
-    except ValueError as exc:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        # Deep nesting raises RecursionError and a huge integer ValueError,
+        # neither of which is a JSONDecodeError (#2105).
         return None, f"invalid JSON ({exc})"
+    if not isinstance(data, dict):
+        return None, f"top-level value must be an object, got {type(data).__name__}"
+    return data, ""
 
 
 def _config_payload():
@@ -19588,7 +19651,7 @@ def _config_payload():
                 "label": meta["label"],
                 # repo-relative only: an absolute path would publish the operator's
                 # home directory to every off-box viewer of the dashboard.
-                "path": meta["path"],
+                "path": _config_display_path(file_id),
                 "restart": meta["restart"],
                 "error": error,
                 "sections": sections,

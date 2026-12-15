@@ -239,13 +239,89 @@ def test_migration_is_byte_stable_and_once():
     print("MIGRATION_BYTE_STABLE_OK")
 
 
+def test_writer_handles_multiline_values():
+    """#2113: a multi-line value is one span, edited or deleted whole."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "server_config.json"
+        path.write_text(
+            '{\n  "economy": {\n    "TAX_RATE": 0.1,\n'
+            '    "BANK_INTEREST_RATES": [\n      2.0,\n      1.0\n    ],\n'
+            '    "INVENTORY_CAP": 24\n  }\n}\n',
+            encoding="utf-8",
+        )
+        ok, note, changed = config_write.write_edits(
+            str(path), "server", {"economy": {"BANK_INTEREST_RATES": [1.0, 0.5]}}
+        )
+        assert ok and changed == ["economy.BANK_INTEREST_RATES"], (ok, note, changed)
+        data = json.loads(path.read_text())
+        assert data["economy"]["BANK_INTEREST_RATES"] == [1.0, 0.5]
+        assert data["economy"]["INVENTORY_CAP"] == 24
+        ok, note, changed = config_write.write_edits(
+            str(path), "server", {"economy": {"BANK_INTEREST_RATES": None}}
+        )
+        assert ok and changed == ["economy.BANK_INTEREST_RATES"], (ok, note, changed)
+        assert "BANK_INTEREST_RATES" not in json.loads(path.read_text())["economy"]
+        # A compact section is refused with a clear contract, not a parse error.
+        path.write_text(
+            '{"version": 1, "economy": {"TAX_RATE": 0.1}}', encoding="utf-8"
+        )
+        ok, note, changed = config_write.write_edits(
+            str(path), "server", {"economy": {"TAX_RATE": 0.2}}
+        )
+        assert not ok and changed == [], (ok, note)
+        assert "multi-line object" in note, note
+        # A parse that overflows the stack is a refused file, not a
+        # RecursionError out of the dashboard POST (#2105).
+        real_loads = config_write.json.loads
+        config_write.json.loads = lambda *a, **k: (_ for _ in ()).throw(
+            RecursionError("deep")
+        )
+        try:
+            ok, note, changed = config_write.write_edits(
+                str(path), "server", {"economy": {"TAX_RATE": 0.2}}
+            )
+            assert not ok and changed == [], (ok, note)
+            assert "not valid JSON" in note, note
+            state, message = config_write.migrate_file(str(path), "server")
+            assert state == "error" and "not valid JSON" in message, (state, message)
+        finally:
+            config_write.json.loads = real_loads
+    print("WRITER_MULTILINE_VALUE_OK")
+
+
+def test_writer_reports_temp_failure():
+    """#2159: a failed temp file is an error tuple, not an escaping OSError."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "server_config.json"
+        path.write_text(
+            '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n', encoding="utf-8"
+        )
+        real = config_write.tempfile.mkstemp
+
+        def boom(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        config_write.tempfile.mkstemp = boom
+        try:
+            ok, note, changed = config_write.write_edits(
+                str(path), "server", {"economy": {"TAX_RATE": 0.2}}
+            )
+            assert not ok and changed == [], (ok, note, changed)
+            assert "could not write server_config.json" in note, note
+            state, message = config_write.migrate_file(str(path), "server")
+            assert state == "error" and "could not write" in message, (state, message)
+        finally:
+            config_write.tempfile.mkstemp = real
+    print("WRITER_TEMP_FAILURE_OK")
+
+
 def test_migrate_config_cli():
     # The CLI always migrates the checkout's ML config too (it is not
     # redirectable), so pin that it is already versioned before running.
     assert json.loads((SRC / "ml" / "ml_config.json").read_text())["version"] == 1
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        server_path = root / "server_config.json"
+        server_path = root / "overlay.json"
         mode_path = root / "modes.json"
         server_path.write_text(
             '{\n  "economy": {"TAX_RATE": 0.1}\n}\n', encoding="utf-8"
@@ -262,6 +338,9 @@ def test_migrate_config_cli():
         ]
         out = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
         assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+        # The overlay's own name, not the schema's default label (#2085).
+        assert "overlay.json: added version 1" in out.stdout, out.stdout
+        assert "server_config.json: added" not in out.stdout, out.stdout
         assert json.loads(server_path.read_text())["version"] == 1
         assert json.loads(mode_path.read_text())["version"] == 1
         again = subprocess.run(command, capture_output=True, text=True, cwd=ROOT)
@@ -376,6 +455,8 @@ if __name__ == "__main__":
     test_knob_coerce_keeps_type()
     test_noop_save_keeps_bytes_and_hash()
     test_writer_refuses_non_object_root()
+    test_writer_handles_multiline_values()
+    test_writer_reports_temp_failure()
     test_migration_is_byte_stable_and_once()
     test_config_writes_fsync_before_replace()
     test_migrate_config_cli()

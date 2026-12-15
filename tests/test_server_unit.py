@@ -507,6 +507,14 @@ def config_editor_check(folder):
             "Fast Training",
             "Economy Focus",
         ], payload["presets"]
+        # Balanced restores every key another preset can stage (#2116).
+        balanced = next(p for p in payload["presets"] if p["name"] == "Balanced")[
+            "values"
+        ]
+        for preset in payload["presets"]:
+            for file_id, values in preset["values"].items():
+                missing = set(values) - set(balanced.get(file_id, {}))
+                assert not missing, (preset["name"], file_id, missing)
         files = {f["id"]: f for f in payload["files"]}
         assert set(files) == {"server", "ml"}, set(files)
         # A host path in the response is an info leak onto a dashboard that
@@ -530,6 +538,16 @@ def config_editor_check(folder):
         ]
         assert thresholds["value"] == [0, 10, 30, 60], thresholds
         assert thresholds["text"] == "[0, 10, 30, 60]", thresholds
+        # Every server knob has a code default to show when it is absent,
+        # lists included (#2115).
+        for section in files["server"]["sections"]:
+            for field in section["fields"]:
+                assert field["default"] is not None, field["key"]
+        # An overlay is named by its own file, not the schema default (#2111).
+        overlay = sandbox("overlay.json", "server_config.json")
+        srv.CONFIG_FILE = overlay
+        over = {f["id"]: f for f in srv._config_payload()["files"]}
+        assert over["server"]["path"] == "overlay.json", over["server"]["path"]
     finally:
         srv.CONFIG_FILE, srv._ML_CONFIG_FILE = real_srv, real_ml
 
@@ -561,6 +579,38 @@ def config_editor_check(folder):
         sections = {s["name"]: s for s in srv._config_payload()["files"][0]["sections"]}
         rate = {f["key"]: f for f in sections["economy"]["fields"]}["TAX_RATE"]
         assert rate["value"] == "abc" and rate["text"] == "abc", rate
+    finally:
+        srv.CONFIG_FILE = real_srv
+
+    # --- malformed JSON is a ConfigError or editor error, never a crash -----
+    deep = os.path.join(folder, "deep.json")
+    with open(deep, "w", newline="") as fh:
+        fh.write("[" * 100000 + "]" * 100000)
+    huge = os.path.join(folder, "huge.json")
+    with open(huge, "w", newline="") as fh:
+        fh.write('{"version": 1, "market": {"tax_rate": ' + "9" * 5000 + "}}")
+    plain = os.path.join(folder, "plain.json")
+    with open(plain, "w", newline="") as fh:
+        fh.write("[]")
+    real_srv = srv.CONFIG_FILE
+    try:
+        for bad in (deep, huge):
+            srv.CONFIG_FILE = bad
+            try:
+                srv._apply_config(required=True)
+            except config_schema.ConfigError:
+                pass
+            else:
+                raise AssertionError(f"accepted {os.path.basename(bad)}")
+        srv.CONFIG_FILE = deep
+        data, error = srv._config_read(deep)
+        assert data is None and error, (data, error)
+        # A valid non-object root is an editor error, not code defaults.
+        data, error = srv._config_read(plain)
+        assert data is None and "top-level value must be an object" in error, (
+            data,
+            error,
+        )
     finally:
         srv.CONFIG_FILE = real_srv
 

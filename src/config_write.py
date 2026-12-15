@@ -138,7 +138,10 @@ def _create_section(lines, file_id, section, edits):
     if re.search(r'"%s"\s*:' % re.escape(section), prefix) or any(
         names_section(line) for line in lines
     ):
-        return False, f"section {section} is not an editable object in file"
+        return (
+            False,
+            f"section {section} is not a multi-line object; rewrite it as one to edit",
+        )
 
     def rendered(key, value, comma):
         return _rendered(key, knob(file_id, section, key).spec, value, comma)
@@ -172,6 +175,33 @@ def _create_section(lines, file_id, section, edits):
     return True, ""
 
 
+def _value_span(lines, index, close):
+    """(end_index, parsed value) for the entry starting at lines[index].
+
+    A multi-line array or object is one value spanning several lines, so an
+    edit has to replace or delete the whole span, not just its opening line.
+    None when the span does not parse as exactly one value.
+    """
+    match = _ENTRY_RE.match(lines[index])
+    if not match:
+        return None
+    text = match.group(4)
+    decoder = json.JSONDecoder()
+    end = index
+    while True:
+        try:
+            value, used = decoder.raw_decode(text)
+        except (ValueError, RecursionError):
+            end += 1
+            if end >= close:
+                return None
+            text += "\n" + lines[end].strip()
+            continue
+        if text[used:].strip() not in ("", ","):
+            return None
+        return end, value
+
+
 def _apply_section(lines, file_id, section, edits):
     """Apply {key: value_or_None} inside one section. Returns (ok, note).
 
@@ -192,15 +222,18 @@ def _apply_section(lines, file_id, section, edits):
             match = _ENTRY_RE.match(lines[index])
             if not match or match.group(2) != key:
                 continue
-            del lines[index]
+            span = _value_span(lines, index, close)
+            if span is None:
+                return False, f"could not read {section}.{key} in file"
+            end = span[0]
+            del lines[index : end + 1]
             # Deleting a middle or first entry leaves the surrounding commas
-            # correct. Deleting the LAST entry does not: the entry that now
-            # ends the section still carries the comma that separated it from
-            # the removed one. After the delete that entry sits at close - 2
-            # (the closing brace has shifted into close - 1).
-            if index == close - 1 and close - 2 >= body_start:
-                lines[close - 2] = _strip_comma(lines[close - 2])
-            close -= 1
+            # correct. Deleting what was the LAST entry does not: the entry
+            # that now ends the section still carries the comma that
+            # separated it from the removed one.
+            if end == close - 1 and index > body_start:
+                lines[index - 1] = _strip_comma(lines[index - 1])
+            close -= end - index + 1
             break
         del pending[key]
 
@@ -210,23 +243,28 @@ def _apply_section(lines, file_id, section, edits):
             match = _ENTRY_RE.match(lines[index])
             if match and match.group(2) in pending:
                 updates[match.group(2)] = index
-        for key, index in updates.items():
-            # A submitted value that already parses to what the line says must
+        # Descending: replacing a multi-line value shortens the list, and
+        # every earlier index stays valid.
+        for key, index in sorted(
+            updates.items(), key=lambda pair: pair[1], reverse=True
+        ):
+            span = _value_span(lines, index, close)
+            if span is None:
+                return False, f"could not read {section}.{key} in file"
+            end, have = span
+            # A submitted value that already parses to what the file says must
             # not be respelled. 0.10 and 0.1 are the same value to the loader
             # but different bytes, and a save that only retypes a value the
             # operator did not change would move the config hash and make every
             # existing checkpoint report "config differs".
-            try:
-                have = json.loads(_ENTRY_RE.match(lines[index]).group(4))
-            except (ValueError, AttributeError):
-                have = _ABSENT
             if _json_equal(have, pending[key]):
                 continue
             spec = knob(file_id, section, key).spec
-            comma = lines[index].rstrip().endswith(",")
-            lines[index] = _indent_of(lines[index]) + _rendered(
-                key, spec, pending[key], comma
-            )
+            comma = lines[end].rstrip().endswith(",")
+            lines[index : end + 1] = [
+                _indent_of(lines[index]) + _rendered(key, spec, pending[key], comma)
+            ]
+            close -= end - index
         added = [k for k in pending if k not in updates]
         if added:
             # New entries go last in the section. The entry that currently ends
@@ -280,7 +318,7 @@ def write_edits(path, file_id, edits):
         return False, f"could not read {os.path.basename(path)}", []
     try:
         before = json.loads(original) if original.strip() else {}
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return False, f"{os.path.basename(path)} is not valid JSON ({exc})", []
     if not isinstance(before, dict):
         # The loader already refuses this file with a ConfigError; the writer
@@ -317,7 +355,7 @@ def write_edits(path, file_id, edits):
 
     try:
         parsed = json.loads(updated)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return False, f"refusing to write invalid JSON ({exc})", []
     # The rewritten text must mean what was asked for, not merely parse.
     for (section, key), value in wanted.items():
@@ -333,7 +371,10 @@ def write_edits(path, file_id, edits):
             return False, f"{section}.{key} did not round-trip", []
 
     directory = os.path.dirname(os.path.abspath(path)) or "."
-    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
+    try:
+        handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
+    except OSError as exc:
+        return False, f"could not write {os.path.basename(path)} ({exc})", []
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(updated)
@@ -430,7 +471,7 @@ def migrate_file(path, file_id):
     The original bytes are kept once as ``<path>.v0``; a second run on the
     versioned file writes nothing. The caller owns the decision to exit.
     """
-    label = FILES[file_id]["label"] if file_id in FILES else os.path.basename(path)
+    label = os.path.basename(path)
     original = _read(path)
     if original is None:
         return "error", f"{label}: could not read"
@@ -438,7 +479,7 @@ def migrate_file(path, file_id):
         return "error", f"{label}: missing or empty"
     try:
         data = json.loads(original)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return "error", f"{label}: not valid JSON ({exc})"
     if not isinstance(data, dict):
         return "error", f"{label}: top-level value must be an object"
@@ -453,19 +494,27 @@ def migrate_file(path, file_id):
     try:
         updated = _versioned_text(original)
         json.loads(updated)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return "error", f"{label}: migration would write invalid JSON ({exc})"
 
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
+    except OSError as exc:
+        return "error", f"{label}: could not write ({exc})"
+    # The backup is written only once the write itself can proceed, so a
+    # failed save leaves no stray .v0 beside an untouched file.
     backup = path + ".v0"
     if not os.path.exists(backup):
         try:
             with open(backup, "w", encoding="utf-8", newline="") as out:
                 out.write(original)
         except OSError as exc:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             return "error", f"{label}: could not write {backup} ({exc})"
-
-    directory = os.path.dirname(os.path.abspath(path)) or "."
-    handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(updated)
