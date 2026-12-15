@@ -84,7 +84,7 @@ def test_best_meta_is_auxiliary():
             assert farm.best_score == float("-inf"), (bad, farm.best_score)
             assert max([1.0]) > farm.best_fitness + 1e-6
         with open(best, "wb") as f:
-            f.write(b"\xff\xfe")
+            f.write(b"\x81")
         assert Farm(_args(w)).best_fitness == float("-inf")
         os.remove(best)
         os.makedirs(best)
