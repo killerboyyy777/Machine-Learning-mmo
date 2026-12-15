@@ -15815,29 +15815,36 @@ def _market_drop_row(row, rows):
 
 
 def _market_row_saved(path):
-    """True while the fill's row is still in the saved market file.
+    """True while any row of the fill is still in the saved market file.
 
-    The fill sidecar may clear only after the market save drops the row: a
-    crash in between restores the ask and sells it a second time (#1961).
+    The fill sidecar may clear only after the market save drops every row it
+    journaled (an ask, a bid, or both): a crash in between restores them and
+    sells them a second time (#1961).
     """
     entry = _read_market_fill(path)
     if entry is None:
         return False
-    row, key = entry.get("order"), "orders"
-    if row is None:
-        row, key = entry.get("bid"), "bids"
-    if not isinstance(row, dict):
+    rows = [
+        (entry.get("order"), "orders"),
+        (entry.get("bid"), "bids"),
+    ]
+    rows = [(row, key) for row, key in rows if isinstance(row, dict)]
+    if not rows:
         return False
     try:
         with open(MARKET_FILE, encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError, RecursionError):
-        # Cannot prove the row is gone: keep the sidecar.
+        # Cannot prove the rows are gone: keep the sidecar.
         return True
-    rows = data.get(key) if isinstance(data, dict) else None
-    if not isinstance(rows, list):
-        return True
-    return any(_market_row_matches(held, row) for held in rows)
+    saved = data if isinstance(data, dict) else {}
+    for row, key in rows:
+        held = saved.get(key)
+        if not isinstance(held, list):
+            return True
+        if any(_market_row_matches(other, row) for other in held):
+            return True
+    return False
 
 
 def _replay_market_fill(path, entry):

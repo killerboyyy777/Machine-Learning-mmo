@@ -243,7 +243,7 @@ def test_backup_recovery_does_not_rotate():
     saved = (
         srv._last_bank_interest_ts,
         srv._bank_dirty,
-        srv._BANK_RECOVERED_FROM_BACKUP,
+        getattr(srv, "_BANK_RECOVERED_FROM_BACKUP", False),
     )
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "bank.json")
