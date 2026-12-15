@@ -127,9 +127,11 @@ def load_json(path, default):
 
 def finite_float(value, default):
     """A numeric side-file field, or default when it is not a finite number."""
+    if isinstance(value, bool):
+        return default
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
 

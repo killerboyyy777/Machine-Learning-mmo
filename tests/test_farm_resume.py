@@ -68,13 +68,24 @@ def test_best_meta_is_auxiliary():
         ml_botfarm.WEIGHTS_FILE = w
         ml_botfarm.BEST_FILE = best
         Farm(_args(w)).save_weights()
-        for bad in ("[1]", "[" * 200000, '{"fitness": "high"}', '{"fitness": NaN}'):
+        for bad in (
+            "[1]",
+            "[" * 200000,
+            '{"fitness": "high"}',
+            '{"fitness": NaN}',
+            '{"fitness": %s}' % ("9" * 400),
+            '{"fitness": true, "best_score": false}',
+            '{"best_score": "high"}',
+        ):
             with open(best, "w") as f:
                 f.write(bad)
             farm = Farm(_args(w))
             assert farm.best_fitness == float("-inf"), (bad, farm.best_fitness)
             assert farm.best_score == float("-inf"), (bad, farm.best_score)
             assert max([1.0]) > farm.best_fitness + 1e-6
+        with open(best, "wb") as f:
+            f.write(b"\xff\xfe")
+        assert Farm(_args(w)).best_fitness == float("-inf")
         os.remove(best)
         os.makedirs(best)
         try:
