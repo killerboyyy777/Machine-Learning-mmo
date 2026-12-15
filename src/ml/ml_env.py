@@ -1340,6 +1340,9 @@ class TextMMOEnv:
         self.telemetry = telemetry
         self.ws = None
         self._reader_task = None
+        # Set when the reader ends on a closed connection: a masked action
+        # sends nothing, so step() must see the loss without a send error.
+        self._socket_closed = False
         self._state = {
             "room_id": None,
             "exits": [],
@@ -1460,7 +1463,9 @@ class TextMMOEnv:
                     print(f"[{self.name}] reader event error: {e}", flush=True)
                     continue
         except websockets.ConnectionClosed:
-            pass
+            # Remember the loss: a masked action maps to no command and
+            # would never send, so step() must end the episode anyway (#1776).
+            self._socket_closed = True
 
     def _apply_event(self, event):
         """Fold one server event into state. Split out of _reader so event
@@ -1482,7 +1487,8 @@ class TextMMOEnv:
             self._state["arena"] = event.get("arena") or {}
             self._state["is_dungeon"] = event.get("is_dungeon", False)
             self._state["dungeon_floor"] = event.get("dungeon_floor") or 0
-            self._state["party_size"] = event.get("party_size", 1)
+            # The room view's party_size is the first partied player's, not
+            # this agent's: the stats event owns our own size (#1774).
             self._state["shelter"] = bool(event.get("shelter", False))
             self._state["wild"] = bool(event.get("wild", False))
             self._state["other_players"] = max(0, len(event["players"]) - 1)
@@ -1700,6 +1706,15 @@ class TextMMOEnv:
         elif t == "level_up":
             self._pending_levels += 1
             self._state["level"] = event.get("level", self._state["level"])
+            # The event carries the new caps, and a stats event may not
+            # follow (only present contributors get one), so a stale max_hp
+            # would make hp_frac exceed 1 (#1780).
+            max_hp = event.get("max_hp")
+            if max_hp:
+                self._state["max_hp"] = max_hp
+            attack = event.get("attack")
+            if attack is not None:
+                self._state["attack"] = attack
         elif t == "death":
             self._state["hp"] = self._state["max_hp"]
             self._state["deaths"] = self._state.get("deaths", 0) + 1
@@ -1801,6 +1816,9 @@ class TextMMOEnv:
         # A bare 0 is ambiguous with "died this step", so disambiguate
         # via deaths_total: 0/0 means never died, 0/N means died this step.
         self._steps_since_death = 0
+        # deaths_total is documented as "deaths so far this episode" and
+        # 0/0 as episode start, so the death mirror starts over too (#1775).
+        self._state["deaths"] = 0
         self._step_count = 0
         self.custom_reward_errors = 0
         if getattr(self, "_formula", None) is not None:
@@ -1826,6 +1844,7 @@ class TextMMOEnv:
                 f"{self.name}: connect failed after {self.connect_retries} tries: {last_error}"
             )
 
+        self._socket_closed = False
         self._reader_task = asyncio.create_task(self._reader())
         await record_ws_rtt(self.telemetry, self.ws, agent_id=self.name)
         await self._send(
@@ -2093,8 +2112,10 @@ class TextMMOEnv:
                 },
             },
         }
-        done = episode_done or (
-            self.max_steps is not None and self._step_count >= self.max_steps
+        done = (
+            episode_done
+            or self._socket_closed
+            or (self.max_steps is not None and self._step_count >= self.max_steps)
         )
         info.update(self._version_info())
         info["action_mask"] = 1 if cmd is not None else 0
@@ -3145,11 +3166,13 @@ class TextMMOEnv:
             if ms and ms.get("orders"):
                 mine = [o for o in ms["orders"] if o.get("seller") == self.name]
                 if mine:
-                    return {"cmd": "market_cancel", "id": mine[0]["id"]}
+                    cheapest = min(mine, key=lambda o: o.get("price", 0))
+                    return {"cmd": "market_cancel", "id": cheapest["id"]}
             if s.get("room_id") == "market" and ms and ms.get("bids"):
                 mine_b = [b for b in ms["bids"] if b.get("buyer") == self.name]
                 if mine_b:
-                    return {"cmd": "market_cancel", "id": mine_b[0]["id"]}
+                    cheapest = min(mine_b, key=lambda b: b.get("price", 0))
+                    return {"cmd": "market_cancel", "id": cheapest["id"]}
             return None
         if action == "market_list":
             return {"cmd": "market_list"}
@@ -3202,7 +3225,7 @@ class TextMMOEnv:
             return {"cmd": "party_accept"}
         if action == "party_leave":
             # Deliberately ungated: membership isn't client-verifiable.
-            # party_size arrives on room events, which lag membership
+            # party_size comes from stats events, which lag membership
             # changes -- gating on it blocks the valid leave/info right
             # after joining (stale size 1), which is exactly how the live
             # env test broke. Partyless errors stay server-side signal.
