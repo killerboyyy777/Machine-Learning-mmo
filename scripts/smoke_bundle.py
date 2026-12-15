@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import tempfile
@@ -58,6 +59,11 @@ def start_bundle(exe, work, stream, env):
         "--gm-port",
         str(GM_PORT),
     ]
+    extra = {}
+    if os.name == "nt":
+        # Its own group is what lets stop() send a console break instead of
+        # a forced kill (#1895).
+        extra["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     for attempt in range(START_ATTEMPTS):
         try:
             return subprocess.Popen(
@@ -66,6 +72,7 @@ def start_bundle(exe, work, stream, env):
                 env=env,
                 stdout=stream,
                 stderr=subprocess.STDOUT,
+                **extra,
             )
         except OSError:
             # A Windows runner can briefly deny a launch of a freshly
@@ -176,18 +183,33 @@ def stop(proc):
     if proc.poll() is not None:
         return proc.returncode
     if os.name == "nt":
-        # A onefile bundle runs as a parent plus a child, and terminate()
-        # signals only the parent. Kill both so the temp extraction is removable.
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True
-        )
+        # A onefile bundle runs as a parent plus a child. A console break
+        # reaches the whole group, so the server runs its own shutdown and
+        # saves state; taskkill below is only the fallback for a hung bundle.
+        try:
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        except OSError:
+            pass
     else:
         proc.terminate()
     try:
         return proc.wait(timeout=EXIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True
+            )
+        else:
+            proc.kill()
         return proc.wait()
+
+
+def check_shutdown(code, data_dir):
+    """The stop must be clean and must have saved state, on every platform."""
+    if code != 0:
+        raise RuntimeError(f"bundle did not stop cleanly: exit {code}")
+    if not (data_dir / "scores.json").is_file():
+        raise RuntimeError("graceful shutdown did not save scores.json")
 
 
 def run(bundle):
@@ -226,10 +248,7 @@ def run(bundle):
                 raise
             finally:
                 code = stop(proc)
-        if os.name != "nt" and code != 0:
-            raise RuntimeError(f"bundle did not stop cleanly: exit {code}")
-        if os.name != "nt" and not (root / "data" / "scores.json").is_file():
-            raise RuntimeError("graceful shutdown did not save scores.json")
+        check_shutdown(code, root / "data")
     print("BUNDLE_SMOKE_OK")
 
 

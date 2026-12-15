@@ -20770,6 +20770,22 @@ def ws_serve_options():
     }
 
 
+def _install_stop_handlers(loop, stop):
+    """Route the signals that request a graceful shutdown into stop (#55).
+
+    asyncio has no handler for the Windows console break, and a console
+    break is the only way to ask a onefile bundle to stop without
+    force-killing it, so it sets the same event through the loop (#1895).
+    """
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, ValueError, OSError, RuntimeError):
+            pass
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_: loop.call_soon_threadsafe(stop.set))
+
+
 async def main():
     # Reproducible world RNG for the balance gate (#754).
     random.seed(int(float(WORLD_SEED)))
@@ -20795,11 +20811,7 @@ async def main():
     # KeyboardInterrupt in __main__.
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, ValueError, OSError, RuntimeError):
-            pass
+    _install_stop_handlers(loop, stop)
     # A process that never bound a listener must not write state: the
     # snapshot it loaded can be older than the running server's, and the
     # first save also rotates the backup generations (#1527).

@@ -987,6 +987,49 @@ def arena_expected_large_gap_check():
     print("ARENA_EXPECTED_STABLE_OK")
 
 
+def stop_handlers_check():
+    # #1895: a Windows console break must request the same graceful stop as
+    # SIGINT/SIGTERM, because asyncio installs no handler for it.
+    calls = []
+
+    class Loop:
+        def add_signal_handler(self, sig, callback):
+            calls.append(("asyncio", sig, callback))
+
+        def call_soon_threadsafe(self, callback):
+            calls.append(("threadsafe", None, callback))
+            callback()
+
+    class Stop:
+        def __init__(self):
+            self.sets = 0
+
+        def set(self):
+            self.sets += 1
+
+    class Signal:
+        SIGINT = 2
+        SIGTERM = 15
+        SIGBREAK = 21
+
+        @staticmethod
+        def signal(sig, callback):
+            calls.append(("plain", sig, callback))
+
+    real = srv.signal
+    srv.signal = Signal
+    try:
+        stop = Stop()
+        srv._install_stop_handlers(Loop(), stop)
+    finally:
+        srv.signal = real
+    plain = [call for call in calls if call[0] == "plain"]
+    assert len(plain) == 1 and plain[0][1] == Signal.SIGBREAK, calls
+    plain[0][2](Signal.SIGBREAK, None)
+    assert stop.sets == 1, stop.sets
+    print("STOP_HANDLERS_OK")
+
+
 def standing_bounty_expiry_check():
     # #1215: a spike bounty must expire once its qualifying ask leaves, a
     # still-qualifying one must survive, and a later re-spike must post again.
@@ -1130,6 +1173,7 @@ async def main():
         assert token not in server_src, token
     print("DEAD_CODE_ABSENT_OK")
     arena_expected_large_gap_check()
+    stop_handlers_check()
     standing_bounty_expiry_check()
 
     dashboard_post_json_check()
