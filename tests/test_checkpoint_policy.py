@@ -651,14 +651,18 @@ if HAVE_TORCH:
         source = _matrix_agent()
         full = checkpoint._payload(source)
         cases = (
-            ("td_clip", "not-a-number"),
-            ("noop_penalty", [1]),
-            ("rnd_opt_state_dict", [1]),
-            ("version", torch.tensor([1, 2])),
-            ("best_score", float("nan")),
-            ("best_score", float("inf")),
+            ("td_clip", "not-a-number", True),
+            ("noop_penalty", [1], True),
+            ("rnd_opt_state_dict", [1], False),
+            ("rnd_opt_state_dict", dict(full["rnd_opt_state_dict"], state=[]), False),
+            ("version", torch.tensor([1, 2]), False),
+            ("version", {"world_hash": torch.tensor([1, 2])}, False),
+            ("best_score", float("nan"), True),
+            ("best_score", float("inf"), True),
+            ("td_clip", 10**400, True),
+            ("best_score", 10**400, True),
         )
-        for i, (field, bad) in enumerate(cases):
+        for i, (field, bad, warns) in enumerate(cases):
             path = _matrix_save(tmp, f"optional-{i}", dict(full, **{field: bad}))
             agent = _matrix_agent()
             out = io.StringIO()
@@ -666,6 +670,14 @@ if HAVE_TORCH:
                 assert checkpoint.load(agent, path) is True, (field, out.getvalue())
             assert agent.t_step == source.t_step, (field, agent.t_step)
             assert agent.best_score == 1.5, (field, agent.best_score)
+            if warns:
+                assert field in out.getvalue(), (field, out.getvalue())
+        # The best file is untrusted too: a non-finite peak is no peak.
+        peak = _matrix_agent()
+        for bad in (float("inf"), float("nan")):
+            peak.best_score = bad
+            best = _matrix_save(tmp, f"best-{bad}", checkpoint._payload(peak))
+            assert checkpoint.read_best_score(best) == float("-inf"), bad
         print("OPTIONAL_METADATA_OK")
 
 

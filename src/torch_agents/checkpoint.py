@@ -245,7 +245,7 @@ def _load_rnd(agent, ckpt, path):
             agent.rnd_opt.load_state_dict(
                 _reconcile_optimizer_state(agent.rnd_opt, ckpt["rnd_opt_state_dict"])
             )
-        except (RuntimeError, ValueError, KeyError, TypeError):
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             pass
         else:
             loaded_lr = agent.rnd_opt.param_groups[0].get("lr")
@@ -281,7 +281,7 @@ def _float_field(ckpt, key, path):
         return None
     try:
         number = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         print(f"Checkpoint {path} has a non-numeric {key}={raw!r}; ignoring it.")
         return None
     if not math.isfinite(number):
@@ -428,7 +428,7 @@ def load(agent, path=None):
         if raw_best is not None:
             try:
                 saved_best = float(raw_best)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 saved_best = None
             # nan never compares greater and inf can never be beaten, so
             # either one would stop the best file from ever being written
@@ -480,7 +480,12 @@ def read_best_score(path, agent=None):
         if agent is not None and _refusal(agent, ckpt):
             return float("-inf")
         value = ckpt.get("best_score")
-        return float(value) if value is not None else float("-inf")
+        if value is None:
+            return float("-inf")
+        value = float(value)
+        # The best file is untrusted too: inf would pin the peak forever and
+        # nan would poison every later comparison (#1946).
+        return value if math.isfinite(value) else float("-inf")
     except Exception:
         # Same untrusted bytes as load(): a truncated or foreign file only
         # means there is no peak to adopt.
