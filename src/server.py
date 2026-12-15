@@ -520,9 +520,8 @@ MAX_NAME_LEN = 24
 COMMISSION_MAX_XP = 500
 # Gold is real escrow, but the loader trusts a persisted amount and a fill
 # pays it out, so a corrupted row could mint an arbitrary purse (#2060).
-# Market escrow is capped at MARKET_PRICE_MAX, and a bounty is the same
-# kind of locked purse, so it shares that ceiling.
-COMMISSION_MAX_GOLD = MARKET_PRICE_MAX
+# Same order as MARKET_PRICE_MAX, the other player-escrowed purse.
+COMMISSION_MAX_GOLD = 10**12
 # Open bounties hold real escrow and are never pruned, so an unfillable
 # bounty (required_kills:999999 against a 2000-entry kill log) locks its
 # escrow forever and pollutes the list. 100 kills ~= a long grinding
