@@ -818,6 +818,80 @@ async def _reap_precedes_arrivals(tmpdir):
     print("REAP_BEFORE_ARRIVALS_OK")
 
 
+async def _resume_restart_carries_pbt_genes(tmpdir):
+    """A resumed PBT member rebuilds its policy with its genes (#2161)."""
+    base = os.path.join(tmpdir, "resume-genes")
+    calls = []
+
+    def policy_factory(ckpt, hp):
+        calls.append(dict(hp))
+        return (lambda o, a: 0, None, None)
+
+    cond = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "policy_factory": policy_factory,
+                "weight": 1,
+            }
+        ],
+        pbt={},
+        url="ws://localhost:9",
+    )
+    ckpt = os.path.join(base, "ckpt.pt")
+    with open(ckpt, "w") as fh:
+        fh.write("weights")
+    cond.registry.register("a", "linear", checkpoint=ckpt)
+    cond.pbt.register("a", {"epsilon": 0.9})
+    cond._pending_resume = ["a"]
+    await cond._resume_live_entries()
+    assert calls == [{"epsilon": 0.9}, {"epsilon": 0.9}], calls
+    await cond.supervisor.stop_all()
+    print("RESUME_RESTART_GENES_OK")
+
+
+async def _teardown_survives_final_snapshot_error(tmpdir):
+    """#2162: a registry still down after teardown does not make run() raise."""
+    base = os.path.join(tmpdir, "teardown-snapshot")
+    cond = Conductor(
+        base,
+        max_agents=0,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    state = {"released": False}
+    real_release = cond.registry.release_owner
+
+    def release(owner):
+        state["released"] = True
+        return real_release(owner)
+
+    cond.registry.release_owner = release
+    real_snapshot = cond.registry.snapshot
+
+    def snapshot():
+        if state["released"]:
+            raise ConnectionError("registry connection lost")
+        return real_snapshot()
+
+    cond.registry.snapshot = snapshot
+    await cond.run(duration_seconds=1, wave_size=1, wave_delay=0)
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("CONDUCTOR_FINAL_SNAPSHOT_ERROR_OK")
+
+
 async def main():
     tmpdir = tempfile.mkdtemp()
     await _supervisor_flow(tmpdir)
@@ -839,6 +913,8 @@ async def main():
     await _snapshot_error_does_not_end_run(tmpdir)
     await _metrics_error_does_not_end_run(tmpdir)
     await _teardown_survives_owner_errors(tmpdir)
+    await _resume_restart_carries_pbt_genes(tmpdir)
+    await _teardown_survives_final_snapshot_error(tmpdir)
     await _startup_wave_tolerates_full_registry(tmpdir)
     await _startup_reaps_before_spawning(tmpdir)
     await _track_only_keeps_rows(tmpdir)

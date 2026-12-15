@@ -521,7 +521,15 @@ class Supervisor:
         # rather than every agent that happened to be handed it.
         self._policy_faults = {}  # policy closure -> consecutive faults
         self._policy_failed = {}  # policy closure -> reason it was retired
+        # Bumped when a lease reclaim declares an agent lost. A restart that
+        # was already tearing the old task down compares it and refuses to
+        # install a replacement the peer now owns (#2160).
+        self._lease_epochs = {}
         self._lock = asyncio.Lock()
+
+    def note_lease_lost(self, agent_id):
+        """Record that a reclaim declared agent_id lost to a peer (#2160)."""
+        self._lease_epochs[agent_id] = self._lease_epochs.get(agent_id, 0) + 1
 
     @property
     def _tasks(self):
@@ -894,6 +902,7 @@ class Supervisor:
             return False
         async with self._lock:
             at = self._lifecycle.pop_task(agent_id)
+        epoch = self._lease_epochs.get(agent_id, 0)
         # A restart continues the agent's episode sequence, whatever path
         # took it here (resume, floor move, reload, PBT): a reset to 0 would
         # repeat episode numbers in metrics and timeout messages (#1825).
@@ -910,6 +919,10 @@ class Supervisor:
             incarnation = at.transcript_writer.incarnation + 1
             transcript_started = at.transcript_writer.started
         await self._shutdown(at)
+        if self._lease_epochs.get(agent_id, 0) != epoch:
+            # A reclaim declared this row lost while the old task was
+            # shutting down. Starting again would run it beside the peer.
+            return False
         (
             stored_env_factory,
             policy_fn,
@@ -956,6 +969,10 @@ class Supervisor:
             telemetry=telemetry,
             fault_policy_fn=fault_policy_fn,
         )
+        if started and self._lease_epochs.get(agent_id, 0) != epoch:
+            # The reclaim landed between the check above and the install.
+            await self.stop_agent(agent_id)
+            return False
         if started and self._mixer is not None:
             try:
                 # Shutdown already dropped the id from floor lists, but
