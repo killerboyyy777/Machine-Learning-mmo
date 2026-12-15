@@ -814,6 +814,10 @@ if HAVE_TORCH:
             ("best_score", float("inf"), True),
             ("td_clip", 10**400, True),
             ("best_score", 10**400, True),
+            ("rnd_mean", 10**400, True),
+            ("td_norm", torch.tensor([1, 2]), True),
+            ("rnd_target_state_dict", "not-a-state-dict", True),
+            ("rnd_pred_state_dict", "not-a-state-dict", True),
         )
         for i, (field, bad, warns) in enumerate(cases):
             path = _matrix_save(tmp, f"optional-{i}", dict(full, **{field: bad}))
