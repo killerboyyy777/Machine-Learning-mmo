@@ -354,18 +354,18 @@ def test_failed_backup_fsync_keeps_backup():
         keeper = {"version": 1, "rows": [{"id": 1}]}
         _write(path, {"version": 1, "rows": [{"id": 2}]})
         _write(path + ".1", keeper)
-        real = ds._fsync_file
+        real = ds.fsync_file
 
         def failing_fsync(target):
             raise OSError(28, "No space left on device")
 
-        ds._fsync_file = failing_fsync
+        ds.fsync_file = failing_fsync
         try:
             assert (
                 ds.atomic_write(path, {"version": 1, "rows": []}, generations=1) is True
             )
         finally:
-            ds._fsync_file = real
+            ds.fsync_file = real
         assert _read(path + ".1") == keeper
         assert not os.path.exists(path + ".1.tmp")
         assert _read(path) == {"version": 1, "rows": []}

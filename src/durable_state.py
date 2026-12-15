@@ -15,6 +15,7 @@ cannot pay the same claim twice.
 """
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -165,13 +166,13 @@ class Opened:
     recovery: object = None
 
 
-def _fsync_file(path):
+def fsync_file(path):
     """Flush one file's bytes before a rename can publish it."""
     with open(path, "r+b") as handle:
         os.fsync(handle.fileno())
 
 
-def _fsync_dir(path):
+def fsync_dir(path):
     """Flush a rename's directory entry, where the platform supports it."""
     if os.name == "nt":
         # Windows refuses to open a directory, so there is no fd to flush.
@@ -179,6 +180,10 @@ def _fsync_dir(path):
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
+    except OSError as exc:
+        # A filesystem that cannot fsync a directory has nothing to flush.
+        if exc.errno not in (errno.EINVAL, getattr(errno, "ENOTSUP", errno.EINVAL)):
+            raise
     finally:
         os.close(fd)
 
@@ -207,7 +212,7 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                     shutil.copyfile(src, backup_tmp)
                     # A rename can survive a power loss while the copied
                     # bytes do not, and recovery reads exactly this copy.
-                    _fsync_file(backup_tmp)
+                    fsync_file(backup_tmp)
                     os.replace(backup_tmp, dst)
                 except OSError:
                     try:
@@ -215,7 +220,7 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                     except OSError:
                         pass
         os.replace(tmp, path)
-        _fsync_dir(os.path.dirname(path) or ".")
+        fsync_dir(os.path.dirname(path) or ".")
     except (OSError, TypeError, ValueError):
         try:
             os.remove(tmp)

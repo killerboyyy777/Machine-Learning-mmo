@@ -12,6 +12,8 @@ import shutil
 import threading
 from pathlib import Path
 
+from durable_state import fsync_dir, fsync_file
+
 
 _WINDOWS_DEVICE_NAMES = frozenset(
     ["con", "prn", "aux", "nul"]
@@ -92,28 +94,23 @@ def _tmp_beside(target):
     return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
 
 
-def _fsync_dir(path):
-    """Flush a rename's directory entry, where the platform supports it."""
-    if os.name == "nt":
-        # Windows refuses to open a directory, so there is no fd to flush.
-        return
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _replace_durable(tmp, path):
     """Flush the temp file's bytes, publish it, then flush the rename.
 
     A crash can make the rename durable while the data is not, and the
-    registry snapshot is the only resume record (#2018).
+    registry snapshot is the only resume record (#2018). A failed write
+    removes its temp file so a later read never finds a torn payload.
     """
-    with open(tmp, "rb+") as handle:
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(os.path.dirname(path) or ".")
+    try:
+        fsync_file(tmp)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    fsync_dir(os.path.dirname(path) or ".")
 
 
 def lineage_dir(base_dir, agent_id):

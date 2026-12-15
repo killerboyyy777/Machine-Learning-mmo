@@ -15,7 +15,7 @@ from .metrics import MetricsLogger
 from .mixer import Mixer
 from .pbt import PBTManager
 from .reload import CheckpointWatcher, canonical_path
-from .registry_backend import create_registry_backend
+from .registry_backend import RegistryBusy, create_registry_backend
 from .supervisor import Supervisor
 
 
@@ -346,6 +346,18 @@ class Conductor:
             return slot
         return None
 
+    def _retire_agent(self, agent_id):
+        """Mark a row dead, tolerating a peer's registry lock.
+
+        The lock can still be held by a peer's save after a start failed.
+        Leaving the row alive is recoverable: the retry pass adopts rows with
+        no live owner, while raising here would end the run (#2014).
+        """
+        try:
+            self.registry.mark_dead(agent_id)
+        except RegistryBusy:
+            pass
+
     async def _maybe_start(self, agent_id, episode_offset=0):
         """Start a supervised task for an agent.
 
@@ -365,7 +377,7 @@ class Conductor:
                 return False
             slot = self._next_slot()
             if slot is None:
-                self.registry.mark_dead(agent_id)
+                self._retire_agent(agent_id)
                 return False
             entry = self.registry.set_agent_type(agent_id, slot["agent_type"])
             # Log in as the stable character name (#291, slice 2/6), not
@@ -424,15 +436,19 @@ class Conductor:
             )
             if not started:
                 self._agent_saves.pop(agent_id, None)
-                self.registry.mark_dead(agent_id)
+                self._retire_agent(agent_id)
                 return False
             self._agent_slots[agent_id] = env_factory
+        except RegistryBusy:
+            # A peer's save holds the lock. The row stays for the retry
+            # pass; retiring a healthy agent over contention is worse.
+            return False
         except Exception as e:
             try:
                 self.metrics.log("spawn_error", agent_id=agent_id, error=str(e)[-300:])
             except Exception:
                 pass
-            self.registry.mark_dead(agent_id)
+            self._retire_agent(agent_id)
             return False
         # Bound crash loss: a kill that skips unwinding still leaves a
         # resumable row table on disk (#1826). Outside the try, so a failed
@@ -572,7 +588,7 @@ class Conductor:
         # The slot's plugin loads its own checkpoint; the agent's saved
         # weights live at entry.checkpoint_path and need a rebuild.
         if not await self.supervisor.restart_agent(agent_id):
-            self.registry.mark_dead(agent_id)
+            self._retire_agent(agent_id)
             await self.supervisor.stop_agent(agent_id)
             self.mixer.remove_agent(agent_id)
         return True

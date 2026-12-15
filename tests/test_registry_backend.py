@@ -91,6 +91,36 @@ class FakeLock:
         return False
 
 
+class LockError(Exception):
+    """Same name as redis-py's LockError, which the backend matches by name."""
+
+
+class BlockingLock(FakeLock):
+    """Lock that refuses while a peer owns it, like redis-py with a timeout."""
+
+    def __init__(self):
+        super().__init__()
+        self.owner = None
+
+    def acquire(self, blocking=True, blocking_timeout=None):
+        if self.owner is not None:
+            return False
+        self.owner = object()
+        return True
+
+    def release(self):
+        self.owner = None
+
+    def __enter__(self):
+        if self.acquire():
+            return self
+        raise LockError("Unable to acquire lock within the time specified")
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
 class FakeRedis:
     """Small in-memory stand-in for the redis-py calls the backend uses."""
 
@@ -1929,6 +1959,10 @@ def test_snapshot_save_fsyncs_before_replace(tmp):
         store_mod.os.fsync, store_mod.os.replace = real_fsync, real_replace
     assert "fsync" in calls, calls
     assert calls.index("fsync") < calls.index("replace"), calls
+    if os.name != "nt":
+        # The rename's directory entry is flushed after it, on POSIX.
+        assert calls.count("fsync") >= 2, calls
+        assert calls[-1] == "fsync", calls
     print("SNAPSHOT_FSYNC_OK")
 
 
@@ -1936,32 +1970,6 @@ def test_churn_tick_survives_a_held_registry_lock(tmp):
     """#2014: a peer's long save must not end the run from churn.tick."""
     from ml.conductor.churn import ChurnManager
     from ml.conductor.redis_registry import RedisRegistry
-
-    class LockError(Exception):
-        """Same name as redis-py's error, which the backend matches by name."""
-
-    class BlockingLock(FakeLock):
-        def __init__(self):
-            super().__init__()
-            self.owner = None
-
-        def acquire(self, blocking=True, blocking_timeout=None):
-            if self.owner is not None:
-                return False
-            self.owner = object()
-            return True
-
-        def release(self):
-            self.owner = None
-
-        def __enter__(self):
-            if self.acquire():
-                return self
-            raise LockError("Unable to acquire lock within the time specified")
-
-        def __exit__(self, *exc):
-            self.release()
-            return False
 
     client = FakeRedis()
     backend = RedisRegistry(tmp, max_agents=4, client=client)
@@ -1976,8 +1984,57 @@ def test_churn_tick_survives_a_held_registry_lock(tmp):
     print("CHURN_LOCK_CONTENTION_OK")
 
 
+def test_record_episode_survives_a_held_registry_lock(tmp):
+    """#2014: a lost counter update must not kill the agent task."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    backend.register("a", "linear")
+    lock = BlockingLock()
+    client.locks[backend._lock_name] = lock
+    assert lock.acquire()
+    try:
+        backend.record_episode("a", 2.5)
+    finally:
+        lock.release()
+    print("RECORD_EPISODE_CONTENTION_OK")
+
+
+def test_maybe_start_defers_instead_of_retiring(tmp):
+    """#2014: contention during a start keeps the row for the retry pass."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    runner = {
+        "env_factory": lambda aid: None,
+        "policy_fn": lambda obs, aid: 0,
+        "weight": 1,
+    }
+    cond = Conductor(
+        os.path.join(tmp, "defer"),
+        max_agents=2,
+        arrivals_per_minute=0,
+        runners=[runner],
+        registry_backend=backend,
+        resume=False,
+    )
+    backend.register("a", "linear")
+    lock = BlockingLock()
+    client.locks[backend._lock_name] = lock
+    assert lock.acquire()
+    try:
+        started = asyncio.run(cond._maybe_start("a"))
+    finally:
+        lock.release()
+    assert started is False
+    assert backend.get("a").alive is True, "a busy start retired a healthy row"
+    print("MAYBE_START_DEFERS_OK")
+
+
 def test_startup_wave_stops_at_a_full_shared_registry(tmp):
-    """#2015: a peer filling the registry must not end the other's run."""
+    """#2035: a peer filling the registry must not end the other's run."""
     from ml.conductor.redis_registry import RedisRegistry
 
     class FakeEnv:
@@ -2072,6 +2129,8 @@ if __name__ == "__main__":
     test_concurrent_snapshot_saves_keep_one_snapshot(tempfile.mkdtemp())
     test_snapshot_save_fsyncs_before_replace(tempfile.mkdtemp())
     test_churn_tick_survives_a_held_registry_lock(tempfile.mkdtemp())
+    test_record_episode_survives_a_held_registry_lock(tempfile.mkdtemp())
+    test_maybe_start_defers_instead_of_retiring(tempfile.mkdtemp())
     test_startup_wave_stops_at_a_full_shared_registry(tempfile.mkdtemp())
     test_windows_device_names_are_rejected(tempfile.mkdtemp())
     test_windows_invalid_characters_are_rejected(tempfile.mkdtemp())
