@@ -18870,6 +18870,9 @@ def _loopback_peer(host):
     would only cost the operator their own dashboard.
     """
     text = str(host).removeprefix("::ffff:")
+    # The trailing dot is the DNS root label, so localhost. is localhost
+    # (#1900). Only one dot can be the root.
+    text = text.removesuffix(".")
     if text == "localhost":
         return True
     if ":" in text:
@@ -19688,10 +19691,16 @@ def start_dashboard():
             elif path == "/api/activity/stream":
                 peer = self.client_address[0] if self.client_address else ""
                 origin = self.headers.get("Origin")
-                if not _loopback_peer(peer) or (
+                allowed = _loopback_peer(peer) and not (
                     origin and not _loopback_origin(origin, HTTP_PORT)
-                ):
+                )
+                if not allowed:
                     self.send_error(403)
+                elif "probe=1" in self.path.partition("?")[2].split("&"):
+                    # EventSource hides the stream's HTTP status, so the
+                    # page asks here whether a failure was a permanent
+                    # refusal or a retryable one (#1898).
+                    self._send_json({"allowed": True})
                 else:
                     self._serve_activity_stream()
             elif path == "/metrics" and METRICS_ENABLED:
