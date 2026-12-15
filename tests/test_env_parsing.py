@@ -549,6 +549,101 @@ def test_market_cancel_picks_cheapest():
     print("MARKET_CANCEL_CHEAPEST_OK")
 
 
+def test_failed_cancel_is_not_stuck():
+    # #1971: a cancel the socket never delivered must not hide the order for
+    # the rest of the process.
+    cancel = ACTIONS.index("market_cancel")
+    e = TextMMOEnv("CancelStuck", step_delay=0)
+    order = {"id": 7, "seller": "CancelStuck", "item": "Healing Herb", "price": 5}
+    e._state["market_state"] = {"orders": [order], "bids": []}
+    e._state["room_id"] = "market"
+    sent = []
+
+    async def fake_send(cmd, **kwargs):
+        sent.append(cmd)
+        raise ConnectionError("socket dropped before the cancel reached the server")
+
+    e._send = fake_send
+    asyncio.run(e.step(cancel))
+    assert sent == ["market_cancel"], sent
+    # The id was not consumed: the order is still listed and still cancelable.
+    e._apply_event({"type": "market", "orders": [order], "bids": []})
+    e._build_obs()
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    # A server rejection frees it too.
+    e._apply_event({"type": "error", "text": "No order #7 of yours."})
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    # And a new episode starts with no stale skips at all.
+    e._reset_episode_counters()
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    print("MARKET_CANCEL_SEND_FAILURE_OK")
+
+
+def test_bid_sweep_at_inventory_cap_books_a_buy():
+    # #1970: a bid that sweeps an ask is a purchase even when the bought item
+    # is invisible past the inventory display cap. The server refunds the
+    # difference between the bid and the ask, so less gold leaves the purse
+    # than the full escrow.
+    e = TextMMOEnv("BidCap", step_delay=0)
+    e._state["room_id"] = "market"
+    e._state["gold"] = 100
+    e._state["market_slots"] = 5
+    e._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    e._state["market_state"] = {
+        "orders": [
+            {"id": 1, "seller": "Other", "item": "Healing Herb", "price": 5},
+            {"id": 2, "seller": "Other", "item": "Healing Herb", "price": 10},
+        ],
+        "bids": [],
+    }
+    sent = []
+
+    async def fake_send(cmd, **kwargs):
+        sent.append((cmd, kwargs))
+        # The creation sweep lifts the 5-gold ask; the fee stays sunk.
+        e._state["gold"] -= 5 + ml_env.broker_fee(kwargs["price"])
+
+    e._send = fake_send
+    _, _, _, info = asyncio.run(e.step(ACTIONS.index("market_buy_order")))
+    assert sent and sent[0][0] == "market_buy_order", sent
+    price = sent[0][1]["price"]
+    assert info["market_fill"] == {
+        "side": "buy",
+        "cost": 5 + ml_env.broker_fee(price),
+    }, info["market_fill"]
+    # A bid that merely rests escrows exactly price + fee: not a buy (#1904).
+    resting = TextMMOEnv("BidResting", step_delay=0)
+    resting._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    cmd = {"cmd": "market_buy_order", "item": "Healing Herb", "price": 9}
+    escrow = 9 + ml_env.broker_fee(9)
+    resting._state["gold"] = 100 - escrow
+    assert (
+        resting._detect_fill(
+            "market_buy_order", 100.0, list(resting._state["inv_names"]), cmd
+        )
+        is None
+    )
+    print("MARKET_BID_SWEEP_OK")
+
+
+def test_formation_signal_needs_a_join():
+    # #1972: the formula signal is the one-time join bonus, not a payout for
+    # staying grouped every cooldown.
+    e = TextMMOEnv("FormationRepeat", reward_formula="formation", step_delay=0)
+    e._state.update(party_size=2, other_players=1, score=0.0)
+    e._step_count = 500
+    e._last_formation_step = 0
+    held = e._reward_signals(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, steps_since_death=0, party_before=2
+    )
+    assert held["formation"] == 0.0, held
+    joined = e._reward_signals(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, steps_since_death=0, party_before=1
+    )
+    assert joined["formation"] > 0.0, joined
+    print("FORMATION_SIGNAL_JOIN_GATE_OK")
+
+
 def test_party_roster_updates_size():
     # #1905: the party event carries the authoritative roster, and no stats
     # event follows a membership change.
@@ -1380,6 +1475,9 @@ test_env_goal_carriage()
 test_room_event_does_not_claim_other_party()
 test_level_up_updates_caps()
 test_market_cancel_picks_cheapest()
+test_failed_cancel_is_not_stuck()
+test_bid_sweep_at_inventory_cap_books_a_buy()
+test_formation_signal_needs_a_join()
 test_party_roster_updates_size()
 test_flee_counts_only_in_room_party()
 test_bid_at_inventory_cap_is_not_a_buy_fill()
