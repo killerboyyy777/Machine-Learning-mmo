@@ -48,6 +48,11 @@ try:
 except ImportError:  # flat import as the plugins package
     from root_paths import asset_root
 
+try:
+    from ..child_proc import code_argv
+except ImportError:  # flat import as the plugins package
+    from child_proc import code_argv
+
 REGISTRY = {}  # plugin name -> AgentPlugin subclass
 
 _BUILTINS = ("linear", "torch_plugin", "scripted")
@@ -357,16 +362,14 @@ def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
     name = _dropin_module_name(plugin_dir, os.path.splitext(os.path.basename(path))[0])
     try:
         proc = subprocess.run(
-            [
-                sys.executable,
-                "-c",
+            code_argv(
                 _PROBE_SOURCE,
                 _ROOT,
                 plugin_dir,
                 path,
                 name,
                 "1" if is_pkg else "0",
-            ],
+            ),
             capture_output=True,
             text=True,
             timeout=budget,

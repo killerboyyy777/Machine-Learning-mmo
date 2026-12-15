@@ -21279,6 +21279,12 @@ def parse_args(argv=None):
 
 
 if __name__ == "__main__":
+    # A frozen bundle cannot start a plain Python child with -c (#1999):
+    # sys.executable is this program, so child callers pass a marker.
+    from ml import child_proc
+
+    if child_proc.run_child(sys.argv[1:]):
+        raise SystemExit(0)
     _args = parse_args()
     HOST, PORT = _args.host, _args.port
     HTTP_HOST, HTTP_PORT = _args.http_host or "127.0.0.1", _args.http_port

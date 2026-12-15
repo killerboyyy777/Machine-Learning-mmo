@@ -40,9 +40,13 @@ NOTICE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 
 # server.py flat-imports these from ml inside request handlers, after adding
 # ml to sys.path, so PyInstaller's static analysis cannot see them (#1936).
+# ml.plugins imports its built-in modules by computed name, so the
+# torch-free ones are frozen too (#1999).
 HIDDEN_IMPORTS = (
     "http.server",
     "ml.modes.arena",
+    "ml.plugins.linear",
+    "ml.plugins.scripted",
     "runlog",
     "launcher",
     "plugin_inventory",
