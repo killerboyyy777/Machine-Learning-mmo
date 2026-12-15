@@ -150,7 +150,11 @@ const live = {
       reward_xp: 3, status: "open", filled_by: null, created_ts: 1700000000 },
   ],
   arena: {
-    live: [], ladder: [], recent: [],
+    // Saved history rows are kept verbatim, so an old or hand-edited row can
+    // lack scores; the panel must render it instead of throwing (#1938).
+    live: [{ match_id: 3, team_size: 1, state: "fighting", round: 2 }],
+    ladder: [],
+    recent: [{ match_id: 7, winner: 1, team_size: 1 }],
     tournaments: {
       version: 2, season: 3, season_matches: 5, season_limit: 24, clamps: 1,
       standings: [{ name: "A", rating: 1016, peak: 1020, wins: 1, losses: 0,
