@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -114,12 +115,17 @@ def test_wheel_archive():
         source = Path(tmp) / "source"
         outdir = Path(tmp) / "dist"
         shutil.copytree(ROOT, source, ignore=_ignore_parts)
+        # Decoys: a developer's local training checkpoints must never reach
+        # an artifact (#1890).
+        for name in ("ml_weights.json", "ml_best.json"):
+            (source / "src" / "ml" / name).write_text("{}", encoding="utf-8")
         outdir.mkdir()
         proc = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "build",
+                "--sdist",
                 "--wheel",
                 "--no-isolation",
                 "--outdir",
@@ -157,7 +163,27 @@ def test_wheel_archive():
         modules = {path.name for path in SRC.glob("*.py")}
         missing_modules = sorted(modules - names)
         assert not missing_modules, f"wheel is missing modules: {missing_modules}"
+        leaked = sorted(
+            name for name in names if name.endswith(("ml_weights.json", "ml_best.json"))
+        )
+        assert not leaked, f"wheel ships local checkpoints: {leaked}"
+        sdists = list(outdir.glob("*.tar.gz"))
+        assert len(sdists) == 1, sdists
+        with tarfile.open(sdists[0]) as archive:
+            sdist_names = set(archive.getnames())
+        # Setuptools ships tests/test*.py by default, but not the fixtures and
+        # helper scripts they import, so a tests-bearing sdist fails on use
+        # (#1889).
+        test_entries = sorted(name for name in sdist_names if "/tests/" in name)
+        assert not test_entries, f"sdist ships unusable tests: {test_entries[:5]}"
+        leaked = sorted(
+            name
+            for name in sdist_names
+            if name.endswith(("ml_weights.json", "ml_best.json"))
+        )
+        assert not leaked, f"sdist ships local checkpoints: {leaked}"
     print("WHEEL_ARCHIVE_OK")
+    print("SDIST_ARCHIVE_OK")
 
 
 if __name__ == "__main__":

@@ -242,6 +242,15 @@ def test_console_launcher_uses_caller_cwd():
     print("LAUNCHER_CWD_OK")
 
 
+def test_repo_root_checkpoints_are_ignored():
+    # DATA_DIR defaults to the current directory, so a run from the repo root
+    # writes the JSON checkpoints beside this file (#1891).
+    patterns = (ROOT.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
+    for name in ("/ml_weights.json", "/ml_best.json"):
+        assert name in patterns, name
+    print("CHECKPOINT_IGNORE_OK")
+
+
 def test_serve_flags_survive_subcommand():
     sys.path.insert(0, str(ROOT))
     import start
@@ -263,5 +272,6 @@ if __name__ == "__main__":
     test_override_moves_state_not_inputs()
     test_frozen_config_lives_in_data_dir()
     test_console_launcher_uses_caller_cwd()
+    test_repo_root_checkpoints_are_ignored()
     test_serve_flags_survive_subcommand()
     print("DATA_DIR_OK")
