@@ -185,4 +185,53 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (mismatch._rnd_mean, mismatch._rnd_var) == (0.0, 1.0)
 print("RND_TARGET_MISMATCH_OK")
 
+# --- a predictor that fails to load (shape change) must not keep the
+# checkpoint target either: the pair is one feature space (#2038).
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "bad_pred.pt")
+    bad_pred = {k: v.clone() for k, v in agent.rnd_pred.state_dict().items()}
+    bad_pred[next(iter(bad_pred))] = torch.zeros(1)
+    other_target = {k: v + 1 for k, v in agent.rnd_target.state_dict().items()}
+    torch.save(
+        {
+            "q_state_dict": agent.q.state_dict(),
+            "target_state_dict": agent.target.state_dict(),
+            "optimizer_state_dict": agent.optimizer.state_dict(),
+            "rnd_pred_state_dict": bad_pred,
+            "rnd_target_state_dict": other_target,
+            "rnd_mean": 5.0,
+            "rnd_var": 6.0,
+            "training_steps": 0,
+            "learn_step": 0,
+            "best_score": 0.0,
+            "obs_size": OBS_SIZE,
+        },
+        path,
+    )
+    mismatch = TorchDQNAgent(rnd_lambda=0.1)
+    kept_pred = {k: v.clone() for k, v in mismatch.rnd_pred.state_dict().items()}
+    kept_target = {k: v.clone() for k, v in mismatch.rnd_target.state_dict().items()}
+    assert mismatch.load_weights(path)
+    for k, v in kept_pred.items():
+        assert torch.equal(mismatch.rnd_pred.state_dict()[k], v), k
+    for k, v in kept_target.items():
+        assert torch.equal(mismatch.rnd_target.state_dict()[k], v), k
+    assert (mismatch._rnd_mean, mismatch._rnd_var) == (0.0, 1.0)
+print("RND_PRED_MISMATCH_OK")
+
+# --- #1908: a resume says when it overrides the requested --rnd-lr ---
+import contextlib  # noqa: E402
+import io  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "lr.pt")
+    TorchDQNAgent(rnd_lr=1e-3).save_weights(path)
+    resumed = TorchDQNAgent(rnd_lr=0.5)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert resumed.load_weights(path)
+    assert "restored rnd lr=0.001" in out.getvalue(), out.getvalue()
+    assert resumed.rnd_opt.param_groups[0]["lr"] == 1e-3
+print("RND_LR_DRIFT_OK")
+
 print("ALL_RND_OK")

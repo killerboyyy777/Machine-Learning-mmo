@@ -19,12 +19,16 @@ the cached answer until `reset_cache()`.
 import json
 import os
 import subprocess
-import sys
 
 try:
     from .root_paths import asset_root, repo_root
 except ImportError:  # flat import in the inventory child
     from root_paths import asset_root, repo_root
+
+try:
+    from .child_proc import code_argv
+except ImportError:  # flat import in the inventory child
+    from child_proc import code_argv
 
 REPO_ROOT = repo_root()
 PLUGIN_DIR = os.path.join(REPO_ROOT, "plugins")
@@ -155,14 +159,7 @@ def _admit(plugin_dir, refresh=False):
     if folder not in _cache:
         try:
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    _CHILD_SOURCE,
-                    REPO_ROOT,
-                    folder,
-                    asset_root(),
-                ],
+                code_argv(_CHILD_SOURCE, REPO_ROOT, folder, asset_root()),
                 capture_output=True,
                 text=True,
                 timeout=INVENTORY_TIMEOUT_S,

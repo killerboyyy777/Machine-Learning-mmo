@@ -4,6 +4,7 @@ Run from the repo root: python tests/test_her_fixes.py
 No server or data directory is needed. Torch is required for the learn checks.
 """
 
+import inspect
 import os
 import sys
 
@@ -177,11 +178,95 @@ def test_done_noop_is_not_penalized():
     print("HER_NOOP_DONE_OK")
 
 
+def test_no_unreachable_post_relabel_guard():
+    """Relabelling only appends, so a short-batch guard after it can never
+    fire; the warm-up guard belongs before sampling (#1612)."""
+    source = inspect.getsource(TorchDQNAgent.learn)
+    relabel = source.index("batch = batch + relabeled")
+    assert (
+        "len(batch) < self.batch_size" not in source[relabel:]
+    ), "the post-relabel guard is unreachable"
+    print("HER_NO_DEAD_GUARD_OK")
+
+
+def test_replay_fill_counter_and_episode_index():
+    """learn() must not rescan or re-sort the whole buffer per step (#1623):
+    store keeps the fill count and the episode index current."""
+    agent = TorchDQNAgent(
+        her=True,
+        hidden=8,
+        replay_size=4,
+        batch_size=2,
+        rnd_hidden=8,
+        rnd_dim=4,
+        rnd_lambda=0.0,
+    )
+    assert agent.replay_filled == 0 and agent._episode_index == {}
+
+    def row(step, episode="e"):
+        return {
+            "state": [0.0] * OBS_SIZE,
+            "action": 0,
+            "reward": 0.0,
+            "next_state": [0.0] * OBS_SIZE,
+            "done": False,
+            "goal": goal_vector(sample_goal()),
+            "next_achieved": [0.0] * GOAL_DIM,
+            "episode": episode,
+            "step": step,
+        }
+
+    for step in (0, 1):
+        agent.store(row(step))
+    assert agent.replay_filled == 2
+    assert agent._episode_index["e"][0] == [0, 1]
+    for step in (2, 3):
+        agent.store(row(step))
+    assert agent.replay_filled == 4
+    # The ring overwrites the oldest slot: its index entry must go with it.
+    agent.store(row(9, episode="f"))
+    assert agent.replay_filled == 4
+    assert agent._episode_index["e"][0] == [1, 2, 3]
+    assert agent._episode_index["f"][0] == [9]
+    losses = agent.learn()
+    assert all(v is not None for v in losses.values()), losses
+    print("HER_REPLAY_INDEX_OK")
+
+
+def test_episode_index_is_her_only():
+    """The HER rescan index costs nothing when HER is off (#1792)."""
+    agent = TorchDQNAgent(
+        her=False,
+        hidden=8,
+        replay_size=4,
+        batch_size=2,
+        rnd_hidden=8,
+        rnd_dim=4,
+        rnd_lambda=0.0,
+    )
+    row = {
+        "state": [0.0] * OBS_SIZE,
+        "action": 0,
+        "reward": 0.0,
+        "next_state": [0.0] * OBS_SIZE,
+        "done": False,
+        "episode": "e",
+        "step": 0,
+    }
+    for _ in range(10):
+        agent.store(dict(row))
+    assert agent._episode_index == {}
+    print("HER_INDEX_OFF_OK")
+
+
 def main():
     test_sampled_and_relabeled_goals_share_scale()
     test_goal_conditioned_learn_with_both_goal_kinds()
     test_episode_index_preserves_relabeling_candidates()
     test_done_noop_is_not_penalized()
+    test_no_unreachable_post_relabel_guard()
+    test_replay_fill_counter_and_episode_index()
+    test_episode_index_is_her_only()
     print("ALL_HER_FIXES_OK")
 
 

@@ -126,6 +126,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert seq == 1
         print("RECOVER_OK")
 
+        # --- a torn envelope retries the backup instead of emptying the
+        # pool and letting the next save overwrite it (#1782) --------------
+        _write_file(db + ".1", [_row(1, confidence=42)])
+        with open(db, "w") as f:
+            json.dump({"version": srv.INTEL_VERSION, "seq": 7, "observations": None}, f)
+        srv.INTEL_FILE_BLOCKED = False
+        srv._INTEL_RECOVERED_FROM_BACKUP = False
+        loaded, seq = srv.load_intel()
+        assert len(loaded) == 1 and loaded[0]["confidence"] == 42, loaded
+        assert srv._INTEL_RECOVERED_FROM_BACKUP is True
+        # The torn primary must not be rotated over the readable backup.
+        srv.INTEL_ROWS, srv.INTEL_SEQ = loaded, seq
+        assert srv.save_intel() is True
+        assert _read(db + ".1")["observations"][0]["confidence"] == 42
+        assert _read(db)["observations"][0]["confidence"] == 42
+        print("TORN_ENVELOPE_OK")
+
         # --- tolerant normalisation: extra keys and missing optionals keep
         # the row, anything unservable is dropped -------------------------
         now = time.time()
@@ -272,6 +289,20 @@ with tempfile.TemporaryDirectory() as tmp:
         assert tab["type"] == "tables", tab
         assert tab["intel"] == srv._intel_snapshot(), tab["intel"]
         print("SURFACES_OK")
+
+        # --- a dissolved guild's rows leave the rotated copy too (#1886) --
+        srv.INTEL_FILE_BLOCKED = False
+        srv._INTEL_RECOVERED_FROM_BACKUP = False
+        srv.INTEL_ROWS = [_row(20, guild=7)]
+        srv.INTEL_SEQ = 20
+        assert srv.save_intel() is True
+        assert srv.save_intel() is True
+        assert [r for r in _read(db + ".1")["observations"] if r["guild"] == 7]
+        srv._intel_drop_guild(7)
+        assert not [r for r in srv.INTEL_ROWS if r["guild"] == 7]
+        assert not [r for r in _read(db)["observations"] if r["guild"] == 7]
+        assert not [r for r in _read(db + ".1")["observations"] if r["guild"] == 7]
+        print("DISSOLVED_GUILD_ROWS_OK")
     finally:
         srv.INTEL_FILE = old_file
         srv.INTEL_FILE_BLOCKED = old_blocked

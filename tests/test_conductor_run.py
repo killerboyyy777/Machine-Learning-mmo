@@ -247,7 +247,20 @@ async def _conductor_cancel_saves(tmpdir):
     """Ctrl-C (task cancellation under asyncio.run) still writes the run's
     registry row and flushes buffered metrics (#1351)."""
     base = os.path.join(tmpdir, "cancel")
-    cond = Conductor(base, max_agents=1, arrivals_per_minute=0, resume=False)
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
     task = asyncio.ensure_future(
         cond.run(duration_seconds=30, wave_size=1, wave_delay=0)
     )
@@ -262,6 +275,65 @@ async def _conductor_cancel_saves(tmpdir):
     with open(os.path.join(base, "metrics.jsonl")) as f:
         assert "wave" in f.read(), "buffered metrics were lost"
     print("CONDUCTOR_CANCEL_OK")
+
+
+async def _conductor_reset_all_teardown(tmpdir):
+    # #1744: reset="all" deletes the registry root, and teardown still has to
+    # save and flush. It used to raise, skip the flush and stay STOPPING.
+    base = os.path.join(tmpdir, "reset-all")
+    cond = Conductor(base, max_agents=0, reset="all", resume=False)
+    await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    assert os.path.isdir(os.path.join(base, "registry")), "registry root not restored"
+
+
+async def _conductor_teardown_save_failure(tmpdir):
+    # #1876: a failed final save must not skip the flush, the lease release
+    # or the lifecycle finish.
+    base = os.path.join(tmpdir, "save-failure")
+    cond = Conductor(base, max_agents=0, arrivals_per_minute=0, resume=False)
+    cond.metrics.log("buffered_event", value=1)
+    released = []
+    cond.registry.release_owner = released.append
+
+    def failing_save(*args, **kwargs):
+        raise OSError("disk full")
+
+    cond.registry.save = failing_save
+    await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    assert released == [cond._owner_id], released
+    assert cond.metrics._buffer == [], cond.metrics._buffer
+    metrics_path = os.path.join(base, "metrics.jsonl")
+    assert os.path.isfile(metrics_path)
+    with open(metrics_path) as fh:
+        rows = [json.loads(line) for line in fh if line.strip()]
+    assert any(r["event"] == "registry_save_error" for r in rows), rows
+
+
+async def _conductor_teardown_metrics_failure(tmpdir):
+    # #1949/#1953: a metrics write failure during teardown must not skip the
+    # lease release or the lifecycle finish.
+    for name, break_save in (("both", True), ("flush-only", False)):
+        base = os.path.join(tmpdir, f"metrics-failure-{name}")
+        cond = Conductor(base, max_agents=0, arrivals_per_minute=0, resume=False)
+        released = []
+        cond.registry.release_owner = released.append
+        if break_save:
+
+            def failing_save(*args, **kwargs):
+                raise OSError("disk full")
+
+            cond.registry.save = failing_save
+        cond.metrics.buffer_size = 1
+
+        def failing_write(event):
+            raise OSError("disk full")
+
+        cond.metrics._write_line = failing_write
+        await cond.run(duration_seconds=0, wave_size=1, wave_delay=0)
+        assert cond.lifecycle.state == "stopped", (name, cond.lifecycle.state)
+        assert released == [cond._owner_id], (name, released)
 
 
 async def _conductor_resume(tmpdir):
@@ -392,6 +464,360 @@ async def _conductor_resume_restarts_tasks(tmpdir):
     print("CONDUCTOR_RESUME_TASKS_OK")
 
 
+async def _conductor_second_run_restarts(tmpdir):
+    """A second run() on the same object restarts the live population (#1766)."""
+    base = os.path.join(tmpdir, "second-run")
+
+    def runner():
+        return {
+            "env_factory": lambda i: FakeEnv(),
+            "policy_fn": lambda o, a: 0,
+            "weight": 1,
+        }
+
+    cond = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=1000000,
+        runners=[runner()],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    starts = []
+    real_start = cond.supervisor.start_agent
+
+    async def counting_start(*args, **kwargs):
+        starts.append(args[0] if args else kwargs.get("agent_id"))
+        return await real_start(*args, **kwargs)
+
+    cond.supervisor.start_agent = counting_start
+    with mock.patch("ml.conductor.churn.geometric_lifetime", return_value=10**9):
+        await cond.run(duration_seconds=1, wave_size=10, wave_delay=0.01)
+        assert len(starts) == 2, starts
+        starts.clear()
+        await cond.run(duration_seconds=1, wave_size=10, wave_delay=0.01)
+    assert len(starts) == 2, starts
+    # The guard must not turn --no-resume into resume on the first run.
+    no_resume = Conductor(
+        base,
+        max_agents=2,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=1000000,
+        runners=[runner()],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    assert no_resume._pending_resume == []
+    print("CONDUCTOR_SECOND_RUN_OK")
+
+
+async def _conductor_snapshot_mid_run(tmpdir):
+    """A started agent is persisted mid-run, not only at shutdown (#1826)."""
+    base = os.path.join(tmpdir, "crash-snapshot")
+
+    def runner():
+        return {
+            "env_factory": lambda i: FakeEnv(),
+            "policy_fn": lambda o, a: 0,
+            "weight": 1,
+        }
+
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[runner()],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    task = asyncio.ensure_future(
+        cond.run(duration_seconds=30, wave_size=1, wave_delay=0)
+    )
+    reg = os.path.join(base, "registry", "registry.json")
+    try:
+        for _ in range(100):
+            if os.path.isfile(reg):
+                break
+            await asyncio.sleep(0.02)
+        assert os.path.isfile(reg), "row table not persisted while the run was live"
+        with open(reg) as fh:
+            rows = json.load(fh)["agents"]
+        assert rows and all(a["alive"] for a in rows), rows
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    print("CONDUCTOR_MIDRUN_SNAPSHOT_OK")
+
+
+async def _snapshot_error_does_not_end_run(tmpdir):
+    """#1867: a transient snapshot OSError skips one snapshot, not the run."""
+    import ml.conductor.conductor as conductor_module
+
+    base = os.path.join(tmpdir, "snapshot-error")
+    cond = Conductor(
+        base,
+        max_agents=0,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise OSError(28, "No space left on device")
+
+    cond.registry.save_snapshot = boom
+    clock = {"t": 1.0}
+    real_time = conductor_module.time.time
+
+    def fake_time():
+        clock["t"] += 400.0
+        return clock["t"]
+
+    conductor_module.time.time = fake_time
+    try:
+        # The jump per call makes the loop take one iteration: long enough
+        # to hit the 300 s snapshot interval, short enough to end.
+        await cond.run(duration_seconds=2500, wave_size=1, wave_delay=0)
+    finally:
+        conductor_module.time.time = real_time
+    assert calls, "the periodic snapshot never ran"
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("CONDUCTOR_SNAPSHOT_ERROR_OK")
+
+
+async def _metrics_error_does_not_end_run(tmpdir):
+    """#2032: a failing metrics writer ends no run."""
+    base = os.path.join(tmpdir, "metrics-error")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    failures = []
+
+    def boom(*args, **kwargs):
+        failures.append(1)
+        raise OSError(28, "No space left on device")
+
+    cond.metrics.log = boom
+    await cond.run(duration_seconds=2, wave_size=1, wave_delay=0)
+    assert failures, "the metrics writer was never called"
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("CONDUCTOR_METRICS_ERROR_OK")
+
+
+async def _teardown_survives_owner_errors(tmpdir):
+    """#2033: a failing release_owner or heartbeat still flushes and finishes."""
+    for name in ("release", "heartbeat"):
+        base = os.path.join(tmpdir, f"teardown-{name}")
+        cond = Conductor(
+            base,
+            max_agents=0,
+            arrivals_per_minute=0,
+            runners=[
+                {
+                    "env_factory": lambda i: FakeEnv(),
+                    "policy_fn": lambda o, a: 0,
+                    "weight": 1,
+                }
+            ],
+            url="ws://localhost:9",
+            resume=False,
+        )
+        releases = []
+        real_release = cond.registry.release_owner
+        if name == "release":
+
+            def boom(owner, releases=releases):
+                releases.append(owner)
+                raise OSError(28, "No space left on device")
+
+            cond.registry.release_owner = boom
+        else:
+
+            def release(owner, releases=releases, real_release=real_release):
+                releases.append(owner)
+                return real_release(owner)
+
+            cond.registry.release_owner = release
+
+            async def dead_heartbeat(interval):
+                raise OSError(28, "No space left on device")
+
+            cond._owner_heartbeat = dead_heartbeat
+            cond.registry.owner_refresh_interval = 0.001
+        flushed = []
+        real_flush = cond.metrics.flush
+
+        def flush(flushed=flushed, real_flush=real_flush):
+            flushed.append(1)
+            return real_flush()
+
+        cond.metrics.flush = flush
+        await cond.run(duration_seconds=1, wave_size=1, wave_delay=0)
+        assert cond.lifecycle.state == "stopped", (name, cond.lifecycle.state)
+        assert flushed, (name, "metrics were not flushed")
+        assert releases, (name, "release_owner was skipped")
+        with open(cond.metrics.path) as fh:
+            events = [json.loads(line) for line in fh if line.strip()]
+        expected = "release_owner_error" if name == "release" else "heartbeat_error"
+        assert any(r.get("event") == expected for r in events), (name, events)
+    print("CONDUCTOR_TEARDOWN_ERRORS_OK")
+
+
+async def _startup_wave_tolerates_full_registry(tmpdir):
+    """#2035: a peer filling the registry mid-wave does not abort startup."""
+    base = os.path.join(tmpdir, "startup-full")
+    cond = Conductor(
+        base,
+        max_agents=3,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    real_register = cond.registry.register
+    calls = []
+
+    def register(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("Registry full (3 agents)")
+        return real_register(*args, **kwargs)
+
+    cond.registry.register = register
+    await cond.run(duration_seconds=1.5, wave_size=1, wave_delay=0)
+    assert calls, "the wave never spawned"
+    assert cond.lifecycle.state == "stopped", cond.lifecycle.state
+    print("STARTUP_WAVE_FULL_OK")
+
+
+async def _startup_reaps_before_spawning(tmpdir):
+    """#2055: the startup wave reaps expired tasks before it counts capacity."""
+    base = os.path.join(tmpdir, "startup-reap")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    order = []
+    real_reap = cond.supervisor.reap
+    real_start = cond._maybe_start
+
+    async def traced_reap():
+        order.append("reap")
+        return await real_reap()
+
+    async def traced_start(agent_id, episode_offset=0):
+        order.append("start")
+        return await real_start(agent_id, episode_offset=episode_offset)
+
+    cond.supervisor.reap = traced_reap
+    cond._maybe_start = traced_start
+    await cond.run(duration_seconds=1.2, wave_size=1, wave_delay=0)
+    assert "start" in order, order
+    assert order.index("reap") < order.index("start"), order
+    print("STARTUP_REAP_FIRST_OK")
+
+
+async def _track_only_keeps_rows(tmpdir):
+    """#1950: no slots means nothing is supervised, not that rows die."""
+    base = os.path.join(tmpdir, "track-only")
+    first = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=False)
+    aid = first.churn._spawn_one()
+    first.registry.save()
+    first.metrics.flush()
+
+    second = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=True)
+    assert [a.agent_id for a in second.registry.alive_agents()] == [aid]
+    # A full main-loop iteration (track-only skips churn and the low-count
+    # warning) must leave the row and the row table alone.
+    await second.run(duration_seconds=1, wave_size=1, wave_delay=0)
+    entry = second.registry.get(aid)
+    assert entry is not None and entry.alive, entry
+    # No phantom rows were spawned by the track-only run.
+    assert second.registry.snapshot()["total"] == 1, second.registry.snapshot()
+    third = Conductor(base, max_agents=2, arrivals_per_minute=0, resume=True)
+    assert [a.agent_id for a in third.registry.alive_agents()] == [aid]
+    print("CONDUCTOR_TRACK_ONLY_OK")
+
+
+async def _reap_precedes_arrivals(tmpdir):
+    """#1954: a finished task is reaped before churn wants its slot."""
+    base = os.path.join(tmpdir, "reap-order")
+    cond = Conductor(
+        base,
+        max_agents=1,
+        arrivals_per_minute=0,
+        runners=[
+            {
+                "env_factory": lambda i: FakeEnv(),
+                "policy_fn": lambda o, a: 0,
+                "weight": 1,
+            }
+        ],
+        url="ws://localhost:9",
+        resume=False,
+    )
+    order = []
+    real_reap = cond.supervisor.reap
+    real_tick = cond.churn.tick
+
+    async def traced_reap():
+        order.append("reap")
+        return await real_reap()
+
+    def traced_tick(dt):
+        order.append("tick")
+        return real_tick(dt)
+
+    cond.supervisor.reap = traced_reap
+    cond.churn.tick = traced_tick
+    await cond.run(duration_seconds=1.5, wave_size=1, wave_delay=0)
+    ticks = [index for index, step in enumerate(order) if step == "tick"]
+    assert ticks, order
+    for index in ticks:
+        assert order[index - 1 : index] == ["reap"], order
+    print("REAP_BEFORE_ARRIVALS_OK")
+
+
 async def main():
     tmpdir = tempfile.mkdtemp()
     await _supervisor_flow(tmpdir)
@@ -400,11 +826,23 @@ async def main():
     await _replacement_task_survives_teardown(tmpdir)
     await _conductor_run(tmpdir)
     await _conductor_cancel_saves(tmpdir)
+    await _conductor_reset_all_teardown(tmpdir)
+    await _conductor_teardown_save_failure(tmpdir)
+    await _conductor_teardown_metrics_failure(tmpdir)
     await _conductor_resume(tmpdir)
     # A geometric draw can be tiny even with a huge mean; pin it so the
     # population in this regression cannot expire mid-run on CI.
     with mock.patch("ml.conductor.churn.geometric_lifetime", return_value=10**9):
         await _conductor_resume_restarts_tasks(tmpdir)
+    await _conductor_second_run_restarts(tmpdir)
+    await _conductor_snapshot_mid_run(tmpdir)
+    await _snapshot_error_does_not_end_run(tmpdir)
+    await _metrics_error_does_not_end_run(tmpdir)
+    await _teardown_survives_owner_errors(tmpdir)
+    await _startup_wave_tolerates_full_registry(tmpdir)
+    await _startup_reaps_before_spawning(tmpdir)
+    await _track_only_keeps_rows(tmpdir)
+    await _reap_precedes_arrivals(tmpdir)
 
 
 asyncio.run(main())

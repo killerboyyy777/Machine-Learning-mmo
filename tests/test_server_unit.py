@@ -9,6 +9,7 @@ generation + seal/respawn rules, market tax math, GM treasury spending
 import asyncio
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -41,7 +42,8 @@ def dashboard_post_json_check():
     methods = [
         n
         for n in handler.body
-        if isinstance(n, ast.FunctionDef) and n.name in ("do_POST", "_read_body")
+        if isinstance(n, ast.FunctionDef)
+        and n.name in ("do_POST", "_read_body", "_content_lengths")
     ]
     module = ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[]))
     ns = dict(srv.__dict__)
@@ -52,7 +54,9 @@ def dashboard_post_json_check():
         path = "/api/config"
         client_address = ("127.0.0.1", 12345)
         close_connection = False
+        _raw_headers = b""
         _read_body = ns["_read_body"]
+        _content_lengths = ns["_content_lengths"]
 
         def __init__(self, raw):
             self.headers = {
@@ -387,6 +391,74 @@ def config_editor_check(folder):
     assert not ok and "not valid JSON" in note, (ok, note)
     assert read_bytes(path) == digest
 
+    # --- a failed read aborts the save (#1770) ------------------------------
+    # _read used to fold every OSError into "", so a sharing violation during
+    # another save rewrote the whole config from the edited section alone.
+    # Opening a directory raises OSError on every platform.
+    assert config_write._read(folder) is None, "a failed read must not look empty"
+    path = sandbox("server_config.json", "server_config.json")
+    digest = read_bytes(path)
+    real_read = config_write._read
+    config_write._read = lambda _path: None
+    try:
+        ok, note, changed = config_write.write_edits(
+            path, "server", {"scoring": {"ACTION_WINDOW": 25}}
+        )
+    finally:
+        config_write._read = real_read
+    assert not ok and "could not read" in note and changed == [], (ok, note)
+    assert read_bytes(path) == digest
+
+    # The dashboard handler answers an error, not a 200 that silently
+    # dropped every other section.
+    saved_path = srv._config_path
+    srv._config_path = lambda _file_id: path
+    config_write._read = lambda _path: None
+    try:
+        status, body = srv._config_apply("server", {"scoring.ACTION_WINDOW": 25})
+    finally:
+        config_write._read = real_read
+        srv._config_path = saved_path
+    assert status == 500 and not body["ok"], (status, body)
+    assert read_bytes(path) == digest
+
+    # Two overlapping saves serialize on the write lock: the second reads the
+    # first's result instead of the pre-save text.
+    path = sandbox("server_config.json", "server_config.json")
+    srv._config_path = lambda _file_id: path
+    first_read = threading.Event()
+
+    def slow_first_read(target):
+        text = real_read(target)
+        if not first_read.is_set():
+            first_read.set()
+            time.sleep(0.3)
+        return text
+
+    outcomes = []
+
+    def save(dotted, value):
+        outcomes.append(srv._config_apply("server", {dotted: value}))
+
+    config_write._read = slow_first_read
+    try:
+        threads = [
+            threading.Thread(target=save, args=("scoring.ACTION_WINDOW", 25)),
+            threading.Thread(target=save, args=("economy.TAX_RATE", 0.123456789)),
+        ]
+        threads[0].start()
+        assert first_read.wait(10), "first save never read the file"
+        threads[1].start()
+        for thread in threads:
+            thread.join(30)
+    finally:
+        config_write._read = real_read
+        srv._config_path = saved_path
+    assert [status for status, _ in outcomes] == [200, 200], outcomes
+    saved = json.loads(read_text(path))
+    assert saved["scoring"]["ACTION_WINDOW"] == 25, "first edit lost"
+    assert saved["economy"]["TAX_RATE"] == 0.123456789, "second edit lost"
+
     # --- the loopback gates, one per direction -----------------------------
     for peer, want in (
         ("127.0.0.1", True),
@@ -509,6 +581,21 @@ def config_editor_check(folder):
             status, body = srv._config_apply("server", edits)
             assert status == 400 and fragment in body["error"], (fragment, body)
         assert read_bytes(path) == digest, "a refused save wrote bytes"
+
+        # A valid JSON root that is not an object is the loader's error, and
+        # the write path must answer with a JSON error instead of raising
+        # AttributeError and dropping the dashboard connection (#1695).
+        bad_root = os.path.join(folder, "bad_root.json")
+        with open(bad_root, "w", newline="") as fh:
+            fh.write("[]\n")
+        kept_path = srv.CONFIG_FILE
+        srv.CONFIG_FILE = bad_root
+        try:
+            status, body = srv._config_apply("server", {"economy.TAX_RATE": "0.2"})
+        finally:
+            srv.CONFIG_FILE = kept_path
+        assert status == 500 and not body["ok"], (status, body)
+        assert "top-level value must be an object" in body["error"], body
 
         status, body = srv._config_apply(
             "server", {"economy.TAX_RATE": "0.25", "scoring.ACTION_WINDOW": "30"}
@@ -690,8 +777,9 @@ def training_launch_check(folder):
     # A resolved checkpoint is absolute, and build_argv must not re-root it.
     weights = argv[argv.index("--weights") + 1]
     assert os.path.isabs(weights) and weights.endswith("ml_farm_weights.pt"), weights
-    # The default names match torch_farm.py's own fallback (ml_farm_*), so a
-    # dashboard fleet and a CLI fleet resume each other instead of diverging.
+    # The dashboard default stays in its repo-confined allowlist; the CLI
+    # fallback is DATA_DIR-based (#1799), so the two fleets share a file
+    # only through an explicit --weights.
     assert values["weights"].endswith(
         os.path.join("torch_agents", "ml_farm_weights.pt")
     )
@@ -786,6 +874,50 @@ def training_launch_check(folder):
     for payload in (loop, lan):
         assert ROOT not in json.dumps(payload), "training payload leaks a host path"
     assert loop["ws_url"].startswith("ws://") and loop["presets"], loop
+
+    # --- #1866: training state lives under DATA_DIR, not the package --------
+    with tempfile.TemporaryDirectory() as data, tempfile.TemporaryDirectory() as pkg:
+        os.makedirs(os.path.join(pkg, "torch_agents"))
+        open(os.path.join(pkg, "torch_agents", "ml_farm_weights.pt"), "wb").close()
+        open(os.path.join(pkg, "torch_agents", "torch_farm.py"), "wb").close()
+        os.makedirs(os.path.join(data, "torch_agents"))
+        open(os.path.join(data, "torch_agents", "picked.pt"), "wb").close()
+        saved_state = (srv.DATA_DIR, srv.__file__, srv.subprocess.Popen)
+        saved_train = (srv._train_proc, srv._train_meta)
+        seen = {}
+
+        class RootProc:
+            pid = 5151
+            returncode = None
+
+            def poll(self):
+                return None
+
+        def fake_root_popen(argv, **kwargs):
+            seen["argv"], seen["kwargs"] = argv, kwargs
+            return RootProc()
+
+        try:
+            srv.DATA_DIR = data
+            srv.__file__ = os.path.join(pkg, "server.py")
+            srv._train_proc, srv._train_meta = None, {}
+            payload = srv._trainers_payload("127.0.0.1")
+            names = [item["name"] for item in payload["checkpoints"]]
+            assert "picked.pt" in names, names
+            assert "ml_farm_weights.pt" not in names, names
+            srv.subprocess.Popen = fake_root_popen
+            code, body = srv._train_start({})
+            assert code == 200, (code, body)
+            assert seen["kwargs"]["cwd"] == data, seen["kwargs"]
+            for flag in ("--weights", "--best-weights"):
+                value = seen["argv"][seen["argv"].index(flag) + 1]
+                assert os.path.normcase(
+                    os.path.commonpath([value, data])
+                ) == os.path.normcase(data), (flag, value)
+        finally:
+            srv.DATA_DIR, srv.__file__, srv.subprocess.Popen = saved_state
+            srv._train_proc, srv._train_meta = saved_train
+    print("TRAIN_STATE_ROOT_OK")
 
     # --- the process lifecycle, against a mocked Popen ----------------------
     # Real spawn/exit is proven live; here we pin the state machine and the two
@@ -901,6 +1033,62 @@ def arena_expected_large_gap_check():
     assert srv._arena_expected(0, 200_000) < 1e-12
     assert srv._arena_expected(0, -200_000) > 1.0 - 1e-12
     print("ARENA_EXPECTED_STABLE_OK")
+
+
+def stop_handlers_check():
+    # #1895: a Windows console break must request the same graceful stop as
+    # SIGINT/SIGTERM, because asyncio installs no handler for it.
+    calls = []
+
+    class Loop:
+        def add_signal_handler(self, sig, callback):
+            calls.append(("asyncio", sig, callback))
+
+        def call_soon_threadsafe(self, callback):
+            calls.append(("threadsafe", None, callback))
+            callback()
+
+    class Stop:
+        def __init__(self):
+            self.sets = 0
+
+        def set(self):
+            self.sets += 1
+
+    class Signal:
+        SIGINT = 2
+        SIGTERM = 15
+        SIGBREAK = 21
+
+        @staticmethod
+        def signal(sig, callback):
+            calls.append(("plain", sig, callback))
+
+    real = srv.signal
+    srv.signal = Signal
+    try:
+        stop = Stop()
+        srv._install_stop_handlers(Loop(), stop)
+    finally:
+        srv.signal = real
+    plain = [call for call in calls if call[0] == "plain"]
+    assert len(plain) == 1 and plain[0][1] == Signal.SIGBREAK, calls
+    plain[0][2](Signal.SIGBREAK, None)
+    assert stop.sets == 1, stop.sets
+
+    # #1928: off the main thread signal.signal refuses, and startup must
+    # still reach the KeyboardInterrupt fallback instead of raising.
+    class OffMainSignal(Signal):
+        @staticmethod
+        def signal(sig, callback):
+            raise ValueError("signal only works in main thread")
+
+    srv.signal = OffMainSignal
+    try:
+        srv._install_stop_handlers(Loop(), Stop())
+    finally:
+        srv.signal = real
+    print("STOP_HANDLERS_OK")
 
 
 def standing_bounty_expiry_check():
@@ -1046,6 +1234,7 @@ async def main():
         assert token not in server_src, token
     print("DEAD_CODE_ABSENT_OK")
     arena_expected_large_gap_check()
+    stop_handlers_check()
     standing_bounty_expiry_check()
 
     dashboard_post_json_check()
@@ -1115,7 +1304,10 @@ async def main():
         }
         for ammo_id in srv.AMMO_BONUS
     ]
-    expected_buffs = {"attack": {"amount": 2, "remaining": 4}}
+    expected_buffs = {
+        "attack": {"amount": 2, "remaining": 4},
+        "damage_reduction": {"amount": 1, "remaining": 0},
+    }
     assert stats["ammo"] == expected_ammo, stats["ammo"]
     assert stats["buffs"] == expected_buffs, stats["buffs"]
     assert dashboard_row["ammo"] == stats["ammo"]
@@ -1199,6 +1391,26 @@ async def main():
         await srv.regen_players(now)
         assert regen_player.hp == 20, regen_player.hp
         assert len(regen_sent) == 1, regen_sent
+
+        # Damage from the NPC tick opens the same window as a player's attack
+        # (#1831): without the stamp the victim heals while a mob hits them.
+        regen_player.hp = 20
+        regen_player.last_regen_ts = now - srv.HP_REGEN_SECONDS - 1
+        regen_player.last_damage_ts = now - srv.HP_REGEN_DAMAGE_WINDOW - 1
+        npc = {"id": 990001, "name": "Probe Rat", "room": regen_player.room}
+        intent = {
+            "kind": "attack",
+            "target": regen_player.id,
+            "dmg": 2,
+            "companion": None,
+        }
+        await srv.npc_apply(
+            npc, intent, {"targets": [regen_player], "companions": []}, now
+        )
+        assert regen_player.hp == 18, regen_player.hp
+        assert regen_player.last_damage_ts == now, regen_player.last_damage_ts
+        await srv.regen_players(now + 1)
+        assert regen_player.hp == 18, "regen healed through an NPC hit"
     finally:
         srv.send = saved_send
         srv.players.clear()
@@ -1251,6 +1463,18 @@ async def main():
     assert crafter.active_buffs["attack"]["remaining"] == 10
     assert "sharpening_oil" not in crafter.inventory
     print("CRAFTED_BUFF_OK")
+
+    # A duration-N buff covers N accepted commands and expires on the next
+    # tick (#1597): the command that takes remaining to 0 still benefits.
+    for _ in range(10):
+        srv._tick_player_buffs(crafter)
+    assert crafter.active_buffs["attack"]["remaining"] == 0
+    # The last action still applies; removal waits for the next tick.
+    assert srv._player_buff_amount(crafter, "attack") == 2
+    assert crafter.attack == base_attack + 2
+    srv._tick_player_buffs(crafter)
+    assert "attack" not in crafter.active_buffs
+    print("BUFF_COVERS_DURATION_OK")
 
     # --- Consumable healing respects the full-HP guard (#864) ---
     healer_p = srv.Player(ws=FakeWS(), id=10100, name="HealTester", logged_in=True)
@@ -1320,6 +1544,26 @@ async def main():
             m.get("type") == "message" and "recover" in m.get("text", "")
             for m in inbox[before:]
         ), inbox[before:]
+
+        # The sheep bonus is rounded once into an int duration (#1601).
+        saved_heal_mult = srv._companion_heal_mult
+        srv._companion_heal_mult = lambda player: 1.2
+        try:
+            healer_p.inventory = ["test_heal_elixir"]
+            await srv.cmd_use(healer_p, {"item": "test heal elixir"})
+            remaining = healer_p.active_buffs["attack"]["remaining"]
+            assert isinstance(remaining, int), remaining
+            assert remaining == round(7 * 1.2), remaining
+            # The healed HP is rounded too, so the fraction never rides in
+            # stats frames, the dashboard or ML observations (#1834).
+            healer_p.inventory = ["test_heal_elixir"]
+            healer_p.max_hp = 100
+            healer_p.hp = 10
+            await srv.cmd_use(healer_p, {"item": "test heal elixir"})
+            assert healer_p.hp == 22, healer_p.hp
+            assert isinstance(healer_p.hp, int), healer_p.hp
+        finally:
+            srv._companion_heal_mult = saved_heal_mult
     finally:
         srv.ITEM_DEFS.pop("test_heal_elixir", None)
     print("FULL_HP_BUFF_HEAL_APPLIES_OK")
@@ -1375,6 +1619,37 @@ async def main():
     assert srv.npcs["ammo_dummy"]["hp"] == hp_after_shot  # no shot fired
     del srv.npcs["ammo_dummy"]
     print("AMMO_FAMILY_OK")
+
+    # --- Retaliation floor: a landed mob hit is never zero (#1598) ---
+    tank = srv.Player(ws=FakeWS(), id=10005, name="Retaliator", logged_in=True)
+    tank.armor, tank.offhand = "iron_plate", "deep_bulwark"
+    srv.add_member(tank)
+    srv.npcs["retaliator_dummy"] = {
+        "id": "retaliator_dummy",
+        "name": "Retaliator Dummy",
+        "room": tank.room,
+        "hp": 1000,
+        "max_hp": 1000,
+        "attack": 2,
+        "hostile": True,
+        "behavior": "idle",
+        "loot": [],
+        "gold": 0,
+        "respawn_seconds": 60,
+        "alive": True,
+        "respawn_at": None,
+        "contributors": {},
+    }
+    original_randint = srv.random.randint
+    srv.random.randint = lambda lo, hi: lo
+    try:
+        before_hp = tank.hp
+        await srv.cmd_attack(tank, {"target": "retaliator dummy"})
+    finally:
+        srv.random.randint = original_randint
+        del srv.npcs["retaliator_dummy"]
+    assert tank.hp == before_hp - 1, tank.hp
+    print("RETALIATION_FLOOR_OK")
 
     # --- Effect ammo: blood heals the shooter, fire burns over time ---
     effecter = srv.Player(
@@ -1538,9 +1813,12 @@ async def main():
     await srv.cmd_use(juicer, {"item": "greater sharpening oil"})
     assert juicer.active_buffs["attack"]["amount"] == 4
     assert juicer.active_buffs["attack"]["remaining"] == 20
-    for _ in range(19):
+    # A 20-action buff covers 20 commands: the command that takes remaining
+    # to 0 still benefits, and the buff goes on the next tick (#1597).
+    for _ in range(20):
         srv._tick_player_buffs(juicer)
-    assert juicer.active_buffs["attack"]["remaining"] == 1
+    assert juicer.active_buffs["attack"]["remaining"] == 0
+    assert srv._player_buff_amount(juicer, "attack") == 4
     srv._tick_player_buffs(juicer)
     assert "attack" not in juicer.active_buffs
     assert srv._player_buff_amount(juicer, "attack") == 0
@@ -1770,6 +2048,25 @@ async def main():
     def unplayer(pl):
         srv.remove_member(pl)
         srv.players.pop(pl.id, None)
+
+    # --- #1689: an exact name beats a longer name that contains it ---
+    bob = srv.Player(ws=FakeWS(), id=60250, name="Bob", logged_in=True)
+    bobby = srv.Player(ws=FakeWS(), id=60251, name="Bobby", logged_in=True)
+    real_players_in_room = srv.players_in_room
+    try:
+        # The room's id set has no order, so both orders must agree.
+        for order in ((bob, bobby), (bobby, bob)):
+
+            def fake_players_in_room(room_id, _order=order):
+                return list(_order)
+
+            srv.players_in_room = fake_players_in_room
+            assert srv.find_player_in_room("town_square", "bob") is bob
+            assert srv.find_player_in_room("town_square", "bobby") is bobby
+            assert srv.find_player_in_room("town_square", "obb") is not None
+    finally:
+        srv.players_in_room = real_players_in_room
+    print("NAME_FRAGMENT_EXACT_OK")
 
     # --- Craft jobs (#501): opt-in queue, escrow, cap, refund, resume ---
     def drop_job_entry(name, pl):
@@ -2594,12 +2891,18 @@ async def main():
     await srv.cmd_attack(griefer2, {"target": "maren"})
     assert inbox[-1]["type"] == "error" and "protection" in inbox[-1]["text"], inbox[-1]
     assert srv.npcs["healer"]["alive"]
-    # Non-givers still take damage (no blanket pacifism; merchant can't retaliate).
+    # A peaceful npc that cannot hit back is refused, not farmed (#1715).
     shopper = mkplayer("Shopper", 60003, room="market")
     merchant_hp0 = srv.npcs["merchant"]["hp"]
     await srv.cmd_attack(shopper, {"target": "merchant"})
-    assert inbox[-1]["type"] == "combat", inbox[-1]
-    assert srv.npcs["merchant"]["hp"] < merchant_hp0
+    assert inbox[-1]["type"] == "error" and "not a fighter" in inbox[-1]["text"], inbox[
+        -1
+    ]
+    assert srv.npcs["merchant"]["hp"] == merchant_hp0
+    # A non-hostile that can fight back keeps its old behaviour.
+    assert srv._attackable(srv.npcs["stray_dog"])
+    assert not srv._attackable(srv.npcs["merchant"])
+    assert srv._npc_attack(srv.npcs["merchant"]) == 0
     # Quest flow untouched: giver present, accept works after attempts.
     await srv.cmd_quest(griefer, {"action": "accept", "quest": "guard_charm"})
     assert srv.get_score_entry("Griefer").get("quest_guard_active")
@@ -2794,6 +3097,30 @@ async def main():
     del srv.npcs["doom_dummy"]
     unplayer(doomed)
     print("DEAD_NO_RE_ATTACK_OK")
+
+    # --- A dead attack is answered, not dropped (#1771): the harness settles
+    # on the error frame instead of waiting out its command timeout.
+    corpse = mkplayer("Corpse", 60029, room="town_square", hp=0, max_hp=20)
+    corpse_frames = []
+    saved_send4 = srv.send
+
+    async def capture_corpse(p, payload):
+        if p is corpse:
+            corpse_frames.append(payload)
+        else:
+            await saved_send4(p, payload)
+
+    srv.send = capture_corpse
+    try:
+        await srv.cmd_attack(corpse, {"target": "guard"})
+    finally:
+        srv.send = saved_send4
+    assert any(
+        row.get("type") == "error" and "dead" in str(row.get("text", "")).lower()
+        for row in corpse_frames
+    ), corpse_frames
+    unplayer(corpse)
+    print("DEAD_ATTACK_REPLY_OK")
 
     # --- Training-mode damage dampening (#416a): flag-gated fraction of
     # incoming damage; default 1.0 (off, civilian runs identical).
@@ -3493,7 +3820,8 @@ async def main():
     for c in _s_new:
         srv._standing_expire(c, time.time())  # expire, keep rows tidy
     assert srv.tax_treasury == srv.TREASURY_RESERVE  # refunds bank up to the reserve
-    assert srv.tax_collected_lifetime == _bx_refund
+    # A refund is principal, not income: the gross gauge must not grow (#1595).
+    assert srv.tax_collected_lifetime == 0.0
     assert srv.tax_sunk_lifetime == 940.0 - srv.TREASURY_RESERVE
     srv.tax_treasury = _t_saved
     srv.tax_collected_lifetime = _bx_coll_saved
@@ -3521,7 +3849,7 @@ async def main():
     srv._standing_expire(srv._commissions[_scid], time.time())
     assert srv._commissions[_scid]["status"] == "expired"
     assert srv.tax_treasury == 916.0  # above reserve: refund is sunk
-    assert srv.tax_collected_lifetime == 24.0
+    assert srv.tax_collected_lifetime == 0.0
     assert srv.tax_sunk_lifetime == 24.0
     srv.tax_treasury = _t2_saved
     srv.tax_collected_lifetime = _bx2_coll_saved
@@ -3547,7 +3875,8 @@ async def main():
         assert srv._commissions[_bx3_cid]["status"] == "expired"
         assert srv.tax_treasury <= srv.TREASURY_RESERVE, srv.tax_treasury
         assert srv.tax_sunk_lifetime == 100.0, srv.tax_sunk_lifetime
-        assert srv.tax_collected_lifetime == 200.0, srv.tax_collected_lifetime
+        # Only the explicit _treasury_credit above counts as income.
+        assert srv.tax_collected_lifetime == 100.0, srv.tax_collected_lifetime
         print("GUILD_EXPIRE_RESERVE_SINK_OK")
     finally:
         srv.tax_treasury, srv.tax_collected_lifetime, srv.tax_sunk_lifetime = _bx3_saved
@@ -3669,6 +3998,28 @@ async def main():
     unplayer(broke)
     unplayer(rich)
     print("DEATH_SCALE_OK")
+
+    # #1694: the two death percentages are independent knobs, so their sum
+    # can exceed 100. The purse must never go negative, the preview must
+    # agree with the real split, and the dropped pile stays recoverable.
+    saved_drop, saved_lost = srv.DEATH_GOLD_DROP_PCT, srv.DEATH_GOLD_LOST_PCT
+    srv.DEATH_GOLD_DROP_PCT = srv.DEATH_GOLD_LOST_PCT = 100
+    spender = mkplayer("PurseSpender", 40023)
+    spender.gold = 100
+    spentry = srv.get_score_entry("PurseSpender")
+    spentry["score"] = 1000.0
+    spentry["level"] = 1
+    spentry["xp"] = 0.0
+    spentry["xp_to_next"] = srv.xp_to_next(1)
+    preview = srv.death_preview(spender)
+    assert preview["gold_dropped"] + preview["gold_lost"] <= 100, preview
+    floor_before = srv.room_gold.get("town_square", 0)
+    await srv.respawn_player(spender)
+    assert spender.gold == 0, spender.gold
+    assert srv.room_gold.get("town_square", 0) - floor_before == preview["gold_dropped"]
+    srv.DEATH_GOLD_DROP_PCT, srv.DEATH_GOLD_LOST_PCT = saved_drop, saved_lost
+    unplayer(spender)
+    print("DEATH_PURSE_CLAMP_OK")
 
     # --- XP loss on death (#334): percentual of total XP, de-levels ---
     old_pct = srv.XP_LOSS_PCT
@@ -3941,6 +4292,29 @@ async def main():
     assert qentry.get("quest_guard_active")
     qentry["guard_charm_crafted"] = False
     print("QUEST_OK")
+
+    # A dungeon guard's name contains "guard", but it is not the quest giver
+    # (#1902).
+    dungeon = srv.Dungeon(party_id=424242)
+    srv.dungeons[dungeon.id] = dungeon
+    try:
+        guard = dungeon.floor(1).guards[0]
+        assert guard["alive"] and "guard" in guard["name"].lower(), guard
+        srv.remove_member(qtester)
+        qtester.room = dungeon.room_id(1)
+        srv.add_member(qtester)
+        srv._set_quest_active(qentry, "guard_charm", False)
+        inbox.clear()
+        await srv.cmd_quest(qtester, {"action": "accept", "quest": "guard_charm"})
+        err_msgs = [m for m in inbox if m.get("type") == "error"]
+        assert err_msgs and "isn't here" in err_msgs[-1]["text"], err_msgs
+        assert not qentry.get("quest_guard_active")
+    finally:
+        srv.dungeons.pop(dungeon.id, None)
+    srv.remove_member(qtester)
+    qtester.room = "town_square"
+    srv.add_member(qtester)
+    print("QUEST_GIVER_EXACT_OK")
 
     # wash trade (#188): explicit-id self-buy rejected, listing survives,
     # legit buy pays score/XP exactly once per side
@@ -4553,7 +4927,8 @@ async def main():
     unplayer(capper)
     print("OPEN_CAP_OK")
 
-    # market TTL: aged order returns to the online seller, stays for offline
+    # market TTL: an aged order returns to the seller either way, the online
+    # one to the pack and the offline one to the item bank (#1596)
     ager = mkplayer("AgedSeller", 50023, room="market")
     ager.inventory.append("healing_herb")
     await srv.cmd_market_post(ager, {"item": herb_name, "price": 10})
@@ -4574,9 +4949,9 @@ async def main():
             o["ts"] -= srv.MARKET_ORDER_TTL_SECONDS + 1
     unplayer(ager)  # goes offline holding a live listing
     srv._last_market_prune = 0.0
-    assert await srv.prune_market_orders() == 0
-    assert any(o["id"] == boid for o in srv.market_orders)
-    srv.market_orders[:] = [o for o in srv.market_orders if o["id"] != boid]
+    assert await srv.prune_market_orders() == 1
+    assert not any(o["id"] == boid for o in srv.market_orders)
+    assert "healing_herb" in srv.get_score_entry("AgedSeller").get("item_bank", [])
     print("MARKET_TTL_OK")
 
     # invite TTL: stale accept rejected, sweep drops non-responder rows
@@ -4653,6 +5028,38 @@ async def main():
     for p in (leadA, leadB, switcher):
         unplayer(p)
     print("PARTY_SWITCH_RELOCATE_OK")
+
+    # ...and a switch made from an arena match must not restore into the old
+    # party's dungeon either (#1978)
+    leadC = mkplayer("LeadC", 50033)
+    leadD = mkplayer("LeadD", 50034)
+    fighter = mkplayer("Fighter", 50035)
+    partyC = srv._auto_create_party(leadC)
+    dC = srv.Dungeon(party_id=partyC.id)
+    srv.dungeons[dC.id] = dC
+    partyC.dungeon_id = dC.id
+    partyC.member_ids.add(fighter.id)
+    fighter.party_id = partyC.id
+    srv.remove_member(fighter)
+    fighter.room = dC.room_id(2)
+    srv.add_member(fighter)
+    partyD = srv._auto_create_party(leadD)
+    srv._pending_party_invites[fighter.id] = {
+        "party": partyD,
+        "ts": _time.time(),
+        "inviter": leadD.id,
+    }
+    await srv.cmd_party_accept(fighter, {})
+    assert fighter.party_id == partyD.id
+    await srv._arena_restore(fighter, {"entry_room": dC.room_id(2), "entry_hp": 10})
+    assert fighter.room == srv.DUNGEON_ENTRANCE_ROOM, fighter.room
+    for p in (partyC, partyD):
+        if p.id in srv.parties:
+            srv._delete_party(p)
+    srv.dungeons.pop(dC.id, None)
+    for p in (leadC, leadD, fighter):
+        unplayer(p)
+    print("ARENA_PARTY_SWITCH_RESTORE_OK")
 
     # re-accepting an invite to the party you are already in must not eject
     # you from the dungeon or stamp a re-entry delay (#878)
@@ -4925,6 +5332,104 @@ async def main():
             srv.COMMISSION_TTL_SECONDS,
         ) = saved_ttls
     print("CONFIG_FLAG_OK")
+
+    # Port flags refuse values bind() cannot take (#2009), and keep the
+    # values the launcher accepts.
+    for flag in ("--port", "--http-port", "--gm-port"):
+        attr = flag[2:].replace("-", "_")
+        for good in ("0", "65535"):
+            assert getattr(srv.parse_args([flag, good]), attr) == int(good)
+        for bad in ("70000", "-1", "abc"):
+            try:
+                srv.parse_args([flag, bad])
+            except SystemExit as exc:
+                assert exc.code == 2, (flag, bad, exc.code)
+            else:
+                raise AssertionError(f"{flag} accepted {bad}")
+    print("PORT_FLAGS_OK")
+
+    # A schema error in a --config overlay names the overlay, not the file it
+    # replaces (#2027), for every kind of schema error.
+    real_cfg5 = srv.CONFIG_FILE
+    with tempfile.TemporaryDirectory() as overlay_dir:
+        try:
+            for index, (payload, needle) in enumerate(
+                (
+                    ({"version": 1, "port": 70000}, "unknown section"),
+                    ({"version": 2}, "not supported"),
+                    (
+                        {"version": 1, "economy": {"MARKET_ORDER_TTL_SECONDS": -5}},
+                        "MARKET_ORDER_TTL_SECONDS",
+                    ),
+                )
+            ):
+                overlay_bad = os.path.join(overlay_dir, f"bad_overlay_{index}.json")
+                write_text(overlay_bad, _json.dumps(payload))
+                srv.CONFIG_FILE = overlay_bad
+                try:
+                    srv._apply_config()
+                except srv.config_schema.ConfigError as exc:
+                    assert str(exc).startswith(f"bad_overlay_{index}.json:"), exc
+                    assert needle in str(exc), exc
+                else:
+                    raise AssertionError(f"bad overlay accepted: {payload}")
+        finally:
+            srv.CONFIG_FILE = real_cfg5
+    print("CONFIG_ERROR_FILE_OK")
+
+    # An empty TEXTMMO_GM_HOST falls back to loopback (#2025).
+    with tempfile.TemporaryDirectory() as probe_data:
+        probe_env = dict(os.environ)
+        probe_env["TEXTMMO_DATA_DIR"] = probe_data
+        probe_env["TEXTMMO_GM_HOST"] = ""
+        probe = srv.subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, %r); import server; "
+                "print(repr(server.GM_HOST))" % ROOT,
+            ],
+            capture_output=True,
+            text=True,
+            env=probe_env,
+        )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout.strip().splitlines()[-1] == "'127.0.0.1'", probe.stdout
+    print("GM_HOST_FALLBACK_OK")
+
+    # A failed bind exits 1, so a supervisor sees that nothing started
+    # (#2024).
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    held = str(holder.getsockname()[1])
+    try:
+        for held_flag in (["--port", held], ["--gm-port", held]):
+            with tempfile.TemporaryDirectory() as bind_data:
+                failed = srv.subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(ROOT, "server.py"),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "0",
+                        "--http-port",
+                        "0",
+                        "--gm-port",
+                        "0",
+                        *held_flag,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, TEXTMMO_DATA_DIR=bind_data),
+                    timeout=120,
+                )
+            assert failed.returncode == 1, (held_flag, failed.stdout)
+            assert "Could not start server" in failed.stdout, failed.stdout
+    finally:
+        holder.close()
+    print("FAILED_BIND_EXIT_OK")
 
     # market stall + cancel share one case-insensitive identity (#192 market)
     caseseller = mkplayer("CaseSeller", 50029, room="market")
@@ -5276,11 +5781,28 @@ async def main():
         else:
             raise AssertionError("test server did not boot")
         arena_saves.clear()
-        main_task.cancel()
+        late_banked = []
+
+        async def _late_bank():
+            await asyncio.sleep(0.2)
+            srv.SCORES["latebanker"] = {"gold_bank": 7}
+            late_banked.append(1)
+
+        late = asyncio.create_task(_late_bank())
+        srv._connection_tasks.add(late)
         try:
-            await main_task
-        except asyncio.CancelledError:
-            pass
+            main_task.cancel()
+            try:
+                await main_task
+            except asyncio.CancelledError:
+                pass
+            assert late_banked == [1], "shutdown saved before connection banking"
+            with open(srv.SCORES_FILE, encoding="utf-8") as _fh:
+                _saved = json.load(_fh)
+            assert _saved["scores"].get("latebanker", {}).get("gold_bank") == 7, _saved
+        finally:
+            srv._connection_tasks.discard(late)
+            srv.SCORES.pop("latebanker", None)
         lingering = [
             t
             for t in asyncio.all_tasks()
@@ -6228,6 +6750,21 @@ async def main():
     _g = next(n for n in _rv2["gatherables"] if n["id"] == "ghost_node")
     assert _g["item"] == "ghost_zzz_unregistered", _g
     del srv.gather_nodes["ghost_node"]
+    # the last dungeon floor advertises only the exit the handler accepts
+    _last = _types.SimpleNamespace(
+        floors={
+            srv.DUNGEON_MAX_FLOOR: _types.SimpleNamespace(
+                guards=[], items=[], cleared=True
+            )
+        }
+    )
+    _lv = srv.dungeon_room_view(f"d_9_f{srv.DUNGEON_MAX_FLOOR}", _last)
+    assert set(_lv["exits"]) == {"up"}, _lv["exits"]
+    _first = _types.SimpleNamespace(
+        floors={1: _types.SimpleNamespace(guards=[], items=[], cleared=True)}
+    )
+    _fv = srv.dungeon_room_view("d_9_f1", _first)
+    assert set(_fv["exits"]) == {"up", "down"}, _fv["exits"]
     print("UNREGISTERED_ITEM_OK")
 
     # interaction sites resolve display names via _iname(): unregistered
@@ -6558,6 +7095,47 @@ async def main():
         ]
     unplayer(_tp)
     print("TRADE_GHOST_OK")
+
+    # #1719: the top-of-book spread only exists when both sides are one item.
+    _sp_orders, _sp_bids = list(srv.market_orders), list(srv.market_bids)
+    try:
+        srv.market_orders[:] = [
+            {"id": 1, "seller": "A", "item": "healing_herb", "price": 2, "ts": 1.0},
+            {"id": 2, "seller": "B", "item": "rusty_sword", "price": 500, "ts": 1.0},
+        ]
+        srv.market_bids[:] = [
+            {"id": 3, "buyer": "C", "item": "rat_tail", "price": 300, "ts": 1.0}
+        ]
+        assert srv._market_spread(srv.market_orders, srv.market_bids) == {
+            "best_bid": None,
+            "best_ask": None,
+        }
+        srv.market_bids[:] = [
+            {"id": 4, "buyer": "C", "item": "healing_herb", "price": 1, "ts": 1.0}
+        ]
+        assert srv._market_spread(srv.market_orders, srv.market_bids) == {
+            "best_bid": 1,
+            "best_ask": 2,
+        }
+    finally:
+        srv.market_orders[:] = _sp_orders
+        srv.market_bids[:] = _sp_bids
+    print("MARKET_SPREAD_OK")
+
+    # #1720: an unbounded bid price is a game error, not an OverflowError.
+    _bp = mkplayer("BidProbe", 67020, room="market")
+    _bp.gold = 100
+    for _huge in (10**308, 10**400):
+        inbox.clear()
+        await srv.cmd_market_buy_order(
+            _bp, {"item": sorted(srv.ITEM_DEFS)[0], "price": _huge}
+        )
+        assert inbox[-1]["type"] == "error" and "too large" in inbox[-1]["text"], (
+            _huge,
+            inbox[-1],
+        )
+    unplayer(_bp)
+    print("BID_PRICE_BOUND_OK")
 
     # #1025: an endless gather node must not pay full retail buyback, but a
     # looted copy of the SAME item id still pays full value. With yield 2 per
@@ -7048,11 +7626,11 @@ async def main():
     unplayer(_first)
     srv.name_owners.pop(_token_name.lower(), None)
 
-    # the claimed name still needs a token, and the issued one restores it
+    # a wrong token is rejected, and the issued one restores the name
     _anon = srv.Player(ws=FakeWS(), id=78002, name="", logged_in=False)
     srv.players[_anon.id] = _anon
     inbox.clear()
-    await srv.cmd_login(_anon, {"name": _token_name})
+    await srv.cmd_login(_anon, {"name": _token_name, "token": "not-the-issued-token"})
     assert not _anon.logged_in, _anon.logged_in
     assert any("protected by a token" in m.get("text", "") for m in inbox), inbox
     unplayer(_anon)
@@ -7063,6 +7641,7 @@ async def main():
     await srv.cmd_login(_relog, {"name": _token_name, "token": _issued})
     assert _relog.logged_in, "issued token must allow relogin"
     assert _relog.gold == 0, _relog.gold
+    assert not _tentry.get("auth_token_unconfirmed"), _tentry
     unplayer(_relog)
     srv.name_owners.pop(_token_name.lower(), None)
     srv.SCORES.pop(_token_name.lower(), None)
@@ -7777,7 +8356,18 @@ async def _test_commands(srv):
     ), sent
     print("DRONE_CMD_SET_INVALID_OK")
 
-    await srv.cmd_companion(comp_owner, {"action": "script", "sub": "show"})
+    saved_send = srv.send
+    shown = []
+
+    async def capture_show(player, payload):
+        shown.append(payload)
+
+    srv.send = capture_show
+    try:
+        await srv.cmd_companion(comp_owner, {"action": "script", "sub": "show"})
+    finally:
+        srv.send = saved_send
+    assert any(valid_script in str(row.get("text", "")) for row in shown), shown
     print("DRONE_CMD_SHOW_OK")
 
     # Test companion script clear

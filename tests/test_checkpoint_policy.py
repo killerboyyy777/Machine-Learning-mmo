@@ -8,7 +8,9 @@ once, through the checkpoint module's interface.
 
 import contextlib
 import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -62,14 +64,79 @@ def test_sidecar_window(tmp):
     assert checkpoint.read_farm_state(weights, 100, 3) is None
     # A sidecar behind the model cannot lower the lifetime count.
     assert checkpoint.read_farm_state(weights, 105, 4) is None
-    # A zero window still tolerates one step.
-    assert checkpoint.read_farm_state(weights, 103, 0) == (104, 104)
+    # A zero window is zero tolerance: only an exact match is accepted.
+    assert checkpoint.read_farm_state(weights, 104, 0) == (104, 104)
+    assert checkpoint.read_farm_state(weights, 103, 0) is None
     # Foreign or torn sidecars are ignored, not raised.
     for payload in ("[1]", "{", '{"steps": "x"}'):
         with open(checkpoint.sidecar_path(weights), "w") as handle:
             handle.write(payload)
         assert checkpoint.read_farm_state(weights, 100, 4) is None, payload
     print("SIDECAR_WINDOW_OK")
+
+
+def test_sidecar_write_is_atomic(tmp):
+    # #1798: a failed write keeps the last good counters readable.
+    weights = os.path.join(tmp, "atomic.pt")
+    checkpoint.write_farm_state(weights, 104)
+    real_dump = json.dump
+
+    def failing_dump(obj, fp, *args, **kwargs):
+        fp.write('{"steps": 10')
+        raise OSError(28, "No space left on device")
+
+    json.dump = failing_dump
+    try:
+        checkpoint.write_farm_state(weights, 108)
+    finally:
+        json.dump = real_dump
+    assert checkpoint.read_farm_state(weights, 104, 0) == (104, 104)
+    assert not [n for n in os.listdir(tmp) if n.endswith(".tmp")]
+    print("SIDECAR_ATOMIC_OK")
+
+
+def test_sidecar_temp_is_per_writer(tmp):
+    # #1909: two overlapping writes must not share one temp file.
+    import threading
+
+    weights = os.path.join(tmp, "concurrent.pt")
+    barrier = threading.Barrier(2)
+    seen = []
+    lock = threading.Lock()
+    real_dump = json.dump
+
+    def slow_dump(obj, fp, *args, **kwargs):
+        with lock:
+            seen.append(fp.name)
+        barrier.wait(5)
+        return real_dump(obj, fp, *args, **kwargs)
+
+    errors = []
+
+    def writer(steps):
+        try:
+            checkpoint.write_farm_state(weights, steps, model_steps=steps)
+        except BaseException as exc:
+            errors.append(exc)
+
+    json.dump = slow_dump
+    try:
+        threads = [threading.Thread(target=writer, args=(n,)) for n in (100, 150)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+    finally:
+        json.dump = real_dump
+    assert not errors, errors
+    assert len(seen) == 2, seen
+    assert len(set(seen)) == 2, seen
+    with open(checkpoint.sidecar_path(weights)) as handle:
+        payload = json.load(handle)
+    assert payload["steps"] in (100, 150), payload
+    assert payload["last_save_step"] == payload["steps"], payload
+    assert payload["model_steps"] == payload["steps"], payload
+    print("SIDECAR_PER_WRITER_OK")
 
 
 def test_rnd_stats_reconcile_once():
@@ -189,6 +256,27 @@ if HAVE_TORCH:
         assert torch.equal(fresh.q.q_head.bias.detach(), agent.q.q_head.bias.detach())
         print("SAVE_SCHEMA_OK")
 
+    def test_save_fsyncs_before_replace(tmp):
+        path = os.path.join(tmp, "fsync.pt")
+        calls = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def record_fsync(fd):
+            calls.append("fsync")
+            return real_fsync(fd)
+
+        def record_replace(src, dst):
+            calls.append("replace")
+            return real_replace(src, dst)
+
+        os.fsync, os.replace = record_fsync, record_replace
+        try:
+            checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+        finally:
+            os.fsync, os.replace = real_fsync, real_replace
+        assert calls.index("fsync") < calls.index("replace"), calls
+        print("SAVE_FSYNC_OK")
+
     def test_save_removes_tmp_when_replace_fails(tmp):
         agent = TorchDQNAgent()
         target = os.path.join(tmp, "not-a-file")
@@ -225,6 +313,111 @@ if HAVE_TORCH:
         assert not os.path.exists(target + ".tmp"), "orphaned .tmp checkpoint"
         assert not os.path.exists(target)
         print("SAVE_TMP_CLEANUP_ON_SERIALIZE_FAILURE_OK")
+
+    def test_save_retries_a_locked_destination(tmp):
+        # #2017: on Windows a reader holding the checkpoint open makes
+        # os.replace raise PermissionError; the save retries instead of
+        # ending the farm.
+        path = os.path.join(tmp, "retried.pt")
+        checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+        real_replace = os.replace
+        remaining = [2]
+
+        def busy_replace(src, dst):
+            if remaining[0]:
+                remaining[0] -= 1
+                raise PermissionError(13, "Access is denied")
+            return real_replace(src, dst)
+
+        os.replace = busy_replace
+        try:
+            checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+        finally:
+            os.replace = real_replace
+        assert remaining[0] == 0, remaining
+        assert checkpoint.load(TorchDQNAgent(rnd_lambda=0.0), path)
+
+        # Exhausted retries surface, and the temp file is still cleaned up.
+        calls = []
+
+        def always_busy(src, dst):
+            calls.append(dst)
+            raise PermissionError(13, "Access is denied")
+
+        real_sleep = checkpoint.time.sleep
+        checkpoint.time.sleep = lambda seconds: None
+        os.replace = always_busy
+        try:
+            try:
+                checkpoint.save(TorchDQNAgent(rnd_lambda=0.0), path)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("an exhausted retry must surface")
+        finally:
+            os.replace = real_replace
+            checkpoint.time.sleep = real_sleep
+        assert len(calls) == 10, len(calls)
+        assert not os.path.exists(path + ".tmp"), "orphaned .tmp after exhaustion"
+        print("SAVE_RETRY_ON_LOCK_OK")
+
+    def test_startup_resume_uses_the_best_file(tmp):
+        # #2016: a crash between primary saves leaves only the best file.
+        # Startup must resume it like the farm does, not adopt its peak
+        # while running random weights.
+        from unittest.mock import patch
+
+        import dqn_agent
+
+        primary = os.path.join(tmp, "primary-startup.pt")
+        best = os.path.join(tmp, "best-startup.pt")
+        peak = TorchDQNAgent(rnd_lambda=0.0)
+        peak.best_score = 500.0
+        peak.t_step = 4321
+        with torch.no_grad():
+            peak.q.q_head.bias.fill_(0.25)
+        checkpoint.save(peak, best)
+
+        agent = TorchDQNAgent(rnd_lambda=0.0)
+        with (
+            patch.object(checkpoint, "default_weights_path", lambda: primary),
+            patch.object(dqn_agent, "BEST_WEIGHTS", best),
+        ):
+            assert dqn_agent.load_startup_weights(agent)
+        assert agent.best_score == 500.0
+        assert agent.t_step == 4321
+        assert torch.equal(agent.q.q_head.bias.detach(), peak.q.q_head.bias.detach())
+        print("STARTUP_RESUME_BEST_OK")
+
+    def test_torch_checkpoint_names_do_not_collide(tmp):
+        # #2013: the torch agent and the linear trainers must not share
+        # ml_weights.json / ml_best.json.
+        assert checkpoint.WEIGHTS_NAME != checkpoint.LEGACY_WEIGHTS_NAME
+        assert checkpoint.BEST_NAME != checkpoint.LEGACY_BEST_NAME
+        legacy = os.path.join(tmp, checkpoint.LEGACY_WEIGHTS_NAME)
+        new = os.path.join(tmp, checkpoint.WEIGHTS_NAME)
+        agent = TorchDQNAgent(rnd_lambda=0.0)
+        agent.t_step = 7
+        checkpoint.save(agent, legacy)
+        with open(legacy, "rb") as handle:
+            before = handle.read()
+
+        fresh = TorchDQNAgent(rnd_lambda=0.0)
+        # The pre-split file still resumes when the new one is absent...
+        assert checkpoint.load(fresh, new)
+        assert fresh.t_step == 7
+        # ...but a save writes the new name and leaves it untouched.
+        checkpoint.save(agent, new)
+        with open(legacy, "rb") as handle:
+            assert handle.read() == before
+
+        best_new = os.path.join(tmp, checkpoint.BEST_NAME)
+        best_legacy = os.path.join(tmp, checkpoint.LEGACY_BEST_NAME)
+        peak = TorchDQNAgent(rnd_lambda=0.0)
+        peak.best_score = 12.5
+        checkpoint.save(peak, best_legacy)
+        assert checkpoint.read_best_score(best_new) == 12.5
+        print("TORCH_CHECKPOINT_NAMES_OK")
 
     def _partial(agent, **overrides):
         ckpt = {
@@ -513,11 +706,193 @@ if HAVE_TORCH:
         assert (agent._rnd_mean, agent._rnd_var) == (0.5, 1.5)
         print("FAILED_LOAD_ROLLBACK_OK")
 
+    def test_optimizer_group_missing_key_is_filled(tmp):
+        # #1980: load_state_dict replaces a group wholesale, so a saved
+        # group without lr used to leave Adam.step() reading None.
+        agent = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        payload = checkpoint._payload(agent)
+        main_state = payload["optimizer_state_dict"]
+        main_group = dict(main_state["param_groups"][0])
+        main_group.pop("lr")
+        payload["optimizer_state_dict"] = {
+            "state": main_state["state"],
+            "param_groups": [main_group],
+        }
+        rnd_state = payload["rnd_opt_state_dict"]
+        rnd_group = dict(rnd_state["param_groups"][0])
+        rnd_group.pop("lr")
+        payload["rnd_opt_state_dict"] = {
+            "state": rnd_state["state"],
+            "param_groups": [rnd_group],
+        }
+        path = os.path.join(tmp, "no-lr.pt")
+        torch.save(payload, path)
+        fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        assert checkpoint.load(fresh, path)
+        assert fresh.optimizer.param_groups[0]["lr"] == (
+            agent.optimizer.param_groups[0]["lr"]
+        )
+        assert (
+            fresh.rnd_opt.param_groups[0]["lr"] == agent.rnd_opt.param_groups[0]["lr"]
+        )
+        for _ in range(16):
+            fresh.store(
+                {
+                    "state": [0.1] * OBS_SIZE,
+                    "action": 0,
+                    "reward": 1.0,
+                    "next_state": [0.1] * OBS_SIZE,
+                    "next_mask": [1] * N_ACTIONS,
+                    "done": False,
+                }
+            )
+        fresh.learn()
+        assert fresh.learn_step > 0, "learn did not reach the optimizer"
+        fresh.update_rnd(torch.zeros(4, OBS_SIZE))
+        print("OPTIMIZER_GROUP_KEYS_OK")
+
+    def test_optimizer_group_unusable_value_is_replaced(tmp):
+        # #2036: a None value survived setdefault and crashed the next update;
+        # a tuple param_groups skipped reconciliation and raised KeyError.
+        agent = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        payload = checkpoint._payload(agent)
+        main_state = payload["optimizer_state_dict"]
+        main_group = dict(main_state["param_groups"][0])
+        main_group["lr"] = None
+        main_group["betas"] = (None, 0.999)
+        payload["optimizer_state_dict"] = {
+            "state": main_state["state"],
+            "param_groups": [main_group],
+        }
+        rnd_state = payload["rnd_opt_state_dict"]
+        rnd_group = dict(rnd_state["param_groups"][0])
+        rnd_group.pop("lr")
+        payload["rnd_opt_state_dict"] = {
+            "state": rnd_state["state"],
+            "param_groups": tuple([rnd_group]),
+        }
+        path = os.path.join(tmp, "unusable.pt")
+        torch.save(payload, path)
+        fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        assert checkpoint.load(fresh, path)
+        assert fresh.optimizer.param_groups[0]["lr"] == (
+            agent.optimizer.param_groups[0]["lr"]
+        )
+        assert fresh.optimizer.param_groups[0]["betas"] == (
+            agent.optimizer.param_groups[0]["betas"]
+        )
+        assert (
+            fresh.rnd_opt.param_groups[0]["lr"] == agent.rnd_opt.param_groups[0]["lr"]
+        )
+        for _ in range(16):
+            fresh.store(
+                {
+                    "state": [0.1] * OBS_SIZE,
+                    "action": 0,
+                    "reward": 1.0,
+                    "next_state": [0.1] * OBS_SIZE,
+                    "next_mask": [1] * N_ACTIONS,
+                    "done": False,
+                }
+            )
+        fresh.learn()
+        assert fresh.learn_step > 0, "learn did not reach the optimizer"
+        print("OPTIMIZER_GROUP_VALUES_OK")
+
+    def test_optional_metadata_does_not_discard_checkpoint(tmp):
+        """#1945/#1946: a warning-only field must not reset the agent."""
+        source = _matrix_agent()
+        full = checkpoint._payload(source)
+        cases = (
+            ("td_clip", "not-a-number", True),
+            ("noop_penalty", [1], True),
+            ("rnd_opt_state_dict", [1], False),
+            ("rnd_opt_state_dict", dict(full["rnd_opt_state_dict"], state=[]), False),
+            ("version", torch.tensor([1, 2]), False),
+            ("version", {"world_hash": torch.tensor([1, 2])}, False),
+            ("best_score", float("nan"), True),
+            ("best_score", float("inf"), True),
+            ("td_clip", 10**400, True),
+            ("best_score", 10**400, True),
+            ("rnd_mean", 10**400, True),
+            ("td_norm", torch.tensor([1, 2]), True),
+            ("rnd_target_state_dict", "not-a-state-dict", True),
+            ("rnd_pred_state_dict", "not-a-state-dict", True),
+        )
+        for i, (field, bad, warns) in enumerate(cases):
+            path = _matrix_save(tmp, f"optional-{i}", dict(full, **{field: bad}))
+            agent = _matrix_agent()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert checkpoint.load(agent, path) is True, (field, out.getvalue())
+            assert agent.t_step == source.t_step, (field, agent.t_step)
+            assert agent.best_score == 1.5, (field, agent.best_score)
+            if warns:
+                assert field in out.getvalue(), (field, out.getvalue())
+        # The best file is untrusted too: a non-finite peak is no peak.
+        peak = _matrix_agent()
+        for bad in (float("inf"), float("nan")):
+            peak.best_score = bad
+            best = _matrix_save(tmp, f"best-{bad}", checkpoint._payload(peak))
+            assert checkpoint.read_best_score(best) == float("-inf"), bad
+        print("OPTIONAL_METADATA_OK")
+
+    def test_implausible_counters_are_refused(tmp):
+        """#2039: an oversized or negative counter cannot break epsilon."""
+        source = _matrix_agent()
+        full = checkpoint._payload(source)
+        cases = (
+            ("training_steps", 10**400),
+            ("training_steps", -5),
+            ("learn_step", float("inf")),
+        )
+        for i, (field, bad) in enumerate(cases):
+            path = _matrix_save(tmp, f"counter-{i}", dict(full, **{field: bad}))
+            agent = _matrix_agent()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert checkpoint.load(agent, path) is False, (field, out.getvalue())
+            # A refused file leaves the agent untouched.
+            assert (agent.t_step, agent.learn_step) == (9, 4), field
+            assert agent._epsilon() >= 0.0, field
+            assert field in out.getvalue(), (field, out.getvalue())
+        print("IMPLAUSIBLE_COUNTERS_OK")
+
+
+def test_default_weights_path_is_not_in_the_package(tmp):
+    """#1614: a pip install must not write its weights into site-packages.
+    Mutable state follows the server's data dir (TEXTMMO_DATA_DIR or cwd)."""
+    env = dict(os.environ)
+    data_dir = os.path.join(tmp, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    # cwd and the env var differ, so the probe pins DATA_DIR, not cwd.
+    env["TEXTMMO_DATA_DIR"] = data_dir
+    env["PYTHONPATH"] = os.pathsep.join(
+        [ROOT, os.path.join(ROOT, "ml"), os.path.join(ROOT, "torch_agents")]
+    )
+    code = "import checkpoint; print(checkpoint.default_weights_path())"
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    path = proc.stdout.strip().splitlines()[-1]
+    assert os.path.dirname(path) == os.path.abspath(data_dir), path
+    package = os.path.abspath(os.path.join(ROOT, "torch_agents"))
+    assert not os.path.abspath(path).startswith(package + os.sep), path
+    print("DEFAULT_WEIGHTS_OUTSIDE_PACKAGE_OK")
+
 
 with tempfile.TemporaryDirectory() as folder:
     test_device_policy()
     test_device_policy_without_torch()
     test_sidecar_window(folder)
+    test_sidecar_write_is_atomic(folder)
+    test_sidecar_temp_is_per_writer(folder)
+    test_default_weights_path_is_not_in_the_package(folder)
     test_rnd_stats_reconcile_once()
     test_frozen_dims()
     test_unversioned_is_format_one()
@@ -525,11 +900,19 @@ with tempfile.TemporaryDirectory() as folder:
     if HAVE_TORCH:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)
+        test_save_fsyncs_before_replace(folder)
         test_save_removes_tmp_when_replace_fails(folder)
         test_save_removes_tmp_when_serialize_fails(folder)
+        test_save_retries_a_locked_destination(folder)
+        test_startup_resume_uses_the_best_file(folder)
+        test_torch_checkpoint_names_do_not_collide(folder)
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
         test_compatibility_matrix(folder)
         test_legacy_json_resume_with_torch(folder)
         test_failed_load_leaves_agent_untouched(folder)
+        test_optimizer_group_missing_key_is_filled(folder)
+        test_optimizer_group_unusable_value_is_replaced(folder)
+        test_implausible_counters_are_refused(folder)
+        test_optional_metadata_does_not_discard_checkpoint(folder)
 print("ALL_CHECKPOINT_POLICY_OK")

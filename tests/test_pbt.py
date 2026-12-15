@@ -22,6 +22,16 @@ from ml.conductor.pbt import PBTManager
 from ml.conductor.registry import Registry
 from ml.structured_log import StructuredLog
 
+
+def _with_shaping(cls):
+    """Give a DQN fake the shaper's slice of the agent interface."""
+    cls.intrinsic_accept = 0.1
+    cls.intrinsic_progress = 0.2
+    cls._rnd_weight = lambda self: 0.0
+    cls.rnd_bonus = lambda self, features: 0.0
+    return cls
+
+
 tmpdir = tempfile.mkdtemp()
 reg = Registry(os.path.join(tmpdir, "reg"), max_agents=10)
 mlog = MetricsLogger(os.path.join(tmpdir, "m.jsonl"))
@@ -101,6 +111,11 @@ assert moved_keys == set(original), moved_keys
 # A fractional low bound on an int key still leaves the value inside it.
 fractional = PBTManager(None, None, perturb=(0.1, 0.1), bounds={"batch": (2.5, 8)})
 assert fractional.mutate({"batch": 1})["batch"] >= 3
+# A range that holds no integer never clamps below its low bound (#1812):
+# the key keeps its value instead of being forced down to floor(high).
+empty_range = PBTManager(None, None, perturb=(0.1, 10.0), bounds={"batch": (2.5, 2.9)})
+for _ in range(50):
+    assert empty_range.mutate({"batch": 1})["batch"] == 1
 # Inverted or non-finite bounds are a config error, not a silent clamp.
 for bad in ({"batch": (8, 1)}, {"gamma": (0.0, float("nan"))}):
     try:
@@ -118,6 +133,10 @@ pbt2.register("b", {"lr": 0.01})
 pbt2.report("a", 5.0, episodes=2)
 pbt2.report("b", 5.2, episodes=2)  # gap 0.2 < 0.5
 assert pbt2.step() == []
+# Re-registering an existing member keeps its evolved state (#1766).
+pbt2.register("a", {"lr": 9.9})
+_member = pbt2.snapshot()["a"]
+assert _member["hparams"] == {"lr": 0.01} and _member["episodes"] == 2, _member
 print("PBT_MIN_DELTA_OK")
 
 # --- Conductor wiring: opt-in PBT, enroll + report + status ---
@@ -169,6 +188,129 @@ assert len(null_ops) == 1 and null_ops[0]["loser"] == "ln", null_ops
 assert null_ops[0]["weights_copied"] is False, null_ops
 assert pbt_null._members["ln"]["hparams"]["lr"] != 0.01
 print("PBT_NULL_CHECKPOINT_OK")
+
+
+# --- #1951: exploit never copies a checkpoint across agent types ---
+reg_mixed = Registry(os.path.join(tmpdir, "reg-mixed"), max_agents=4)
+wm = reg_mixed.register("torch_win", "torch")
+lm = reg_mixed.register("linear_lose", "linear")
+for entry, payload in ((wm, b"TORCH-PICKLE"), (lm, b'{"weights": []}')):
+    os.makedirs(os.path.dirname(entry.checkpoint_path), exist_ok=True)
+    with open(entry.checkpoint_path, "wb") as f:
+        f.write(payload)
+pbt_mixed = PBTManager(reg_mixed, None, min_episodes=1, min_delta=0.0, exploit_frac=0.5)
+pbt_mixed.register("torch_win", {"lr": 0.01})
+pbt_mixed.register("linear_lose", {"lr": 0.01})
+pbt_mixed.report("torch_win", 10.0)
+pbt_mixed.report("linear_lose", 1.0)
+assert pbt_mixed.step() == []
+with open(lm.checkpoint_path, "rb") as f:
+    assert f.read() == b'{"weights": []}'
+# The pair is skipped whole: no cross-type genes either.
+assert pbt_mixed._members["linear_lose"]["hparams"] == {"lr": 0.01}
+print("PBT_MIXED_TYPE_OK")
+
+
+# --- #2052: exploit never copies across incompatible checkpoint formats ---
+def _pbt_checkpoint_format_guard():
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        return
+    import torch
+
+    def write(path, her, width):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        torch.save(
+            {
+                "format_version": 2,
+                "obs_size": 100,
+                "n_actions": 7,
+                "policy_input_size": width,
+                "her": her,
+            },
+            path,
+        )
+
+    reg_fmt = Registry(os.path.join(tmpdir, "reg-fmt"), max_agents=4)
+    wf = reg_fmt.register("torch_her", "torch")
+    lf = reg_fmt.register("torch_plain", "torch")
+    write(wf.checkpoint_path, True, 104)
+    write(lf.checkpoint_path, False, 100)
+    with open(lf.checkpoint_path, "rb") as f:
+        before = f.read()
+    pbt_fmt = PBTManager(reg_fmt, None, min_episodes=1, min_delta=0.0, exploit_frac=0.5)
+    pbt_fmt.register("torch_her", {"lr": 0.01})
+    pbt_fmt.register("torch_plain", {"lr": 0.01})
+    pbt_fmt.report("torch_her", 10.0)
+    pbt_fmt.report("torch_plain", 1.0)
+    # Both rows are "torch", but the winner's HER-shaped checkpoint would be
+    # refused by the loser's plugin: the pair is skipped whole.
+    assert pbt_fmt.step() == []
+    with open(lf.checkpoint_path, "rb") as f:
+        assert f.read() == before
+    assert pbt_fmt._members["torch_plain"]["hparams"] == {"lr": 0.01}
+    # Matching metadata keeps the normal copy path.
+    write(wf.checkpoint_path, False, 100)
+    ops = pbt_fmt.step()
+    assert len(ops) == 1 and ops[0]["weights_copied"] is True, ops
+    print("PBT_CHECKPOINT_FORMAT_OK")
+
+
+_pbt_checkpoint_format_guard()
+
+
+# --- #2032: a failing metrics writer never ends a PBT round ---
+class _BoomMetrics:
+    def log(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+
+reg_boom = Registry(os.path.join(tmpdir, "reg-boom"), max_agents=4)
+for boom_id in ("b1", "b2"):
+    reg_boom.register(boom_id, "linear")
+pbt_boom = PBTManager(reg_boom, _BoomMetrics(), min_episodes=1, min_delta=0.0)
+pbt_boom.register("b1", {"lr": 0.01})
+pbt_boom.register("b2", {"lr": 0.01})
+pbt_boom.report("b1", 10.0)
+pbt_boom.report("b2", 1.0)
+assert pbt_boom.step()  # the round completes with its metric lost
+pbt_boom.prune([])  # the prune metric is lost too, no raise
+print("PBT_METRICS_FAILURE_OK")
+
+# --- #1742: a row checkpoint outside the registry root is never written ---
+reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
+we = reg_escape.register("we", "torch")
+reg_escape.register("le", "torch")
+os.makedirs(os.path.dirname(we.checkpoint_path) or ".", exist_ok=True)
+with open(we.checkpoint_path, "w") as f:
+    f.write("winner-weights")
+victim = os.path.join(tmpdir, "victim.txt")
+with open(victim, "w") as f:
+    f.write("keep me")
+reg_escape.save()
+escape_path = os.path.join(tmpdir, "reg-escape", "registry.json")
+with open(escape_path) as f:
+    escape_rows = json.load(f)
+for row in escape_rows["agents"]:
+    if row["agent_id"] == "le":
+        row["checkpoint"] = victim
+with open(escape_path, "w") as f:
+    json.dump(escape_rows, f)
+reg_escape = Registry(os.path.join(tmpdir, "reg-escape"), max_agents=4)
+reg_escape.load()
+assert reg_escape.get("le").checkpoint_path is None, reg_escape.get("le")
+pbt_escape = PBTManager(reg_escape, None, min_episodes=1, min_delta=0.01)
+pbt_escape.register("we", {"lr": 0.01})
+pbt_escape.register("le", {"lr": 0.01})
+pbt_escape.report("we", 10.0)
+pbt_escape.report("le", 1.0)
+escape_ops = pbt_escape.step()
+assert len(escape_ops) == 1 and escape_ops[0]["loser"] == "le", escape_ops
+assert escape_ops[0]["weights_copied"] is False, escape_ops
+with open(victim) as f:
+    assert f.read() == "keep me"
+print("PBT_CHECKPOINT_CONTAINED_OK")
 
 
 # --- #1355: faults of a PBT-rebuilt policy retire the slot ---
@@ -291,6 +433,155 @@ assert moved == [("l849", cond.pbt.hparams_for("l849"))], moved
 assert moved[0][1], moved  # enrolled member never gets empty hparams
 print("PBT_FLOOR_MOVE_HPARAMS_OK")
 
+
+def _pbt_slot_seed_regression():
+    """#1767: a plugin slot enrolls with its config, so explore moves genes."""
+    from unittest.mock import patch
+
+    from ml.conductor import runners as runners_mod
+    from ml.plugins.linear import LinearPlugin
+
+    class _SeedEnv:
+        async def reset(self):
+            await asyncio.sleep(0)
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return {"obs": 0}, 1.0, True, {}
+
+        async def close(self):
+            pass
+
+    async def go():
+        with patch.object(
+            runners_mod, "make_env_factory", lambda **kw: (lambda aid: _SeedEnv())
+        ):
+            cond = Conductor(
+                os.path.join(tmpdir, "pbt-seed"),
+                max_agents=1,
+                arrivals_per_minute=0,
+                mean_lifetime_episodes=10**9,
+                resume=False,
+                pbt={},
+                runners=[{"plugin": "linear", "config": {"epsilon": 0.1}, "env": {}}],
+            )
+            cond.registry.register("seed0", "linear")
+            with patch.object(LinearPlugin, "act", lambda self, obs, aid, mask=None: 0):
+                await cond._maybe_start("seed0")
+                await asyncio.sleep(0.05)
+        member = cond.pbt.snapshot().get("seed0")
+        assert member is not None and member["hparams"].get("epsilon") == 0.1, member
+        moved = cond.pbt.mutate(cond.pbt.hparams_for("seed0"))
+        assert moved["epsilon"] != 0.1, moved
+        assert 0.0 <= moved["epsilon"] <= 1.0, moved
+        await cond.supervisor.stop_all()
+
+    asyncio.run(go())
+
+
+_pbt_slot_seed_regression()
+print("PBT_SLOT_SEED_OK")
+
+
+def _pbt_exploit_keeps_copied_weights():
+    """#1808: a loser's own checkpoint save cannot overwrite the exploit copy
+    before that loser's restart reads it."""
+    reads = []
+
+    class _ExploitEnv:
+        def __init__(self):
+            self._n = 0
+
+        async def reset(self):
+            await asyncio.sleep(0)
+            self._n = 0
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            self._n += 1
+            return ({"obs": self._n}, 1.0, True, {})
+
+    class _Stub:
+        def __init__(self, aid):
+            self.aid = aid
+
+        def learn(self, *a):
+            return None
+
+        def save(self, path):
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w") as f:
+                f.write(f"own-{self.aid}")
+            return True
+
+    def policy_factory(path, hparams):
+        content = None
+        if path and os.path.isfile(path):
+            with open(path) as f:
+                content = f.read()
+        reads.append(content)
+        stub = _Stub(os.path.basename(os.path.dirname(path)))
+        return (lambda o, a: 0, stub.learn, None)
+
+    cond = Conductor(
+        os.path.join(tmpdir, "pbt-exploit-race"),
+        max_agents=4,
+        arrivals_per_minute=0,
+        mean_lifetime_episodes=10**9,
+        resume=False,
+        pbt={"min_episodes": 1, "min_delta": 0.0, "exploit_frac": 0.5, "interval": 999},
+        runners=[
+            {
+                "env_factory": lambda aid: _ExploitEnv(),
+                "policy_fn": lambda o, a: 0,
+                "policy_factory": policy_factory,
+                "weight": 1,
+            }
+        ],
+    )
+
+    async def go():
+        ids = []
+        for _ in range(4):
+            aid = cond.churn._spawn_one()
+            await cond._maybe_start(aid)
+            ids.append(aid)
+        win_a, win_b, lose_0, lose_1 = ids
+        for aid, fit in ((win_a, 9.0), (win_b, 10.0), (lose_0, 1.0), (lose_1, 2.0)):
+            cond.pbt._members[aid] = {"hparams": {}, "fitness": fit, "episodes": 5}
+        for aid in (win_a, win_b):
+            path = cond.registry.get(aid).checkpoint_path
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w") as f:
+                f.write(f"own-{aid}")
+        ops = cond.pbt.step()
+        assert len(ops) == 2, ops
+        real_restart = cond.supervisor.restart_agent
+        calls = []
+
+        async def racing_restart(agent_id, hparams=None):
+            calls.append(agent_id)
+            if len(calls) == 1:
+                # The other loser finishes an episode while this one restarts
+                # and would save its own weights over the copied ones.
+                cond._on_episode(ops[1]["loser"], {"reward": 1.0})
+            return await real_restart(agent_id, hparams=hparams)
+
+        cond.supervisor.restart_agent = racing_restart
+        await cond._apply_pbt_ops(ops)
+        second = ops[1]
+        assert reads, "policy factory never ran"
+        assert reads[-1] == f"own-{second['winner']}", (reads[-1], second)
+        await cond.supervisor.stop_all()
+
+    asyncio.run(go())
+
+
+_pbt_exploit_keeps_copied_weights()
+print("PBT_EXPLOIT_WEIGHTS_OK")
+
 # --- goal-weighted fitness: weights influence selection (#288) ---
 from ml.ml_env import GOAL_AXES, reward_vector  # noqa: E402
 
@@ -315,11 +606,36 @@ assert pbt3._members["gx"]["fitness"] == 0.0
 ops = pbt3.step()
 assert len(ops) == 1 and ops[0]["winner"] == "gg" and ops[0]["loser"] == "gx", ops
 print("PBT_GOAL_FITNESS_OK")
-# no vector (or no entry goal): raw scalar path unchanged.
+# no vector (or no entry goal): raw scalar path unchanged. The exploit
+# above left gx pending; its restart consumes that first (#1861).
+pbt3.exploit_done("gx")
 pbt3.report("gx", 7.5, episodes=1)
 assert pbt3._members["gx"]["fitness"] == 7.5
 pbt3.report("ghost", 9.0, episodes=1, vector=v)  # unknown id: safe no-op
 print("PBT_RAW_FITNESS_OK")
+
+# --- #1607: a member is ranked by its mean, not its last episode ---
+reg7 = Registry(os.path.join(tmpdir, "reg7"), max_agents=10)
+pbt7 = PBTManager(reg7, None, min_episodes=1)
+pbt7.register("m", {"lr": 0.01})
+pbt7.report("m", 10.0)
+pbt7.report("m", -10.0)
+assert pbt7._members["m"]["fitness"] == 0.0, pbt7._members["m"]
+assert pbt7._members["m"]["episodes"] == 2, pbt7._members["m"]
+pbt7.report("m", 10.0, episodes=2)
+assert abs(pbt7._members["m"]["fitness"] - 5.0) < 1e-9, pbt7._members["m"]
+print("PBT_MEAN_FITNESS_OK")
+
+# --- #1768: a non-finite sample never poisons the mean ---
+pbt8 = PBTManager(reg7, None, min_episodes=1)
+pbt8.register("m", {"lr": 0.01})
+pbt8.report("m", float("nan"))
+pbt8.report("m", 10.0)
+assert pbt8._members["m"]["fitness"] == 10.0, pbt8._members["m"]
+pbt8.report("m", float("inf"))
+pbt8.report("m", -10.0)
+assert pbt8._members["m"]["fitness"] == 0.0, pbt8._members["m"]
+print("PBT_NONFINITE_FITNESS_OK")
 
 # --- #1226: docs advertise opt-in PBT; the default soak stays a no-op ---
 import re  # noqa: E402
@@ -371,7 +687,7 @@ def test_gcrl_opt_in_flag():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
     with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
         plugin = torch_plugin.TorchPlugin()
         assert plugin.her is False
@@ -477,7 +793,7 @@ def test_gcrl_plugin_captures_step_info():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self):
@@ -528,7 +844,7 @@ def test_gcrl_plugin_reset_and_goal_fallback():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self):
@@ -590,7 +906,7 @@ def test_gcrl_plugin_episode_identity():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self, score):
@@ -635,7 +951,7 @@ def test_gcrl_plugin_learn_without_reset():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
     env = SimpleNamespace(goal={"w_score": 1.0})
     with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
         with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
@@ -921,7 +1237,7 @@ def test_gcrl_plugin_keeps_episode_goal():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self):
@@ -987,7 +1303,7 @@ def test_gcrl_farm_goals_stay_with_runner():
             pass
 
     fake = ModuleType("dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
     with patch.dict(sys.modules, {"dqn_agent": fake}):
         import torch_farm
 
@@ -1348,6 +1664,101 @@ def _checkpoint_count_regression():
 
 _checkpoint_count_regression()
 print("PBT_CHECKPOINT_COUNT_OK")
+
+
+def test_pending_loser_ignores_old_task_reports():
+    """#1861: only the restarted task scores a pending loser."""
+    reg_p = Registry(os.path.join(tempfile.mkdtemp(), "reg"), max_agents=10)
+    for aid in ("pw", "pl"):
+        reg_p.register(aid, "torch")
+    pbt_p = PBTManager(reg_p, None, min_episodes=1, exploit_frac=0.5, min_delta=0.01)
+    pbt_p.register("pw", {"epsilon": 0.5})
+    pbt_p.register("pl", {"epsilon": 0.1})
+    pbt_p.report("pw", 10.0)
+    pbt_p.report("pl", 1.0)
+    ops = pbt_p.step()
+    assert len(ops) == 1 and ops[0]["loser"] == "pl", ops
+    assert pbt_p.is_pending_exploit("pl")
+    pbt_p.report("pl", 100.0)  # the old task, still running
+    snap = pbt_p.snapshot()["pl"]
+    assert snap["fitness"] == float("-inf") and snap["episodes"] == 0, snap
+    pbt_p.exploit_done("pl")
+    pbt_p.report("pl", 5.0)
+    assert pbt_p.snapshot()["pl"]["episodes"] == 1
+    print("PBT_PENDING_REPORT_OK")
+
+
+def test_drop_forgets_a_reclaimed_member():
+    """#1862: a row this conductor lost leaves the PBT books."""
+    reg_p = Registry(os.path.join(tempfile.mkdtemp(), "reg"), max_agents=10)
+    reg_p.register("gone", "torch")
+    pbt_p = PBTManager(reg_p, None, min_episodes=1)
+    pbt_p.register("gone", {"lr": 0.1})
+    pbt_p.report("gone", 1.0)
+    pbt_p.drop("gone")
+    assert "gone" not in pbt_p.snapshot()
+    assert pbt_p.hparams_for("gone") is None
+    print("PBT_DROP_OK")
+
+
+test_pending_loser_ignores_old_task_reports()
+test_drop_forgets_a_reclaimed_member()
+
+
+def test_refused_pbt_restart_keeps_pending_guard():
+    """#1933: a refused restart leaves the old task running, so its reports
+    must stay out of the member's mean and its checkpoint save must wait."""
+    from types import SimpleNamespace
+
+    class RefusingSupervisor:
+        def __init__(self):
+            self.live = {"loser"}
+
+        async def restart_agent(self, agent_id, hparams=None):
+            return False
+
+        def has_agent(self, agent_id):
+            return agent_id in self.live
+
+    class Metrics:
+        def log(self, *args, **kwargs):
+            pass
+
+    pbt_r = PBTManager(None)
+    pbt_r.register("loser", {"lr": 0.1})
+    pbt_r._pending.add("loser")
+    sup = RefusingSupervisor()
+    cond = SimpleNamespace(
+        supervisor=sup,
+        pbt=pbt_r,
+        metrics=Metrics(),
+        structured_log=None,
+        _watcher=None,
+        _pbt_session_id=None,
+        registry=None,
+    )
+    asyncio.run(
+        Conductor._apply_pbt_ops(
+            cond, [{"loser": "loser", "hparams": {"lr": 0.2}, "weights_copied": False}]
+        )
+    )
+    assert pbt_r.is_pending_exploit("loser")
+    pbt_r.report("loser", 5.0)
+    assert pbt_r.snapshot()["loser"]["episodes"] == 0
+
+    # Once the old task is gone, the guard no longer has anything to protect.
+    sup.live.clear()
+    pbt_r._pending.add("loser")
+    asyncio.run(
+        Conductor._apply_pbt_ops(
+            cond, [{"loser": "loser", "hparams": {"lr": 0.3}, "weights_copied": False}]
+        )
+    )
+    assert not pbt_r.is_pending_exploit("loser")
+    print("PBT_REFUSED_RESTART_PENDING_OK")
+
+
+test_refused_pbt_restart_keeps_pending_guard()
 
 
 def test_pbt_soak_offline():

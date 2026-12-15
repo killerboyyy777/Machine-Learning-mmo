@@ -37,6 +37,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import time
@@ -46,6 +47,7 @@ import websockets
 try:
     from .ml_client import LinearQAgent
     from .ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
+    from .root_paths import data_dir
 
     # Scripted baselines live in ml/plugins now; re-exported here so the farm
     # CLI, --scripted roles and existing import sites keep working.
@@ -63,6 +65,7 @@ except ImportError:
     # Running as a script (python src/ml/ml_botfarm.py): no parent package.
     from ml_client import LinearQAgent
     from ml_env import N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
+    from root_paths import data_dir
     from plugins.scripted import (
         SCRIPTED_NAMES,
         SCRIPTED_POLICIES,
@@ -104,9 +107,8 @@ __all__ = [
     "start_run",
 ]
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-WEIGHTS_FILE = os.path.join(_HERE, "ml_weights.json")
-BEST_FILE = os.path.join(_HERE, "ml_best.json")
+WEIGHTS_FILE = os.path.join(data_dir(), "ml_weights.json")
+BEST_FILE = os.path.join(data_dir(), "ml_best.json")
 
 # Reconnect backoff for a down/restarting server (#330): capped exponential
 # so the farm survives a brief outage instead of dying on the first error.
@@ -115,11 +117,24 @@ RESET_BACKOFF_MAX = 30.0
 
 
 def load_json(path, default):
+    # OS errors (a directory, a lock), undecodable bytes and deep nesting
+    # are all just an unreadable side file (#1944).
     try:
         with open(path) as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return default
+
+
+def finite_float(value, default):
+    """A numeric side-file field, or default when it is not a finite number."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 def save_json(path, data):
@@ -229,9 +244,11 @@ class Farm:
         if loaded:
             print(f"Resumed policy from {loaded}")
             meta = load_json(BEST_FILE, None)
-            if meta:
-                self.best_fitness = meta.get("fitness", float("-inf"))
-                self.best_score = meta.get("best_score", float("-inf"))
+            if isinstance(meta, dict):
+                # The best file is auxiliary: bad fields fall back to the
+                # fresh peaks instead of poisoning the evaluator (#1944).
+                self.best_fitness = finite_float(meta.get("fitness"), float("-inf"))
+                self.best_score = finite_float(meta.get("best_score"), float("-inf"))
         else:
             print("Starting from fresh (zeroed) weights")
         self.next_checkpoint = max(1, args.checkpoint_every)
@@ -490,17 +507,9 @@ def parse_args():
     p.add_argument(
         "--scripted",
         default="none",
-        choices=(
-            "none",
-            "gather",
-            "dungeon",
-            "market",
-            "commissioner",
-            "quester",
-            "crafter",
-            "party_leader",
-            "mixed",
-        ),
+        # One list for the CLI and the registry: a role added there is
+        # selectable here without a second edit (#2047).
+        choices=("none", *SCRIPTED_NAMES, "mixed"),
         help="run fixed behavior-tree baselines instead of training "
         "(one role each, or round-robin with 'mixed')",
     )

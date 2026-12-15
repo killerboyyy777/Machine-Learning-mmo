@@ -17,7 +17,7 @@ from collections import deque
 from pathlib import Path
 
 from .registry_backend import RegistryBackend
-from .registry_store import RegistryStore, is_safe_agent_id
+from .registry_store import RegistryStore, case_variant_of, is_safe_agent_id
 
 # Reset ladder for the resume CLI (#290, slice 6/6): increasing wipe
 # scope over the registry tree, applied before load. Modes after `none`
@@ -39,6 +39,43 @@ def _is_number(value):
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _bounded_nesting(value, limit=64):
+    """False when a JSON value nests deeper than limit.
+
+    A goal is a flat {axis: weight} object. A crafted, deeply nested one
+    still loads but cannot be re-serialized, which would wedge every later
+    save (#1939).
+    """
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > limit:
+            return False
+        if isinstance(item, dict):
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            stack.extend((child, depth + 1) for child in item)
+    return True
+
+
+def _accumulate_reward(total, value):
+    """Add one episode reward, ignoring values the accumulator cannot keep.
+
+    Rewards are environment output: inf, nan or an overflowing sum would be
+    persisted as a non-standard JSON token, and the next load drops the
+    whole row (#1809).
+    """
+    try:
+        reward = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return total
+    if not math.isfinite(reward):
+        return total
+    base = total if _is_number(total) else 0.0
+    candidate = base + reward
+    return candidate if math.isfinite(candidate) else base
 
 
 class AgentEntry:
@@ -132,6 +169,9 @@ class AgentEntry:
             "goal": dict(self.goal) if self.goal else None,
             "character": self.character,
             "parent_id": self.parent_id,
+            # Incarnation identity: a reused id compares it to tell a fresh
+            # agent from the row a resumed run counted (#2053).
+            "created_at": self.created_at,
         }
 
 
@@ -165,6 +205,8 @@ def _entry_from_row(row, entry_cls=AgentEntry):
             raise TypeError(f"{name} must be a string or null")
     if goal is not None and not isinstance(goal, dict):
         raise TypeError("goal must be an object or null")
+    if goal is not None and not _bounded_nesting(goal):
+        raise TypeError("goal is nested too deeply")
     episodes = row.get("episodes", 0)
     if not _is_number(episodes):
         raise TypeError("episodes must be a number")
@@ -181,6 +223,11 @@ def _entry_from_row(row, entry_cls=AgentEntry):
         if not _is_number(mean_reward):
             raise TypeError("mean_reward must be a number")
         total_reward = mean_reward * episodes
+        if not _is_number(total_reward):
+            # A huge mean times the episode count overflows to inf, which
+            # saves as the non-standard token Infinity and drops the whole
+            # row on the next load (#1975). Reject it here instead.
+            raise ValueError("total_reward overflow from mean_reward * episodes")
     entry = entry_cls(
         agent_id,
         agent_type,
@@ -191,6 +238,32 @@ def _entry_from_row(row, entry_cls=AgentEntry):
         parent_id=parent_id,
     )
     entry._apply(episodes=episodes, total_reward=total_reward, alive=alive)
+    # Incarnation identity must survive a restart: a resumed soak compares
+    # it to tell a reused id from the row it counted (#2053).
+    created_at = row.get("created_at")
+    if created_at is not None:
+        if not _is_number(created_at):
+            raise TypeError("created_at must be a number")
+        entry._apply(created_at=created_at)
+    return entry
+
+
+def _drop_escaping_checkpoint(store, entry, label):
+    """Null a loaded checkpoint path that leaves the registry root.
+
+    Checkpoint paths are persisted state: a corrupt or crafted row must not
+    steer a later write (PBT copy, per-episode save) outside the root. An
+    in-process register with an explicit path stays trusted; only what was
+    decoded from disk is checked (#1742).
+    """
+    path = entry.checkpoint_path
+    if not path or store.contained_checkpoint(path) is not None:
+        return entry
+    print(
+        f"Warning: {label}: checkpoint for {entry.agent_id} is outside the "
+        "registry root; dropping it"
+    )
+    entry._apply(checkpoint_path=None)
     return entry
 
 
@@ -201,10 +274,12 @@ class Registry(RegistryBackend):
     one JSON file. The conductor stack only depends on the backend contract.
     """
 
-    def __init__(self, base_dir, max_agents=50):
+    def __init__(self, base_dir, max_agents=50, allow_external_checkpoints=False):
         self.base_dir = Path(base_dir)
         self.max_agents = max_agents
-        self._store = RegistryStore(self.base_dir)
+        self._store = RegistryStore(
+            self.base_dir, allow_external_checkpoints=allow_external_checkpoints
+        )
         self._agents = {}  # agent_id -> AgentEntry
         self._history = deque(maxlen=REGISTRY_HISTORY_CAP)
         self._lineages = deque(maxlen=REGISTRY_HISTORY_CAP)
@@ -245,6 +320,11 @@ class Registry(RegistryBackend):
         with self._lock:
             if agent_id in self._agents:
                 return self._agents[agent_id]
+            variant = case_variant_of(agent_id, self._agents)
+            if variant is not None:
+                raise ValueError(
+                    f"agent_id {agent_id!r} differs only by case from {variant!r}"
+                )
             # Cap counts LIVE agents only: churn-killed entries stay in the
             # dict as history, so counting corpses would wedge long runs
             # (no arrivals ever again once max_agents have died).
@@ -305,7 +385,7 @@ class Registry(RegistryBackend):
             if entry:
                 entry._apply(
                     episodes=entry.episodes + 1,
-                    total_reward=entry.total_reward + reward,
+                    total_reward=_accumulate_reward(entry.total_reward, reward),
                     last_active=time.time(),
                 )
 
@@ -371,6 +451,12 @@ class Registry(RegistryBackend):
                 self.save_lineage(aid)
             self.prune_lineages()
 
+    def save_snapshot(self):
+        """Write registry.json only; lineage copies stay in save()."""
+        with self._lock:
+            data = self.snapshot()
+        self._store.write_snapshot(data)
+
     def lineage_dir(self, agent_id):
         """On-disk lineage record for one agent."""
         return self._store.lineage_dir(agent_id)
@@ -430,6 +516,18 @@ class Registry(RegistryBackend):
                     cp = self._store.remove_checkpoint(entry.checkpoint_path)
                     if cp:
                         removed.append(cp)
+                # A --no-resume start never loaded the snapshot, but the
+                # ladder promises to forget learned weights: also remove the
+                # checkpoints the persisted rows still reference (#1827).
+                for row in self._store.read_snapshot() or []:
+                    if not isinstance(row, dict):
+                        continue
+                    checkpoint = row.get("checkpoint")
+                    if not isinstance(checkpoint, str):
+                        continue
+                    cp = self._store.remove_checkpoint(checkpoint)
+                    if cp:
+                        removed.append(cp)
         return removed
 
     def load(self, path=None):
@@ -447,6 +545,17 @@ class Registry(RegistryBackend):
                     print(
                         f"Warning: {os.path.basename(path)}: skipping malformed "
                         f"agent entry ({e})"
+                    )
+                    continue
+                entry = _drop_escaping_checkpoint(
+                    self._store, entry, os.path.basename(path)
+                )
+                variant = case_variant_of(entry.agent_id, self._agents)
+                if variant is not None:
+                    print(
+                        f"Warning: {os.path.basename(path)}: skipping agent "
+                        f"{entry.agent_id!r}, which differs only by case from "
+                        f"{variant!r}"
                     )
                     continue
                 self._agents[entry.agent_id] = entry

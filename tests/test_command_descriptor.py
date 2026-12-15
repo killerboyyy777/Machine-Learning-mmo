@@ -7,6 +7,8 @@ command. These checks drive it the way dispatch does: registry key to row,
 row to port handler, and the policy helpers that read it.
 """
 
+import asyncio
+import json
 import os
 import sys
 
@@ -55,12 +57,65 @@ def main():
     assert (
         srv._command_ticks_buffs("guild", {"action": "vault", "op": "deposit"}) is True
     )
+    # Read-only subcommands never spend a crafted buff (#1800).
+    for name, msg in (
+        ("arena", {"action": "status"}),
+        ("arena", {"action": "ladder"}),
+        ("freight", {}),
+        ("freight", {"action": "list"}),
+        ("freight", {"action": "quote"}),
+        ("freight", {"action": "status"}),
+        # An empty action falls back to list in the handler.
+        ("freight", {"action": "", "sub": "post"}),
+        ("companion", {}),
+        ("companion", {"action": "status"}),
+        ("companion", {"action": "script", "sub": "show"}),
+    ):
+        assert srv._command_ticks_buffs(name, msg) is False, (name, msg)
+    for name, msg in (
+        ("arena", {"action": "enter"}),
+        ("arena", {"action": "watch"}),
+        ("arena", {"action": "unwatch"}),
+        ("freight", {"action": "post"}),
+        ("freight", {"action": "claim"}),
+        ("freight", {"action": "deliver"}),
+        ("companion", {"action": "adopt"}),
+        ("companion", {"action": "breed_accept"}),
+        ("companion", {"action": "script", "sub": "set"}),
+        ("companion", {"action": "script", "sub": "clear"}),
+    ):
+        assert srv._command_ticks_buffs(name, msg) is True, (name, msg)
     print("COMMAND_DESCRIPTOR_POLICY_OK")
 
     assert srv.bad_string_arg("move", {"dir": 3}) == "dir"
     assert srv.bad_string_arg("move", {"dir": "north"}) is None
     assert srv.bad_string_arg("take", {"item": "gold", "amount": 5}) is None
+    # #2026: item commands declare their item argument.
+    for name in ("buy", "drop"):
+        assert srv.COMMANDS[name].string_args == ("item",), name
+        assert srv.bad_string_arg(name, {"item": 5}) == "item", name
+    assert srv.bad_string_arg("commission_post", {"target": 5}) == "target"
     print("COMMAND_DESCRIPTOR_ARGS_OK")
+
+    # The gap showed as the generic dispatch failure, not a clean refusal.
+    buyer = srv.Player(
+        ws=None, id=97001, name="DescriptorBuyer", logged_in=True, room="market"
+    )
+    srv.players[buyer.id] = buyer
+    srv.add_member(buyer)
+    try:
+        asyncio.run(srv.GamePort(buyer).dispatch("buy", {"item": 5}))
+        replies = [json.loads(row) for row in buyer.outbound]
+    finally:
+        srv.remove_member(buyer)
+        srv.players.pop(buyer.id, None)
+    assert any(
+        "'item' must be a string" in row.get("text", "") for row in replies
+    ), replies
+    assert not any(
+        "failed on that input" in row.get("text", "") for row in replies
+    ), replies
+    print("COMMAND_DESCRIPTOR_DISPATCH_OK")
 
     class Watching:
         arena_spectating = True

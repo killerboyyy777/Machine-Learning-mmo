@@ -33,7 +33,10 @@ by :func:`discover`::
             ...
 """
 
+import hashlib
 import importlib
+import importlib.util
+import math
 import os
 import pkgutil
 import string
@@ -44,6 +47,11 @@ try:
     from ..root_paths import asset_root
 except ImportError:  # flat import as the plugins package
     from root_paths import asset_root
+
+try:
+    from ..child_proc import code_argv
+except ImportError:  # flat import as the plugins package
+    from child_proc import code_argv
 
 REGISTRY = {}  # plugin name -> AgentPlugin subclass
 
@@ -79,7 +87,17 @@ def _apply_type(value, kind):
         matched = isinstance(value, kind)
     except TypeError:
         matched = False
-    return value if matched else kind(value)
+    if matched:
+        return value
+    if kind is bool and isinstance(value, str):
+        # A quoted dashboard string keeps its text, but a bool knob still
+        # reads it the way parse_slot's bare true/false did.
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    return kind(value)
 
 
 class AgentPlugin:
@@ -112,12 +130,26 @@ class AgentPlugin:
             value = config.get(key, spec.get("default"))
             coerce = spec.get("type")
             if value is not None and coerce is not None:
+                if isinstance(value, float) and not math.isfinite(value):
+                    # inf and nan must never reach a numeric knob, and the
+                    # int() conversion would raise OverflowError first.
+                    raise ValueError(
+                        f"bad config {key}={value!r} for plugin "
+                        f"{self.name!r}: must be finite"
+                    )
                 try:
                     value = _apply_type(value, coerce)
-                except (TypeError, ValueError) as e:
+                except (TypeError, ValueError, OverflowError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for plugin " f"{self.name!r}: {e}"
                     ) from e
+                if isinstance(value, float) and not math.isfinite(value):
+                    # A converter can still produce nan or inf from a
+                    # finite input; refuse that too (#1983).
+                    raise ValueError(
+                        f"bad config {key}={value!r} for plugin "
+                        f"{self.name!r}: must be finite"
+                    )
             setattr(self, key, value)
 
     def on_episode_end(self, info):
@@ -175,12 +207,16 @@ class AgentPlugin:
         return lambda obs, aid, mask=None: self.act(obs, aid, mask)
 
 
+class DuplicatePluginError(ValueError):
+    """A drop-in registered a name the registry already holds."""
+
+
 def register(plugin_cls):
     """Class decorator enrolling a plugin under its ``name``."""
     if not plugin_cls.name or plugin_cls.name == "base":
         raise ValueError(f"plugin {plugin_cls} needs a unique name")
     if plugin_cls.name in REGISTRY:
-        raise ValueError(f"duplicate plugin name: {plugin_cls.name!r}")
+        raise DuplicatePluginError(f"duplicate plugin name: {plugin_cls.name!r}")
     REGISTRY[plugin_cls.name] = plugin_cls
     return plugin_cls
 
@@ -195,6 +231,73 @@ def _import_builtins():
             # optional dependency (e.g. torch) missing
 
 
+_DROPIN_PREFIX = "_ml_dropin_"
+
+
+def _dropin_module_name(plugin_dir, mod_name):
+    """Private module name for one drop-in file.
+
+    A bare name resolves to whatever the process already imported, so a
+    drop-in called ``json.py`` used to load the stdlib module and register
+    nothing (#1703). The directory digest keeps same-named files from
+    different plugin directories apart.
+    """
+    digest = hashlib.sha1(os.path.abspath(plugin_dir).encode("utf-8")).hexdigest()[:8]
+    return f"{_DROPIN_PREFIX}{digest}_{mod_name}"
+
+
+def _dropin_target(plugin_dir, mod):
+    """File the loader executes for one pkgutil entry (a package's __init__)."""
+    if mod.ispkg:
+        return os.path.join(plugin_dir, mod.name, "__init__.py")
+    return os.path.join(plugin_dir, f"{mod.name}.py")
+
+
+def _same_file(left, right):
+    if not left or not right:
+        return False
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return os.path.abspath(left) == os.path.abspath(right)
+
+
+def _import_dropin(plugin_dir, mod):
+    """Import one drop-in under a private name, exactly once.
+
+    The file may already have run as a sibling import from another drop-in,
+    under its bare name; executing it again would duplicate module state and
+    trip the duplicate-name refusal (#1703 review). The private name is cached
+    too, so a second discover() is a no-op instead of a second registration
+    (#1705 review).
+    """
+    path = _dropin_target(plugin_dir, mod)
+    name = _dropin_module_name(plugin_dir, mod.name)
+    existing = sys.modules.get(mod.name)
+    if existing is not None and _same_file(getattr(existing, "__file__", None), path):
+        sys.modules.setdefault(name, existing)
+        return
+    if name in sys.modules:
+        return
+    spec = importlib.util.spec_from_file_location(
+        name,
+        path,
+        # A package's __init__ needs its directory as the search location for
+        # its submodules, exactly as a normal package import would set it.
+        submodule_search_locations=[os.path.dirname(path)] if mod.ispkg else None,
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    # A later sibling import of this file reuses it instead of running it a
+    # second time; a real module of the same name (stdlib json) keeps its slot.
+    sys.modules.setdefault(mod.name, module)
+
+
 def discover(plugin_dir=None):
     """Import built-ins plus every ``*.py`` in ``plugin_dir``.
 
@@ -202,9 +305,10 @@ def discover(plugin_dir=None):
     (a broken plugin should fail loudly, not vanish silently)."""
     _import_builtins()
     if plugin_dir:
-        sys.path.insert(0, os.path.abspath(plugin_dir))
-        for mod in pkgutil.iter_modules([os.path.abspath(plugin_dir)]):
-            importlib.import_module(mod.name)
+        plugin_dir = os.path.abspath(plugin_dir)
+        sys.path.insert(0, plugin_dir)
+        for mod in pkgutil.iter_modules([plugin_dir]):
+            _import_dropin(plugin_dir, mod)
     return REGISTRY
 
 
@@ -225,12 +329,17 @@ IMPORT_PROBE_TIMEOUT_S = 10.0
 # anything else that looks itself up in sys.modules needs it there).
 _PROBE_SOURCE = """
 import importlib.util
+import os
 import sys
 
-root, plugin_dir, path, name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+root, plugin_dir, path, name, is_pkg = sys.argv[1:6]
 sys.path.insert(0, root)
 sys.path.insert(0, plugin_dir)
-spec = importlib.util.spec_from_file_location(name, path)
+spec = importlib.util.spec_from_file_location(
+    name,
+    path,
+    submodule_search_locations=[os.path.dirname(path)] if is_pkg == "1" else None,
+)
 module = importlib.util.module_from_spec(spec)
 sys.modules[name] = module
 spec.loader.exec_module(module)
@@ -238,7 +347,7 @@ print("PROBE_OK")
 """
 
 
-def probe_import(path, timeout=None, plugin_dir=None):
+def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
     """Import one plugin file in a child process; None when it imports.
 
     Returns the reason string when it does not: a crash (an exception on
@@ -250,10 +359,17 @@ def probe_import(path, timeout=None, plugin_dir=None):
         plugin_dir = os.path.dirname(path)
     # Same module name the real loader uses, so a file that introspects itself
     # is probed under the name it will actually have.
-    name = os.path.splitext(os.path.basename(path))[0]
+    name = _dropin_module_name(plugin_dir, os.path.splitext(os.path.basename(path))[0])
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", _PROBE_SOURCE, _ROOT, plugin_dir, path, name],
+            code_argv(
+                _PROBE_SOURCE,
+                _ROOT,
+                plugin_dir,
+                path,
+                name,
+                "1" if is_pkg else "0",
+            ),
             capture_output=True,
             text=True,
             timeout=budget,
@@ -389,13 +505,18 @@ def load_plugins(plugin_dir=None):
     if probe_dir:
         sys.path.insert(0, probe_dir)
         for mod in sorted(pkgutil.iter_modules([probe_dir]), key=lambda m: m.name):
-            why = probe_import(
-                os.path.join(probe_dir, f"{mod.name}.py"), plugin_dir=probe_dir
-            )
+            path = _dropin_target(probe_dir, mod)
+            why = probe_import(path, plugin_dir=probe_dir, is_pkg=mod.ispkg)
             if why:
                 rejected.append((mod.name, why))
                 continue
-            importlib.import_module(mod.name)
+            seen = set(REGISTRY)
+            try:
+                _import_dropin(probe_dir, mod)
+            except DuplicatePluginError as exc:
+                for added in [n for n in REGISTRY if n not in seen]:
+                    REGISTRY.pop(added, None)
+                rejected.append((mod.name, str(exc)))
     admitted = []
     for name in [n for n in REGISTRY if n not in before]:
         problems = manifest_problems(REGISTRY[name])
@@ -445,6 +566,19 @@ _TEXT_VALUES = frozenset(
 
 def _coerce_value(text, key=None):
     text = text.strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        # The dashboard sends a typed string as a JSON literal, so a value
+        # such as "true" or "00123" stays that string (#1983). Imported
+        # here: a drop-in named json.py must not shadow it at package import.
+        import json
+
+        try:
+            quoted = json.loads(text)
+        except ValueError:
+            pass
+        else:
+            if isinstance(quoted, str):
+                return quoted
     if key in _TEXT_VALUES:
         # Env keys whose value is text whatever it looks like. Coercing
         # ``env_reward_formula=42`` to int 42 handed compile_formula a
@@ -504,24 +638,53 @@ def _split_params(text):
     Reward formulas (#68) legitimately contain commas -- ``min(a, b)`` --
     and a blind split would shred them into junk slots, so track
     parenthesis depth. Escaped commas (= a literal comma in a config
-    value from the dashboard) are copied through without splitting.
-    Unbalanced parens are passed through un-split rather than rejected
-    here: the formula parser reports that far better than this splitter
-    can (#68).
+    value from the dashboard) are copied through without splitting, and a
+    JSON string literal is opaque: its parens and commas are text, not
+    slot syntax (#2043). Unbalanced parens are passed through un-split
+    rather than rejected here: the formula parser reports that far better
+    than this splitter can (#68).
     """
     out, buf, depth, i = [], [], 0, 0
+    quoted = False
+    json_escape = False
     while i < len(text):
         ch = text[i]
         if ch == "\\" and i + 1 < len(text):
             buf.append(ch)
             buf.append(text[i + 1])
+            if quoted:
+                # Slot escapes hide the JSON-level text of a quoted value:
+                # \\ is one backslash, \X is X or \X. Decode the pair and
+                # feed it to the quote scanner, so a JSON \" (the dashboard
+                # writes it as \\") never closes the literal.
+                pair = text[i + 1]
+                for decoded in pair if pair in "\\,=" else "\\" + pair:
+                    if json_escape:
+                        json_escape = False
+                    elif decoded == "\\":
+                        json_escape = True
+                    elif decoded == '"':
+                        quoted = False
             i += 2
             continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        if ch == "," and depth == 0:
+        if ch == '"':
+            if not quoted:
+                quoted = True
+            elif json_escape:
+                json_escape = False
+            else:
+                quoted = False
+        elif quoted:
+            # A JSON escape covers exactly one character, whatever it is:
+            # \uXXXX and \n must consume it too, or the closing quote looks
+            # escaped and the literal never ends.
+            json_escape = False
+        else:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+        if ch == "," and depth == 0 and not quoted:
             out.append("".join(buf))
             buf = []
             i += 1
@@ -543,7 +706,9 @@ def parse_slot(spec):
     parentheses do not split params, so an ``env_reward_formula`` may use
     ``clamp(0, 1)``. A backslash escapes ``\\``, ``\,`` and ``\=``, so a
     dashboard config value containing a delimiter survives the round trip.
-    Raises ValueError on bad syntax.
+    A value that is a JSON string literal keeps its text instead of being
+    re-inferred as a number or boolean, which is how the dashboard sends a
+    typed string (#1983). Raises ValueError on bad syntax.
     """
     if ":" in spec:
         name, _, rest = spec.partition(":")

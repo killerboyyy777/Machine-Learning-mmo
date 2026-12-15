@@ -21,6 +21,7 @@ from ml.conductor.registry import Registry
 from ml.conductor.supervisor import AgentTask
 from ml.plugins import (
     REGISTRY,
+    AgentPlugin,
     discover,
     get,
     instantiate,
@@ -942,6 +943,46 @@ def _config_converters_1087():
     print("CONFIG_CONVERTERS_OK")
 
 
+def _nonfinite_config_is_refused():
+    """#1983: nan/inf never reach a numeric knob, and a bool stays a bool."""
+    linear = get("linear")
+    for text in ("nan", "inf", "-inf", '"nan"'):
+        value = parse_slot(f"linear:epsilon={text}")["config"]["epsilon"]
+        try:
+            linear(epsilon=value)
+        except ValueError as exc:
+            assert "finite" in str(exc), exc
+        else:
+            raise AssertionError(f"accepted non-finite epsilon {value!r}")
+
+    class Knobs(AgentPlugin):
+        name = "knobs"
+
+        @classmethod
+        def config_schema(cls):
+            return {
+                "count": {"type": int, "default": 1},
+                "flag": {"type": bool, "default": False},
+            }
+
+    for value, wants_finite in (
+        (float("inf"), True),
+        (float("nan"), True),
+        ("inf", False),
+    ):
+        try:
+            Knobs(count=value)
+        except ValueError as exc:
+            if wants_finite:
+                assert "finite" in str(exc), exc
+        else:
+            raise AssertionError(f"accepted non-finite count {value!r}")
+    # A quoted string keeps its text, but a bool knob still reads it.
+    assert Knobs(flag="false").flag is False
+    assert Knobs(flag="true").flag is True
+    print("NONFINITE_CONFIG_OK")
+
+
 def _slot_escapes_177():
     """Dashboard config values may contain the slot grammar's delimiters."""
     encoded = r"linear:msg=hello\, world,eq=a\=b,path=C:\\tmp\\new"
@@ -959,7 +1000,34 @@ def _slot_escapes_177():
     print("SLOT_ESCAPES_OK")
 
 
+def _slot_quoted_delimiters_2043():
+    """A quoted value's parens and commas are text, not slot syntax (#2043)."""
+    slot = parse_slot('probe:k="a(b",n=2')
+    assert slot["config"] == {"k": "a(b", "n": 2}, slot
+    slot = parse_slot('probe:msg="x,y",n=2')
+    assert slot["config"] == {"msg": "x,y", "n": 2}, slot
+    # A quoted formula is a string, not a formula: no paren tracking inside.
+    slot = parse_slot('probe:f="clamp(0, 1",n=2')
+    assert slot["config"] == {"f": "clamp(0, 1", "n": 2}, slot
+    # The dashboard encoder doubles backslashes before the JSON literal, so
+    # a value containing a quote arrives as \\" and must not flip parity.
+    slot = parse_slot(r'probe:k="a\\"b",n=2')
+    assert slot["config"] == {"k": 'a"b', "n": 2}, slot
+    # A hand-written slot-level \" is one escaped quote too.
+    slot = parse_slot(r'probe:k="a\"b",n=2')
+    assert slot["config"] == {"k": 'a"b', "n": 2}, slot
+    # json.dumps escapes non-ASCII and control characters; the escape covers
+    # one character, so the literal still closes after it.
+    slot = parse_slot(r'probe:k="caf\\u00e9",n=2')
+    assert slot["config"] == {"k": "caf\u00e9", "n": 2}, slot
+    slot = parse_slot(r'probe:k="a\\nb",n=2')
+    assert slot["config"] == {"k": "a\nb", "n": 2}, slot
+    print("SLOT_QUOTED_OK")
+
+
 _slot_escapes_177()
+_slot_quoted_delimiters_2043()
+_nonfinite_config_is_refused()
 _manifest_edges_68()
 _config_converters_1087()
 
@@ -1046,5 +1114,80 @@ def _api_version_1487():
     print("PLUGIN_API_VERSION_GATE_OK")
 
 
+def _dropin_namespace_and_duplicates():
+    """#1703/#1705: every drop-in is admitted or rejected, never silently lost."""
+    from ml.plugins import load_plugins
+
+    body = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class {cls}(AgentPlugin):\n"
+        "    name = '{name}'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        # A file named after an already-imported module must still load.
+        with open(os.path.join(tmp, "json.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="ShadowJson", name="shadow_json"))
+        admitted, rejected = load_plugins(tmp)
+        assert "shadow_json" in admitted, (admitted, rejected)
+        assert instantiate("shadow_json").act(None, "x") == 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A duplicate registration is a rejection, not the end of the run.
+        with open(os.path.join(tmp, "mine.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="DupMine", name="linear"))
+        with open(os.path.join(tmp, "partial.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="PartialNew", name="partial_new"))
+            fh.write(body.format(cls="PartialDup", name="linear"))
+        with open(os.path.join(tmp, "good.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="GoodNext", name="good_next"))
+        admitted, rejected = load_plugins(tmp)
+        assert "good_next" in admitted, (admitted, rejected)
+        reasons = dict(rejected)
+        assert "duplicate plugin name" in reasons["mine"], reasons
+        assert "duplicate plugin name" in reasons["partial"], reasons
+        assert "partial_new" not in REGISTRY, "a failed import must roll back"
+        assert REGISTRY["linear"].__name__ != "DupMine", REGISTRY["linear"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A sibling that registers is executed once, whether imported by the
+        # loader or by another drop-in (#1703 review).
+        with open(os.path.join(tmp, "helper.py"), "w", encoding="utf-8") as fh:
+            fh.write(body.format(cls="Helper", name="sibling_helper"))
+        with open(os.path.join(tmp, "main.py"), "w", encoding="utf-8") as fh:
+            fh.write("import helper\n" + body.format(cls="Main", name="sibling_main"))
+        admitted, rejected = load_plugins(tmp)
+        assert sorted(admitted) == ["sibling_helper", "sibling_main"], (
+            admitted,
+            rejected,
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # discover() imports a package entry and stays idempotent (#1705 review).
+        os.makedirs(os.path.join(tmp, "pkgbot"))
+        with open(
+            os.path.join(tmp, "pkgbot", "__init__.py"), "w", encoding="utf-8"
+        ) as fh:
+            fh.write(body.format(cls="PkgBot", name="pkg_bot"))
+        discover(tmp)
+        assert "pkg_bot" in REGISTRY, sorted(REGISTRY)
+        discover(tmp)  # a second pass must not re-register or raise
+    for name in (
+        "shadow_json",
+        "good_next",
+        "sibling_helper",
+        "sibling_main",
+        "pkg_bot",
+    ):
+        REGISTRY.pop(name, None)
+    print("PLUGIN_DROPIN_NAMESPACE_OK")
+
+
 _api_version_1487()
+_dropin_namespace_and_duplicates()
 print("ALL_PLUGINS_OK")

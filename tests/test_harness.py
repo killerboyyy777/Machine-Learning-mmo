@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ sys.path.insert(0, str(REPO))
 
 import harness.bridge as bridge_module  # noqa: E402
 import harness.mcp_stdio as mcp_stdio  # noqa: E402
-from harness.__main__ import _run  # noqa: E402
+from harness.__main__ import _parser, _run, _validate_url  # noqa: E402
 from harness.bridge import (  # noqa: E402
     DRAIN_FRAME_LIMIT,
     RECONNECT_ATTEMPTS,
@@ -116,6 +117,13 @@ class FakeQueueWS:
         if msg.get("cmd") == "move":
             self.push({"type": "room", "id": "fresh"})
             self.push(stats_view())
+        elif msg.get("cmd") == "attack":
+            # A landed hit may answer with combat text alone; a no-op with a
+            # message only (#1771).
+            if msg.get("target") == "noop":
+                self.push({"type": "message", "text": "nothing to hit"})
+            else:
+                self.push({"type": "combat", "text": "You hit the rat for 2."})
         elif msg.get("cmd") in ("rest", "heal", "use"):
             # A successful no-op answers with a message only (#1340).
             self.push({"type": "message", "text": "no-op"})
@@ -426,7 +434,7 @@ async def test_bridge_protocol_mismatch_warns():
 
 
 async def test_run_reports_issued_token_on_failed_login():
-    """#1337: a token issued before a failed handshake must still be shown."""
+    """#1337/#1621: an issued token goes to a 0600 file, never to the log."""
 
     async def handler(ws):
         async for raw in ws:
@@ -445,18 +453,63 @@ async def test_run_reports_issued_token_on_failed_login():
 
     server = await websockets.serve(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
-    args = SimpleNamespace(
-        url=f"ws://127.0.0.1:{port}", name="HarnessTest", connect_timeout=1.0
+    assert (
+        _parser()
+        .parse_args(["--name", "HarnessTest", "--token-file", "tok"])
+        .token_file
+        == "tok"
     )
-    err = io.StringIO()
+    args = SimpleNamespace(
+        url=f"ws://127.0.0.1:{port}",
+        name="HarnessTest",
+        connect_timeout=1.0,
+        token_file=None,
+    )
     try:
-        with contextlib.redirect_stderr(err):
-            code = await _run(args, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = await _run(args, None)
+            assert code == 2, code
+            assert "tok-before-failure" not in err.getvalue(), err.getvalue()
+            assert "issued a login token" in err.getvalue(), err.getvalue()
+
+            # A looser pre-existing destination ends up 0600.
+            token_path = os.path.join(tmp, "issued.token")
+            with open(token_path, "w", encoding="utf-8") as fh:
+                fh.write("stale")
+            if os.name != "nt":
+                os.chmod(token_path, 0o644)
+            args.token_file = token_path
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = await _run(args, None)
+            assert code == 2, code
+            assert "tok-before-failure" not in err.getvalue(), err.getvalue()
+            assert "saved it to" in err.getvalue(), err.getvalue()
+            with open(token_path, encoding="utf-8") as fh:
+                assert fh.read().strip() == "tok-before-failure"
+            if os.name != "nt":
+                assert stat.S_IMODE(os.stat(token_path).st_mode) == 0o600
+
+            # An unwritable token path is reported and does not hide the login
+            # error or skip the close.
+            blocker = os.path.join(tmp, "blocker")
+            with open(blocker, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            args.token_file = os.path.join(blocker, "token")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = await _run(args, None)
+            assert code == 2, code
+            assert (
+                "could not save the issued login token" in err.getvalue()
+            ), err.getvalue()
+            assert "login failed" in err.getvalue(), err.getvalue()
+            assert "tok-before-failure" not in err.getvalue(), err.getvalue()
     finally:
         server.close()
         await server.wait_closed()
-    assert code == 2, code
-    assert "tok-before-failure" in err.getvalue(), err.getvalue()
     print("HARNESS_ISSUED_TOKEN_FAILURE_OK")
 
 
@@ -579,6 +632,21 @@ async def test_mcp_noop_message_settles():
     print("HARNESS_MCP_NOOP_OK")
 
 
+async def test_mcp_attack_combat_settles():
+    """#1771: an attack answered by combat or a message alone must settle."""
+    bridge = GameBridge("ws://127.0.0.1:1", "CombatTest", command_timeout=0.5)
+    bridge._ws = FakeQueueWS()
+    server = McpServer(bridge)
+    for target, kind in (("rat", "combat"), ("noop", "message")):
+        result = await server._tools_call(
+            {"name": "game_attack", "arguments": {"target": target}}
+        )
+        assert result["isError"] is False, (target, result)
+        payload = json.loads(result["content"][0]["text"])
+        assert any(row["type"] == kind for row in payload["events"]), payload
+    print("HARNESS_MCP_ATTACK_SETTLES_OK")
+
+
 async def test_mcp_stdio_batch_and_resource_errors():
     """#1342/#1343/#1618: batch gating and the missing-resource error code."""
     server = McpServer(bridge=None)
@@ -621,7 +689,8 @@ async def test_mcp_stdio_batch_and_resource_errors():
     assert empty["error"]["code"] == -32600, empty
 
     # #1624: only string, number or null ids are valid JSON-RPC ids.
-    for bad_id in ({"nested": True}, [1], True):
+    # #1721: a float id that overflowed to infinity is not JSON either.
+    for bad_id in ({"nested": True}, [1], True, float("inf"), float("nan")):
         reply = await server._handle({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
         assert reply == {
             "jsonrpc": "2.0",
@@ -662,30 +731,32 @@ async def test_mcp_stdio_batch_and_resource_errors():
     print("HARNESS_MCP_BATCH_RESOURCE_OK")
 
 
+async def _stdio_replies(stdin, cap):
+    saved_in, saved_out = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = stdin, io.StringIO()
+    try:
+        with patch.object(mcp_stdio, "MAX_LINE_BYTES", cap):
+            await McpServer(None).serve()
+        return [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
+    finally:
+        sys.stdin, sys.stdout = saved_in, saved_out
+
+
+def _pipe_stdin(payload):
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, payload)
+    os.close(write_fd)
+    return SimpleNamespace(buffer=os.fdopen(read_fd, "rb"))
+
+
 async def test_mcp_stdio_caps_stdin_line():
     """#1625: an oversized stdin line is dropped and answered -32700."""
     valid = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
     payload = b"x" * 128 + b"\n" + (json.dumps(valid) + "\n").encode()
 
-    async def replies(stdin):
-        saved_in, saved_out = sys.stdin, sys.stdout
-        sys.stdin, sys.stdout = stdin, io.StringIO()
-        try:
-            with patch.object(mcp_stdio, "MAX_LINE_BYTES", 64):
-                await McpServer(None).serve()
-            return [json.loads(line) for line in sys.stdout.getvalue().splitlines()]
-        finally:
-            sys.stdin, sys.stdout = saved_in, saved_out
-
-    for stdin in (_FakeStdin(payload, "utf-8", "strict"), None):
-        if stdin is None:
-            read_fd, write_fd = os.pipe()
-            os.write(write_fd, payload)
-            os.close(write_fd)
-            stdin = SimpleNamespace(buffer=os.fdopen(read_fd, "rb"))
-        got = await replies(stdin)
-        if getattr(stdin, "buffer", None) is not None:
-            stdin.buffer.close()
+    for stdin in (_FakeStdin(payload, "utf-8", "strict"), _pipe_stdin(payload)):
+        got = await _stdio_replies(stdin, 64)
+        stdin.buffer.close()
         assert got == [
             {
                 "jsonrpc": "2.0",
@@ -695,6 +766,31 @@ async def test_mcp_stdio_caps_stdin_line():
             {"jsonrpc": "2.0", "id": 7, "result": {}},
         ], got
     print("HARNESS_STDIO_LINE_CAP_OK")
+
+
+async def test_mcp_stdio_line_cap_parity():
+    """#1773: both stdin paths agree at, and one past, the cap."""
+    valid = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+    line = json.dumps(valid).encode()
+    assert len(line) < 64, len(line)
+    parse_error = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "parse error"},
+    }
+    cases = (
+        (
+            line + b" " * (64 - len(line)) + b"\n",
+            [{"jsonrpc": "2.0", "id": 7, "result": {}}],
+        ),
+        (b"x" * 65 + b"\n", [parse_error]),
+    )
+    for payload, expected in cases:
+        for stdin in (_FakeStdin(payload, "utf-8", "strict"), _pipe_stdin(payload)):
+            got = await _stdio_replies(stdin, 64)
+            stdin.buffer.close()
+            assert got == expected, (payload[:8], got)
+    print("HARNESS_STDIO_CAP_PARITY_OK")
 
 
 async def test_mcp_stdio_shutdown_does_not_wait_for_stdin():
@@ -742,6 +838,37 @@ async def test_mcp_stdio_shutdown_does_not_wait_for_stdin():
     print("HARNESS_STDIO_SHUTDOWN_OK")
 
 
+def test_url_validation_errors():
+    """#1711: a structurally bad --url is a usage error, not a traceback."""
+    parser = _parser()
+    for bad in ("ws://127.0.0.1:99999", "ws://127.0.0.1:-1", "ws://[::1"):
+        try:
+            _validate_url(parser, bad, False)
+        except SystemExit as exc:
+            assert exc.code == 2, (bad, exc.code)
+        else:
+            raise AssertionError(f"{bad} accepted")
+    _validate_url(parser, "ws://127.0.0.1:8765", False)
+    print("HARNESS_URL_VALIDATION_OK")
+
+
+def test_connect_timeout_validation():
+    """#1772: a non-finite --connect-timeout is a usage error, not a crash."""
+    parser = _parser()
+    for bad in ("nan", "inf", "-inf", "0", "-1"):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                parser.parse_args(["--name", "X", "--connect-timeout", bad])
+        except SystemExit as exc:
+            assert exc.code == 2, (bad, exc.code)
+            continue
+        raise AssertionError(f"{bad} accepted")
+    args = parser.parse_args(["--name", "X", "--connect-timeout", "2.5"])
+    assert args.connect_timeout == 2.5
+    print("HARNESS_CONNECT_TIMEOUT_OK")
+
+
 async def main():
     await test_bridge_recursion_frame()
     await test_bridge_backlog()
@@ -750,14 +877,18 @@ async def main():
     await test_bridge_reconnect_bounded()
     await test_bridge_keeps_issued_token()
     test_bridge_protocol_version_is_shared()
+    test_url_validation_errors()
+    test_connect_timeout_validation()
     test_bridge_import_has_no_server_side_effects()
     await test_bridge_protocol_mismatch_warns()
     await test_run_reports_issued_token_on_failed_login()
     await test_bridge_reconnect_waits_for_fresh_state()
     await test_mcp_stdio_reads_utf8()
     await test_mcp_noop_message_settles()
+    await test_mcp_attack_combat_settles()
     await test_mcp_stdio_batch_and_resource_errors()
     await test_mcp_stdio_caps_stdin_line()
+    await test_mcp_stdio_line_cap_parity()
     await test_mcp_stdio_shutdown_does_not_wait_for_stdin()
     seen = []
     current = {"room": "town_square"}

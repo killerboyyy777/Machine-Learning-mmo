@@ -150,6 +150,12 @@ class TorchFarm:
             )
             if resumed is not None:
                 self.steps, self.last_save_step = resumed
+        # Only rank 0 can read the sidecar, so its counters are shared like
+        # the rest of the resume view: a rank with a smaller budget stops
+        # first and leaves the peer blocked in the next collective (#1732).
+        self.steps, self.last_save_step = self.dist.broadcast_counters(
+            self.steps, self.last_save_step
+        )
         # Spawn spread (#417): round-robin over the safe room pool so the
         # farm does not train 16 identical first observations. Computed once
         # (world.json is static for a process) and reported in the banner.
@@ -174,7 +180,16 @@ class TorchFarm:
             self.last_best_score = reduced
             self.agent.best_score = reduced
             if self.dist.should_write_checkpoints:
-                self.agent.save_weights(self.args.best_weights)
+                try:
+                    self.agent.save_weights(self.args.best_weights)
+                except PermissionError as e:
+                    # A reader holds the file open on Windows. The primary
+                    # checkpoint still carries this state at the next
+                    # boundary, so log and keep training (#2017).
+                    print(
+                        f"[torch-farm] best checkpoint skipped: {e}",
+                        flush=True,
+                    )
 
     def _distributed_sync(self, module, zero=False):
         reduced = self.sync.sync(module, zero=zero, best=self.pending_best)
@@ -244,6 +259,7 @@ class TorchFarm:
         if not _dist(self).should_write_checkpoints:
             return
         saved_steps = self.steps
+        saved_model_steps = getattr(self.agent, "t_step", None)
         self.agent.save_weights(self.args.weights)
         self.last_save_step = saved_steps
 
@@ -252,7 +268,9 @@ class TorchFarm:
         # is captured before the await: runners keep advancing self.steps
         # while this thread runs, but the file describes saved weights.
         def _write_state():
-            checkpoint.write_farm_state(self.args.weights, saved_steps)
+            checkpoint.write_farm_state(
+                self.args.weights, saved_steps, saved_model_steps
+            )
             self._sample_run(saved_steps)
 
         await asyncio.to_thread(_write_state)
@@ -305,6 +323,9 @@ class Runner:
         # summary, which silently deflated the shared step rate.
         self.reset_retries = 0
         self.last_error = None
+        # Set when the farm asked to stop during a reset: the runner then
+        # returns None, which a result alone cannot tell from a clean finish.
+        self.stopped = False
 
     def log_retry(self, attempt, delay, error):
         self.reset_retries += 1
@@ -347,6 +368,7 @@ class Runner:
         except CONNECTION_ERRORS:
             if not self.farm.should_stop():
                 raise
+            self.stopped = True
             return False
         return True
 
@@ -442,8 +464,30 @@ class Runner:
                         self.farm.last_best_score = self.score
                         self.farm.agent.best_score = self.score
                         if _dist(self.farm).should_write_checkpoints:
-                            self.farm.agent.save_weights(self.farm.args.best_weights)
-                await self.farm.checkpoint()
+                            try:
+                                self.farm.agent.save_weights(
+                                    self.farm.args.best_weights
+                                )
+                            except PermissionError as e:
+                                # A reader holds the file open on Windows. The
+                                # primary checkpoint still carries this state
+                                # at the next boundary, so keep training
+                                # (#2017).
+                                print(
+                                    f"[torch-farm] {self.name}: best checkpoint "
+                                    f"skipped: {e}",
+                                    flush=True,
+                                )
+                try:
+                    await self.farm.checkpoint()
+                except PermissionError as e:
+                    # Same open-reader race for the boundary save. The weights
+                    # on disk are the last good ones, so skip this boundary
+                    # and keep the runners alive (#2017).
+                    print(
+                        f"[torch-farm] {self.name}: checkpoint skipped: {e}",
+                        flush=True,
+                    )
 
                 if done:
                     if not await self._reset_or_stop():
@@ -570,10 +614,19 @@ async def main_async(args):
         # both surface as exceptions here, and counting them would deflate
         # runners_alive on every clean Ctrl-C or step-limit exit (#420).
         crashed = [r for r in results if _is_crash(r)]
-        stopped = sum(1 for r in results if _is_stop(r))
+        # A runner that ended on a stop path is not alive either: counting
+        # only crashes overstated a farm that lost half its runners (#1613).
+        # A stop-path exit returns None, which the result alone cannot tell
+        # from a clean finish, so the runner's own flag counts too.
+        stopped = sum(
+            1
+            for runner, result in zip(farm.runners, results, strict=False)
+            if _is_stop(result) or getattr(runner, "stopped", False)
+        )
+        runners_alive = len(results) - len(crashed) - stopped
         print(
             f"[torch-farm] finished: total_steps={farm.steps} "
-            f"runners_alive={len(farm.runners) - len(crashed)} "
+            f"runners_alive={runners_alive} "
             f"crashed={len(crashed)} stopped={stopped}"
         )
         for runner, result in zip(farm.runners, results, strict=False):
@@ -596,7 +649,7 @@ async def main_async(args):
                     if farm.last_best_score == float("-inf")
                     else farm.last_best_score
                 ),
-                runners_alive=len(farm.runners) - len(crashed),
+                runners_alive=runners_alive,
                 crashed=len(crashed),
                 stopped=stopped,
             )
@@ -766,16 +819,10 @@ def parse_args():
             compile_formula(args.reward_formula)
         except RewardFormulaError as e:
             parser.error(f"--reward-formula: {e}")
-    here = os.path.dirname(os.path.abspath(__file__))
-    args.weights = (
-        os.path.abspath(args.weights)
-        if args.weights
-        else os.path.join(here, checkpoint.FARM_WEIGHTS_NAME)
-    )
+    farm_weights, farm_best = checkpoint.default_farm_paths()
+    args.weights = os.path.abspath(args.weights) if args.weights else farm_weights
     args.best_weights = (
-        os.path.abspath(args.best_weights)
-        if args.best_weights
-        else os.path.join(here, checkpoint.FARM_BEST_NAME)
+        os.path.abspath(args.best_weights) if args.best_weights else farm_best
     )
     # Seed before any network is built: torch_farm constructs the shared DQN
     # from args, so seeding after main_async would be one init too late.

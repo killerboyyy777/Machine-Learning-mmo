@@ -60,6 +60,13 @@ def linear_bad_checkpoint_check(folder):
             "bias": [0, 0],
             "training_steps": "not-an-int",
         },
+        {
+            "weights": [[0, 0, 0], [0, 0, 0]],
+            "bias": [0, 0],
+            # Epsilon decay divides this by the decay length, and an int
+            # beyond float precision overflows the division (#2046).
+            "training_steps": 10**400,
+        },
         [],
     ]
     for data in cases:
@@ -73,6 +80,20 @@ def linear_bad_checkpoint_check(folder):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("{")
     assert not LinearQAgent(3, 2).load(path)
+
+    # The bound is exclusive and exact: 2**53 loads, one more is refused.
+    from ml_client import MAX_TRAINING_STEPS
+
+    for steps, expected in (
+        (MAX_TRAINING_STEPS, True),
+        (MAX_TRAINING_STEPS + 1, False),
+    ):
+        bounded = LinearQAgent(3, 2)
+        bounded.training_steps = steps
+        bounded.save(path)
+        reloaded = LinearQAgent(3, 2)
+        assert reloaded.load(path) is expected, steps
+        assert reloaded.training_steps == (steps if expected else 0), steps
     print("LINEAR_BAD_CHECKPOINT_OK")
 
 
@@ -279,6 +300,15 @@ def torch_transactional_load_check(folder):
     torch.save(dict(good, training_steps="not-an-int"), bad_meta)
     assert not agent.load_weights(bad_meta)
     _assert_torch_state_equal(agent, before)
+
+    # A saved negative variance is refused, not loaded into a later crash.
+    for bad_value in (-1.0, float("nan"), float("inf")):
+        bad_rnd = os.path.join(folder, f"transactional-bad-rnd-{bad_value}.pt")
+        torch.save(dict(good, rnd_var=bad_value), bad_rnd)
+        assert agent.load_weights(bad_rnd)
+        assert agent._rnd_var == 1.0, (bad_value, agent._rnd_var)
+        assert isinstance(agent.rnd_bonus([0.0] * OBS_SIZE), float)
+    print("TORCH_BAD_RND_VAR_OK")
     print("TORCH_TRANSACTIONAL_LOAD_OK")
 
 
@@ -367,6 +397,24 @@ def runlog_check(folder):
     # A directory with no manifest is skipped, not allowed to break the tab.
     os.makedirs(os.path.join(root, "20260101-999999", "junk"), exist_ok=True)
     assert len(runlog.list_runs(root)) == len(ids)
+
+    # One deeply nested file is skipped like a torn line, not allowed to blank
+    # the whole Runs tab (#2042).
+    deep_id = "20260101-000000"
+    deep_root = os.path.join(root, deep_id)
+    os.makedirs(deep_root, exist_ok=True)
+    nested = "[" * 100000 + "]" * 100000
+    with open(os.path.join(deep_root, "run.json"), "w", encoding="utf-8") as fh:
+        fh.write(nested)
+    assert runlog.read_run(root, deep_id) is None
+    with open(os.path.join(deep_root, "metrics.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(nested + "\n")
+    assert runlog.read_samples(root, deep_id) == []
+    # json accepts deeper nesting than the sanitizer walks: that one line is
+    # dropped and the rest of the series survives (#2042).
+    with open(os.path.join(root, rid, "metrics.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write("[" * 5000 + "]" * 5000 + "\n")
+    assert len(runlog.runs_payload(root=root, ids=[rid])["series"][rid]) == 2
     print("RUNLOG_OK")
 
 

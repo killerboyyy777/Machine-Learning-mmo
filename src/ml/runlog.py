@@ -21,6 +21,7 @@ both trainers can import it without torch.
 """
 
 import json
+import math
 import os
 import random
 import re
@@ -29,8 +30,10 @@ import uuid
 from urllib.parse import parse_qsl
 
 try:
+    from .root_paths import data_dir as _data_dir
     from .root_paths import repo_root as _find_repo_root
 except ImportError:  # flat import from server and trainers
+    from root_paths import data_dir as _data_dir
     from root_paths import repo_root as _find_repo_root
 
 RUNS_DIRNAME = "runs"
@@ -80,7 +83,13 @@ def repo_root():
 
 
 def default_root():
-    return os.path.join(repo_root(), RUNS_DIRNAME)
+    """Where run records live: the mutable data dir, never the package.
+
+    On a wheel install repo_root() falls back to site-packages, so a pip
+    upgrade would delete the history and a read-only install would make
+    start_run fail at trainer startup (#1932, #2041).
+    """
+    return os.path.join(_data_dir(), RUNS_DIRNAME)
 
 
 def field_tokens(field):
@@ -101,12 +110,29 @@ def _utc(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch)) if epoch else ""
 
 
+def _finite(value):
+    """Replace non-finite floats with None, recursively.
+
+    NaN and Infinity are Python json extensions: the writer emits them and
+    the browser's JSON.parse rejects the whole document, so one bad metric
+    hid every run from the Runs tab (#1702). The sample log keeps the raw
+    value for the loss gate; only the manifest is sanitized.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
+
+
 def _atomic_write_json(path, obj):
     # Same tmp+os.replace dance as scores.json and the DQN checkpoint: a
     # dashboard read must never catch a half-written manifest.
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, indent=2, sort_keys=True)
+        json.dump(_finite(obj), fh, indent=2, sort_keys=True, allow_nan=False)
     os.replace(tmp, path)
 
 
@@ -361,8 +387,11 @@ def read_run(root, run_id):
         return None
     try:
         with open(os.path.join(root, run_id, MANIFEST_NAME), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+            # A manifest written before #1702 may still hold NaN/Infinity;
+            # sanitize on read so one old file cannot break the Runs tab.
+            return _finite(json.load(fh))
+    except (OSError, ValueError, RecursionError):
+        # Deeply nested JSON is one bad file, skipped like a torn line (#2042).
         return None
 
 
@@ -378,10 +407,25 @@ def read_samples(root, run_id):
                     continue
                 try:
                     out.append(json.loads(line))
-                except ValueError:
-                    continue  # a torn final line from a killed writer
+                except (ValueError, RecursionError):
+                    continue  # a torn final line or a deeply nested one
     except OSError:
         return []
+    return out
+
+
+def _finite_samples(samples):
+    """Sanitize samples, dropping only the ones the walk cannot handle.
+
+    json.loads accepts deeper nesting than _finite can walk, so a line that
+    survives the reader can still raise here (#2042).
+    """
+    out = []
+    for sample in samples:
+        try:
+            out.append(_finite(sample))
+        except RecursionError:
+            continue
     return out
 
 
@@ -522,5 +566,7 @@ def runs_payload(root=None, ids=None):
         # Re-validated and re-capped here as well: a direct caller must not be
         # able to skip the checks parse_run_ids does for a query string.
         wanted = [i for i in ids if valid_run_id(i)][:MAX_RUN_IDS]
-        payload["series"] = {i: read_samples(root, i) for i in wanted}
+        # The samples stay raw on disk for the loss gate; the copy that goes
+        # to the browser is sanitized like the manifest (#1702).
+        payload["series"] = {i: _finite_samples(read_samples(root, i)) for i in wanted}
     return payload

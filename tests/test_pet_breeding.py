@@ -493,6 +493,37 @@ def test_journal_both_write_orders():
             _restore_journal(saved)
 
 
+def test_breeding_commit_uses_store_policy():
+    """A breed saves through the stores, so the window and on_saved hold (#1586)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        saved_rotation = srv._last_scores_backup_rotation
+        real_on_saved = srv._SCORES_STORE.adapter.on_saved
+        on_saved_calls = []
+        first = _player("StoreBreedA", 93500, 200)
+        second = _player("StoreBreedB", 93501, 200)
+        try:
+            assert srv.save_scores()
+            assert srv.save_companions()
+            srv._last_scores_backup_rotation = time.time()
+            assert not os.path.exists(srv.SCORES_FILE + ".1")
+            srv._SCORES_STORE.adapter.on_saved = lambda: on_saved_calls.append(1)
+            _pet(first)
+            _pet(second, hp=16)
+            _offer(first, second)
+            assert _accept(second, _offer_id())["type"] == "message"
+            assert not os.path.exists(
+                srv.SCORES_FILE + ".1"
+            ), "a breed rotated the scores backup inside the window"
+            assert on_saved_calls, "the breeding commit skipped on_saved"
+        finally:
+            srv._SCORES_STORE.adapter.on_saved = real_on_saved
+            srv._last_scores_backup_rotation = saved_rotation
+            _clear(first, second)
+            _restore_journal(saved)
+    print("BREED_STORE_POLICY_OK")
+
+
 def test_journal_one_sided_failure_and_recovery():
     for failed_path in ("scores", "companions"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -966,6 +997,42 @@ def test_lineage_snapshot():
     print("LINEAGE_SNAPSHOT_OK")
 
 
+def test_newest_treasury_survives_pruning():
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        try:
+
+            def entry(eid, state, created, treasury):
+                return {
+                    "id": eid,
+                    "state": state,
+                    "created_at": created,
+                    "sender": "alice",
+                    "target": "bob",
+                    "sender_cost": 1,
+                    "target_cost": 1,
+                    "treasury": {
+                        "tax_treasury": treasury,
+                        "tax_collected_lifetime": treasury,
+                        "tax_sunk_lifetime": 0.0,
+                    },
+                    "child": {"species": "wolf", "breed_tx": eid},
+                }
+
+            entries = [
+                entry(f"p{i}", "pending", float(i), 100.0 + i) for i in range(16)
+            ]
+            entries.append(entry("newest-done", "done", 100.0, 9999.0))
+            assert srv._write_breeding_journal(entries)
+            journal = srv._load_breeding_journal()
+            assert any(row["id"] == "newest-done" for row in journal), journal
+            newest = srv._newest_breeding_treasury(journal)
+            assert newest["tax_treasury"] == 9999.0, newest
+            print("BREED_NEWEST_TREASURY_OK")
+        finally:
+            _restore_journal(saved)
+
+
 def test_lineage_survives_journal_compaction():
     with tempfile.TemporaryDirectory() as tmp:
         saved = _isolate_journal(tmp)
@@ -1246,12 +1313,14 @@ def main():
             test_traits_drive_passives()
             test_version_migration_and_reload()
             test_journal_both_write_orders()
+            test_breeding_commit_uses_store_policy()
             test_journal_one_sided_failure_and_recovery()
             test_startup_reconciliation_restores_treasury()
             test_blocked_state_files_keep_their_bytes()
             test_pending_entries_survive_the_bound()
             test_breeding_keeps_world_rng_and_replays()
             test_later_done_breed_keeps_treasury_after_replay()
+            test_newest_treasury_survives_pruning()
             test_lineage_snapshot()
             test_lineage_survives_journal_compaction()
             test_lineage_uses_entry_time_order()

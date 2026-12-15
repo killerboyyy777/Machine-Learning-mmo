@@ -446,6 +446,56 @@ async def main():
             assert srv._guild_for_member(reed.name) is srv._guild_for_name("Beta")
             srv._pending_guild_invites.clear()
             print("BARE_JOIN_OK")
+
+            # --- a disband is not undone by its own backup recovery (#1885)
+            beta = record("Beta")
+            beta["vault_gold"] = 100
+            beta["vault_items"] = ["torch"]
+            assert srv.save_guilds()
+            assert srv.save_guilds()
+            purse = moss.gold
+            await srv.cmd_guild(moss, {"action": "disband"})
+            assert record("Beta") is None
+            assert moss.gold == purse + 100, moss.gold
+            with open(srv.GUILDS_FILE, "w", encoding="utf-8") as handle:
+                handle.write("{")
+            srv.GUILDS, srv.GUILD_TOMBSTONES = srv.load_guilds()
+            srv._rebuild_guild_index()
+            assert record("Beta") is None, "a disbanded guild came back from .1"
+            await srv.cmd_guild(moss, {"action": "disband"})
+            assert moss.gold == purse + 100, "the vault was paid twice"
+            print("DISBAND_BACKUP_RECOVERY_OK")
+
+            # The same when the first save after the disband fails: the save
+            # loop's retry rotates the pre-disband copy into .1, and a later
+            # recovery must not pay the vault again (#1885).
+            await srv.cmd_guild(moss, {"action": "create", "name": "Gamma"})
+            gamma = record("Gamma")
+            gamma["vault_gold"] = 50
+            assert srv.save_guilds()
+            assert srv.save_guilds()
+            purse = moss.gold
+            real_save = srv.save_guilds
+            calls = {"n": 0}
+
+            def flaky(path=None):
+                calls["n"] += 1
+                return False if calls["n"] == 1 else real_save(path)
+
+            srv.save_guilds = flaky
+            try:
+                await srv.cmd_guild(moss, {"action": "disband"})
+            finally:
+                srv.save_guilds = real_save
+            assert record("Gamma") is None
+            assert moss.gold == purse + 50, moss.gold
+            assert srv.save_guilds(), "the retry save must land"
+            with open(srv.GUILDS_FILE, "w", encoding="utf-8") as handle:
+                handle.write("{")
+            srv.GUILDS, srv.GUILD_TOMBSTONES = srv.load_guilds()
+            srv._rebuild_guild_index()
+            assert record("Gamma") is None, "a disbanded guild came back from .1"
+            print("DISBAND_RETRY_BACKUP_RECOVERY_OK")
         finally:
             for pl in players:
                 unplayer(pl)

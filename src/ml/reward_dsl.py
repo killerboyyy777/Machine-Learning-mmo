@@ -319,6 +319,8 @@ class RewardFormula:
     def evaluate(self, signals):
         try:
             return _evaluate(self.tree, signals, self.text)
+        except RewardFormulaError:
+            raise
         except ZeroDivisionError:
             # A non-coder will divide by a count that is legitimately zero
             # (an empty party, no deaths yet). Zeroing the formula and
@@ -326,6 +328,36 @@ class RewardFormula:
             # lets the caller see it happened rather than guessing.
             self.zero_divisions += 1
             return 0.0
+        except (OverflowError, ValueError) as e:
+            # floor(inf) and ceil(nan) raise from the int conversion in the
+            # function table. Report them as this module's error instead of
+            # leaking a bare arithmetic exception (#1897).
+            raise RewardFormulaError(
+                self.text, None, f"cannot evaluate: {type(e).__name__}: {e}"
+            ) from e
+
+
+def _tree_depth(node):
+    """Longest path from the root, iteratively.
+
+    A flat chain like 1+1+1+... is as deep as it is long, so the parser's
+    nesting bound alone cannot see it (#1783).
+    """
+    depth = 0
+    stack = [(node, 1)]
+    while stack:
+        current, level = stack.pop()
+        depth = max(depth, level)
+        kind = current[0]
+        if kind == "bin":
+            stack.append((current[2], level + 1))
+            stack.append((current[3], level + 1))
+        elif kind in ("neg", "pos"):
+            stack.append((current[1], level + 1))
+        elif kind == "call":
+            for arg in current[2]:
+                stack.append((arg, level + 1))
+    return depth
 
 
 def compile_formula(text):
@@ -339,6 +371,13 @@ def compile_formula(text):
     stripped = text.strip()
     parser = _Parser(_tokenize(stripped), stripped)
     tree = parser.parse()
+    depth = _tree_depth(tree)
+    if depth > MAX_NESTING:
+        raise RewardFormulaError(
+            stripped,
+            None,
+            f"formula nests {depth} levels (max {MAX_NESTING})",
+        )
     unknown = sorted(n for n in parser.used if n not in SIGNALS)
     if unknown:
         near = _closest(unknown[0], list(SIGNALS))

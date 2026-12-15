@@ -190,6 +190,14 @@ _bot = ml_botfarm.BotRunner(
 assert _bot.fitness() is None, "an empty window must not divide by zero"
 print("BOTFARM_CLI_GUARDS_OK")
 
+# --- #2047: --scripted accepts every policy in the registry ---
+
+for _name in ml_botfarm.SCRIPTED_NAMES:
+    assert _botfarm_parse(["--scripted", _name]).scripted == _name, _name
+assert _botfarm_parse(["--scripted", "mixed"]).scripted == "mixed"
+assert _botfarm_parse([]).scripted == "none"
+print("BOTFARM_SCRIPTED_CHOICES_OK")
+
 # --- #1002: TextMMOEnv.step is an integer-index contract, not a bool one ---
 
 
@@ -553,6 +561,10 @@ if HAVE_TORCH:
                     raise PermissionError(13, "weights file held open")
                 if mode == "clean":
                     return
+                if mode == "stopped":
+                    # The reset path exits None when the farm is stopping.
+                    self.stopped = True
+                    return
                 if mode == "steps":
                     self.farm.steps = self.farm.args.steps
                     return
@@ -600,13 +612,23 @@ if HAVE_TORCH:
         assert _record.kwargs["crashed"] == 1, _record.kwargs
         # The two peers were cancelled by the crash, not left running.
         assert _record.kwargs["stopped"] == 2, _record.kwargs
+        assert _record.kwargs["runners_alive"] == 0, _record.kwargs
     print("TORCHFARM_OSERROR_EXIT_OK")
+
+    # #1613: a runner that exits None from the stop path is not alive.
+    _code, _record = asyncio.run(_run_main("stopped", 0))
+    assert _code == 0, _code
+    assert _record.kwargs["stopped"] == 3, _record.kwargs
+    assert _record.kwargs["runners_alive"] == 0, _record.kwargs
+    print("TORCHFARM_STOPPED_EXIT_OK")
 
     for _mode, _steps in (("clean", 0), ("clean", 10), ("steps", 1)):
         _code, _record = asyncio.run(_run_main(_mode, _steps))
         assert _code == 0, (_mode, _steps, _code)
         assert _record.status == "finished", _record.status
         assert _record.kwargs["crashed"] == 0, _record.kwargs
+        # No runner ended on a stop path either: all three are healthy.
+        assert _record.kwargs["runners_alive"] == 3, _record.kwargs
     print("TORCHFARM_CLEAN_EXIT_OK")
 
 # --- #1001: standalone DQN trainer CLI guards (torch-gated) ---
@@ -713,5 +735,22 @@ if HAVE_TORCH:
         _group_args = torch_farm.parse_args()
     assert _group_args.her is True and _group_args.her_social is True
     print("TORCH_NUMERIC_CLI_GUARDS_OK")
+
+# --- #1735: eval.py's usage block must name a command that runs from root ---
+_eval_path = os.path.join(ROOT, "torch_agents", "eval.py")
+with open(_eval_path, encoding="utf-8") as _fh:
+    _eval_doc = _fh.read().split('"""')[1]
+_eval_examples = [
+    _line.strip()
+    for _line in _eval_doc.splitlines()
+    if _line.strip().startswith("python ") and "eval" in _line
+]
+assert _eval_examples, "eval.py documents no command"
+for _example in _eval_examples:
+    assert _example.startswith("python src/torch_agents/eval.py "), _example
+    assert os.path.exists(
+        os.path.join(os.path.dirname(ROOT), "src", "torch_agents", "eval.py")
+    )
+print("EVAL_DOC_COMMAND_OK")
 
 print("ALL_ML_CLI_GUARDS_OK")

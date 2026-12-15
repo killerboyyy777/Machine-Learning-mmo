@@ -114,8 +114,21 @@ def test_policy_worker_is_daemon_and_not_atexit_registered():
     print("POLICY_EXIT_DAEMON_OK")
 
 
+def test_system_exit_policy_does_not_end_the_conductor():
+    # #1706: a policy calling sys.exit() is a plugin fault: the agent dies
+    # and the conductor still reaches its own stop. Code 0 and a string
+    # message share the handler with a nonzero code.
+    for code in ("3", "0", '"boom"'):
+        proc, elapsed = _run_child(f"    sys.exit({code})")
+        assert proc.returncode == 0, (code, proc.stdout, proc.stderr)
+        assert "CHILD_DONE" in proc.stdout, (code, proc.stdout)
+        assert elapsed < 10, elapsed
+    print("POLICY_EXIT_SYSTEM_EXIT_OK")
+
+
 if __name__ == "__main__":
     test_wedged_policy_does_not_hold_the_interpreter_open()
     test_healthy_policy_child_still_completes()
     test_policy_worker_is_daemon_and_not_atexit_registered()
+    test_system_exit_policy_does_not_end_the_conductor()
     print("ALL_POLICY_EXIT_OK")

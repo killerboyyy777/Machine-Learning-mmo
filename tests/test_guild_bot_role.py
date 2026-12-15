@@ -20,6 +20,8 @@ from ml.ml_env import (
     GUILD_RESERVE_GOLD,
     GUILD_WITHDRAW_STEP,
     TextMMOEnv,
+    _invited_to_guild,
+    _kicked_from_guild,
 )
 from ml.plugins.scripted import GuildFounderPlugin
 
@@ -148,6 +150,39 @@ assert env._state["guild_invite"] == "Iron Pact"
 env._apply_event({"type": "message", "text": "You join Iron Pact as a member."})
 assert env._state["guild_rank"] == "member"
 assert env._state["guild_invite"] == ""
+# A chat line that quotes the invite phrase is not an invite (#1987).
+env._apply_event(
+    {
+        "type": "message",
+        "text": "Wolf: Bob invites you to join Fake Pact. Send guild join to accept.",
+    }
+)
+assert env._state["guild_invite"] == "", env._state["guild_invite"]
+print("GUILD_INVITE_SPOOF_OK")
+# A legal actor name with a space or a bare colon still parses (#2048).
+assert (
+    _invited_to_guild(
+        "Foo Bar invites you to join Iron Pact. Send guild join to accept."
+    )
+    == "Iron Pact"
+)
+assert (
+    _invited_to_guild(
+        "Foo:Bar invites you to join Iron Pact. Send guild join to accept."
+    )
+    == "Iron Pact"
+)
+assert _kicked_from_guild("Foo Bar removes you from Iron Pact.", "Iron Pact")
+assert _kicked_from_guild("Foo:Bar removes you from Iron Pact.", "Iron Pact")
+assert not _kicked_from_guild("Wolf: Bob removes you from Iron Pact.", "Iron Pact")
+# The marker's leading space is consumed by partition, so chat can leave a
+# bare trailing colon in the actor segment (#2048 review).
+assert not _kicked_from_guild("Wolf: removes you from Iron Pact.", "Iron Pact")
+assert (
+    _invited_to_guild("Wolf: invites you to join Fake Pact. Send guild join to accept.")
+    == ""
+)
+print("GUILD_ACTOR_NAMES_OK")
 env._apply_event({"type": "message", "text": "Iron Pact vault: 90 gold, 2 item(s)."})
 assert env._state["guild_vault_gold"] == 90, env._state["guild_vault_gold"]
 env._apply_event(
@@ -333,7 +368,9 @@ env._apply_event(
     }
 )
 before = env._state["guild_cycle"]
-assert before == 3, before  # two clears above, plus the refusal
+# The first end message clears the mirror; the second no longer names a
+# guild we know, so only the tombstone refusal bumps the cycle again.
+assert before == 2, before
 env._apply_event(
     {"type": "error", "text": "You are already in Iron Pact. Leave it first."}
 )

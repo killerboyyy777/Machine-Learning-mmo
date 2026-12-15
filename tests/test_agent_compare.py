@@ -439,6 +439,20 @@ def test_non_finite_reward_fails_closed():
     print("NON_FINITE_REWARD_FAIL_OK")
 
 
+def test_finite_rejects_scalar_nonfinite_tensor():
+    # #1984: a 0-dim tensor is a scalar after tolist(), not a container.
+    try:
+        import torch
+    except ImportError:
+        print("FINITE_SCALAR_TENSOR_SKIP")
+        return
+    assert ac._finite(torch.tensor(float("inf"))) is False
+    assert ac._finite(torch.tensor(float("nan"))) is False
+    assert ac._finite(torch.tensor(1.0)) is True
+    assert ac._finite(torch.tensor([1.0, float("inf")])) is False
+    print("FINITE_SCALAR_TENSOR_OK")
+
+
 def test_finite_rejects_oversized_int():
     # #1167: a large checkpoint int must count as bad, not raise.
     assert ac._finite(10**400) is False
@@ -1382,5 +1396,6 @@ if __name__ == "__main__":
     test_unhashable_archetype_label_skips()
     test_non_finite_reward_fails_closed()
     test_finite_rejects_oversized_int()
+    test_finite_rejects_scalar_nonfinite_tensor()
     test_ladder_file_loading()
     print("ALL_AGENT_COMPARE_OK")

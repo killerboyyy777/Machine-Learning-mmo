@@ -214,6 +214,28 @@ assert len(cmt.tick(1.0)) == 1
 assert len(regt.alive_agents()) == 5
 print("CHURN_TOP_UP_OK")
 
+
+# --- #1952: a failed lineage write at spawn is logged, not fatal ---
+def _churn_lineage_failure():
+    from unittest import mock
+
+    reg = Registry(os.path.join(tmpdir, "lineage-fail"), max_agents=3)
+    churn = ChurnManager(reg, arrivals_per_minute=0, top_up_per_tick=1)
+    churn._next_arrival = float("inf")
+    with mock.patch.object(
+        reg, "save_lineage", side_effect=OSError(28, "No space left on device")
+    ):
+        arrived = churn.tick(1.0)
+    assert len(arrived) == 1, arrived
+    entry = reg.get(arrived[0])
+    assert entry is not None and entry.alive, entry
+    # The spawn still got its lifetime, so it ages and dies normally.
+    assert arrived[0] in churn._lifetimes
+    print("CHURN_LINEAGE_FAILURE_OK")
+
+
+_churn_lineage_failure()
+
 # --- #277 _spawn_one is collision-proof under forced id reuse ---
 from unittest import mock as _mock  # noqa: E402
 
@@ -560,9 +582,18 @@ async def _restart_reloads():
     sup = Supervisor(r, max_concurrent=1)
     assert await sup.start_agent("ok", lambda aid: _FakeEnv(), lambda o, a: 0) is True
     old = sup._tasks["ok"]
+    for _ in range(100):
+        if old.steps:
+            break
+        await asyncio.sleep(0.01)
+    assert old.steps > 0, old.steps
+    ran, episodes = old.steps, old.episodes
     assert await sup.restart_agent("ok") is True
     assert sup._tasks["ok"] is not old
     assert old.task.done()
+    # #1881: a restart continues the counts the soak gate reports.
+    assert sup._tasks["ok"].steps >= ran, (sup._tasks["ok"].steps, ran)
+    assert sup._tasks["ok"].episodes >= episodes
     r.mark_dead("ok")
     assert await sup.restart_agent("ok") is False
     assert sup._tasks["ok"].agent_id == "ok"
@@ -811,6 +842,23 @@ asyncio.run(_restart_bare_factory_fallback())
 print("RESTART_BARE_FACTORY_OK")
 
 
+async def _restart_carries_episodes():
+    # #1825: a restart continues the agent's episode sequence even without a
+    # transcript, so metric rows never repeat episode numbers.
+    r = Registry(os.path.join(tmpdir, "rsteps"), max_agents=5)
+    r.register("e1", "linear")
+    sup = Supervisor(r, max_concurrent=1)
+    assert await sup.start_agent("e1", lambda aid: _FakeEnv(), lambda o, a: 0) is True
+    sup._tasks["e1"].episodes = 7
+    assert await sup.restart_agent("e1") is True
+    assert sup._tasks["e1"].episodes == 7
+    await sup.stop_all()
+
+
+asyncio.run(_restart_carries_episodes())
+print("RESTART_EPISODES_OK")
+
+
 async def _restart_malformed_factory_fallback():
     # A factory returning a short tuple must not abort the restart: the stored
     # policy and hooks are the fallback for a malformed rebuild (#940).
@@ -998,6 +1046,25 @@ async def _sup_mixer():
 
 asyncio.run(_sup_mixer())
 print("MIXER_AUTO_OK")
+
+
+# --- #1743: a task cancelled before its first step still leaves the mixer ---
+async def _sup_cancel_before_first_step():
+    r = Registry(os.path.join(tmpdir, "ghost_task"), max_agents=4)
+    r.register("g1", "linear")
+    mx = Mixer(r, ["f1"])
+    sup = Supervisor(r, mixer=mx)
+    mx.assign_one("g1")
+    at = AgentTask("g1", _FakeEnv(), lambda obs, aid: 0)
+    sup._lifecycle.install("g1", None, at)
+    at.task = asyncio.ensure_future(sup._run_with_recovery(at))
+    at.task.cancel()  # no event loop turn: the task's teardown never runs
+    await sup._shutdown(at)
+    assert mx._floor_agents == {"f1": []}, mx._floor_agents
+
+
+asyncio.run(_sup_cancel_before_first_step())
+print("MIXER_CANCEL_BEFORE_STEP_OK")
 
 
 # --- #210: completed episodes land in metrics.jsonl via the supervisor ---
@@ -1220,6 +1287,8 @@ print("LEARN_LINEAR_OK")
 _tp = _TorchPlugin.__new__(_TorchPlugin)
 _tp.learn_every = 4
 _tp._lock = _th.Lock()
+_tp._step_context = None
+_tp._shapers = {}
 
 
 class _StubDQN:
@@ -1334,6 +1403,18 @@ _c2 = Conductor(_cbase, max_agents=2, reset="cell")  # resume defaults on
 assert _c2.registry.get("keep") is not None
 assert not os.path.isfile(_ce.checkpoint_path), "reset cell ran before load"
 print("RESET_CELL_AFTER_LOAD_OK")
+
+# --- #1827: --no-resume --reset cell still deletes the persisted checkpoint ---
+_cnbase = os.path.join(tmpdir, "creset-cell-noresume")
+_cn1 = Conductor(_cnbase, max_agents=2, resume=False)
+_cne = _cn1.registry.register("keep", "linear")
+os.makedirs(os.path.dirname(_cne.checkpoint_path), exist_ok=True)
+with open(_cne.checkpoint_path, "w") as _f:
+    _f.write("weights")
+_cn1.registry.save()
+Conductor(_cnbase, max_agents=2, resume=False, reset="cell")
+assert not os.path.isfile(_cne.checkpoint_path), "no-resume cell kept the checkpoint"
+print("RESET_CELL_NO_RESUME_OK")
 
 # --- #1277: torn rows must not kill startup under either reset mode ---
 import contextlib as _contextlib  # noqa: E402
@@ -1469,5 +1550,166 @@ print("RECONNECT_STAGGER_STABLE_OK")
 # covered above by DEATH_CRASH_OK (re-running _crash_check here would
 # double-count its append-mode jsonl).
 print("DISCONNECT_NOT_DEATH_OK")
+
+
+# --- #1882: a flush that fails midway retries only the unwritten events ---
+def _metrics_partial_flush():
+    path = os.path.join(tmpdir, "partial.jsonl")
+    logger = MetricsLogger(path)
+    for i in range(3):
+        logger.log("episode", n=i)
+    real = logger._write_line
+    writes = {"n": 0}
+
+    def flaky(event):
+        writes["n"] += 1
+        if writes["n"] == 2:
+            raise OSError("disk full")
+        real(event)
+
+    logger._write_line = flaky
+    try:
+        logger.flush()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("flush should have raised")
+    logger._write_line = real
+    logger.flush()
+    with open(path) as f:
+        rows = [json.loads(line) for line in f]
+    assert [row["n"] for row in rows] == [0, 1, 2], rows
+
+
+_metrics_partial_flush()
+print("METRICS_PARTIAL_FLUSH_OK")
+
+
+# --- #1955: a half-written line is cut back before the retry ---
+def _metrics_partial_write():
+    import builtins
+
+    path = os.path.join(tmpdir, "partial-write.jsonl")
+    logger = MetricsLogger(path)
+    logger.log("first", n=1)
+    logger.log("second", n=2)
+    real_open = builtins.open
+    state = {"n": 0}
+
+    class HalfWriter:
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, data):
+            self.f.write(data[: len(data) // 2])
+            self.f.flush()
+            raise OSError(28, "No space left on device")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+    def fake_open(file, *args, **kwargs):
+        f = real_open(file, *args, **kwargs)
+        if os.path.abspath(str(file)) == os.path.abspath(path):
+            state["n"] += 1
+            if state["n"] == 1:
+                return HalfWriter(f)
+        return f
+
+    builtins.open = fake_open
+    try:
+        try:
+            logger.flush()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("flush should have raised")
+    finally:
+        builtins.open = real_open
+    # Both events stay buffered: the failed one had no complete line.
+    assert [e["event"] for e in logger._buffer] == ["first", "second"]
+    logger.flush()
+    with real_open(path) as f:
+        rows = [json.loads(line) for line in f]
+    assert [row["n"] for row in rows] == [1, 2], rows
+
+
+_metrics_partial_write()
+print("METRICS_PARTIAL_WRITE_OK")
+
+
+# --- #1883: an open rotated segment does not escape the rotation ---
+def _metrics_rotation_best_effort():
+    from ml.conductor import metrics as metrics_module
+    from unittest import mock
+
+    path = os.path.join(tmpdir, "rot.jsonl")
+    for i in range(1, 6):
+        with open(f"{path}.{i}", "w") as f:
+            f.write("old\n")
+    with open(path, "w") as f:
+        f.write("x" * 2048)
+    logger = MetricsLogger(path, buffer_size=1, rotate_mb=0.001)
+    real_replace = metrics_module.os.replace
+
+    def picky(src, dst):
+        if str(src).endswith(".1") and str(dst).endswith(".2"):
+            raise PermissionError("segment is open")
+        return real_replace(src, dst)
+
+    with mock.patch.object(metrics_module.os, "replace", picky):
+        logger.log("probe", value=1)  # buffer full -> flush -> rotate
+    with open(f"{path}.1") as f:
+        # The blocked segment was not shifted, so the new file must not
+        # overwrite it either (#1930).
+        assert f.read() == "old\n"
+    logger.log("probe", value=2)  # logging continues
+    with open(f"{path}.1") as f:
+        text = f.read()
+    assert text.startswith("x" * 2048)
+    assert '"value": 2' in text
+
+
+_metrics_rotation_best_effort()
+print("METRICS_ROTATION_OK")
+
+
+# --- #1930: a blocked shift does not let the next one overwrite it ---
+def _metrics_rotation_blocked_middle_keeps_segments():
+    from ml.conductor import metrics as metrics_module
+    from unittest import mock
+
+    path = os.path.join(tmpdir, "rot2.jsonl")
+    for i in range(1, 6):
+        with open(f"{path}.{i}", "w") as f:
+            f.write(f"segment-{i}\n")
+    with open(path, "w") as f:
+        f.write("x" * 2048)
+    logger = MetricsLogger(path, buffer_size=1, rotate_mb=0.001)
+    real_replace = metrics_module.os.replace
+
+    def picky(src, dst):
+        if str(src).endswith(".3") and str(dst).endswith(".4"):
+            raise PermissionError("segment is open")
+        return real_replace(src, dst)
+
+    with mock.patch.object(metrics_module.os, "replace", picky):
+        logger.log("probe", value=1)
+    contents = {}
+    for i in range(1, 6):
+        if os.path.exists(f"{path}.{i}"):
+            with open(f"{path}.{i}") as f:
+                contents[i] = f.read().strip()
+    assert contents.get(3) == "segment-3", contents
+    assert contents.get(2) == "segment-2", contents
+    # The higher segment still shifted into the free slot.
+    assert contents.get(5) == "segment-4", contents
+
+
+_metrics_rotation_blocked_middle_keeps_segments()
+print("METRICS_ROTATION_BLOCKED_MIDDLE_OK")
 
 print("ALL_CONDUCTOR_OK")

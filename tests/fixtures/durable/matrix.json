@@ -336,6 +336,7 @@
             "name": "Iron Vault",
             "name_key": "iron vault",
             "permissions": {},
+            "vault_gathered": {},
             "vault_gold": 250,
             "vault_items": [
               "sword"

@@ -21,6 +21,7 @@ exercised as a subprocess. #1137 pins the release dependency graph so a shared
 tag/version preflight gates every job that publishes.
 """
 
+import fnmatch
 import os
 import re
 import shutil
@@ -57,6 +58,35 @@ PYPI_PIN = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
 
 def _workflow(name):
     return (WF / name).read_text(encoding="utf-8")
+
+
+def _active_lines(text):
+    """Workflow text without comment lines (#1693).
+
+    A commented-out step still contains its script name, so matching the raw
+    text let the wiring guard pass while the suite no longer ran.
+    """
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def _missing_test_scripts(text):
+    """Test scripts with no active CI run step in the given workflow text.
+
+    Only a plain run step counts: matching the script name anywhere let a
+    step with an env prefix or a suffix pass the guard while the offline
+    runner silently dropped it (#1788).
+    """
+    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
+    wired = set(
+        re.findall(
+            r"^      - run: python tests/(test_[\w]+\.py)(?: [^\s&|;<>()$#`{}]+)*$",
+            _active_lines(text),
+            re.MULTILINE,
+        )
+    )
+    return sorted(scripts - wired)
 
 
 def _normalize(line):
@@ -184,6 +214,33 @@ def test_dependabot_ecosystems():
     print("DEPENDABOT_OK")
 
 
+def test_dependabot_groups_codeql():
+    """#1692: init and analyze must be bumped in one PR."""
+    text = DEPENDABOT.read_text(encoding="utf-8")
+    assert "github/codeql-action*" in text, "no group pattern for codeql-action"
+    yaml = _yaml_for("DEPENDABOT_GROUPS")
+    if yaml is None:
+        return
+    data = yaml.safe_load(text)
+    actions = [
+        update
+        for update in data["updates"]
+        if update["package-ecosystem"] == "github-actions"
+    ]
+    assert len(actions) == 1, actions
+    patterns = [
+        pattern
+        for group in (actions[0].get("groups") or {}).values()
+        for pattern in group.get("patterns", [])
+    ]
+    for step in ("github/codeql-action/init", "github/codeql-action/analyze"):
+        assert any(fnmatch.fnmatch(step, pattern) for pattern in patterns), (
+            step,
+            patterns,
+        )
+    print("DEPENDABOT_GROUPS_OK")
+
+
 def test_labeler_area_ci():
     text = LABELER.read_text(encoding="utf-8")
     assert "area:ci:" in text
@@ -257,6 +314,7 @@ def test_persistence_runs_torch_halves():
         "test_farm_resume.py",
         "test_training_loops.py",
         "test_audit_fixes.py",
+        "test_agent_compare.py",
         "test_pbt.py",
     ):
         assert f"python tests/{script}" in persistence, script
@@ -264,11 +322,33 @@ def test_persistence_runs_torch_halves():
 
 
 def test_every_test_script_is_wired():
-    workflow = _workflow("tests.yml")
-    scripts = {p.name for p in (ROOT / "tests").glob("test_*.py")}
-    wired = set(re.findall(r"python tests/(test_[\w]+\.py)", workflow))
-    missing = sorted(scripts - wired)
+    raw = _workflow("tests.yml")
+    workflow = _active_lines(raw)
+    missing = _missing_test_scripts(raw)
     assert not missing, "test scripts without a CI step: " + ", ".join(missing)
+
+    # #1693: commenting a step out must fail the guard, not keep it green.
+    # The probe goes through the same helper as the guard, so dropping the
+    # comment strip there fails here too.
+    commented = raw.replace(
+        "      - run: python tests/test_equal_cost.py",
+        "      # - run: python tests/test_equal_cost.py",
+    )
+    assert commented != raw, "probe setup: test_equal_cost step not found"
+    assert "test_equal_cost.py" in _missing_test_scripts(
+        commented
+    ), "a commented-out step still counts as wired"
+
+    # #1788: an env prefix is not a plain run step, so the offline runner
+    # would drop it; the guard must report the suite as unwired.
+    prefixed = raw.replace(
+        "      - run: python tests/test_equal_cost.py",
+        "      - run: FOO=1 python tests/test_equal_cost.py",
+    )
+    assert prefixed != raw, "probe setup: test_equal_cost step not found"
+    assert "test_equal_cost.py" in _missing_test_scripts(
+        prefixed
+    ), "an env-prefixed step still counts as wired"
 
     node_scripts = {p.name for p in (ROOT / "tests").glob("*.cjs")}
     node_wired = set(re.findall(r"node tests/([\w.-]+\.cjs)", workflow))
@@ -305,9 +385,23 @@ def test_offline_runner_matches_workflow():
     parts = workflow.split("  offline:", 1)
     assert len(parts) == 2, "tests.yml has no offline job"
     offline = parts[1].split("\n  live:", 1)[0]
-    expected = re.findall(r"^      - run: (python tests/\S+)$", offline, re.MULTILINE)
+    expected = re.findall(
+        r"^      - run: (python tests/[^\s&|;<>()$#`{}]+(?: [^\s&|;<>()$#`{}]+)*)$",
+        offline,
+        re.MULTILINE,
+    )
     assert expected, "the offline job runs no test commands"
     assert run_offline_tests.offline_commands(workflow) == expected
+    # #1788: a suffixed step still runs in CI, so the runner must keep it.
+    suffixed = workflow.replace(
+        "      - run: python tests/test_equal_cost.py",
+        "      - run: python tests/test_equal_cost.py --probe",
+    )
+    assert suffixed != workflow, "probe setup: test_equal_cost step not found"
+    assert (
+        "python tests/test_equal_cost.py --probe"
+        in run_offline_tests.offline_commands(suffixed)
+    ), ("a suffixed step is dropped from the offline runner")
     # Every other run step is setup (dependency install or a prepared temp
     # dir); anything else would silently not run locally.
     setup = [
@@ -658,6 +752,27 @@ def test_release_version_guard():
     print("RELEASE_VERSION_GUARD_OK")
 
 
+def test_release_permissions_are_scoped():
+    """#1896: write access and the profile PAT stay where they are used."""
+    text = _workflow("release.yml")
+    assert re.search(
+        r"^permissions:\n  contents: read$", text, re.MULTILINE
+    ), "workflow-level permissions are not read-only"
+    assert text.count("contents: write") == 1, "contents: write granted more than once"
+    assert text.index("contents: write") > text.index(
+        "\n  release:\n"
+    ), "contents: write is not scoped to the release job"
+    assert (
+        "    env:\n      PROFILE_DISPATCH_TOKEN:" not in text
+    ), "the profile PAT is exposed to the whole release job"
+    assert (
+        "        env:\n"
+        "          PROFILE_DISPATCH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}\n"
+        "          GH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}"
+    ) in text, "the profile PAT is not on the dispatch step"
+    print("RELEASE_PERMISSIONS_OK")
+
+
 def test_release_bundle_assets():
     text = _workflow("release.yml")
     assert re.search(r"^  bundle:\n", text, re.MULTILINE)
@@ -722,7 +837,26 @@ def test_release_preflight_gates_publications(root=None):
 
     pypi_steps = [line for step in jobs["publish-pypi"]["steps"] for line in step]
     assert guard in pypi_steps, "publish-pypi lost its defensive check"
-    assert pypi_steps.index(guard) < pypi_steps.index("python -m build")
+    build_at = next(
+        index
+        for index, line in enumerate(pypi_steps)
+        if line.startswith("python -m build")
+    )
+    assert pypi_steps.index(guard) < build_at
+
+    # #1697: PyPI files are immutable, so a failed bundle must not consume
+    # the version. Publishing waits for the release job, which waits for the
+    # bundle matrix.
+    assert "release" in graph["publish-pypi"], graph["publish-pypi"]
+    assert "bundle" in graph["release"], graph["release"]
+
+    # #1698: the publishing job builds with the same pinned toolchain the
+    # offline wheel smoke uses, not a fresh resolution.
+    pypi = text.split("  publish-pypi:", 1)[1]
+    install = re.search(r"pip install ([^\n]*)", pypi).group(1)
+    for pin in ("build==1.6.1", "setuptools==78.1.0", "twine=="):
+        assert pin in install, (pin, install)
+    assert "python -m build --no-isolation" in pypi, "backend still resolved fresh"
     print("RELEASE_PREFLIGHT_GRAPH_OK")
 
 
@@ -871,13 +1005,63 @@ def test_soak_gate_follows_agents():
     assert "--min-agents 40" not in text, "gate still hardcoded"
     assert 'min="${{ inputs.min_agents }}"' in text, "input not read"
     assert "agents * 4 / 5" in text, "proportional default missing"
+    # #1894: the argument must be the computed value, not just some number.
+    assert '--min-agents "$min"' in text, "gate is not the computed minimum"
+    assert 'if [ "$min" -lt 1 ]; then min=1; fi' in text, "no positive floor"
     print("SOAK_GATE_OK")
+
+
+def _automerge_gate(text):
+    """The automerge job's if: block, or None when the job cannot run."""
+    match = re.search(r"^    if: >-\n((?:      .+\n)+)", text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def test_automerge_uses_a_public_repo_trigger():
+    """#1820: pull_request_target is blocked, and PR code must not run."""
+    text = _active_lines(_workflow("automerge.yml"))
+    assert "pull_request_target" not in text, "blocked trigger is back"
+    assert re.search(r"^  workflow_run:$", text, re.MULTILINE), "trigger missing"
+    # workflow_run holds a write token: never check out or execute the PR.
+    assert "actions/checkout" not in text, "automerge checks out PR code"
+    # #1893: the job gate must actually run, and only for a successful PR run.
+    gate = _automerge_gate(text)
+    assert gate, "automerge job has no if: gate"
+    for token in (
+        "github.event.workflow_run.event == 'pull_request'",
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.pull_requests[0].number",
+    ):
+        assert token in gate, token
+    # The gate holds a write token, so every condition must be AND-joined:
+    # an OR would let a failed Tests run through.
+    lines = [line.strip() for line in gate.splitlines() if line.strip()]
+    assert all(line.endswith("&&") for line in lines[:-1]), gate
+    assert not lines[-1].endswith("&&"), gate
+    assert not any("||" in line for line in lines), gate
+    disabled = re.sub(
+        r"^    if: >-\n(?:      .+\n)+",
+        "    if: false\n",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert _automerge_gate(disabled) is None, "a disabled job still passes"
+    # The run holds a write token, so it may only act on the tested head of a
+    # Dependabot patch/minor PR, and anything else must be left alone.
+    assert 'if [ "$author" != "dependabot[bot]" ]' in text, "author check missing"
+    assert 'if [ "$head" != "$SHA" ]' in text, "tested-head check missing"
+    assert "version-update:semver-(patch|minor)" in text, "update type not parsed"
+    assert "grep -vE" in text, "update type is not fail-closed"
+    assert "gh pr merge --auto" in text, "auto-merge step missing"
+    print("AUTOMERGE_TRIGGER_OK")
 
 
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
     test_dependabot_ecosystems()
+    test_dependabot_groups_codeql()
     test_labeler_area_ci()
     test_no_mutable_branch_refs()
     test_actions_are_pinned_to_shas()
@@ -886,12 +1070,14 @@ if __name__ == "__main__":
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
+    test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
     test_docs_normalization_matches_yaml()
     if not os.environ.get("DOCS_GUARD_PROBE"):
         test_docs_guard_rejects_disabled_checks()
     test_release_version_guard()
+    test_release_permissions_are_scoped()
     test_release_bundle_assets()
     test_release_preflight_gates_publications()
     test_bundle_target_architecture()

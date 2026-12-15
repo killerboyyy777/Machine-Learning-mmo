@@ -4,7 +4,9 @@ Torch stays a lazy import so the plugin package (and discovery) works
 without it; instantiating this plugin without torch raises a clear error.
 """
 
+import asyncio
 import threading
+import time
 from contextlib import contextmanager
 
 from . import AgentPlugin, register
@@ -15,12 +17,19 @@ except ImportError:
     from ml_env import GOAL_AXES, flatten_obs
 
 from torch_agents.gcrl import GROUP_AXES, goal_vector, has_positive_goal, sample_goal
+from torch_agents.shaping import TransitionShaper
 
 GOAL_DIM = len(GOAL_AXES)
 # The policy worker may hold the lock until its timeout abandons the call.
 # Event-loop callers must never wait on that worker: a wedged act would
 # otherwise block learn, close and the whole conductor.
 _LOCK_BUDGET_S = 0.05
+# A reset must not be lost because a policy step took longer than the
+# event-loop budget: it retries while yielding for this long, then falls
+# back to the next boundary. A wedged worker is still never waited on
+# forever.
+_RESET_RETRY_S = 2.0
+_RESET_RETRY_DELAY_S = 0.01
 
 
 class PluginBusy(RuntimeError):
@@ -74,6 +83,7 @@ class TorchPlugin(AgentPlugin):
         self._shared_learn_steps = 0
         self._achieved = {}
         self._episodes = {}
+        self._shapers = {}
         self._step_context = None
         # The policy runs on the slot's worker thread while learn() runs on
         # the event loop. Both touch the same agent, so guard model access and
@@ -99,16 +109,16 @@ class TorchPlugin(AgentPlugin):
             )
 
     @contextmanager
-    def _held(self, operation, bounded=True):
+    def _held(self, operation, bounded=True, timeout=_LOCK_BUDGET_S):
         """Hold the agent lock, with a budget for event-loop callers.
 
         Policy calls run on the slot worker and keep their unbounded wait:
         the supervisor's policy timeout already bounds that path. Every
         caller on the event loop gets a short budget so a stuck worker can
-        never freeze the loop.
+        never freeze the loop. A caller that polls passes timeout=0.
         """
         if bounded:
-            acquired = self._lock.acquire(timeout=_LOCK_BUDGET_S)
+            acquired = self._lock.acquire(timeout=timeout)
         else:
             self._lock.acquire()
             acquired = True
@@ -124,13 +134,13 @@ class TorchPlugin(AgentPlugin):
         finally:
             self._lock.release()
 
-    def reset_episode(self, env):
+    def reset_episode(self, env, timeout=_LOCK_BUDGET_S):
         """Drop per-episode HER state and draw a fresh goal for the new life.
 
         Timeouts and connection loss end an episode without a done step, so
         the reset path cannot rely on learn() seeing done=True.
         """
-        with self._held("reset_episode"):
+        with self._held("reset_episode", timeout=timeout):
             key = id(env)
             state = self._episodes.get(key) or {"episode": 0, "step": 0, "id": ""}
             state["episode"] += 1
@@ -138,6 +148,10 @@ class TorchPlugin(AgentPlugin):
             state["id"] = f"{key}:{state['episode']}"
             self._episodes[key] = state
             self._achieved[key] = [0.0] * GOAL_DIM
+            # A new episode re-seeds the shaper from its first observation;
+            # keeping the last episode's gold, inventory and orders would
+            # shape the first transition against a stale context (#1982).
+            self._shapers.pop(key, None)
             if getattr(self, "her", False):
                 axes = GROUP_AXES if getattr(self, "her_social", False) else None
                 goal = sample_goal(axes=axes)
@@ -150,6 +164,7 @@ class TorchPlugin(AgentPlugin):
             key = id(env)
             self._episodes.pop(key, None)
             self._achieved.pop(key, None)
+            self._shapers.pop(key, None)
             if self._step_context is not None and self._step_context[0] is env:
                 self._step_context = None
 
@@ -168,7 +183,22 @@ class TorchPlugin(AgentPlugin):
 
             async def reset(*args, **kwargs):
                 result = await original_reset(*args, **kwargs)
-                self.reset_episode(env)
+                deadline = time.monotonic() + _RESET_RETRY_S
+                while True:
+                    try:
+                        # A non-blocking probe: the retry loop must keep the
+                        # event loop free between attempts.
+                        self.reset_episode(env, timeout=0)
+                        break
+                    except PluginBusy:
+                        # A learn() holding the lock past its budget is not a
+                        # reason to kill the agent, but the new episode must
+                        # not inherit the old HER id, goal or shaper (#2044).
+                        # A wedged worker still gets a bounded wait, and a
+                        # done boundary retries the drop later.
+                        if time.monotonic() >= deadline:
+                            break
+                        await asyncio.sleep(_RESET_RETRY_DELAY_S)
                 return result
 
             env.reset = reset
@@ -184,19 +214,18 @@ class TorchPlugin(AgentPlugin):
         self.reset_episode(env)
 
     def make_policy(self):
-        if not getattr(self, "her", False):
-            return super().make_policy()
-
         def policy(obs, agent_id, mask=None, env=None):
             with self._held("policy", bounded=False):
-                if env is not None:
+                # Step info is the shaper's input and reaches the plugin only
+                # through the wrapped env, so wrap on every slot, HER or not
+                # (#1982). Wrapping under the policy lock keeps reset_episode
+                # from racing learn's bounded acquire.
+                if env is not None and not getattr(env, "_gcrl_wrapped", False):
+                    self._wrap_env(env)
+                if env is not None and getattr(self, "her", False):
                     goal = getattr(env, "goal", None)
                     if has_positive_goal(goal_vector(goal)):
                         self._agent.set_goal(goal)
-                    # The supervisor's learn hook does not carry step info,
-                    # so capture it here for the reward vector HER needs.
-                    if not getattr(env, "_gcrl_wrapped", False):
-                        self._wrap_env(env)
                 return self._agent.act(flatten_obs(obs), self.epsilon, mask)
 
         return policy
@@ -219,12 +248,31 @@ class TorchPlugin(AgentPlugin):
             # a None value cannot become a tensor in the DQN batch conversion.
             if next_mask is not None:
                 transition["next_mask"] = next_mask
+            # The supervisor's learn hook carries no step info, so the
+            # wrapped env is where the shaping targets come from.
+            context = self._step_context
+            env, info = context if context else (None, None)
+            key = id(env)
+            if info is not None:
+                shaper = self._shapers.get(key)
+                if shaper is None:
+                    shaper = TransitionShaper()
+                    shaper.reset(prev_obs)
+                    self._shapers[key] = shaper
+                targets = shaper.shape(
+                    self._agent, next_obs, flatten_obs(next_obs), info
+                )
+                transition.update(
+                    gold_delta=targets.gold_delta,
+                    loot_delta=targets.loot_delta,
+                    market_pnl=targets.market_pnl,
+                    quest_reward=targets.quest_reward,
+                    quest_intrinsic=targets.quest_intrinsic,
+                    rnd_bonus=targets.rnd_bonus,
+                )
             if getattr(self, "her", False):
                 from torch_agents.gcrl import add_vectors, flows_vector, sparse_reward
 
-                context = self._step_context
-                env, info = context if context else (None, None)
-                key = id(env)
                 state = self._episodes.get(key) or {
                     "episode": 0,
                     "step": 0,

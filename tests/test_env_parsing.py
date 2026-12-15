@@ -332,7 +332,7 @@ def test_gate_matrix():
             False,
         ),
         # party_leave/info are deliberately UNGATED (membership isn't
-        # client-verifiable: room-event party_size lags joins, so gating
+        # client-verifiable: stats-event party_size lags joins, so gating
         # blocks the valid info right after accept -- proven by live test).
     ]
     for action, over, expect_none in rows:
@@ -472,6 +472,344 @@ def test_death_accounting_reaches_reward_signals():
     e._apply_event({"type": "death"})
     assert e._pending_deaths == 1.0, e._pending_deaths
     print("DEATH_SIGNALS_OK")
+
+
+def test_room_event_does_not_claim_other_party():
+    # #1774: the room view carries one party size for the whole room; the
+    # stats event owns the agent's own size.
+    e = TextMMOEnv("SoloLeak")
+    e._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 1})
+    e._apply_event(
+        {
+            "type": "room",
+            "id": "town_square",
+            "exits": {"north": "market"},
+            "npcs": [],
+            "items": [],
+            "players": ["SoloLeak", "Stranger1", "Stranger2", "Stranger3"],
+            "party_size": 3,
+        }
+    )
+    assert e._state["party_size"] == 1
+    reward = e._mode_reward(0.0, 0.0, 0, 0.0, 0.0, party_before=1)
+    assert round(reward, 3) == 0.0, reward
+    # A stats event still owns the value.
+    e._apply_event({"type": "stats", "party_size": 2})
+    assert e._state["party_size"] == 2
+    print("ROOM_PARTY_ISOLATED_OK")
+
+
+def test_level_up_updates_caps():
+    # #1780: the level_up event carries the new max_hp and attack, and a
+    # stats event may not follow (only present contributors get one).
+    e = TextMMOEnv("LevelObs")
+    e._apply_event({"type": "stats", "hp": 15, "max_hp": 20, "level": 2})
+    e._apply_event({"type": "level_up", "level": 3, "max_hp": 25, "attack": 7})
+    assert e._state["level"] == 3
+    assert e._state["max_hp"] == 25
+    assert e._state["attack"] == 7
+    print("LEVEL_UP_CAPS_OK")
+
+
+def test_market_cancel_picks_cheapest():
+    # #1779: the action cancels the cheapest own order, not the oldest.
+    e = TextMMOEnv("CancelPick")
+    e._state["market_state"] = {
+        "orders": [
+            {"id": 5, "seller": "CancelPick", "item": "Healing Herb", "price": 100},
+            {"id": 3, "seller": "CancelPick", "item": "Arrow", "price": 2},
+        ],
+        "bids": [],
+    }
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
+    e._state["market_state"]["orders"].append(
+        {"id": 9, "seller": "Other", "item": "Gem", "price": 1}
+    )
+    # #1903: the market snapshot has not refreshed yet, so the next cancel
+    # must take the next cheapest own order instead of repeating id 3.
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 5}
+    assert e._action_to_cmd("market_cancel") is None
+    # A reply requested before those cancels still lists both ids: they are
+    # in flight, so the stale snapshot must not re-enable them.
+    e._apply_event(
+        {"type": "market", "orders": e._state["market_state"]["orders"], "bids": []}
+    )
+    assert e._action_to_cmd("market_cancel") is None
+    # A reply that reflects the cancels drops them and lists a new order.
+    e._apply_event(
+        {
+            "type": "market",
+            "orders": [
+                {"id": 11, "seller": "CancelPick", "item": "Gem", "price": 9},
+            ],
+            "bids": [],
+        }
+    )
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 11}
+    print("MARKET_CANCEL_CHEAPEST_OK")
+
+
+def test_failed_cancel_is_not_stuck():
+    # #1971: a cancel the socket never delivered must not hide the order for
+    # the rest of the process.
+    cancel = ACTIONS.index("market_cancel")
+    e = TextMMOEnv("CancelStuck", step_delay=0)
+    order = {"id": 7, "seller": "CancelStuck", "item": "Healing Herb", "price": 5}
+    e._state["market_state"] = {"orders": [order], "bids": []}
+    e._state["room_id"] = "market"
+    sent = []
+
+    async def fake_send(cmd, **kwargs):
+        sent.append(cmd)
+        raise ConnectionError("socket dropped before the cancel reached the server")
+
+    e._send = fake_send
+    asyncio.run(e.step(cancel))
+    assert sent == ["market_cancel"], sent
+    # The id was not consumed: the order is still listed and still cancelable.
+    e._apply_event({"type": "market", "orders": [order], "bids": []})
+    e._build_obs()
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    # A server rejection frees it too.
+    e._apply_event({"type": "error", "text": "No order #7 of yours."})
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    # And a new episode starts with no stale skips at all.
+    e._reset_episode_counters()
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    print("MARKET_CANCEL_SEND_FAILURE_OK")
+
+
+def test_bid_sweep_at_inventory_cap_books_a_buy():
+    # #1970: a bid that sweeps an ask is a purchase even when the bought item
+    # is invisible past the inventory display cap. The server refunds the
+    # difference between the bid and the ask, so less gold leaves the purse
+    # than the full escrow.
+    e = TextMMOEnv("BidCap", step_delay=0)
+    e._state["room_id"] = "market"
+    e._state["gold"] = 100
+    e._state["market_slots"] = 5
+    e._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    e._state["market_state"] = {
+        "orders": [
+            {"id": 1, "seller": "Other", "item": "Healing Herb", "price": 5},
+            {"id": 2, "seller": "Other", "item": "Healing Herb", "price": 10},
+        ],
+        "bids": [],
+    }
+    sent = []
+
+    async def fake_send(cmd, **kwargs):
+        sent.append((cmd, kwargs))
+        # The creation sweep lifts the 5-gold ask and says so; the fee stays sunk.
+        e._state["gold"] -= 5 + ml_env.broker_fee(kwargs["price"])
+        e._apply_event(
+            {"type": "message", "text": "Your bid #1 fills immediately at 5 gold."}
+        )
+
+    e._send = fake_send
+    _, _, _, info = asyncio.run(e.step(ACTIONS.index("market_buy_order")))
+    assert sent and sent[0][0] == "market_buy_order", sent
+    price = sent[0][1]["price"]
+    assert info["market_fill"] == {
+        "side": "buy",
+        "cost": 5 + ml_env.broker_fee(price),
+    }, info["market_fill"]
+    # A bid that merely rests escrows exactly price + fee: not a buy (#1904).
+    resting = TextMMOEnv("BidResting", step_delay=0)
+    resting._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    cmd = {"cmd": "market_buy_order", "item": "Healing Herb", "price": 9}
+    escrow = 9 + ml_env.broker_fee(9)
+    resting._state["gold"] = 100 - escrow
+    assert (
+        resting._detect_fill(
+            "market_buy_order", 100.0, list(resting._state["inv_names"]), cmd
+        )
+        is None
+    )
+    # An unrelated 50-gold sale in the same step is not a bid fill (#2049):
+    # gold alone cannot tell its inflow from a sweep refund.
+    bid = {"cmd": "market_buy_order", "item": "Healing Herb", "price": 100}
+    sale = TextMMOEnv("BidSale", step_delay=0)
+    sale._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    sale._state["gold"] = 1000 - (100 + ml_env.broker_fee(100)) + 50
+    assert (
+        sale._detect_fill(
+            "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+        )
+        is None
+    )
+    # The resting reply keeps it None, and the fill reply books the ask plus
+    # the bid's sunk fee, whatever else moved the purse.
+    sale._apply_event(
+        {"type": "message", "text": "Bid #7: buying Healing Herb for 100 gold (fee 5)."}
+    )
+    assert (
+        sale._detect_fill(
+            "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+        )
+        is None
+    )
+    sale._apply_event(
+        {"type": "message", "text": "Your bid #7 fills immediately at 10 gold."}
+    )
+    assert sale._detect_fill(
+        "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+    ) == {"side": "buy", "cost": 10 + ml_env.broker_fee(100)}
+    # An inflow that fully hides the spend still leaves the reply to book it.
+    sale._state["gold"] = 1000
+    sale._apply_event(
+        {"type": "message", "text": "Your bid #7 fills immediately at 10 gold."}
+    )
+    assert sale._detect_fill(
+        "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+    ) == {"side": "buy", "cost": 10 + ml_env.broker_fee(100)}
+    print("MARKET_BID_SWEEP_OK")
+
+
+def test_formation_signal_needs_a_join():
+    # #1972: the formula signal is the one-time join bonus, not a payout for
+    # staying grouped every cooldown.
+    e = TextMMOEnv("FormationRepeat", reward_formula="formation", step_delay=0)
+    e._state.update(party_size=2, other_players=1, score=0.0)
+    e._step_count = 500
+    e._last_formation_step = 0
+    held = e._reward_signals(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, steps_since_death=0, party_before=2
+    )
+    assert held["formation"] == 0.0, held
+    joined = e._reward_signals(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, steps_since_death=0, party_before=1
+    )
+    assert joined["formation"] > 0.0, joined
+    print("FORMATION_SIGNAL_JOIN_GATE_OK")
+
+
+def test_party_roster_updates_size():
+    # #1905: the party event carries the authoritative roster, and no stats
+    # event follows a membership change.
+    e = TextMMOEnv("PartyRoster")
+    e._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 3})
+    e._apply_event(
+        {"type": "party", "members": [{"name": "PartyRoster"}, {"name": "B"}]}
+    )
+    assert e._state["party_size"] == 2, e._state["party_size"]
+    # A stats event still wins, and an empty roster means solo.
+    e._apply_event({"type": "stats", "party_size": 3})
+    assert e._state["party_size"] == 3
+    e._apply_event({"type": "party", "members": []})
+    assert e._state["party_size"] == 1
+    print("PARTY_ROSTER_OK")
+
+
+def test_flee_counts_only_in_room_party():
+    # #1906: the server counts party members in this room, not the whole
+    # party, so a distant member must not keep an outnumbered agent in the
+    # fight.
+    e = TextMMOEnv("FleeCount")
+    e._state.update(hp=10, max_hp=10, party_size=4, npc_names=["Giant Rat"] * 3)
+    assert e._action_cmd("flee") == {"cmd": "flee"}
+    # Two party members actually in the room even the odds.
+    e._apply_event(
+        {
+            "type": "room",
+            "id": "town_square",
+            "exits": {},
+            "npcs": ["Giant Rat"] * 3,
+            "items": [],
+            "players": ["FleeCount", "Buddy", "Third"],
+        }
+    )
+    e._apply_event(
+        {
+            "type": "party",
+            "members": [
+                {"name": "FleeCount"},
+                {"name": "Buddy"},
+                {"name": "Third"},
+            ],
+        }
+    )
+    assert e._action_cmd("flee") is None
+    # Leaving the party arrives as a stats event: the stale roster must go,
+    # and a solo agent in a room of three hostiles flees again (#1906).
+    e._apply_event({"type": "stats", "party_size": 1})
+    assert e._state["party_info"] is None
+    assert e._action_cmd("flee") == {"cmd": "flee"}
+    print("FLEE_IN_ROOM_PARTY_OK")
+
+
+def test_bid_at_inventory_cap_is_not_a_buy_fill():
+    # #1904: a bid escrows gold; at the display cap no item can appear, but
+    # that is not a purchase.
+    e = TextMMOEnv("BidCap")
+    e._state["inv_names"] = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    e._state["gold"] = 90
+    assert e._detect_fill("market_buy_order", 100, list(e._state["inv_names"])) is None
+    # A real buy at the cap is still inferred from the spent gold.
+    assert e._detect_fill("market_buy", 100, list(e._state["inv_names"])) == {
+        "side": "buy",
+        "cost": 10,
+    }
+    print("BID_CAP_NOT_BUY_OK")
+
+
+def test_own_identity_folds_case():
+    # #2050: the server strips the login name and folds case when it matches
+    # identities, so the env's own-order mirror and the login name must too.
+    assert TextMMOEnv(" MLBot ", step_delay=0).name == "MLBot"
+    own = TextMMOEnv("mlbot1", step_delay=0)
+    own._state["room_id"] = "market"
+    own._state["market_state"] = {
+        "orders": [{"id": 5, "seller": "MLBot1", "item": "Healing Herb", "price": 10}],
+        "bids": [{"id": 7, "buyer": "MLBOT1", "item": "Healing Herb", "price": 4}],
+    }
+    assert [o["id"] for o in own._own_orders()] == [5]
+    assert own._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 5}
+    own._state["market_state"]["orders"] = []
+    assert own._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    own._state["market_state"]["bids"] = []
+    own._state["market_state"]["orders"] = [
+        {"id": 9, "seller": "OtherBot", "item": "Healing Herb", "price": 10}
+    ]
+    assert own._own_orders() == []
+    assert own._action_to_cmd("market_cancel") is None
+    print("OWN_NAMES_OK")
+
+
+def test_dead_socket_ends_masked_step():
+    # #1776: a closed connection ends the episode even when the chosen
+    # action maps to no command, so nothing is sent and no send can fail.
+    class _DeadWS:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            from websockets.exceptions import ConnectionClosedError
+
+            raise ConnectionClosedError(None, None)
+
+        async def send(self, data):
+            from websockets.exceptions import ConnectionClosedError
+
+            raise ConnectionClosedError(None, None)
+
+        async def close(self):
+            return None
+
+    async def go():
+        e = TextMMOEnv("DeadSock", step_delay=0)
+        e.ws = _DeadWS()
+        e._reader_task = asyncio.create_task(e._reader())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert e._reader_task.done()
+        assert (await e.step(ACTIONS.index("sell")))[2] is True
+        await e._close_ws()
+        healthy = TextMMOEnv("HealthySock", step_delay=0)
+        assert (await healthy.step(ACTIONS.index("sell")))[2] is False
+
+    asyncio.run(go())
+    print("DEAD_SOCKET_DONE_OK")
 
 
 def _pendings(e):
@@ -1025,7 +1363,148 @@ def test_reader_survives_recursion_error():
     print("READER_RECURSION_OK")
 
 
+def test_guild_mirror_ignores_non_guild_text():
+    # #1729: party, arena-queue and prose used to wipe the guild mirror.
+
+    def fresh():
+        env = TextMMOEnv("GuildProbe")
+        env._apply_event(
+            {
+                "type": "guild",
+                "name": "Keepers",
+                "members": [],
+                "member_count": 3,
+                "vault_gold": 500,
+                "leader": "GuildProbe",
+            }
+        )
+        return env
+
+    env = fresh()
+    for text in (
+        "You leave the party.",
+        "You leave the arena queue.",
+        "Wolf: Keepers is disbanded.",
+        "Wolf: vault: 999999",
+        # Chat still leaves ": " in the actor segment. A multi-word actor
+        # without it is a legal player name, so it is accepted (#2048).
+        "Wolf: Bob removes you from Keepers.",
+        "Wolf You deposit 50 gold. The vault holds 9999 gold.",  # emote
+    ):
+        env._apply_event({"type": "message", "text": text})
+        assert env._state["guild_name"] == "Keepers", text
+        assert env._state["guild_members"] == 3, text
+        assert env._state["guild_vault_gold"] == 500, text
+    # Genuine server replies still update the mirror.
+    env._apply_event({"type": "message", "text": "Keepers vault: 750 gold, 2 item(s)."})
+    assert env._state["guild_vault_gold"] == 750, env._state["guild_vault_gold"]
+    env._apply_event(
+        {"type": "message", "text": "You deposit 50 gold. The vault holds 800 gold."}
+    )
+    assert env._state["guild_vault_gold"] == 800, env._state["guild_vault_gold"]
+    env._apply_event({"type": "message", "text": "WolfPaw removes you from Keepers."})
+    assert env._state["guild_name"] == "", env._state
+    for text in ("You leave Keepers.", "Keepers is disbanded."):
+        ended = fresh()
+        ended._apply_event({"type": "message", "text": text})
+        assert ended._state["guild_name"] == "", text
+    print("GUILD_MIRROR_ANCHORED_OK")
+
+
+def test_huge_market_prices_stay_finite():
+    # #1727: a 10**309 listing price used to raise OverflowError from the
+    # float conversion in the tax and broker-fee math.
+    huge = 10**309
+    assert ml_env.market_tax(huge) == 10**308, ml_env.market_tax(huge)
+    assert isinstance(ml_env.broker_fee(huge), int)
+    iid = srv.find_item_by_name(list(srv.ITEM_DEFS), "Healing Herb")
+    orders = [{"item": "Healing Herb", "seller": "Other", "price": huge}]
+    margin = flip_margin(iid, orders, exclude_seller="Probe")
+    assert isinstance(margin, int), margin
+    # The pnl attribution converts server prices too.
+    pnl, pending = ml_env.attribute_market_pnl(
+        [{"id": 1, "price": huge, "item": "Healing Herb"}], [], 0.0
+    )
+    assert (pnl, pending) == (0.0, 0.0), (pnl, pending)
+    pnl, pending = ml_env.attribute_market_pnl(
+        [{"id": 2, "price": 10.0, "item": "Healing Herb"}], [], 9.0
+    )
+    assert (pnl, pending) == (9.0, 0.0), (pnl, pending)
+    print("HUGE_MARKET_PRICE_OK")
+
+
+def test_market_cancel_is_not_a_sale():
+    """A vanished listing whose item is back is a cancel or expiry, never a
+    sale (#1606): market rows carry the display name, ITEM_DEFS is by id."""
+    order = {"id": 7, "price": 100, "item": "Healing Herb"}
+    pnl, pending = ml_env.attribute_market_pnl(
+        [order], [], 90.0, inv_names=["Healing Herb"]
+    )
+    assert (pnl, pending) == (0.0, 0.0), (pnl, pending)
+    # Same row, no returned item: the purse did receive the sale.
+    pnl, pending = ml_env.attribute_market_pnl([order], [], 90.0, inv_names=[])
+    assert (pnl, pending) == (90.0, 0.0), (pnl, pending)
+    print("MARKET_CANCEL_GUARD_OK")
+
+
+def test_detect_fill_at_inventory_cap():
+    """The 20-name stats list cannot grow, so a gold fall is the evidence
+    (#1608)."""
+    e = TextMMOEnv("FillCap")
+    capped = [f"item {i}" for i in range(ml_env.INV_NAMES_CAP)]
+    e._state["inv_names"] = list(capped)
+    e._state["gold"] = 90
+    assert e._detect_fill("market_buy", 100, list(capped)) == {
+        "side": "buy",
+        "cost": 10,
+    }
+    # No gold left the purse: nothing was bought.
+    assert e._detect_fill("market_buy", 90, list(capped)) is None
+    # Below the cap a visible gain still detects the buy, and a second copy
+    # of an item already carried is a gain too.
+    e._state["inv_names"] = ["a", "b"]
+    assert e._detect_fill("market_buy", 100, ["a"]) == {"side": "buy", "cost": 10}
+    e._state["inv_names"] = ["a", "b", "b"]
+    assert e._detect_fill("market_buy", 100, ["a", "b"]) == {
+        "side": "buy",
+        "cost": 10,
+    }
+    print("DETECT_FILL_CAP_OK")
+
+
+def test_obs_size_is_frozen():
+    """OBS_SIZE is the 1.x contract, so it is a literal and schema drift
+    fails loudly instead of moving it (#1609)."""
+    assert ml_env.OBS_SIZE == 228, ml_env.OBS_SIZE
+    assert sum(f.width for f in ml_env.OBS_FIELDS) == ml_env.OBS_SIZE
+    drifted = tuple(ml_env.OBS_FIELDS) + (ml_env.ObsField("drift", 1),)
+    try:
+        ml_env.assert_obs_size(drifted)
+    except RuntimeError as exc:
+        assert "229" in str(exc) and "228" in str(exc), exc
+    else:
+        raise AssertionError("observation drift was accepted")
+    # Building an env with a drifted schema is refused, not trained on.
+    original = ml_env.OBS_FIELDS
+    ml_env.OBS_FIELDS = drifted
+    try:
+        try:
+            TextMMOEnv("Drift")
+        except RuntimeError as exc:
+            assert "229" in str(exc), exc
+        else:
+            raise AssertionError("env accepted a drifted observation schema")
+    finally:
+        ml_env.OBS_FIELDS = original
+    print("OBS_SIZE_FROZEN_OK")
+
+
 test_reader_survives_recursion_error()
+test_guild_mirror_ignores_non_guild_text()
+test_huge_market_prices_stay_finite()
+test_market_cancel_is_not_a_sale()
+test_detect_fill_at_inventory_cap()
+test_obs_size_is_frozen()
 test_arena_room_uses_guild_hall_bucket()
 test_readme_ml_dimensions_match_env()
 test_discounted_commission_parses()
@@ -1058,4 +1537,15 @@ test_dynamic_shard_valuation()
 test_goal_vector_and_dot()
 test_goal_sampling()
 test_env_goal_carriage()
+test_room_event_does_not_claim_other_party()
+test_level_up_updates_caps()
+test_market_cancel_picks_cheapest()
+test_failed_cancel_is_not_stuck()
+test_bid_sweep_at_inventory_cap_books_a_buy()
+test_formation_signal_needs_a_join()
+test_party_roster_updates_size()
+test_flee_counts_only_in_room_party()
+test_bid_at_inventory_cap_is_not_a_buy_fill()
+test_own_identity_folds_case()
+test_dead_socket_ends_masked_step()
 print("ALL_ENV_PARSE_OK")

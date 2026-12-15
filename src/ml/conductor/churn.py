@@ -146,6 +146,10 @@ class ChurnManager:
             self.registry.mark_dead(agent_id)
         return True
 
+    def forget(self, agent_id):
+        """Drop a row this conductor no longer owns (#1862)."""
+        self._lifetimes.pop(agent_id, None)
+
     def seed_lifetime(self, agent_id):
         """Give an agent a fresh episode lifetime (also used on resume)."""
         self._lifetimes[agent_id] = geometric_lifetime(self.mean_lifetime_episodes)
@@ -198,7 +202,12 @@ class ChurnManager:
         # Lineage files at spawn (#293): goal.json + parent now; the ckpt
         # copy lands on the next registry.save() once training has written
         # a checkpoint file.
-        self.registry.save_lineage(agent_id)
+        try:
+            self.registry.save_lineage(agent_id)
+        except OSError as e:
+            # Best-effort persistence like the periodic snapshot: a full or
+            # locked disk must not end the run before its report (#1952).
+            print(f"[churn] lineage write for {agent_id} failed ({e}); continuing")
         self.seed_lifetime(agent_id)
         self._recent_goals.append((agent_id, goal))
         return agent_id

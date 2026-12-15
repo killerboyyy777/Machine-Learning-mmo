@@ -28,6 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
     old_file = srv.SCORES_FILE
     saved_scores = copy.deepcopy(srv.SCORES)
     saved_rotation = getattr(srv, "_last_scores_backup_rotation", 0.0)
+    saved_recovered = srv._SCORES_RECOVERED_FROM_BACKUP
     # Fresh dict, not the live one: mutating module state would leak test
     # keys into the real table under any in-process runner.
     srv.SCORES_FILE = db
@@ -97,6 +98,59 @@ with tempfile.TemporaryDirectory() as tmp:
         assert srv.load_scores() == expected["scores"]
         print("NULL_TABLE_RETRIES_BACKUP_OK")
 
+        # A per-entry collection with the wrong type is torn the same way:
+        # coercing it to empty would persist the loss of a recovery claim and
+        # let a fill sidecar pay the delivered item again (#2019).
+        expected = json.loads(json.dumps(expected))
+        expected["scores"]["claimholder"] = {
+            "recovery_claims": ["claimX"],
+            "item_bank": ["rusty_sword"],
+        }
+        with open(db + ".1", "w") as f:
+            json.dump(expected, f)
+        for torn_entry in (
+            {"recovery_claims": None, "item_bank": ["rusty_sword"]},
+            {"recovery_claims": ["claimX"], "item_bank": 5},
+            {"recovery_claims": [7], "item_bank": ["rusty_sword"]},
+        ):
+            with open(db, "w") as f:
+                json.dump(
+                    {
+                        "version": srv.SCORES_VERSION,
+                        "scores": {"claimholder": torn_entry},
+                    },
+                    f,
+                )
+            assert srv.load_scores() == expected["scores"], torn_entry
+        print("TORN_ENTRY_COLLECTION_RETRIES_BACKUP_OK")
+
+        # Without a readable backup a torn field is dropped, never the whole
+        # table (#2019 review).
+        for name in os.listdir(os.path.dirname(db)):
+            if name.startswith(os.path.basename(db) + "."):
+                os.remove(os.path.join(os.path.dirname(db), name))
+        with open(db, "w") as f:
+            json.dump(
+                {
+                    "version": srv.SCORES_VERSION,
+                    "scores": {
+                        "keeper": {
+                            "gold_bank": 500,
+                            "item_bank": ["sword"],
+                            "recovery_claims": None,
+                        },
+                        "other": {"gold_bank": 7},
+                    },
+                },
+                f,
+            )
+        salvaged = srv.load_scores()
+        assert salvaged["keeper"]["gold_bank"] == 500, salvaged
+        assert salvaged["keeper"]["item_bank"] == ["sword"], salvaged
+        assert salvaged["keeper"].get("recovery_claims", []) == [], salvaged
+        assert salvaged["other"]["gold_bank"] == 7, salvaged
+        print("TORN_ENTRY_WITHOUT_BACKUP_SALVAGES_OK")
+
         # A failed final replace must not leave the live path absent (#810):
         # backups are copied, never moved, so the old live file survives.
         with open(db, "w") as f:
@@ -123,6 +177,160 @@ with tempfile.TemporaryDirectory() as tmp:
         srv.SCORES.clear()
         srv.SCORES.update(saved_scores)
         srv._last_scores_backup_rotation = saved_rotation
+        srv._SCORES_RECOVERED_FROM_BACKUP = saved_recovered
+
+# --- #1777: a failed save must not rotate the backups again, and a
+# recovered primary suppresses rotation until a save lands.
+with tempfile.TemporaryDirectory() as tmp:
+    db = os.path.join(tmp, "scores.json")
+    old_file = srv.SCORES_FILE
+    saved_scores = copy.deepcopy(srv.SCORES)
+    saved_rotation = srv._last_scores_backup_rotation
+    saved_rotation_at = srv._scores_rotation_at
+    saved_blocked = srv.SCORES_FILE_BLOCKED
+    saved_dirty = srv._scores_dirty
+    saved_recovered = srv._SCORES_RECOVERED_FROM_BACKUP
+    srv.SCORES_FILE = db
+    srv.SCORES = {}
+    srv.SCORES_FILE_BLOCKED = False
+    srv._scores_dirty = False
+    srv._SCORES_RECOVERED_FROM_BACKUP = False
+    srv._last_scores_backup_rotation = 0.0
+    real_replace = os.replace
+
+    def fail_live_replace(src, dst):
+        if dst == db:
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
+    try:
+        # A failed save consumes the window, so retries do not rotate again.
+        backup = {"version": srv.SCORES_VERSION, "scores": {"old": {"level": 1}}}
+        with open(db + ".1", "w") as f:
+            json.dump(backup, f)
+        with open(db, "w") as f:
+            json.dump({"version": srv.SCORES_VERSION, "scores": {}}, f)
+        srv.os.replace = fail_live_replace
+        try:
+            for index in range(3):
+                srv.SCORES[f"new{index}"] = {"level": index}
+                assert srv.save_scores() is False
+        finally:
+            srv.os.replace = real_replace
+        assert not os.path.exists(db + ".3"), "failed saves kept rotating"
+        assert _read(db + ".2") == backup
+        print("FAILED_SAVE_WINDOW_ONCE_OK")
+
+        # A recovered primary suppresses rotation until a save lands.
+        srv.SCORES = {}
+        srv._last_scores_backup_rotation = 0.0
+        good = {"version": srv.SCORES_VERSION, "scores": {"keeper": {"level": 4}}}
+        with open(db + ".1", "w") as f:
+            json.dump(good, f)
+        with open(db, "w") as f:
+            f.write("{corrupt primary")
+        assert srv.load_scores() == good["scores"]
+        srv.os.replace = fail_live_replace
+        try:
+            for index in range(3):
+                srv._last_scores_backup_rotation -= srv.SCORES_BACKUP_ROTATE_SECONDS
+                srv.SCORES[f"late{index}"] = {"level": index}
+                assert srv.save_scores() is False
+        finally:
+            srv.os.replace = real_replace
+        srv.SCORES = {}
+        assert (
+            srv.load_scores() == good["scores"]
+        ), "failed saves rotated the last good backup out"
+        print("RECOVERED_PRIMARY_KEEPS_BACKUP_OK")
+    finally:
+        srv.SCORES_FILE = old_file
+        srv.SCORES.clear()
+        srv.SCORES.update(saved_scores)
+        srv._last_scores_backup_rotation = saved_rotation
+        srv._scores_rotation_at = saved_rotation_at
+        srv.SCORES_FILE_BLOCKED = saved_blocked
+        srv._scores_dirty = saved_dirty
+        srv._SCORES_RECOVERED_FROM_BACKUP = saved_recovered
+
+# --- #1590: the claim list trim keeps anything a recovery sidecar still owes.
+# Dropping such a claim lets the sidecar pay it again on the next start.
+saved_applied = dict(srv._RECOVERY_APPLIED)
+srv._RECOVERY_APPLIED.clear()
+try:
+    entry = {}
+    srv._RECOVERY_APPLIED["batch"] = ("sidecar.recovery.abc", {"pending"})
+    for i in range(srv.RECOVERY_CLAIMS_MAX):
+        srv._recovery_record(entry, f"old{i}")
+    assert len(entry["recovery_claims"]) == srv.RECOVERY_CLAIMS_MAX
+    srv._recovery_record(entry, "pending")
+    claims = entry["recovery_claims"]
+    assert "pending" in claims, claims
+    assert "old0" not in claims, claims
+    assert len(claims) == srv.RECOVERY_CLAIMS_MAX, claims
+    # When every claim is still pending the list grows instead of dropping one.
+    srv._RECOVERY_APPLIED["all"] = ("sidecar.recovery.def", set(claims))
+    srv._recovery_record(entry, "new")
+    assert len(entry["recovery_claims"]) == srv.RECOVERY_CLAIMS_MAX + 1
+    assert "new" in entry["recovery_claims"]
+    # A claim being settled right now is pending before its batch reaches
+    # _RECOVERY_APPLIED, so a second in-flight claim must not trim the first.
+    srv._RECOVERY_APPLIED["seed"] = (
+        "sidecar.recovery.jkl",
+        {f"seed{i}" for i in range(srv.RECOVERY_CLAIMS_MAX)},
+    )
+    busy = {}
+    for i in range(srv.RECOVERY_CLAIMS_MAX):
+        srv._recovery_record(busy, f"seed{i}")
+    srv._recovery_settle_begin(("new0", "new1"))
+    try:
+        srv._recovery_record(busy, "new0")
+        srv._recovery_record(busy, "new1")
+    finally:
+        srv._recovery_settle_end(("new0", "new1"))
+    assert {"new0", "new1"} <= set(busy["recovery_claims"]), busy
+finally:
+    srv._RECOVERY_APPLIED.clear()
+    srv._RECOVERY_APPLIED.update(saved_applied)
+    srv._RECOVERY_SETTLING.clear()
+print("RECOVERY_CLAIM_TRIM_OK")
+
+# --- #1868: a sidecar the save could not unlink stays pending. Dropping the
+# batch anyway lets the claim cap evict the claim and the sidecar pays again.
+saved_applied = dict(srv._RECOVERY_APPLIED)
+with tempfile.TemporaryDirectory() as tmp:
+    sidecar = os.path.join(tmp, "market.json.recovery.abc")
+    with open(sidecar, "w") as f:
+        f.write("{}")
+    scores_path = os.path.join(tmp, "scores.json")
+    with open(scores_path, "w") as f:
+        json.dump({"scores": {"CrashBuyer": {"recovery_claims": ["claimX"]}}}, f)
+    old_file = srv.SCORES_FILE
+    srv.SCORES_FILE = scores_path
+    srv._RECOVERY_APPLIED.clear()
+    srv._RECOVERY_APPLIED["batch"] = (sidecar, {"claimX"})
+    real_remove = os.remove
+
+    def fail_remove(path):
+        raise OSError("simulated sharing violation")
+
+    os.remove = fail_remove
+    try:
+        srv._recovery_after_scores_save()
+    finally:
+        os.remove = real_remove
+    assert "batch" in srv._RECOVERY_APPLIED, "a failed unlink dropped the batch"
+    entry = {"recovery_claims": ["claimX"]}
+    for i in range(srv.RECOVERY_CLAIMS_MAX):
+        srv._recovery_record(entry, f"old{i}")
+    assert "claimX" in entry["recovery_claims"], entry
+    srv._recovery_after_scores_save()
+    assert "batch" not in srv._RECOVERY_APPLIED
+    assert not os.path.exists(sidecar)
+    srv.SCORES_FILE = old_file
+srv._RECOVERY_APPLIED.clear()
+srv._RECOVERY_APPLIED.update(saved_applied)
+print("RECOVERY_SIDECAR_UNLINK_OK")
 
 # --- #173 flag parsing (defaults preserve current behavior) ---
 d = srv.parse_args([])

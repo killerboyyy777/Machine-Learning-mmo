@@ -135,6 +135,13 @@ def test_market_slots_cap(tmp):
     )
     asyncio.run(srv.cmd_market_expand(buyer, {}))
     assert buyer.gold == 10, buyer.gold
+    # At the cap the expand is refused before any gold moves (#1599).
+    entry = srv.get_score_entry("SlotBuyer")
+    entry["market_slots"] = srv.MARKET_SLOTS_MAX
+    buyer.gold = 10**40
+    asyncio.run(srv.cmd_market_expand(buyer, {}))
+    assert buyer.gold == 10**40, buyer.gold
+    assert entry["market_slots"] == srv.MARKET_SLOTS_MAX
     print("SCORE_MARKET_SLOTS_CAP_OK")
 
 
@@ -272,6 +279,25 @@ def test_pending_recipe_cap(tmp):
     print("SCORE_PENDING_RECIPE_CAP_OK")
 
 
+def test_pending_result_type(tmp):
+    _load(
+        tmp,
+        {
+            "alice": {
+                "craft_pending": [
+                    {"id": 1, "result": [1], "qty": 1, "kind": "output"},
+                    {"id": 2, "result": "", "qty": 1, "kind": "output"},
+                    {"id": 3, "result": {"item": "iron_plate"}, "qty": 1},
+                    {"id": 4, "result": "iron_plate", "qty": 1, "kind": "output"},
+                ]
+            }
+        },
+    )
+    pending = srv.get_score_entry("Alice")["craft_pending"]
+    assert [row["id"] for row in pending] == [4], pending
+    print("SCORE_PENDING_RESULT_TYPE_OK")
+
+
 def test_invalid_job_view(tmp):
     view = srv._craft_job_view(
         {
@@ -313,6 +339,30 @@ def test_history_keeps_newest(tmp):
     print("SCORE_HISTORY_NEWEST_OK")
 
 
+def test_record_action_bounds_strings():
+    name = "HistoryBoundProbe"
+    saved = srv.SCORES.pop(name.lower(), None)
+    try:
+        entry = srv.get_score_entry(name)
+        srv.record_action(name, ("attack", "x" * 900000))
+        assert entry["history"][-1][0] == "attack"
+        assert len(entry["history"][-1][1]) == 120, len(entry["history"][-1][1])
+        for _ in range(srv.ACTION_WINDOW + 5):
+            srv.record_action(name, ("move", "y" * 5000))
+        assert len(entry["history"]) == srv.ACTION_WINDOW
+        assert all(
+            len(part) <= 120
+            for row in entry["history"]
+            for part in row
+            if isinstance(part, str)
+        )
+    finally:
+        srv.SCORES.pop(name.lower(), None)
+        if saved is not None:
+            srv.SCORES[name.lower()] = saved
+    print("RECORD_ACTION_BOUND_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -324,9 +374,11 @@ def main():
             test_canonical_job_round_trip(tmp)
             test_history_scalar_preserved(tmp)
             test_pending_recipe_cap(tmp)
+            test_pending_result_type(tmp)
             test_invalid_job_view(tmp)
             test_non_object_primary_falls_back(tmp)
             test_history_keeps_newest(tmp)
+            test_record_action_bounds_strings()
     finally:
         _restore()
     print("ALL_SCORE_LOADER_DEFECTS_OK")

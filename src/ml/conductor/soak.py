@@ -4,8 +4,10 @@ Builds a Conductor from --slot specs (default: one linear slot using
 ml_best.json when present, fresh weights otherwise; repeat a slot to
 weight it), runs it, then writes soak_report.json (server table sizes
 via gm_tables, treasury values, log error counts, per-type rewards) and
-applies the pass/fail gate: alive >= --min-agents at the end. Prints a
-verdict line for CI logs and exits nonzero on failure.
+applies the pass/fail gate: alive >= --min-agents, at least one step ran,
+the tables snapshot answered, the server log has no errors, and the
+supervisor was running. Prints a verdict line for CI logs and exits
+nonzero on failure.
 
 Smoke test (needs the server)::
 
@@ -27,7 +29,7 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from root_paths import asset_root, repo_root  # noqa: E402
+from root_paths import asset_root, data_dir, repo_root  # noqa: E402
 
 sys.path.insert(0, asset_root())
 
@@ -79,8 +81,15 @@ def setup_file_logging(base_dir):
     faulthandler.dump_traceback_later(1800, repeat=True, file=logf)
 
     def _excepthook(t, v, tb):
-        logf.write("".join(traceback.format_exception(t, v, tb)))
-        logf.flush()
+        text = "".join(traceback.format_exception(t, v, tb))
+        # stderr is already teed into the log, so a crash shows on the
+        # console instead of dying silently in soak.log (#2054).
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - stderr may be gone at shutdown
+            logf.write(text)
+            logf.flush()
 
     sys.excepthook = _excepthook
     sys.stdout = _Tee(sys.stdout, logf)
@@ -189,7 +198,7 @@ def parse_args():
     p.add_argument(
         "--checkpoint",
         default=None,
-        help="linear weights (default: src/ml/ml_best.json when present)",
+        help="linear weights (default: ml_best.json in the data dir when present)",
     )
     p.add_argument(
         "--slot",
@@ -289,16 +298,140 @@ def parse_args():
     return args
 
 
-def summarize(cond):
+def _baseline(cond):
+    """Per-agent counters at soak start.
+
+    Registry rows are cumulative across runs, so a resumed soak would
+    report the previous run's episodes as its own without this (#1879).
+    """
+    return cond.resume_baseline()
+
+
+def _delta(st, baseline):
+    """This run's raw episodes, reward and per-type totals since baseline.
+
+    A baseline value is (created_at, episodes, total_reward) or the older
+    (episodes, total_reward) pair. A row whose created_at differs is a new
+    incarnation of the id, so the old counters belong to another agent
+    (#1948, #2053).
+    """
+    episodes = 0
+    reward = 0.0
+    by_type = {}
+    for agent in st["registry"]["agents"]:
+        old = baseline.get(agent["agent_id"])
+        old_created = None
+        old_episodes, old_reward = 0, 0.0
+        if old is not None:
+            if len(old) == 3:
+                old_created, old_episodes, old_reward = old
+            else:
+                old_episodes, old_reward = old
+        row_episodes = agent["episodes"]
+        row_reward = agent.get("total_reward", agent["mean_reward"] * agent["episodes"])
+        row_created = agent.get("created_at")
+        if row_episodes < old_episodes or (
+            old_created is not None
+            and row_created is not None
+            and row_created != old_created
+        ):
+            # The row was re-registered after a reset, so the baseline
+            # belongs to another incarnation. Start this one from zero
+            # instead of clamping a real loss to it (#1948). created_at
+            # catches the reuse even after the new count passed the old.
+            old_episodes, old_reward = 0, 0.0
+        own_episodes = row_episodes - old_episodes
+        own_reward = row_reward - old_reward
+        episodes += own_episodes
+        reward += own_reward
+        cell = by_type.setdefault(agent["agent_type"], [0, 0.0, 0])
+        cell[0] += own_episodes
+        cell[1] += own_reward
+        if agent["alive"]:
+            cell[2] += 1
+    return episodes, reward, by_type
+
+
+def _attributed(st, baseline):
+    """This run's episodes, reward and per-type totals, shaped like status().
+
+    Each agent contributes only what it added since the baseline, so a
+    resumed population does not double-count the previous run (#1879).
+    """
+    episodes, reward, by_type = _delta(st, baseline)
+    shaped = {}
+    for name, (own_episodes, own_reward, alive) in by_type.items():
+        shaped[name] = {
+            "alive": alive,
+            "episodes": own_episodes,
+            "mean_reward": round(own_reward / max(1, own_episodes), 4),
+        }
+    return episodes, reward, shaped
+
+
+class _Attribution:
+    """This run's counters, folded as the population changes.
+
+    A resumed soak starts from a baseline, but history retires rows and an
+    id can be minted again while it runs. One final subtraction loses a
+    retired row's work and misreads a reused id; folding each observation
+    into a running total keeps the first and rebases the second (#2053).
+    """
+
+    def __init__(self, baseline):
+        self._baseline = dict(baseline)
+        self._episodes = 0
+        self._reward = 0.0
+        self._by_type = {}
+
+    def fold(self, st):
+        """Add what the population did since the last fold; return totals."""
+        episodes, reward, by_type = _delta(st, self._baseline)
+        self._episodes += episodes
+        self._reward += reward
+        # A type whose last row retired must not keep its old alive count.
+        for cell in self._by_type.values():
+            cell["alive"] = 0
+        for name, (own_episodes, own_reward, alive) in by_type.items():
+            cell = self._by_type.setdefault(
+                name, {"alive": 0, "episodes": 0, "reward": 0.0}
+            )
+            cell["episodes"] += own_episodes
+            cell["reward"] += own_reward
+            cell["alive"] = alive
+        self._baseline = {
+            agent["agent_id"]: (
+                agent.get("created_at"),
+                agent["episodes"],
+                agent.get("total_reward", agent["mean_reward"] * agent["episodes"]),
+            )
+            for agent in st["registry"]["agents"]
+        }
+        return self.totals()
+
+    def totals(self):
+        """The folded report, shaped like _attributed's by_type."""
+        by_type = {
+            name: {
+                "alive": cell["alive"],
+                "episodes": cell["episodes"],
+                "mean_reward": round(cell["reward"] / max(1, cell["episodes"]), 4),
+            }
+            for name, cell in self._by_type.items()
+        }
+        return self._episodes, self._reward, by_type
+
+
+def summarize(cond, baseline=None, attribution=None):
     """Lean status snapshot for the overnight log (aggregates only -- the
     full per-agent registry is saved by the conductor at the end)."""
     st = cond.status()
-    agents = st["registry"]["agents"]
-    episodes = sum(a["episodes"] for a in agents)
-    total_r = sum(
-        a.get("total_reward", a["mean_reward"] * a["episodes"]) for a in agents
-    )
-    mean_r = total_r / max(1, episodes)
+    if attribution is None:
+        if baseline is None:
+            baseline = cond.resume_baseline()
+        attribution = _Attribution(baseline)
+    episodes, reward, _by_type = attribution.fold(st)
+    mean_r = reward / max(1, episodes)
     return {
         "ts": time.time(),
         "uptime": round(st["uptime"], 1),
@@ -318,11 +451,21 @@ def _append_jsonl(path, obj):
         f.write(json.dumps(obj) + "\n")
 
 
-async def status_logger(cond, path, interval, run=None):
-    """Append summarize() lines until the run ends, plus a final snapshot."""
+async def status_logger(
+    cond, path, interval, run=None, baseline=None, attribution=None
+):
+    """Append summarize() lines until the run ends, plus a final snapshot.
+
+    One attribution is folded across the whole run, so its lines are
+    cumulative and a row retired mid-run keeps what it did (#2053).
+    """
+    if attribution is None:
+        attribution = _Attribution(
+            baseline if baseline is not None else cond.resume_baseline()
+        )
     await asyncio.sleep(min(interval, 5.0))
     while cond.status()["running"]:
-        snap = summarize(cond)
+        snap = summarize(cond, attribution=attribution)
         _append_jsonl(path, snap)
         if run is not None:
             # One run-log sample per status line (#65): a soak is hours long,
@@ -342,7 +485,7 @@ async def status_logger(cond, path, interval, run=None):
             step = min(1.0, interval - slept)
             await asyncio.sleep(step)
             slept += step
-    final = summarize(cond)
+    final = summarize(cond, attribution=attribution)
     _append_jsonl(path, final)
     if run is not None:
         # The loop exits without one more record, so a soak's last sample
@@ -359,8 +502,8 @@ async def status_logger(cond, path, interval, run=None):
 
 async def gm_tables_snapshot(gm_url, timeout=10.0):
     """One gm_tables reply from the loopback GM stream; {"error": ...} when
-    the server is gone or silent (report records it, verdict ignores it --
-    the snapshot is observability, not a gate)."""
+    the server is gone or silent (the report records it and the gate fails
+    on it: a run with no server is not a passing soak)."""
     try:
         import websockets
 
@@ -382,16 +525,16 @@ async def gm_tables_snapshot(gm_url, timeout=10.0):
 
 
 def count_server_errors(log_path):
-    """Cheap log scan: handler-error one-liners + tracebacks. Missing file
-    (or no --server-log) yields None, not zero -- absence of evidence is
-    not evidence of absence."""
+    """Cheap log scan: handler-error one-liners + tracebacks. No --server-log
+    yields None. A named file that cannot be read is reported as unreadable
+    so the gate fails it: absence of evidence is not evidence of absence."""
     if not log_path:
         return None
     try:
         with open(log_path, errors="replace") as f:
             text = f.read()
-    except OSError:
-        return None
+    except OSError as e:
+        return {"unreadable": os.path.basename(log_path), "error": str(e)[-300:]}
     return {
         "handler_errors": text.count("handler error on"),
         "tracebacks": text.count("Traceback (most recent call last)"),
@@ -403,21 +546,71 @@ def count_metric_events(base_dir, names, session_id):
 
     MetricsLogger appends, and a soak reuses its base directory by default,
     so filtering by session_id keeps earlier runs out of the counters.
+    Rotation moves older events into numbered siblings, so every retained
+    segment is read (#1828).
     """
     counts = {name: 0 for name in names}
     try:
-        with open(os.path.join(base_dir, "metrics.jsonl"), errors="replace") as f:
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                name = event.get("event")
-                if name in counts and event.get("session_id") == session_id:
-                    counts[name] += 1
+        segments = sorted(
+            name
+            for name in os.listdir(base_dir)
+            if name == "metrics.jsonl"
+            or (
+                name.startswith("metrics.jsonl.")
+                and name[len("metrics.jsonl.") :].isdigit()
+            )
+        )
     except OSError:
-        pass
+        return counts
+    for segment in segments:
+        try:
+            with open(os.path.join(base_dir, segment), errors="replace") as f:
+                for line in f:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    name = event.get("event")
+                    if name in counts and event.get("session_id") == session_id:
+                        counts[name] += 1
+        except OSError:
+            continue
     return counts
+
+
+def gate_failures(report, min_agents):
+    """Reasons the soak verdict fails; an empty list is a PASS.
+
+    Liveness alone cannot tell a working fleet from one stuck in reconnect
+    backoff (#1603): the report already records whether any step ran, whether
+    the tables snapshot answered, what the server log held, and what the
+    supervisor looked like before teardown. A run that did nothing must not
+    pass on a registry count.
+    """
+    fails = []
+    if report["alive"] < min_agents:
+        fails.append(f"alive {report['alive']} < min {min_agents}")
+    if report.get("steps", 0) == 0:
+        fails.append("no steps taken")
+    tables = report.get("tables") or {}
+    if isinstance(tables, dict) and "error" in tables:
+        fails.append(f"tables snapshot failed: {tables['error']}")
+    errors = report.get("server_log_errors")
+    if isinstance(errors, dict):
+        if errors.get("unreadable"):
+            fails.append(f"server log unreadable: {errors['unreadable']}")
+        bad = errors.get("handler_errors", 0) + errors.get("tracebacks", 0)
+        if bad:
+            fails.append(f"server log has {bad} error(s)")
+    if report["alive"] > 0 and report.get("supervisor_running", 0) == 0:
+        fails.append("supervisor not running with agents alive")
+    return fails
+
+
+def default_checkpoint():
+    """Linear weights to start from: the data dir's best, when saved."""
+    cand = os.path.join(data_dir(), "ml_best.json")
+    return cand if os.path.isfile(cand) else None
 
 
 async def main():
@@ -448,12 +641,8 @@ async def main():
         logf.flush()
 
     loop.set_exception_handler(_async_handler)
-    ckpt = args.checkpoint
-    if ckpt is None:
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cand = os.path.join(here, "ml_best.json")
-        ckpt = cand if os.path.isfile(cand) else None
-    from ml.plugins import load_plugins, parse_slot
+    ckpt = args.checkpoint if args.checkpoint is not None else default_checkpoint()
+    from ml.plugins import get, load_plugins, parse_slot
 
     admitted, rejected = load_plugins(args.plugin_dir)
     for name, why in rejected:
@@ -461,7 +650,16 @@ async def main():
     if admitted:
         print(f"plugins admitted: {', '.join(admitted)}")
     if args.slot:
-        slots = [parse_slot(spec) for spec in args.slot]
+        try:
+            slots = [parse_slot(spec) for spec in args.slot]
+            for slot in slots:
+                get(slot["plugin"])
+        except (KeyError, ValueError) as e:
+            # parse_args is already gone, so mirror its bad-argument report on
+            # the console instead of dying into soak.log only (#2054).
+            message = e.args[0] if e.args else e
+            print(f"error: --slot: {message}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from None
         # soak-level env/step defaults apply unless the slot overrides them
         for slot in slots:
             slot["env"].setdefault("reward_mode", args.reward_mode)
@@ -497,6 +695,12 @@ async def main():
         structured_log=structured_log,
         pbt={"session_id": session_id} if args.pbt else None,
     )
+    # Taken before the run starts: a resumed population's counters are
+    # already in the rows, and only what this run adds belongs to it (#1879).
+    baseline = _baseline(cond)
+    # One folding attribution for the whole run: the periodic lines and the
+    # final report share it, so a row retired mid-run is not lost (#2053).
+    attribution = _Attribution(baseline)
     if args.reset == "all":
         # Registry tree is wiped by reset_state; metrics live outside
         # it, so clear them here for a truly fresh population.
@@ -542,7 +746,16 @@ async def main():
             )
         ]
         if args.status_every > 0:
-            tasks.append(status_logger(cond, status_file, args.status_every, run=run))
+            tasks.append(
+                status_logger(
+                    cond,
+                    status_file,
+                    args.status_every,
+                    run=run,
+                    baseline=baseline,
+                    attribution=attribution,
+                )
+            )
         try:
             await asyncio.gather(*tasks)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -553,8 +766,15 @@ async def main():
             cond.stop()
         st = cond.status()
         alive = st["registry"]["alive"]
-        running = st["supervisor"]["running"]
-        print(f"[soak] end: alive={alive}/{args.agents} running={running}")
+        # status() after run() is post-teardown: stop_all emptied the
+        # supervisor and every count reads 0. The snapshot Conductor kept
+        # just before it is the last real state (#1604).
+        end = st.get("supervisor_at_end") or st["supervisor"]
+        running = end.get("running", 0)
+        steps = sum(a.get("steps", 0) for a in (end.get("agents") or {}).values())
+        print(
+            f"[soak] end: alive={alive}/{args.agents} running={running} steps={steps}"
+        )
         if structured_log is not None:
             structured_log.log(
                 "run_complete",
@@ -563,7 +783,7 @@ async def main():
                 alive=alive,
                 supervisor_running=running,
             )
-        by_type = st.get("by_type", {})
+        episodes, reward, by_type = attribution.fold(st)
         for ptype, cell in sorted(by_type.items()):
             print(
                 f"[soak]   {ptype}: alive={cell['alive']} "
@@ -594,7 +814,8 @@ async def main():
             "agents": args.agents,
             "alive": alive,
             "supervisor_running": running,
-            "episodes": sum(c.get("episodes", 0) for c in by_type.values()),
+            "steps": steps,
+            "episodes": episodes,
             "by_type": {
                 k: {
                     "alive": c.get("alive"),
@@ -629,6 +850,7 @@ async def main():
         with open(report_path, "w") as f:
             json.dump(report, f, indent=2)
         print(f"[soak] report: {report_path}", flush=True)
+        fails = gate_failures(report, args.min_agents)
         if telemetry is not None:
             raw_path = telemetry.flush()
             telemetry_report = telemetry.write_report(
@@ -638,25 +860,16 @@ async def main():
         if run is not None:
             # Recorded before the verdict so a FAIL still leaves a comparable row.
             run.finish(
-                "failed" if alive < args.min_agents else "finished",
+                "failed" if fails else "finished",
                 episodes=report["episodes"],
-                mean_reward=(
-                    round(
-                        sum(
-                            c.get("mean_reward", 0) * c.get("episodes", 0)
-                            for c in by_type.values()
-                        )
-                        / max(1, report["episodes"]),
-                        4,
-                    )
-                ),
+                mean_reward=round(reward / max(1, episodes), 4),
                 alive=alive,
                 duration=report["duration"],
                 report=report_path,
             )
             print(f"[soak] run {run.run_id} -> {run.manifest['status']}", flush=True)
-    if alive < args.min_agents:
-        print(f"[soak] FAIL: alive {alive} < min {args.min_agents}")
+    if fails:
+        print(f"[soak] FAIL: {'; '.join(fails)}")
         return 1
     print("[soak] PASS")
     return 0

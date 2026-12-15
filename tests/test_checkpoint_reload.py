@@ -9,6 +9,7 @@ import asyncio
 import inspect
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,7 +18,7 @@ ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 sys.path.insert(0, ROOT)
 
 from ml.conductor.conductor import Conductor  # noqa: E402
-from ml.conductor.reload import CheckpointWatcher  # noqa: E402
+from ml.conductor.reload import CheckpointWatcher, canonical_path  # noqa: E402
 from ml.ml_client import LinearQAgent  # noqa: E402
 from ml.ml_env import N_ACTIONS, OBS_SIZE  # noqa: E402
 
@@ -67,7 +68,7 @@ def test_watcher_baseline_and_change():
         changed = watcher.poll()
         assert len(changed) == 1, changed
         path, digest = changed[0]
-        assert os.path.normpath(path) == os.path.normpath(ckpt)
+        assert path == canonical_path(ckpt)
         assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
         assert watcher.poll() == []
         with open(os.path.join(d, "scratch.tmp"), "w") as fh:
@@ -90,7 +91,7 @@ def test_watcher_nested_checkpoint():
         _write_checkpoint(ckpt, _HEAVY_MARKER)
         changed = watcher.poll()
         assert len(changed) == 1, changed
-        assert os.path.normpath(changed[0][0]) == os.path.normpath(ckpt)
+        assert changed[0][0] == canonical_path(ckpt)
         assert watcher.poll() == []
     print("NESTED_OK")
 
@@ -131,6 +132,9 @@ def test_conductor_restarts_only_matching_agents():
                 calls.append((agent_id, hparams))
                 return True
 
+            def has_agent(self, agent_id):
+                return True
+
         cond.supervisor = FakeSupervisor()
         _write_checkpoint(hot_ckpt, _HEAVY_MARKER)
         asyncio.run(cond._reload_checkpoints())
@@ -138,7 +142,7 @@ def test_conductor_restarts_only_matching_agents():
         events = _reload_events(cond)
         assert len(events) == 1, events
         assert events[0]["agent_id"] == "hot"
-        assert os.path.normpath(events[0]["path"]) == os.path.normpath(hot_ckpt)
+        assert events[0]["path"] == canonical_path(hot_ckpt)
         assert len(events[0]["sha256"]) == 64
         asyncio.run(cond._reload_checkpoints())
         assert calls == [("hot", None)], calls
@@ -166,6 +170,9 @@ def test_failed_reload_is_retried_and_logged_as_failed():
             async def restart_agent(self, agent_id, hparams=None):
                 calls.append(agent_id)
                 return outcomes.pop(0)
+
+            def has_agent(self, agent_id):
+                return True
 
         cond.supervisor = FakeSupervisor()
         _write_checkpoint(ckpt, _HEAVY_MARKER)
@@ -212,6 +219,9 @@ def test_pbt_self_write_does_not_reload():
                 calls.append(agent_id)
                 return True
 
+            def has_agent(self, agent_id):
+                return True
+
         cond._agent_saves["self"] = Saver().save
         cond._save_pbt_checkpoint("self")
         cond.supervisor = FakeSupervisor()
@@ -254,9 +264,131 @@ def test_watcher_retries_after_transient_hash_error():
         assert watcher._baseline == saved_baseline
         changed = watcher.poll()
         assert len(changed) == 1, changed
-        assert os.path.normpath(changed[0][0]) == os.path.normpath(ckpt)
+        assert changed[0][0] == canonical_path(ckpt)
         assert len(calls) == 1, calls
     print("WATCHER_RETRY_OK")
+
+
+def test_watch_root_spelling_does_not_hide_reloads():
+    """#1976: a C:/... or ./... watch root still matches checkpoint paths."""
+    old = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        try:
+            for index in range(2):
+                watch_dir = os.path.join(d, f"watch{index}")
+                os.makedirs(watch_dir)
+                ckpt = os.path.join(watch_dir, "hot.pt")
+                _write_checkpoint(ckpt, 0.0)
+                root = (
+                    f"./watch{index}" if index == 0 else watch_dir.replace(os.sep, "/")
+                )
+                cond = Conductor(
+                    os.path.join(d, f"run{index}"), max_agents=2, reload=root
+                )
+                cond.registry.register("hot", "linear", checkpoint=ckpt)
+                cond._watcher.interval = 0.0
+                assert cond._watcher.poll() == []
+
+                calls = []
+
+                class FakeSupervisor:
+                    async def restart_agent(self, agent_id, hparams=None, calls=calls):
+                        calls.append(agent_id)
+                        return True
+
+                    def has_agent(self, agent_id):
+                        return True
+
+                cond.supervisor = FakeSupervisor()
+                _write_checkpoint(ckpt, _HEAVY_MARKER + index)
+                asyncio.run(cond._reload_checkpoints())
+                assert calls == ["hot"], (root, calls)
+        finally:
+            os.chdir(old)
+    print("WATCH_ROOT_SPELLING_OK")
+
+
+def test_self_write_matches_across_spellings():
+    """#1976: note_write recognizes its own write whatever the root spelling."""
+    old = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        try:
+            ckpt = os.path.join("registry", "a", "checkpoint.pt")
+            os.makedirs(os.path.dirname(ckpt))
+            with open(ckpt, "w") as fh:
+                fh.write("v1")
+            watcher = CheckpointWatcher("./registry", interval=0.0)
+            assert watcher.poll() == []
+            with open(ckpt, "w") as fh:
+                fh.write("v2")
+            watcher.note_write(os.path.join(d, "registry", "a", "checkpoint.pt"))
+            assert watcher.poll() == []
+        finally:
+            os.chdir(old)
+    print("SELF_WRITE_SPELLING_OK")
+
+
+def test_canonical_path_aliases_root_spellings():
+    """#2031: a junction or case variant is one watcher key, not two."""
+    from ml.conductor.reload import canonical_path
+
+    with tempfile.TemporaryDirectory() as d:
+        real = os.path.join(d, "real")
+        os.makedirs(real)
+        link = os.path.join(d, "link")
+        made = False
+        try:
+            os.symlink(real, link, target_is_directory=True)
+            made = True
+        except (OSError, NotImplementedError, AttributeError):
+            if os.name == "nt":
+                made = (
+                    subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", link, real],
+                        capture_output=True,
+                    ).returncode
+                    == 0
+                )
+        target = os.path.join(real, "a", "checkpoint.pt")
+        alias = os.path.join(link if made else real, "a", "checkpoint.pt")
+        assert canonical_path(alias) == canonical_path(target), (alias, target)
+        if os.name == "nt":
+            assert canonical_path(real.upper()) == canonical_path(real)
+    print("CANONICAL_PATH_OK")
+
+
+def test_refused_reload_without_task_is_not_retried():
+    """#2034: a change no task can consume stops being retried and logged."""
+    with tempfile.TemporaryDirectory() as d:
+        watch_dir = os.path.join(d, "watch")
+        os.makedirs(watch_dir)
+        ckpt = os.path.join(watch_dir, "orphan.pt")
+        _write_checkpoint(ckpt, 0.0)
+
+        cond = Conductor(os.path.join(d, "run"), max_agents=2, reload=watch_dir)
+        cond.registry.register("orphan", "linear", checkpoint=ckpt)
+        cond._watcher.interval = 0.0
+        assert cond._watcher.poll() == []
+
+        calls = []
+
+        class FakeSupervisor:
+            async def restart_agent(self, agent_id, hparams=None):
+                calls.append(agent_id)
+                return False
+
+            def has_agent(self, agent_id):
+                return False
+
+        cond.supervisor = FakeSupervisor()
+        _write_checkpoint(ckpt, _HEAVY_MARKER)
+        for _ in range(3):
+            asyncio.run(cond._reload_checkpoints())
+        assert calls == ["orphan"], calls
+        assert len(_reload_events(cond)) == 1, _reload_events(cond)
+    print("REFUSED_RELOAD_NO_TASK_OK")
 
 
 def test_source_guard():
@@ -276,5 +408,9 @@ if __name__ == "__main__":
     test_conductor_restarts_only_matching_agents()
     test_failed_reload_is_retried_and_logged_as_failed()
     test_pbt_self_write_does_not_reload()
+    test_watch_root_spelling_does_not_hide_reloads()
+    test_self_write_matches_across_spellings()
+    test_canonical_path_aliases_root_spellings()
+    test_refused_reload_without_task_is_not_retried()
     test_source_guard()
     print("ALL_CHECKPOINT_RELOAD_OK")

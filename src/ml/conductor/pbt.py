@@ -19,6 +19,7 @@ import random
 import shutil
 
 from ml.ml_env import goal_reward
+from torch_agents.checkpoint import read_format_metadata
 
 # Hyperparameters the shipped plugins and trainers expose, with the range
 # that keeps them meaningful. A blind multiplicative step is how gamma=0.99
@@ -67,14 +68,34 @@ class PBTManager:
         self._members = (
             {}
         )  # agent_id -> {"hparams": dict, "fitness": float, "episodes": int}
+        # Losers whose checkpoint holds a winner's copied weights but whose
+        # restart has not consumed them yet. Their old task keeps training,
+        # and its per-episode save must not overwrite the copy (#1808).
+        self._pending = set()
 
     def register(self, agent_id, hparams=None):
-        """Enroll a registered agent in the population."""
+        """Enroll a registered agent in the population.
+
+        An existing member keeps its evolved genes and scores: a second
+        run() on the same conductor is a continuation, not a fresh
+        enrollment (#1766).
+        """
+        self._pending.discard(agent_id)
+        if agent_id in self._members:
+            return
         self._members[agent_id] = {
             "hparams": dict(hparams or {}),
             "fitness": float("-inf"),
             "episodes": 0,
         }
+
+    def is_pending_exploit(self, agent_id):
+        """True while a loser's copied weights await its restart (#1808)."""
+        return agent_id in self._pending
+
+    def exploit_done(self, agent_id):
+        """The loser restarted: its checkpoint may be saved by the new task."""
+        self._pending.discard(agent_id)
 
     def report(self, agent_id, fitness, episodes=1, vector=None):
         """Record an evaluation result (fitness = higher is better).
@@ -85,15 +106,48 @@ class PBTManager:
         goal alignment, not raw scalar reward. Without a vector (or
         without entry goals) the raw fitness is kept, unchanged."""
         m = self._members.get(agent_id)
-        if m is None:
+        if m is None or agent_id in self._pending:
+            # A pending loser's old task still trains, but its episodes ran on
+            # the pre-exploit genes: they must not re-score the copied ones
+            # (#1861). Only the restarted task reports again after
+            # exploit_done().
             return
         if vector is not None:
             entry = self.registry.get(agent_id)
             goal = entry.goal if entry is not None else None
             if goal:
                 fitness = goal_reward(vector, goal)
-        m["fitness"] = float(fitness)
-        m["episodes"] += episodes
+        # A member is ranked by its mean over every reported episode, not by
+        # the last sample: one lucky or unlucky episode must not decide an
+        # exploit round, and min_delta is a margin on the mean (#1607).
+        # A non-finite sample is environment output, not a reason to poison
+        # the mean for the rest of the run (#1768): drop it, like the mixer.
+        value = float(fitness)
+        if not math.isfinite(value):
+            return
+        done = m["episodes"]
+        if done <= 0:
+            m["fitness"] = value
+        else:
+            # Incremental mean: the running total never multiplies a large
+            # mean by a large count, so it cannot overflow to inf.
+            mean = m["fitness"] + (value - m["fitness"]) * episodes / (done + episodes)
+            if math.isfinite(mean):
+                m["fitness"] = mean
+        m["episodes"] = done + episodes
+
+    def _log(self, event, **fields):
+        """Write one population metric, best effort.
+
+        A full disk or a locked segment must not end a PBT round; the
+        conductor loop around it is guarded for the same reason (#2032).
+        """
+        if self.metrics is None:
+            return
+        try:
+            self.metrics.log(event, **fields)
+        except Exception:
+            pass
 
     def prune(self, alive_ids):
         """Drop members whose agent is gone; return the removed ids.
@@ -105,9 +159,20 @@ class PBTManager:
         dropped = [aid for aid in self._members if aid not in alive]
         for aid in dropped:
             del self._members[aid]
-        if dropped and self.metrics is not None:
-            self.metrics.log("pbt_prune", agents=dropped, session_id=self.session_id)
+            self._pending.discard(aid)
+        if dropped:
+            self._log("pbt_prune", agents=dropped, session_id=self.session_id)
         return dropped
+
+    def drop(self, agent_id):
+        """Forget a member this conductor no longer owns (#1862).
+
+        prune() keeps a member while its registry row is alive, but a row a
+        peer conductor reclaimed is alive without being ours; ranking or
+        exploiting it would read and overwrite the peer's checkpoint.
+        """
+        self._members.pop(agent_id, None)
+        self._pending.discard(agent_id)
 
     def hparams_for(self, agent_id):
         """Return a copy of an enrolled member's current hparams, else None."""
@@ -142,6 +207,11 @@ class PBTManager:
                 low, high = self.bounds[k]
                 if isinstance(v, int):
                     low, high = math.ceil(low), math.floor(high)
+                    if low > high:
+                        # The declared range holds no integer, so any clamp
+                        # lands outside it (floor(high) is below low, #1812).
+                        # Leave the key alone instead of violating the bound.
+                        continue
                 value = type(v)(min(max(value, low), high))
             out[k] = value
         return out
@@ -173,6 +243,25 @@ class PBTManager:
                 pass
             return False
 
+    def _same_checkpoint_format(self, winner_id, loser_id):
+        """False when both checkpoints are readable and their formats differ.
+
+        A PBT copy replaces the loser's file, so a winner saved under
+        another contract (HER on, another obs width) would leave the loser
+        unable to rebuild from what is now its own checkpoint (#2052). An
+        unreadable file is no evidence of a mismatch and keeps the copy.
+        """
+        winner = self.registry.get(winner_id)
+        loser = self.registry.get(loser_id)
+        if winner is None or loser is None:
+            return True
+        src, dst = winner.checkpoint_path, loser.checkpoint_path
+        if not src or not dst or not (os.path.isfile(src) and os.path.isfile(dst)):
+            return True
+        src_meta = read_format_metadata(src)
+        dst_meta = read_format_metadata(dst)
+        return src_meta is None or dst_meta is None or src_meta == dst_meta
+
     def step(self):
         """One exploit/explore round. Returns the list of exploit ops:
         [{"loser": id, "winner": id, "hparams": {...}, "weights_copied": bool}]."""
@@ -194,10 +283,28 @@ class PBTManager:
             loser, winner = ranked[i][1], ranked[-1 - i][1]
             if winner["fitness"] <= loser["fitness"] + self.min_delta:
                 continue
+            loser_row = self.registry.get(loser_id)
+            winner_row = self.registry.get(winner_id)
+            if (
+                loser_row is not None
+                and winner_row is not None
+                and loser_row.agent_type != winner_row.agent_type
+            ):
+                # A mixed population ranks across plugins, but copying a
+                # torch checkpoint onto a linear row (or back) corrupts the
+                # loser's file until its next save (#1951).
+                continue
+            if not self._same_checkpoint_format(winner_id, loser_id):
+                # Two torch rows can still carry incompatible contracts
+                # (#2052): the copy would overwrite the loser's checkpoint
+                # with one its plugin refuses.
+                continue
             new_hparams = self.mutate(winner["hparams"])
             copied = self._copy_weights(winner_id, loser_id)
             loser["hparams"] = new_hparams
             loser["episodes"] = 0  # re-prove after adopting new genes
+            # The old mean described the old genes; start the mean over.
+            loser["fitness"] = float("-inf")
             op = {
                 "loser": loser_id,
                 "winner": winner_id,
@@ -205,8 +312,11 @@ class PBTManager:
                 "weights_copied": copied,
             }
             ops.append(op)
-        if ops and self.metrics is not None:
-            self.metrics.log("pbt_exploit", ops=ops, session_id=self.session_id)
+            # Freeze this loser's checkpoint saves until its restart: the
+            # copy above is the weights it must come back with.
+            self._pending.add(loser_id)
+        if ops:
+            self._log("pbt_exploit", ops=ops, session_id=self.session_id)
         return ops
 
     def snapshot(self):

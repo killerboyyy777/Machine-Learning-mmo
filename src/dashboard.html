@@ -1249,7 +1249,9 @@ function renderWorldMap(rooms) {
 }
 
 function renderRooms(rooms) {
-  setHTML("rooms", rooms.map(r => `
+  setHTML("rooms", rooms.map(r => {
+    const exits = exitEntries(r);
+    return `
     <div class="room">
       <h3>${esc(r.name)}</h3>
       ${(r.players || []).length ? (r.players || []).map(p => {
@@ -1261,9 +1263,11 @@ function renderRooms(rooms) {
           ${n.alive ? (n.max_hp ? ` (${n.hp}/${n.max_hp})` : "") : " (dead)"}</span>`).join(""))}
       ${((r.items || []).map(i => `<span class="tag itemtag">${esc(i)}</span>`).join(""))}
       ${(r.gold > 0) ? `<span class="tag itemtag">${esc(r.gold)} gold (death drop)</span>` : ""}
-      ${exitEntries(r).map(e => `<span class="tag exittag">${esc(e[0])} -> ${esc(e[2])}</span>`).join("")}
-      ${(!(r.players || []).length && !(r.npcs || []).length && !(r.items || []).length) ? `<span class="empty">empty</span>` : ""}
-    </div>`).join(""));
+      ${exits.map(e => `<span class="tag exittag">${esc(e[0])} -> ${esc(e[2])}</span>`).join("")}
+      ${(!(r.players || []).length && !(r.npcs || []).length && !(r.items || []).length
+        && !(r.gold > 0) && !exits.length) ? `<span class="empty">empty</span>` : ""}
+    </div>`;
+  }).join(""));
 }
 
 const PLAYER_COLS = [
@@ -1612,11 +1616,30 @@ function renderActivity(activity) {
 }
 
 let actSource = null;
+let actStreamBlocked = false;
+function actStreamAllowed() {
+  // The activity stream answers loopback peers only (#1580-#1585). An
+  // off-box browser gets a permanent 403, which EventSource cannot tell
+  // apart from the retryable 503, so it would rebuild the stream on every
+  // poll tick forever (#1793). The snapshot poll still fills the panel.
+  const host = String(location.hostname || "")
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+    // The DNS root dot is the same host, matching the server (#1900, #1959).
+    .replace(/\.$/, "");
+  return (
+    host === "localhost" ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host) ||
+    /^::ffff:127\.\d+\.\d+\.\d+$/.test(host)
+  );
+}
 function actStream() {
   // Live activity rows via SSE (split-lane): rows arrive as they happen
   // instead of riding the 2s snapshot poll. The snapshot render stays as
   // the resync source; EventSource auto-reconnects with Last-Event-ID.
-  if (typeof EventSource === "undefined") return;
+  if (typeof EventSource === "undefined" || actStreamBlocked || !actStreamAllowed()) return;
   try {
     if (actSource) actSource.close();
     const src = (actSource = new EventSource(
@@ -1628,6 +1651,13 @@ function actStream() {
       if (src !== actSource || src.readyState !== EventSource.CLOSED) return;
       src.close();
       actSource = null;
+      // EventSource hides the HTTP status: a 403 peer refusal is permanent,
+      // a 503 (subscriber pool full) is not. Ask the server once instead of
+      // rebuilding the stream every poll tick (#1898).
+      actStreamBlocked = true;
+      fetch("/api/activity/stream?probe=1", { cache: "no-store" })
+        .then(res => { actStreamBlocked = res.status === 403; })
+        .catch(() => { actStreamBlocked = false; });
     };
     src.onmessage = ev => {
       let a;
@@ -1675,14 +1705,14 @@ function renderMarket(m) {
   setHTML("orders", orders.map((o, i) => `
     <tr><td>${i+1}</td><td>${esc(o.id)}</td><td>${esc(o.item)}</td>
         <td><b>${o.price}</b></td><td class="sell">${esc(o.seller)}</td>
-        <td>${esc(o.ts)}</td></tr>`).join(""));
+        <td>${fmtPosted(o.ts)}</td></tr>`).join(""));
   $("noOrders").style.display = orders.length ? "none" : "";
   const bids = sortRows("bidOrders", m.bids || [],
     [null, b => b.id, b => b.item || "", b => b.price ?? 0, b => b.buyer || "", b => b.ts ?? 0], 3, 1);
   setHTML("bidOrders", bids.map((b, i) => `
     <tr><td>${i+1}</td><td>${esc(b.id)}</td><td>${esc(b.item)}</td>
         <td><b>${b.price}</b></td><td class="buy">${esc(b.buyer)}</td>
-        <td>${esc(b.ts)}</td></tr>`).join(""));
+        <td>${fmtPosted(b.ts)}</td></tr>`).join(""));
   $("noBids").style.display = bids.length ? "none" : "";
   const history = sortRows("tradeHistory", m.history || [],
     [null, h => h.ts ?? h.time ?? "", h => h.buyer || "", h => h.seller || "",
@@ -1858,7 +1888,7 @@ function renderSteam(market) {
     [o => o.price ?? 0, () => 1, o => o.seller || "", o => o.ts ?? 0], 0, 1);
   setHTML("steamOrders", srows.map(o => `
     <tr><td><b>${o.price}</b></td><td>1</td><td class="sell">${esc(o.seller)}</td>
-        <td>${esc(o.ts)}</td></tr>`).join(""));
+        <td>${fmtPosted(o.ts)}</td></tr>`).join(""));
   $("noSteamOrders").style.display = srows.length ? "none" : "";
 }
 
@@ -2017,6 +2047,11 @@ function fmtAge(ts) {
   if (s < 86400) return Math.floor(s / 3600) + "h";
   return Math.floor(s / 86400) + "d";
 }
+// A "posted" cell from epoch seconds: the raw number means nothing to a
+// reader, and ts stays the sort key (#1723).
+function fmtPosted(ts) {
+  return ts ? fmtAge(ts) + " ago" : "-";
+}
 function renderCommHistory(hist) {
   // Commission activity ring (#333): fills + cancels, mirrors the
   // quest turn-in feed shape (seq, newest last in snapshot).
@@ -2080,7 +2115,7 @@ function renderCommissions(commissions) {
         <td>${esc(c.poster || "")}</td>
         <td>${open ? `<span class="tag alive">open</span>` : `<span class="dim">${esc(c.status || "")}</span>`}</td>
         <td>${esc(c.filled_by || "-")}</td>
-        <td>${fmtAge(c.created_ts)} ago</td></tr>`; }).join(""));
+        <td>${fmtPosted(c.created_ts)}</td></tr>`; }).join(""));
   $("noCommissions").style.display = rows.length ? "none" : "";
 }
 
@@ -2576,8 +2611,10 @@ function bestRunNote(runs, field, higher) {
   const next = pick(rank[1], field);
   const diff = Math.abs(val - next);
   if (!diff) {
-    // "0 clear" reads like a rounding bug; say what actually happened.
-    const others = rank.length - 1;
+    // "0 clear" reads like a rounding bug; say what actually happened. Count
+    // only runs sharing the top value: a tie at rank 2 does not make every
+    // lower run a tie too (#1722).
+    const others = rank.filter(r => pick(r, field) === val).length - 1;
     return `${top.run_id} ties ${others} other run${others === 1 ? "" : "s"} ` +
            `on ${field} at ${fmtNum(val)}`;
   }
@@ -2886,7 +2923,8 @@ function renderArena(a) {
   setHTML("arenaLive", live.map(m => {
     const t1 = (m.teams && m.teams.team1) || [];
     const t2 = (m.teams && m.teams.team2) || [];
-    return `<div class="room"><div><b>#${esc(m.match_id)}</b> ${esc(m.team_size)}v${esc(m.team_size)} &middot; ${esc(m.state)} &middot; round ${esc(m.round)} &middot; ${esc(m.scores.team1)}-${esc(m.scores.team2)}</div><div class="dim">${esc(t1.join(", "))} vs ${esc(t2.join(", "))}</div><button type="button" data-arena-follow="${esc(m.match_id)}">watch</button></div>`;
+    const ms = m.scores || {};
+    return `<div class="room"><div><b>#${esc(m.match_id)}</b> ${esc(m.team_size)}v${esc(m.team_size)} &middot; ${esc(m.state)} &middot; round ${esc(m.round)} &middot; ${esc(ms.team1)}-${esc(ms.team2)}</div><div class="dim">${esc(t1.join(", "))} vs ${esc(t2.join(", "))}</div><button type="button" data-arena-follow="${esc(m.match_id)}">watch</button></div>`;
   }).join(""));
   const ladder = a.ladder || [];
   $("arenaNoLadder").style.display = ladder.length ? "none" : "";
@@ -2902,7 +2940,8 @@ function renderArena(a) {
     const t1 = (row.teams && row.teams.team1) || [];
     const t2 = (row.teams && row.teams.team2) || [];
     const head = row.winner ? `team ${row.winner} won` : "draw";
-    return `<div class="dim" style="padding:2px 0">#${esc(row.match_id)} &middot; ${esc(row.team_size)}v${esc(row.team_size)} &middot; ${head} ${esc(row.scores.team1)}-${esc(row.scores.team2)} &middot; ${esc(t1.join(", "))} vs ${esc(t2.join(", "))}</div>`;
+    const rs = row.scores || {};
+    return `<div class="dim" style="padding:2px 0">#${esc(row.match_id)} &middot; ${esc(row.team_size)}v${esc(row.team_size)} &middot; ${head} ${esc(rs.team1)}-${esc(rs.team2)} &middot; ${esc(t1.join(", "))} vs ${esc(t2.join(", "))}</div>`;
   }).join("") : `<p class="empty">No rated matches yet.</p>`);
 }
 
@@ -3170,9 +3209,18 @@ function renderTrainForm() {
 function renderTrainStatus() {
   const s = trainStatusData || {};
   trainRunning = !!s.running;
-  const editable = !!(trainData && trainData.editable);
-  $("trainStart").disabled = !editable || trainBusy || trainRunning;
-  $("trainStop").disabled = !editable || trainBusy || !trainRunning;
+  // A failed /api/trainers load still reports editable, but the form has no
+  // fields: Start would POST {} and the server would launch defaults (#1794).
+  const canStart = !!(
+    trainData &&
+    trainData.editable &&
+    !trainData.error &&
+    (trainData.fields || []).length
+  );
+  // Stop only signals the running child, so it needs no trainer schema.
+  const canStop = !!(trainData && trainData.editable);
+  $("trainStart").disabled = !canStart || trainBusy || trainRunning;
+  $("trainStop").disabled = !canStop || trainBusy || !trainRunning;
   const state = $("trainState");
   if (trainRunning) {
     state.textContent = "running";
@@ -3236,7 +3284,15 @@ async function pollTrainOnce() {
 }
 
 async function startTraining() {
-  if (!trainData || trainBusy || trainRunning) return;
+  if (
+    !trainData ||
+    trainData.error ||
+    !(trainData.fields || []).length ||
+    trainBusy ||
+    trainRunning
+  ) {
+    return;
+  }
   trainBusy = true;
   renderTrainStatus();
   trainMsg("starting...");

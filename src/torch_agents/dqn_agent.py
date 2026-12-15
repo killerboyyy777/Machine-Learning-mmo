@@ -40,16 +40,21 @@ Key design:
     That is the exploration signal: RND pays for unfamiliar states, and
     spawn_room/spawn_spread moves the character somewhere unfamiliar to
     start with. Do not add a second novelty payment on top (#417).
-  - Save/load weights: src/torch_agents/ml_weights.json (torch.save format,
+  - Save/load weights: <data dir>/ml_torch_weights.pt (torch.save format,
     separate from the JSON weights used by ml_client.py); torch_farm.py
     defaults to ml_farm_weights.pt / ml_farm_best.pt instead, reading the
-    pre-rename .json names when only those exist. Note:
+    pre-rename .json names when only those exist. The pre-split shared
+    ml_weights.json / ml_best.json are still read when the new files are
+    absent, and never written. The data dir is TEXTMMO_DATA_DIR or the
+    working directory, never the installed package.
+    Note:
     obs/action growth (quest blocks, new actions) changes OBS_SIZE/N_ACTIONS,
     so older checkpoints need retraining (load warns instead of crashing on
     shape mismatch).
 """
 
 import asyncio
+import bisect
 import math
 import random
 import sys
@@ -78,7 +83,6 @@ from gcrl import (
     GOAL_DIM,
     GROUP_AXES,
     add_vectors,
-    build_episode_index,
     flows_vector,
     goal_vector,
     her_candidates,
@@ -93,9 +97,26 @@ from runlog import seed_everything, start_run
 from torch import nn, optim
 
 # The single-agent loop's peak snapshot, written beside its weights.
-BEST_WEIGHTS = str(Path(__file__).with_name("ml_best.json"))
+BEST_WEIGHTS = checkpoint.default_best_path()
 # How often the target network catches up with the online one.
 TARGET_REFRESH_STEPS = 100
+
+
+def load_startup_weights(agent):
+    """Resume the single agent like the farm: primary, then best.
+
+    The best file is written between primary saves, so a crash can leave it
+    as the only checkpoint. Loading just the primary resumed random weights
+    while train() adopted the best peak, and a later worse score never
+    replaced the file (#2016).
+    """
+    best = checkpoint.resolve_read_path(BEST_WEIGHTS)
+    loaded, from_best = checkpoint.resume(
+        agent, checkpoint.default_weights_path(), best
+    )
+    if from_best:
+        print(f"No primary checkpoint; resumed the best policy from {best}")
+    return loaded
 
 
 def _fmt_loss(v) -> str:
@@ -344,6 +365,12 @@ class TorchDQNAgent:
 
         self.replay: list = [None] * replay_size
         self.replay_idx = 0
+        # Filled slots, capped at the buffer size: sampling reads this instead
+        # of scanning for None on every learn (#1623).
+        self.replay_filled = 0
+        # episode -> ([steps], [transitions]) kept sorted by store(), so
+        # learn() does not rebuild and re-sort the whole buffer (#1623).
+        self._episode_index = {}
 
         self.t_step = 0
         self.episode_count = 0
@@ -420,7 +447,9 @@ class TorchDQNAgent:
         raw = float(self._rnd_error(x).item())
         self._rnd_mean += self.rnd_ema * (raw - self._rnd_mean)
         self._rnd_var += self.rnd_ema * ((raw - self._rnd_mean) ** 2 - self._rnd_var)
-        std = max(1e-4, self._rnd_var**0.5)
+        # Cancellation (or an old checkpoint) can push the running variance
+        # below zero, where the square root is complex (#1790).
+        std = max(1e-4, max(0.0, self._rnd_var) ** 0.5)
         return max(0.0, (raw - self._rnd_mean) / std)
 
     def update_rnd(self, states: torch.Tensor) -> float:
@@ -436,8 +465,42 @@ class TorchDQNAgent:
         return float(loss.detach())
 
     def store(self, transition: dict) -> None:
+        old = self.replay[self.replay_idx]
+        # The per-episode index only serves the HER rescan (#1623); keeping
+        # it on the default path costs an O(replay_size) shift per step
+        # (#1792).
+        if self.her and old is not None:
+            self._episode_index_remove(old)
         self.replay[self.replay_idx] = transition
         self.replay_idx = (self.replay_idx + 1) % self.replay_size
+        self.replay_filled = min(self.replay_filled + 1, self.replay_size)
+        if self.her:
+            self._episode_index_add(transition)
+
+    def _episode_index_add(self, transition):
+        steps, items = self._episode_index.setdefault(
+            transition.get("episode"), ([], [])
+        )
+        step = transition.get("step", -1)
+        pos = bisect.bisect_right(steps, step)
+        steps.insert(pos, step)
+        items.insert(pos, transition)
+
+    def _episode_index_remove(self, transition):
+        episode = transition.get("episode")
+        entry = self._episode_index.get(episode)
+        if entry is None:
+            return
+        steps, items = entry
+        step = transition.get("step", -1)
+        pos = bisect.bisect_left(steps, step)
+        while pos < len(items) and steps[pos] == step and items[pos] is not transition:
+            pos += 1
+        if pos < len(items) and items[pos] is transition:
+            del steps[pos]
+            del items[pos]
+        if not steps:
+            del self._episode_index[episode]
 
     def sync_gradients(self) -> None:
         """Apply the reduced update for a step with no local learn."""
@@ -487,8 +550,7 @@ class TorchDQNAgent:
         # Buffer warm-up keys on a fillable minibatch (#222), not the full
         # 10k buffer: gating on replay_size meant default --steps runs
         # performed zero gradient steps while looking like training.
-        available = [i for i, t in enumerate(self.replay) if t is not None]
-        if len(available) < self.batch_size:
+        if self.replay_filled < self.batch_size:
             self.sync_gradients()
             return {
                 "td": None,
@@ -500,8 +562,8 @@ class TorchDQNAgent:
                 "adv_scale": None,
                 "adv_clip_frac": None,
             }
-        indices = random.sample(available, self.batch_size)
-        batch = [self.replay[i] for i in indices if self.replay[i] is not None]
+        indices = random.sample(range(self.replay_filled), self.batch_size)
+        batch = [self.replay[i] for i in indices]
 
         # HER is additive: the sampled transitions stay in the batch, and a
         # failed transition gains copies of the suffix that reaches a goal it
@@ -510,7 +572,7 @@ class TorchDQNAgent:
         if self.her:
             relabeled = []
             seen = set()
-            index = build_episode_index(self.replay)
+            index = self._episode_index
             for t in batch:
                 if t.get("done") or float(t.get("reward", 0.0)) != 0.0:
                     continue
@@ -527,19 +589,6 @@ class TorchDQNAgent:
                     seen.add(marker)
                     relabeled.append(her_relabel(original, achieved))
             batch = batch + relabeled
-
-        if len(batch) < self.batch_size:
-            self.sync_gradients()
-            return {
-                "td": None,
-                "gold": None,
-                "loot": None,
-                "market": None,
-                "quest": None,
-                "rnd": None,
-                "adv_scale": None,
-                "adv_clip_frac": None,
-            }
 
         states = torch.tensor(
             [
@@ -904,14 +953,18 @@ class TorchDQNAgent:
                             rnd_loss=_round_or_none(losses.get("rnd")),
                         )
 
+                if obs["score_raw"] > self.best_score:
+                    # Save the peak when it happens, not at the next boundary:
+                    # a best between boundaries was lost, and the boundary's
+                    # own (possibly worse) score could replace it (#1733).
+                    self.best_score = obs["score_raw"]
+                    self.save_weights(BEST_WEIGHTS)
+                    print(
+                        f"\nNew best score {self.best_score:.2f} -> saved {BEST_WEIGHTS}"
+                    )
+
                 if self.t_step % save_every == 0:
                     self.save_weights()
-                    if obs["score_raw"] > self.best_score:
-                        self.best_score = obs["score_raw"]
-                        self.save_weights(BEST_WEIGHTS)
-                        print(
-                            f"\nNew best score {self.best_score:.2f} -> saved ml_best.json"
-                        )
 
                 if done:
                     obs = await self.reset_env(env)
@@ -935,7 +988,8 @@ class TorchDQNAgent:
                 {_ACTIONS[i]: c for i, c in enumerate(action_counts) if c},
             )
             print(
-                "Weights saved to torch_agents/ml_weights.json (separate from ml/ml_weights.json)"
+                f"Weights saved to {checkpoint.default_weights_path()} "
+                "(separate from the linear trainers' ml_weights.json)"
             )
             if self.run is not None:
                 self.run.finish(
@@ -1101,7 +1155,7 @@ def main():
         her=getattr(args, "her", False),
         her_social=getattr(args, "her_social", False),
     )
-    agent.load_weights()
+    load_startup_weights(agent)
     if args.run_record:
         run = start_run(
             "dqn",
@@ -1109,7 +1163,7 @@ def main():
             label=args.name,
             seed=args.seed,
             hparams=vars(args),
-            checkpoint=str(Path(__file__).with_name("ml_weights.json")),
+            checkpoint=checkpoint.default_weights_path(),
         )
         agent.run = run
         print(f"[dqn] run record: {run.run_id} ({run.path})")

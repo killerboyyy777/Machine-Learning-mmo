@@ -137,6 +137,34 @@ assert srv.NPC_ARCHETYPE_DEFAULTS["flee_below_pct"] == 0
 print("BASELINE_NO_CHASE_OK")
 
 
+# --- BASELINE_DAMAGE_FLOOR_OK (#1600): a landed baseline hit is never free ---
+armored = _fake_victim()
+armored.armor = "iron_plate"
+armored.offhand = "deep_bulwark"
+original_randint = random.randint
+random.randint = lambda lo, hi: lo
+try:
+    intent = srv.npc_think(_fake_npc(), {"targets": [armored], "companions": []}, 0.0)
+finally:
+    random.randint = original_randint
+assert intent is not None and intent["dmg"] >= 1, intent
+assert srv._incoming_damage(1, armored) == 1
+print("BASELINE_DAMAGE_FLOOR_OK")
+
+
+# --- ZERO_ATTACK_MISSES_OK: a supported attack of 0 must not crash (#1716) ---
+# DUNGEON_BASE_ATK has a schema minimum of 0; randint(1, 0) used to escape
+# npc_ai_loop and kill every world tick with it.
+zero = _fake_npc()
+zero["attack"] = 0
+for ctx in (target_ctx, companion_ctx):
+    for seed in range(10):
+        random.seed(seed)
+        assert srv.npc_think(zero, ctx, 0.0) is None
+assert srv._npc_swing(zero, victim, "AGGRO") is None
+print("ZERO_ATTACK_MISSES_OK")
+
+
 # --- GOLDEN_REPLAY_OK: the committed fixture through the seam driver ---
 replayed = npc_tick_fixture.replay(GOLDEN["ticks"], GOLDEN["seed"])
 assert replayed == GOLDEN, replayed

@@ -141,6 +141,24 @@ def test_noop_save_keeps_bytes_and_hash():
         print("OVERRIDE_DELETE_AND_RESTORE_OK")
 
 
+def test_writer_refuses_non_object_root():
+    """#1695: a valid JSON root that is not an object is an error, not a crash."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "server_config.json"
+        for root in ("[]", "5", '"text"'):
+            path.write_text(root, encoding="utf-8")
+            ok, note, changed = config_write.write_edits(
+                str(path), "server", {"economy": {"TAX_RATE": 0.1}}
+            )
+            assert not ok and changed == [], (root, ok, note, changed)
+            assert note == "server_config.json: top-level value must be an object", (
+                root,
+                note,
+            )
+            assert path.read_text(encoding="utf-8") == root, "file was rewritten"
+    print("WRITER_ROOT_OBJECT_OK")
+
+
 def test_migration_is_byte_stable_and_once():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -313,12 +331,53 @@ def test_loaders_apply_named_knobs():
     print("LOADERS_ONE_STANDARD_OK")
 
 
+def test_config_writes_fsync_before_replace():
+    calls = []
+    real_fsync = config_write.os.fsync
+    real_replace = config_write.os.replace
+
+    def spy_fsync(fd):
+        calls.append("fsync")
+        return real_fsync(fd)
+
+    def spy_replace(src, dst):
+        calls.append("replace")
+        return real_replace(src, dst)
+
+    config_write.os.fsync = spy_fsync
+    config_write.os.replace = spy_replace
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server_config.json"
+            path.write_text(
+                '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+                encoding="utf-8",
+            )
+            ok, note, changed = config_write.write_edits(
+                str(path), "server", {"economy": {"TAX_RATE": 0.2}}
+            )
+            assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+            assert calls == ["fsync", "replace"], calls
+            calls.clear()
+            state, message = config_write.migrate_file(str(path), "server")
+            assert state == "migrated", (state, message)
+            assert "fsync" in calls and calls.index("fsync") < calls.index(
+                "replace"
+            ), calls
+    finally:
+        config_write.os.fsync = real_fsync
+        config_write.os.replace = real_replace
+    print("CONFIG_WRITE_FSYNC_OK")
+
+
 if __name__ == "__main__":
     test_registry()
     test_server_does_not_import_ml()
     test_knob_coerce_keeps_type()
     test_noop_save_keeps_bytes_and_hash()
+    test_writer_refuses_non_object_root()
     test_migration_is_byte_stable_and_once()
+    test_config_writes_fsync_before_replace()
     test_migrate_config_cli()
     test_shipped_files_declare_version()
     test_loaders_apply_named_knobs()

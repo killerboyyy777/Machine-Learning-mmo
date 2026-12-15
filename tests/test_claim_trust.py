@@ -267,6 +267,125 @@ async def main():
             assert bob.gold == gold_before
             print("QUERY_OK")
 
+            # Reads are guild-scoped like the send gate (#1602): a guildless
+            # session is refused, another guild's rows are hidden, and a row
+            # from before the guild field stays readable.
+            dana = mkplayer("Dana", 62704, "deep_forest", gold=0)
+            players.append(dana)
+            try:
+                inbox.clear()
+                await srv.cmd_claim(dana, {"action": "query", "room": "deep_forest"})
+                assert texts(inbox) == [srv.CLAIM_NO_GUILD], texts(inbox)
+                base = next(r for r in srv.CLAIM_ROWS if r["room"] == "deep_forest")
+                other = dict(base, id=srv.CLAIM_SEQ + 1, guild=2)
+                legacy = dict(base, id=srv.CLAIM_SEQ + 2, guild=None)
+                srv.CLAIM_ROWS.extend([other, legacy])
+                try:
+                    inbox.clear()
+                    await srv.cmd_claim(bob, {"action": "query", "room": "deep_forest"})
+                    ids = [row["id"] for row in inbox[-1]["rows"]]
+                    assert other["id"] not in ids, ids
+                    assert legacy["id"] in ids, ids
+                finally:
+                    del srv.CLAIM_ROWS[-2:]
+            finally:
+                unplayer(dana)
+            print("QUERY_GUILD_SCOPE_OK")
+
+            # A dissolved guild's claims go with it: the id is recycled, so a
+            # successor must not read the dead guild's intel (#1805).
+            eve = mkplayer("Eve", 62705, "market", gold=100)
+            dead_id = max(srv.GUILDS) + 1
+            first = srv.new_guild_record(dead_id, "First Charter", "Eve", time.time())
+            srv.GUILDS[dead_id] = first
+            srv._rebuild_guild_index()
+            try:
+                inbox.clear()
+                await srv.cmd_claim(
+                    eve,
+                    {"action": "send", "kind": "loot", "value": "secret", "worth": 0},
+                )
+                assert inbox[-1]["action"] == "send", inbox[-1]
+                srv._guild_dissolve(first, time.time())
+                assert not [
+                    row for row in srv.CLAIM_ROWS if row.get("guild") == dead_id
+                ], srv.CLAIM_ROWS
+                # The rotated copy must not bring them back (#1886).
+                assert not [
+                    row
+                    for row in read_json(db + ".1")["claims"]
+                    if row.get("guild") == dead_id
+                ], read_json(db + ".1")
+                successor = srv.new_guild_record(
+                    dead_id, "Second Charter", "Eve", time.time()
+                )
+                srv.GUILDS[dead_id] = successor
+                srv._rebuild_guild_index()
+                inbox.clear()
+                await srv.cmd_claim(eve, {"action": "query", "room": "market"})
+                assert not [
+                    row for row in inbox[-1]["rows"] if row["value"] == "secret"
+                ], inbox[-1]
+            finally:
+                srv.GUILDS.pop(dead_id, None)
+                unplayer(eve)
+                srv._rebuild_guild_index()
+            print("DISSOLVED_GUILD_CLAIMS_OK")
+
+            # A claim is bounded: an oversized value or subject is refused
+            # before the fee, and the loader drops one already on disk
+            # (#1806).
+            inbox.clear()
+            gold_before = aria.gold
+            rows_before = len(srv.CLAIM_ROWS)
+            for msg, expected in (
+                (
+                    {
+                        "action": "send",
+                        "kind": "loot",
+                        "value": "x" * (srv.CLAIM_VALUE_MAX + 1),
+                    },
+                    f"A claim value can be at most {srv.CLAIM_VALUE_MAX} characters.",
+                ),
+                (
+                    {
+                        "action": "send",
+                        "kind": "loot",
+                        "value": "ok",
+                        "subject": "y" * (srv.CLAIM_SUBJECT_MAX + 1),
+                    },
+                    f"A claim subject can be at most {srv.CLAIM_SUBJECT_MAX} characters.",
+                ),
+            ):
+                await srv.cmd_claim(aria, msg)
+                assert texts(inbox) == [expected], texts(inbox)
+                inbox.clear()
+            assert aria.gold == gold_before, aria.gold
+            assert len(srv.CLAIM_ROWS) == rows_before
+            huge_db = os.path.join(tmp, "huge_claims.json")
+            with open(huge_db, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "version": srv.CLAIM_VERSION,
+                        "seq": 1,
+                        "claims": [
+                            {
+                                "id": 1,
+                                "sender": "aria",
+                                "kind": "loot",
+                                "room": "market",
+                                "value": "x" * (srv.CLAIM_VALUE_MAX + 1),
+                                "ts": time.time(),
+                                "cost": 1,
+                                "nonce": 1,
+                            }
+                        ],
+                    },
+                    handle,
+                )
+            assert srv.load_claims(huge_db) == ([], 1)
+            print("CLAIM_SIZE_CAP_OK")
+
             # Receiver trust is keyed by receiver and source, never global.
             srv._trust_update("aria", "bob", True)
             assert srv._trust_score("aria", "bob") == 1.0
@@ -409,6 +528,14 @@ async def main():
             assert texts(inbox) == ["You already reported claim 1."], texts(inbox)
             assert srv.TRUST_ROWS == trusted
             print("OUTCOME_RESTART_DEDUPE_OK")
+
+            # Reported ids for claims that no longer exist are pruned, so
+            # trust.json cannot grow without bound (#1887).
+            srv._REPORTED_OUTCOMES = {("aria", 10**6), ("aria", 1)}
+            assert srv.save_trust()
+            assert srv._REPORTED_OUTCOMES == {("aria", 1)}, srv._REPORTED_OUTCOMES
+            assert ["aria", 10**6] not in read_json(trust_db)["reported"]
+            print("REPORTED_OUTCOMES_PRUNED_OK")
 
             # Instanced dungeon rooms are not static world rooms: refuse the
             # send before the fee, refuse the query, and never persist a row

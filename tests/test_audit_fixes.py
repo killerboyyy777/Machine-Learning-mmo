@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from types import ModuleType
 from unittest.mock import patch
 
@@ -66,13 +67,26 @@ def test_floor_keys_match_supervisor():
     assert cond.mixer.snapshot()["town_square"]["mean_reward"] == 7.0
 
     async def episode():
+        # A fresh conductor keeps the assertion independent of the 123.0
+        # already recorded above: Mixer averages a fixed reward window.
+        run = Conductor(_tmp("floors-episode"), max_agents=1, resume=False)
         env = _StepEnv({"room_id": "d_10_f1", "is_dungeon": True, "dungeon_floor": 1})
-        await cond.supervisor.start_agent("d1a", lambda aid: env, lambda o, a: 0)
-        await asyncio.sleep(0.1)
-        await cond.supervisor.stop_all()
+        await run.supervisor.start_agent("d1a", lambda aid: env, lambda o, a: 0)
+        # The episode runs on its own task, so a fixed sleep races it under
+        # load. Wait for the reward to reach the mixer instead (#2058).
+        deadline = time.monotonic() + 10.0
+        try:
+            while run.mixer.snapshot()["d1"]["mean_reward"] != 1.0:
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await run.supervisor.stop_all()
+        return run
 
-    asyncio.run(episode())
-    assert cond.mixer.snapshot()["d1"]["mean_reward"] == 1.0
+    run = asyncio.run(episode())
+    final = run.mixer.snapshot()["d1"]
+    assert final["mean_reward"] == 1.0, final
     print("FLOOR_KEYS_OK")
 
 
@@ -106,6 +120,8 @@ def test_checkpoint_sidecar_step():
     fake_module.TorchDQNAgent = object
 
     class _Recorder:
+        t_step = 100
+
         def save_weights(self, path):
             self.saved_at = farm.steps
 
@@ -149,7 +165,11 @@ def test_checkpoint_sidecar_step():
         with open(farm._farm_state_path) as handle:
             state = json.load(handle)
         assert farm.agent.saved_at == 100
-        assert state == {"steps": 100, "last_save_step": 100}, state
+        assert state == {
+            "steps": 100,
+            "last_save_step": 100,
+            "model_steps": 100,
+        }, state
         assert farm.sampled == 100, farm.sampled
         assert farm.steps == 200
         print("CHECKPOINT_SIDECAR_OK")
@@ -349,9 +369,11 @@ def test_failed_move_rolls_back():
         moves = cond.mixer.rebalance()
         assert len(moves) == 1, moves
         assert cond.mixer._floor_agents != before
-        cond.registry.mark_dead(moves[0][0])
+        move, old_floor, _new_floor = moves[0]
+        cond.registry.mark_dead(move)
         assert await cond._apply_moves(moves) == []
-        assert cond.mixer._floor_agents == before
+        # #1769: a dead row is dropped, never put back on its old floor.
+        assert move not in cond.mixer._floor_agents[old_floor]
         assert len(envs) == 4
         await cond.supervisor.stop_all()
 
@@ -359,12 +381,56 @@ def test_failed_move_rolls_back():
     print("FAILED_MOVE_ROLLBACK_OK")
 
 
+def test_failed_move_drops_dead_agent():
+    # #1769: a restart that fails after the task is popped marks the row
+    # dead; the mixer must not keep the corpse on the old floor.
+    cond = Conductor(
+        _tmp("dead-move"),
+        max_agents=2,
+        arrivals_per_minute=0,
+        resume=False,
+        floors=["f1", "f2"],
+        runners=[{"env_factory": lambda aid: _StepEnv(), "policy_fn": lambda o, a: 0}],
+    )
+
+    async def scenario():
+        cond.registry.register("m1", "linear")
+        assert await cond._maybe_start("m1")
+        cond.mixer.assign_one("m1", floor="f1")
+        cond._agent_slots["m1"] = lambda aid: (_ for _ in ()).throw(
+            RuntimeError("boom")
+        )
+        assert await cond._apply_moves([("m1", "f1", "f2")]) == []
+        await cond.supervisor.reap()
+        assert cond.registry.get("m1").alive is False
+        assert "m1" not in cond.mixer._floor_agents["f1"]
+        await cond.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("FAILED_MOVE_DEAD_AGENT_OK")
+
+
+def test_rebalance_survives_non_finite_reward():
+    # #1707: one NaN/inf episode reward used to end the run at the next
+    # rebalance, because int(nan) raises inside the target math.
+    mx = Mixer(Registry(_tmp("nonfinite"), max_agents=20), ["f1", "f2"])
+    mx.assign_initial(["a0", "a1"])
+    mx.record_reward("f1", "a0", float("nan"))
+    mx.record_reward("f2", "a1", float("inf"))
+    assert mx._floor_rewards == {"f1": [], "f2": []}, mx._floor_rewards
+    assert mx.rebalance() == [], "no allocation change from a dropped reward"
+    assert mx.snapshot()["f1"]["mean_reward"] == 0.0, mx.snapshot()
+    print("REBALANCE_NON_FINITE_OK")
+
+
 if __name__ == "__main__":
     test_floor_keys_match_supervisor()
     test_rebalance_sign_and_mixed_control()
+    test_rebalance_survives_non_finite_reward()
     test_checkpoint_sidecar_step()
     test_learn_hooks_receive_next_mask()
     test_torch_mask_batch_compat()
     test_rebalance_moves_are_applied()
     test_failed_move_rolls_back()
+    test_failed_move_drops_dead_agent()
     print("ALL_AUDIT_FIXES_OK")

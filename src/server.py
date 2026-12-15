@@ -10,6 +10,7 @@ import copy
 import glob
 import hashlib
 import hmac
+import ipaddress
 import itertools
 import json
 import math
@@ -200,7 +201,7 @@ PORT = 8765
 # ws://server:8767 inside the docker network (#71); the GM port is NOT
 # published to the host by default, so the loopback-only posture holds
 # for non-compose runs unchanged.
-GM_HOST = os.environ.get("TEXTMMO_GM_HOST", "127.0.0.1")
+GM_HOST = os.environ.get("TEXTMMO_GM_HOST") or "127.0.0.1"
 GM_PORT = 8767
 
 HP_REGEN_AMOUNT = 2
@@ -284,6 +285,12 @@ def _env_int(name, default):
 
 
 MAX_TOTAL_CONNECTIONS = max(1, _env_int("TEXTMMO_MAX_CONNECTIONS", 1000))
+# WebSocket liveness bounds (#1578, #1584). Pings keep an idle client that
+# answers them, and drop one that went silent. A TCP connection that never
+# finishes the handshake costs a file descriptor for at most the open timeout.
+WS_PING_INTERVAL = 20
+WS_PING_TIMEOUT = 20
+WS_OPEN_TIMEOUT = 5
 MAX_PLAYERS_PER_ROOM = _env_int("TEXTMMO_MAX_ROOM_PLAYERS", 12)
 OUTBOUND_QUEUE_MAX = _env_int("TEXTMMO_OUTBOUND_QUEUE", 64)
 AUTH_TOKEN_REQUIRED = str(
@@ -298,6 +305,9 @@ ALLOW_LEGACY_TOKEN_CLAIM = str(
 ).strip().lower() in ("1", "true", "yes", "on")
 SNAPSHOT_REFRESH_SECONDS = 1.0
 TASK_RESTART_DELAY = 2.0
+# How long shutdown waits for connection handlers to finish banking before
+# the final save (#1588).
+SHUTDOWN_CONNECTION_TIMEOUT = 5.0
 
 # One untrusted frame can overflow the C decoder's recursion limit, exceed
 # the int-string digit limit, or carry NaN/Infinity that would reach handlers
@@ -488,6 +498,9 @@ MARKET_SLOTS_MAX = economy_rules.MARKET_SLOTS_MAX
 # item bank, and voiding player property is worse than listing it.
 MARKET_ORDER_TTL_SECONDS = 86400
 MARKET_TIME_SKEW_SECONDS = 300
+# The broker fee and the sale tax are priced in floating point, so an
+# unbounded price overflows before the gold check. Far above any real price.
+MARKET_PRICE_MAX = 10**12
 
 # Starting purse for brand-new characters (#258): 0 starting gold plus
 # unprovoked attrition forms a circular poverty trap (nothing affordable
@@ -505,6 +518,10 @@ MAX_NAME_LEN = 24
 # 50 XP), so one bounty can never exceed ~an hour of top-end grinding; the
 # poster's 10% coordination cut then stays <= 50 XP by construction (#189).
 COMMISSION_MAX_XP = 500
+# Gold is real escrow, but the loader trusts a persisted amount and a fill
+# pays it out, so a corrupted row could mint an arbitrary purse (#2060).
+# Same order as MARKET_PRICE_MAX, the other player-escrowed purse.
+COMMISSION_MAX_GOLD = 10**12
 # Open bounties hold real escrow and are never pruned, so an unfillable
 # bounty (required_kills:999999 against a 2000-entry kill log) locks its
 # escrow forever and pollutes the list. 100 kills ~= a long grinding
@@ -535,7 +552,6 @@ FREIGHT_DELIVERED_RETENTION_SECONDS = 86400
 FREIGHT_BONUS_DEFAULT_SECONDS = 1800
 FREIGHT_TIME_SKEW_SECONDS = 300
 FREIGHT_MAX_GOLD = 100000
-FREIGHT_RECOVERY_MAX_GOLD = 1000
 # NPC stations trade with each other and post their own consignments. The
 # goods are real items already lying at the origin station, so a station
 # contract creates no items; only the fee is minted, on delivery, as payment
@@ -586,6 +602,8 @@ GUILD_VERSION = 1
 GUILD_MAX_MEMBERS = 20
 GUILD_MAX_GUILDS = 200
 GUILD_AUDIT_CAP = 500
+# The newest timestamp time.localtime can render on every platform (9999-12-31).
+GUILD_AUDIT_TS_MAX = 253402300799.0
 # Above this a JSON number stops being exact in a browser, so an audit seq
 # beyond it is corrupt data rather than a real counter (#1402).
 GUILD_AUDIT_SEQ_MAX = 2**53 - 1
@@ -641,6 +659,10 @@ CLAIM_SEND_FEE_PCT = 5.0
 CLAIM_SEND_WORTH_MAX = 10**12
 CLAIM_TTL_SECONDS = 21600
 CLAIM_MAX_ENTRIES = 2000
+# One claim is a sentence, not a payload: the entry cap alone would let 2000
+# rows hold gigabytes, and every send rewrites the file (#1806).
+CLAIM_VALUE_MAX = 200
+CLAIM_SUBJECT_MAX = 64
 CLAIM_QUERY_DEFAULT_N = 10
 CLAIM_QUERY_MAX_N = 50
 # Private RNG: enabling claims must not shift the global world stream (#627).
@@ -679,6 +701,8 @@ def _config_file(relative):
         tmp = persistent + ".tmp"
         with open(bundled, "rb") as source, open(tmp, "wb") as target:
             target.write(source.read())
+            target.flush()
+            os.fsync(target.fileno())
         os.replace(tmp, persistent)
     return persistent
 
@@ -686,27 +710,33 @@ def _config_file(relative):
 CONFIG_FILE = _config_file("server_config.json")
 
 
-def _apply_config():
+def _apply_config(required=False):
     """Load server_config.json and override schema-backed global constants.
 
     The 1.0 contract is strict: a malformed file, an unknown key, a misplaced
     key or an out-of-range value raises config_schema.ConfigError instead of
     warning and running on the default. The token gate is TEXTMMO_REQUIRE_TOKEN
     only; the old AUTH_TOKEN_REQUIRED file key is retired.
+
+    The implicit default file stays optional; an explicit --config must exist
+    (#1696), or a typo would silently start the server on the defaults.
     """
     if not os.path.isfile(CONFIG_FILE):
+        if required:
+            raise config_schema.ConfigError(f"{CONFIG_FILE}: file not found")
         return
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         raise config_schema.ConfigError(
             f"{os.path.basename(CONFIG_FILE)}: could not load ({e})"
         ) from e
     g = globals()
     # Materialize first: a file that fails halfway must not leave the
     # process with half of its overrides applied.
-    for entry, value in list(config_schema.entries("server", cfg)):
+    label = os.path.basename(CONFIG_FILE)
+    for entry, value in list(config_schema.entries("server", cfg, label)):
         if entry.name not in g:
             raise config_schema.ConfigError(
                 f"{os.path.basename(CONFIG_FILE)}: {entry.name} is in the "
@@ -719,9 +749,9 @@ def _apply_config():
     print(f"Config loaded from {os.path.basename(CONFIG_FILE)}")
 
 
-def _apply_config_or_exit():
+def _apply_config_or_exit(required=False):
     try:
-        _apply_config()
+        _apply_config(required=required)
     except config_schema.ConfigError as exc:
         print(f"Could not start server: {exc}")
         raise SystemExit(2) from None
@@ -1531,17 +1561,36 @@ def prune_commissions(now=None):
     if now - _last_commission_prune < 60:
         return 0
     _last_commission_prune = now
-    pruned = 0
+    due = []
     for cid, c in list(_commissions.items()):
         if c.get("status") not in ("completed", "cancelled", "expired"):
             continue
         latest = max(c.get("created_ts", now), c.get("filled_ts", 0) or 0)
         if now - latest > COMMISSION_TTL_SECONDS:
-            del _commissions[cid]
-            pruned += 1
-    if pruned:
-        mark_commissions_dirty()
-    return pruned
+            due.append((cid, c))
+    if not due:
+        return 0
+    for cid, _c in due:
+        del _commissions[cid]
+    rows = [c for _cid, c in due]
+    # A terminal row that still holds escrow lost its payout leg to a crash.
+    # The journal and its claims keep the refund from repeating or vanishing
+    # when the two files save apart (#1830).
+    recovery = _journaled_recovery(
+        "commissions",
+        COMMISSIONS_FILE,
+        {"version": COMMISSIONS_VERSION, "commissions": list(_commissions.values())},
+        rows,
+        lambda claims: _settle_commission_rows(rows, claims),
+        write=lambda: _save_commission_rows(
+            COMMISSIONS_FILE, list(_commissions.values())
+        ),
+    )
+    # A failed clean write stays pending in the store and pays on the next
+    # save, so the rows do not come back either way.
+    _COMMISSIONS_STORE.settle_recovery(recovery)
+    mark_commissions_dirty()
+    return len(due)
 
 
 _last_market_prune = 0.0
@@ -1551,9 +1600,10 @@ _last_invite_prune = 0.0
 async def prune_market_orders(now=None):
     """Expire stale market listings (MARKET_ORDER_TTL_SECONDS).
 
-    Expired items go back to online sellers with a notice (into the item
-    bank when their pack is full). Offline sellers keep their listings until
-    they return: voiding player property is worse than listing it.
+    Both sides expire the same way: the row leaves the market and its
+    property returns to the owner, into the pack or purse when online and
+    into the item or gold bank when offline. A stale ask used to stay
+    buyable forever while a stale bid was refunded (#1596).
     """
     global _last_market_prune
     now = now if now is not None else time.time()
@@ -1561,55 +1611,63 @@ async def prune_market_orders(now=None):
         return 0
     _last_market_prune = now
     pruned = 0
-    for o in list(market_orders):
-        if now - o.get("ts", now) <= MARKET_ORDER_TTL_SECONDS:
-            continue
-        seller = None
-        for p in players_by_name.get(str(o.get("seller", "")).lower(), ()):
-            if p.logged_in:
-                seller = p
-                break
-        if seller is None:
-            continue
-        market_orders.remove(o)
-        in_pack = _deliver_item_or_bank(seller, o["item"])
-        if o.get("gathered"):
-            _credit_gathered(seller.name, o["item"], 1)
-        mark_scores_dirty()
-        pruned += 1
-        name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
-        where = (
-            "back in your pack" if in_pack else "waiting in your item bank (pack full)"
-        )
-        await send(
-            seller,
-            {
-                "type": "message",
-                "text": f"Your market order #{o['id']} ({name}) expired after a day unfilled; the item is {where}.",
-            },
-        )
-        await send(seller, stats_view(seller))
-    for b in list(market_bids):
-        if now - b.get("ts", now) <= MARKET_ORDER_TTL_SECONDS:
-            continue
-        market_bids.remove(b)
-        buyer = _online_player(b.get("buyer", ""))
-        if buyer is not None:
-            buyer.gold += b["price"]
-            mark_scores_dirty()
-            await send(
-                buyer,
-                {
-                    "type": "message",
-                    "text": f"Your bid #{b['id']} expired after a day unfilled; {b['price']} gold escrow is back in your purse.",
-                },
-            )
-            await send(buyer, stats_view(buyer))
-        else:
-            entry = get_score_entry(str(b.get("buyer", "")))
-            entry["gold_bank"] = entry.get("gold_bank", 0) + b["price"]
-            mark_scores_dirty()
-        pruned += 1
+    expired_asks = [
+        o
+        for o in list(market_orders)
+        if now - o.get("ts", now) > MARKET_ORDER_TTL_SECONDS
+    ]
+    if expired_asks:
+        for o in expired_asks:
+            market_orders.remove(o)
+        # A failed journal write stays pending in the store and returns the
+        # items on the next save, so the rows do not come back either way.
+        banked = []
+        if _settle_ask_returns(expired_asks, banked):
+            for o in expired_asks:
+                seller = _online_player(o.get("seller", ""))
+                if seller is None:
+                    continue
+                name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
+                where = (
+                    "waiting in your item bank (pack full)"
+                    if o["item"] in banked
+                    else "back in your pack"
+                )
+                await send(
+                    seller,
+                    {
+                        "type": "message",
+                        "text": (
+                            f"Your market order #{o['id']} ({name}) expired "
+                            f"after a day unfilled; the item is {where}."
+                        ),
+                    },
+                )
+                await send(seller, stats_view(seller))
+        pruned += len(expired_asks)
+    expired = [
+        b
+        for b in list(market_bids)
+        if now - b.get("ts", now) > MARKET_ORDER_TTL_SECONDS
+    ]
+    if expired:
+        for b in expired:
+            market_bids.remove(b)
+        # A failed journal write stays pending in the store and pays on the
+        # next save, so the rows do not come back either way.
+        if _settle_bid_refunds(expired):
+            for b in expired:
+                buyer = _online_player(b.get("buyer", ""))
+                if buyer is not None:
+                    await send(
+                        buyer,
+                        {
+                            "type": "message",
+                            "text": f"Your bid #{b['id']} expired after a day unfilled; {b['price']} gold escrow is refunded.",
+                        },
+                    )
+                    await send(buyer, stats_view(buyer))
+        pruned += len(expired)
     if pruned:
         mark_market_dirty()
     return pruned
@@ -1819,6 +1877,7 @@ def _room_is_risk(room_id):
 
 SCORES_VERSION = 1
 SCORES_FILE_BLOCKED = False
+_SCORES_RECOVERED_FROM_BACKUP = False
 SCORES_BLOCKED_WARNING_SECONDS = 3600
 _scores_blocked_warning_at = 0.0
 # Backups rotate on an interval, not on every save: a burst of failed writes
@@ -1836,6 +1895,13 @@ def _atomic_json_write(path, payload, generations=1):
     return durable_state.atomic_write(path, payload, generations)
 
 
+def _store_json_write(path, payload, generations, json_kwargs=None):
+    """Adapter writer that keeps the _atomic_json_write seam patchable."""
+    if json_kwargs:
+        return durable_state.atomic_write(path, payload, generations, json_kwargs)
+    return _atomic_json_write(path, payload, generations)
+
+
 # A decoder that rejects rows cleans them from the source file before their
 # escrow is paid into SCORES. A crash in between used to lose the payout: the
 # row was gone and the in-memory credit never reached scores.json (#1485).
@@ -1850,6 +1916,9 @@ RECOVERY_CLAIMS_MAX = 32
 # Batch claim -> (sidecar path, row claims) for settlements waiting on the
 # next scores save.
 _RECOVERY_APPLIED = {}
+# Row claims of a batch being settled right now, before _RECOVERY_APPLIED has
+# its entry. A trim must treat them as pending too (#1590).
+_RECOVERY_SETTLING = set()
 
 
 def _recovery_sidecar(path, claim):
@@ -1911,10 +1980,14 @@ def _recovery_begin(entry):
 
 
 def _recovery_clear(path):
+    """Remove a settled sidecar; False while it is still on disk."""
     try:
         os.remove(path)
+    except FileNotFoundError:
+        return True
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _saved_recovery_claims():
@@ -1922,7 +1995,7 @@ def _saved_recovery_claims():
     try:
         with open(SCORES_FILE, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     entries = data.get("scores") if isinstance(data, dict) else None
     if not isinstance(entries, dict):
@@ -1937,6 +2010,8 @@ def _saved_recovery_claims():
 
 def _recovery_after_scores_save():
     """Drop the sidecars whose claims the saved scores payload now holds."""
+    # The bank clock waits on this save too, whether or not a sidecar exists.
+    _release_bank_clock()
     if not _RECOVERY_APPLIED:
         return
     saved = _saved_recovery_claims()
@@ -1946,7 +2021,14 @@ def _recovery_after_scores_save():
     for batch, (sidecar, claims) in list(_RECOVERY_APPLIED.items()):
         if not all(claim in saved for claim in claims):
             continue
-        _recovery_clear(sidecar)
+        if _market_row_saved(sidecar):
+            # The market save has not dropped the sold row yet, so a crash
+            # would restore it and sell it again. Retry after that save.
+            continue
+        if not _recovery_clear(sidecar):
+            # Still on disk: keep the batch pending so the claim cap cannot
+            # evict a claim its sidecar would pay again, and retry next save.
+            continue
         del _RECOVERY_APPLIED[batch]
 
 
@@ -1955,14 +2037,44 @@ def _recovery_claimed(entry, claim):
     return isinstance(claims, list) and claim in claims
 
 
+def _recovery_pending():
+    """Row claims whose journal sidecar has not been cleared yet.
+
+    _RECOVERY_SETTLING holds the claims of a batch being paid right now: its
+    sidecar exists on disk but the batch is registered in _RECOVERY_APPLIED
+    only after settle returns (#1590).
+    """
+    pending = set(_RECOVERY_SETTLING)
+    for _sidecar, claims in _RECOVERY_APPLIED.values():
+        pending.update(claims)
+    return pending
+
+
+def _recovery_settle_begin(claims):
+    _RECOVERY_SETTLING.update(claims)
+
+
+def _recovery_settle_end(claims):
+    _RECOVERY_SETTLING.difference_update(claims)
+
+
 def _recovery_record(entry, claim):
     claims = entry.get(RECOVERY_CLAIMS_KEY)
     if not isinstance(claims, list):
         claims = entry[RECOVERY_CLAIMS_KEY] = []
-    if claim not in claims:
-        claims.append(claim)
-        if len(claims) > RECOVERY_CLAIMS_MAX:
-            del claims[0]
+    if claim in claims:
+        return
+    claims.append(claim)
+    while len(claims) > RECOVERY_CLAIMS_MAX:
+        pending = _recovery_pending()
+        for index, old in enumerate(claims[:-1]):
+            if old not in pending:
+                del claims[index]
+                break
+        else:
+            # Every recorded claim still waits on a scores save. Dropping one
+            # would let its sidecar pay it again on the next start (#1590).
+            break
 
 
 def _recovery_unclaimed(entries, claim):
@@ -2003,7 +2115,12 @@ def _journaled_recovery(store, path, payload, rows, settle, write=None):
         return _atomic_json_write(path, payload, generations=0)
 
     def pay():
-        _recovery_mark_applied(claim, sidecar, settle(claims))
+        _recovery_settle_begin(claims)
+        try:
+            satisfied = settle(claims)
+        finally:
+            _recovery_settle_end(claims)
+        _recovery_mark_applied(claim, sidecar, satisfied)
 
     return durable_state.Recovery(path=path, write=clean, settle=pay)
 
@@ -2082,6 +2199,7 @@ SCORE_BOOL_FIELDS = (
     "quest_remedy_active",
     "quest_tonic_active",
     "starting_purse_claimed",
+    "auth_token_unconfirmed",
 )
 SCORE_STRING_FIELDS = ("display_name", "auth_token")
 SCORE_STRING_LIST_FIELDS = (
@@ -2160,6 +2278,11 @@ def _normalize_score_job(job):
 
 def _normalize_score_pending(item):
     row = dict(item)
+    result = row.get("result")
+    if not isinstance(result, str) or not result:
+        # Delivery appends the result to the inventory and formats it, so a
+        # non-string value errors on every login and is never consumed (#1833).
+        return None
     cap = CRAFT_SAVE_MAX_UNITS
     rid = row.get("recipe")
     recipe = RECIPES.get(rid) if isinstance(rid, str) else None
@@ -2267,7 +2390,11 @@ def _normalize_score_entry(entry):
         if key in norm:
             value = norm[key]
             norm[key] = (
-                [normalizer(row) for row in value if isinstance(row, dict)]
+                [
+                    clean
+                    for row in value
+                    if isinstance(row, dict) and (clean := normalizer(row)) is not None
+                ]
                 if isinstance(value, list)
                 else []
             )
@@ -2308,6 +2435,94 @@ def _normalize_score_entry(entry):
     return norm
 
 
+def _torn_collection(data, key, kind, source):
+    """True when a versioned envelope carries key with the wrong type (#1587).
+
+    A missing key is a legacy file and stays empty. A present null or wrong
+    type is a torn write: decoding it as empty would let the next save copy
+    the damage over the readable backup. Scores already did this with RETRY
+    (#1385, #1525); every store follows the same rule now.
+    """
+    if "version" not in data or key not in data or isinstance(data.get(key), kind):
+        return False
+    print(
+        f"Warning: {os.path.basename(source)} {key} has the wrong type; "
+        "trying backup"
+    )
+    return True
+
+
+def _score_backup_ready(path):
+    """True when a newer scores generation exists and parses as a table."""
+    for index in range(1, SCORES_BACKUP_GENERATIONS + 1):
+        try:
+            with open(f"{path}.{index}", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if "version" in data and data["version"] != SCORES_VERSION:
+            continue
+        entries = data.get("scores")
+        if entries is None and "version" not in data:
+            entries = {k: v for k, v in data.items() if k != "version"}
+        if isinstance(entries, dict):
+            return True
+    return False
+
+
+def _torn_score_entry(entry, source, path):
+    """True when an entry carries a property field with the wrong type.
+
+    Decoding it as empty would let the next save persist the loss: a dropped
+    recovery claim lets a fill sidecar pay the delivered item again (#2019).
+    Only a readable backup makes a retry worth it. Without one the field is
+    dropped and the rest of the entry survives, so a torn entry never costs
+    the whole table.
+    """
+    torn = []
+    for key in ("item_bank", RECOVERY_CLAIMS_KEY, "craft_jobs", "craft_pending"):
+        if key not in entry:
+            continue
+        value = entry[key]
+        bad = not isinstance(value, list)
+        if not bad and key in ("item_bank", RECOVERY_CLAIMS_KEY):
+            bad = any(not isinstance(item, str) for item in value)
+        if bad:
+            torn.append(key)
+    if not torn:
+        return False
+    retry = os.path.abspath(source) == os.path.abspath(path) and _score_backup_ready(
+        path
+    )
+    for key in torn:
+        print(
+            f"Warning: {os.path.basename(source)} entry {key} has the wrong "
+            f"type; {'trying backup' if retry else 'dropping it'}"
+        )
+    return retry
+
+
+def _backup_table(path, versions):
+    """The newest saved backup's mapping, or None when it is missing or torn.
+
+    A retry for a torn row is worth it only when a later generation can be
+    read: durable_state falls back to an empty state when every candidate
+    fails, which would cost the whole file instead of one field.
+    """
+    try:
+        with open(path + ".1", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") not in versions:
+        return None
+    return data
+
+
 def _decode_scores(data, source, path):
     entries = data.get("scores")
     if entries is None and "version" not in data:
@@ -2330,6 +2545,8 @@ def _decode_scores(data, source, path):
                 f"Warning: {os.path.basename(source)} duplicate score key "
                 f"{folded!r} from {key!r}; last entry wins"
             )
+        if _torn_score_entry(entry, source, path):
+            return durable_state.RETRY
         normal = _normalize_score_entry(entry)
         if normal is not None:
             loaded[folded] = normal
@@ -2339,6 +2556,11 @@ def _decode_scores(data, source, path):
 def _set_scores_blocked(value):
     global SCORES_FILE_BLOCKED
     SCORES_FILE_BLOCKED = value
+
+
+def _set_scores_recovered(value):
+    global _SCORES_RECOVERED_FROM_BACKUP
+    _SCORES_RECOVERED_FROM_BACKUP = value
 
 
 def _set_scores_dirty(value):
@@ -2367,10 +2589,19 @@ _scores_rotation_at = 0.0
 
 
 def _scores_backup_generations():
-    global _scores_rotation_at
+    global _last_scores_backup_rotation, _scores_rotation_at
+    if _SCORES_RECOVERED_FROM_BACKUP:
+        # The primary is still corrupt after a backup recovery. Rotating it
+        # into .1 would destroy the only readable copy before the new primary
+        # lands.
+        return 0
     now = time.time()
     if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
+        # The rotation runs before the final replace, so consume the window
+        # when it is handed out: a failed save must not rotate the surviving
+        # backups again on retry (#1777).
         _scores_rotation_at = now
+        _last_scores_backup_rotation = now
         return SCORES_BACKUP_GENERATIONS
     return 0
 
@@ -2392,10 +2623,15 @@ _SCORES_STORE = DURABLE.register(
         read_generations=lambda: SCORES_BACKUP_GENERATIONS,
         quiet_read_errors=True,
         blocked=durable_state.Ref(lambda: SCORES_FILE_BLOCKED, _set_scores_blocked),
+        recovered=durable_state.Ref(
+            lambda: _SCORES_RECOVERED_FROM_BACKUP, _set_scores_recovered
+        ),
         dirty=durable_state.Ref(lambda: _scores_dirty, _set_scores_dirty),
         clear_blocked_on_open=True,
+        reset_recovered_on_open=True,
         generations=_scores_backup_generations,
         rotation_committed=_scores_backup_rotated,
+        write=_store_json_write,
         on_opened=_reset_scores_warning,
         on_blocked_save=_warn_scores_blocked,
         on_saved=_recovery_after_scores_save,
@@ -2552,6 +2788,8 @@ _COMPANIONS_RECOVERED_FROM_BACKUP = False
 
 def _decode_companions(data, source, path):
     raw_players = data.get("players")
+    if _torn_collection(data, "players", dict, source):
+        return durable_state.RETRY
     if not isinstance(raw_players, dict):
         return {}, None
     loaded = {}
@@ -2559,6 +2797,21 @@ def _decode_companions(data, source, path):
         if len(loaded) >= COMPANION_MAX_PLAYERS:
             break
         if not isinstance(row, dict):
+            continue
+        if "companions" in row and not isinstance(row["companions"], list):
+            # A torn roster would load as empty and the next save would
+            # persist that over the readable backup (#2020). A retry is only
+            # worth it when a later generation can be read; otherwise the
+            # row is dropped so the rest of the file survives.
+            retry = os.path.abspath(source) == os.path.abspath(path) and (
+                _backup_table(path, COMPANION_LOADABLE_VERSIONS) is not None
+            )
+            print(
+                f"Warning: {os.path.basename(source)} player {key!r} companions "
+                f"has the wrong type; {'trying backup' if retry else 'dropping it'}"
+            )
+            if retry:
+                return durable_state.RETRY
             continue
         raw_companions = row.get("companions")
         if not isinstance(raw_companions, list):
@@ -2581,7 +2834,14 @@ def _decode_companions(data, source, path):
             updated_at = 0.0
         if not math.isfinite(updated_at):
             updated_at = 0.0
-        loaded[str(key).lower()] = {
+        folded = str(key).lower()
+        if folded in loaded:
+            print(
+                f"Warning: {os.path.basename(source)} duplicate companion key "
+                f"{folded!r} from {key!r}; keeping the first entry"
+            )
+            continue
+        loaded[folded] = {
             "companions": records,
             "active": active,
             "updated_at": updated_at,
@@ -2632,6 +2892,7 @@ _COMPANIONS_STORE = DURABLE.register(
         open_blocks_default_path_only=True,
         blocked_save_scope="default",
         generations=_companion_generations,
+        write=_store_json_write,
     )
 )
 
@@ -2712,6 +2973,10 @@ def _load_breeding_journal():
         entry
         for entry in raw
         if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        # Settlement calls get_score_entry on both names, which needs a
+        # string; a malformed row must not abort startup (#1832).
+        and isinstance(entry.get("sender"), str)
+        and isinstance(entry.get("target"), str)
     ]
 
 
@@ -2922,7 +3187,12 @@ def _write_breeding_journal(entries):
     # refuses new work at the bound instead of dropping one here.
     room = BREED_JOURNAL_MAX_ENTRIES - len(pending)
     kept_done = done[-room:] if room > 0 else []
-    pruned_done = done[:-room] if room > 0 else done
+    if done and done[-1] not in kept_done:
+        # The newest settled row carries the newest treasury snapshot, and
+        # the restore reads it by creation time. A journal full of old
+        # pending rows must not prune it (#1963).
+        kept_done.append(done[-1])
+    pruned_done = [entry for entry in done if entry not in kept_done]
     kept = pending + kept_done
     payload = _load_breeding_journal_payload()
     if BREED_JOURNAL_FILE_BLOCKED:
@@ -3062,30 +3332,30 @@ def commit_breeding_journal(entry_id, order=None):
     order = order or entry.get("order") or "scores_first"
     scores_payload = {"version": SCORES_VERSION, "scores": SCORES}
     companions_payload = {"version": COMPANION_VERSION, "players": COMPANION_PLAYERS}
+    # A blocked file keeps its on-disk bytes. The pending entry waits for a
+    # restart that can read the blocked version.
     if SCORES_FILE_BLOCKED or COMPANION_FILE_BLOCKED:
         print(
             "Warning: a breeding state file is blocked by an unsupported "
             "version; its journal entry stays pending",
             flush=True,
         )
-    # A blocked file keeps its on-disk bytes. The pending entry waits for a
-    # restart that can read the blocked version.
-    scores_ok = not SCORES_FILE_BLOCKED
-    companions_ok = not COMPANION_FILE_BLOCKED
+
+    def write_scores():
+        return _SCORES_STORE.save(payload=scores_payload)
+
+    def write_companions():
+        return _COMPANIONS_STORE.save(payload=companions_payload)
+
+    # The stores run the same generation, block and on_saved steps as every
+    # other save, so a breed cannot rotate the scores backup at breed speed,
+    # skip the recovery cleanup, or leave the dirty flags behind (#1586).
     if order == "companions_first":
-        if companions_ok:
-            companions_ok = _atomic_json_write(
-                COMPANIONS_FILE, companions_payload, generations=0
-            )
-        if scores_ok:
-            scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
+        companions_ok = write_companions()
+        scores_ok = write_scores()
     else:
-        if scores_ok:
-            scores_ok = _atomic_json_write(SCORES_FILE, scores_payload)
-        if companions_ok:
-            companions_ok = _atomic_json_write(
-                COMPANIONS_FILE, companions_payload, generations=0
-            )
+        scores_ok = write_scores()
+        companions_ok = write_companions()
     return scores_ok and companions_ok
 
 
@@ -3204,6 +3474,7 @@ def new_guild_record(guild_id, name, founder, created_ts=None):
         "members": {founder.lower(): {"rank": "leader", "joined_ts": ts}},
         "vault_gold": 0,
         "vault_items": [],
+        "vault_gathered": {},
         "audit": [],
         "permissions": {},
         "withdrawn_today": {"day": "", "gold": 0, "items": 0},
@@ -3222,6 +3493,10 @@ def _guild_audit_trim(entries):
         if seq is None:
             continue
         entry["seq"] = seq
+        # One unrepresentable row used to make 'guild audit' raise forever
+        # (#1709). A timestamp outside localtime's range becomes 0.
+        ts = _finite_number(entry.get("ts", 0) or 0)
+        entry["ts"] = 0.0 if ts is None or not 0 <= ts <= GUILD_AUDIT_TS_MAX else ts
         rows.append(entry)
     return rows[-GUILD_AUDIT_CAP:]
 
@@ -3257,6 +3532,17 @@ def _normalize_guild_record(guild_id, rec):
         if isinstance(raw_items, list)
         else []
     )
+    # Harvest provenance per vault stack: a saved marker never exceeds the
+    # units actually in the vault (#1708).
+    vault_gathered = {}
+    raw_gathered = rec.get("vault_gathered")
+    if isinstance(raw_gathered, dict):
+        for iid, count in raw_gathered.items():
+            if not isinstance(iid, str):
+                continue
+            kept = _finite_int(count, minimum=0)
+            if kept:
+                vault_gathered[iid] = min(kept, vault_items.count(iid))
     audit = _guild_audit_trim(rec.get("audit"))
     withdrawn = rec.get("withdrawn_today")
     if not isinstance(withdrawn, dict):
@@ -3276,6 +3562,7 @@ def _normalize_guild_record(guild_id, rec):
         "members": members,
         "vault_gold": vault_gold,
         "vault_items": vault_items,
+        "vault_gathered": vault_gathered,
         "audit": audit,
         "permissions": _guild_permissions({"permissions": rec.get("permissions")}),
         "withdrawn_today": {
@@ -3366,11 +3653,21 @@ def _normalize_freight_record(row):
     rec["id"] = _finite_int(rec.get("id") or 0)
     if rec["id"] is None or rec["id"] <= 0:
         return None
-    for key in ("fee", "deposit", "bonus", "refund"):
+    for key in ("fee", "deposit", "bonus"):
         value = _finite_int(rec.get(key) or 0, minimum=0, maximum=FREIGHT_MAX_GOLD)
         if value is None:
             return None
         rec[key] = value
+    # A lost contract refunds fee + deposit + bonus, so the refund bound is
+    # that sum, not one field's bound (#1964).
+    refund = _finite_int(
+        rec.get("refund") or 0,
+        minimum=0,
+        maximum=rec["fee"] + rec["deposit"] + rec["bonus"],
+    )
+    if refund is None:
+        return None
+    rec["refund"] = refund
     for key in ("bonus_until", "posted_at", "expires_at", "delivered_at", "lost_at"):
         value = _finite_number(rec.get(key) or 0)
         if value is None:
@@ -3387,7 +3684,12 @@ def _normalize_freight_record(row):
     items = rec.get("items")
     if not isinstance(items, list):
         return None
-    rec["items"] = [str(iid) for iid in items if isinstance(iid, str)]
+    # The post path caps a package at FREIGHT_MAX_PACKAGE_UNITS, and the claim
+    # pays every unit, so a persisted row can never legitimately hold more
+    # (#2062).
+    rec["items"] = [str(iid) for iid in items if isinstance(iid, str)][
+        :FREIGHT_MAX_PACKAGE_UNITS
+    ]
     gathered = rec.get("gathered_items")
     # A genuine loss drops the units before claim, so items is empty while the
     # marker still describes units that left the poster's pack as harvests.
@@ -3441,7 +3743,15 @@ def _distinct_recovery(rows, retained):
     """Only the first copy of a persisted row can be paid out (#1239)."""
     chosen = []
     for row in rows:
-        if row == retained.get(row.get("id")) or row in chosen:
+        key = row.get("id") if isinstance(row, dict) else None
+        if key is not None:
+            try:
+                if row == retained.get(key):
+                    continue
+            except TypeError:
+                # An unhashable persisted id cannot be a retained key.
+                pass
+        if row in chosen:
             continue
         chosen.append(row)
     return chosen
@@ -3449,12 +3759,19 @@ def _distinct_recovery(rows, retained):
 
 def _freight_recovery_money(row):
     """Escrow a rejected row could have held, or zero when it cannot be trusted."""
+    # A contract may be posted with a fee up to FREIGHT_MAX_GOLD, so the
+    # recovery bound must match it or legitimate escrow is forfeited (#1964).
     money = {
-        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_RECOVERY_MAX_GOLD)
-        for key in ("fee", "deposit", "bonus", "refund")
+        key: _finite_int(row.get(key), minimum=0, maximum=FREIGHT_MAX_GOLD)
+        for key in ("fee", "deposit", "bonus")
     }
     if any(value is None for value in money.values()):
-        return {key: 0 for key in money}
+        return {key: 0 for key in ("fee", "deposit", "bonus", "refund")}
+    # A lost contract refunds fee + deposit + bonus, past one field's bound.
+    refund = _finite_int(row.get("refund"), minimum=0)
+    if refund is None:
+        return {key: 0 for key in ("fee", "deposit", "bonus", "refund")}
+    money["refund"] = min(refund, money["fee"] + money["deposit"] + money["bonus"])
     expected = max(1, money["fee"] * FREIGHT_DEPOSIT_PCT // 100) if money["fee"] else 0
     if money["deposit"] != expected:
         return {key: 0 for key in money}
@@ -3546,6 +3863,10 @@ def _settle_freight_rows(rows, claims=None):
 
 def _decode_freight(data, source, path):
     global _freight_counter, FREIGHT_DUPLICATE_IDS
+    # Check before stats: a torn envelope must not leak counters from a file
+    # that is never loaded (#1587).
+    if _torn_collection(data, "contracts", list, source):
+        return durable_state.RETRY
     stats = data.get("stats")
     if isinstance(stats, dict):
         for key in FREIGHT_STAT_KEYS:
@@ -3558,7 +3879,17 @@ def _decode_freight(data, source, path):
     loaded = {}
     rejected = []
     duplicates = []
-    for row in raw[-FREIGHT_MAX_CONTRACTS:]:
+    # Rows past the cap are dropped from memory, but they still hold goods and
+    # escrow. They go through the same journal as rejected rows instead of
+    # vanishing (#1713).
+    kept_start = max(0, len(raw) - FREIGHT_MAX_CONTRACTS)
+    over_cap = raw[:kept_start]
+    if over_cap:
+        print(
+            f"Warning: {os.path.basename(source)} has more than "
+            f"{FREIGHT_MAX_CONTRACTS} freight contracts; recovering the oldest"
+        )
+    for row in raw[kept_start:]:
         rec = _normalize_freight_record(row)
         if rec is None:
             rejected.append(row)
@@ -3582,9 +3913,22 @@ def _decode_freight(data, source, path):
             f"contract ids; keeping the first row and recovering the rest"
         )
     recovery = None
-    if rejected or duplicates:
-        rows = list(rejected)
-        rows.extend(_distinct_recovery(duplicates, loaded))
+    if rejected or duplicates or over_cap:
+        # A dropped row whose id is still live is a stale copy of the kept
+        # property, so it is discarded instead of refunded (#1713). The id can
+        # be raw garbage here, which has no kept row and stays journaled.
+        dropped = []
+        for row in over_cap:
+            try:
+                retained = isinstance(row, dict) and row.get("id") in loaded
+            except TypeError:
+                retained = False
+            if not retained:
+                dropped.append(row)
+        # One journal row per distinct state: _recovery_claims makes equal
+        # rows distinct by occurrence, so a duplicated rejected row would pay
+        # its escrow twice (#1778).
+        rows = _distinct_recovery(rejected + dropped + duplicates, loaded)
         clean_rows = list(loaded.values())
         clean_stats = dict(FREIGHT_STATS)
         # The rejected rows are journaled before they leave disk and their
@@ -3778,8 +4122,22 @@ def _reset_guild_transfers():
 def _decode_guilds(data, source, path):
     global GUILD_ID_COLLISIONS, _guild_transfer_ids
     global GUILD_TRANSFERS_COMPLETED, GUILD_TRANSFERS_EXPIRED, GUILD_GOLD_TRANSFERRED
+    if _torn_collection(data, "guilds", dict, source):
+        return durable_state.RETRY
+    # Every collection of the envelope is checked, not just the main one: a
+    # torn secondary would load empty and the next save would persist it
+    # over the readable backup (#1967).
+    if _torn_collection(data, "tombstones", list, source):
+        return durable_state.RETRY
+    if _torn_collection(data, "transfers", dict, source):
+        return durable_state.RETRY
+    if _torn_collection(data, "transfer_stats", dict, source):
+        return durable_state.RETRY
+    if _torn_collection(data, "transfer_incoming", dict, source):
+        return durable_state.RETRY
     guilds = {}
     duplicates = []
+    torn_members = []
     raw_guilds = data.get("guilds")
     if isinstance(raw_guilds, dict):
         for key, rec in raw_guilds.items():
@@ -3789,6 +4147,31 @@ def _decode_guilds(data, source, path):
                 continue
             record = _normalize_guild_record(guild_id, rec)
             if record is None:
+                continue
+            if (
+                isinstance(rec, dict)
+                and "members" in rec
+                and not isinstance(rec["members"], dict)
+            ):
+                # Kept, it would be a guild nobody can invite to or open, with
+                # its vault locked forever. Bank that vault like a duplicate
+                # row's and free the slot (#2023), but only when an owner
+                # resolves: deleting the row would delete the vault with it.
+                if _guild_recovery_owner(record):
+                    torn_members.append(record)
+                    continue
+                if guild_id in guilds:
+                    print(
+                        f"Warning: {os.path.basename(source)} guild {guild_id} has a "
+                        "torn members map, no founder and a kept id; its vault "
+                        "cannot be returned"
+                    )
+                    continue
+                print(
+                    f"Warning: {os.path.basename(source)} guild {guild_id} has a "
+                    "torn members map and no founder; keeping its vault"
+                )
+                guilds[guild_id] = record
                 continue
             if guild_id in guilds:
                 # The first key wins. The later record is cleaned from
@@ -3801,6 +4184,11 @@ def _decode_guilds(data, source, path):
         print(
             f"Warning: {os.path.basename(source)} has guild keys that "
             f"normalize to the same id; keeping the first row and banking the rest"
+        )
+    if torn_members:
+        print(
+            f"Warning: {os.path.basename(source)} has guild rows with a torn "
+            "members map; banking their vaults"
         )
     raw_tombstones = data.get("tombstones")
     tombstones = []
@@ -3875,11 +4263,11 @@ def _decode_guilds(data, source, path):
         if isinstance(gold, (int, float)) and not isinstance(gold, bool) and gold >= 0:
             GUILD_GOLD_TRANSFERRED = gold
     recovery = None
-    if duplicates:
+    if duplicates or torn_members:
         clean = dict(data)
         clean["guilds"] = {str(gid): rec for gid, rec in guilds.items()}
         # An identical row is the same persisted vault, not a second one.
-        rows = _distinct_recovery(duplicates, guilds)
+        rows = _distinct_recovery(duplicates + torn_members, guilds)
         recovery = _journaled_recovery(
             "guilds",
             source,
@@ -3930,6 +4318,21 @@ def _guilds_payload():
     }
 
 
+_GUILDS_BACKUP_PURGE = False
+
+
+def _guilds_saved():
+    """Purge the pre-dissolve backup once a save replaced the primary.
+
+    A save rotates the previous primary into .1, where open would restore a
+    disbanded guild and pay its vault a second time (#1885). A failed first
+    save leaves the flag set, so the save loop's retry purges after it lands.
+    """
+    global _GUILDS_BACKUP_PURGE
+    if _GUILDS_BACKUP_PURGE and _GUILDS_STORE.purge_backup():
+        _GUILDS_BACKUP_PURGE = False
+
+
 _GUILDS_STORE = DURABLE.register(
     durable_state.Adapter(
         name="guilds",
@@ -3946,6 +4349,7 @@ _GUILDS_STORE = DURABLE.register(
         pending=durable_state.Ref(lambda: _GUILDS_PENDING_CLEANUP, _set_guilds_pending),
         generations=_guild_generations,
         on_open_start=_reset_guild_transfers,
+        on_saved=_guilds_saved,
     )
 )
 
@@ -4245,6 +4649,10 @@ def _intel_drop_guild(guild):
     dropped = before - len(INTEL_ROWS)
     if dropped:
         mark_intel_dirty()
+        if save_intel():
+            # The save rotates the dead rows into .1; purge so a recovery
+            # cannot hand them to a rechartered id (#1886).
+            _INTEL_STORE.purge_backup()
     return dropped
 
 
@@ -4284,6 +4692,8 @@ def _decode_intel(data, source, path):
     this runs, and the store leaves it untouched and blocks saving, so a
     rollback can still read what a newer build wrote.
     """
+    if _torn_collection(data, "observations", list, source):
+        return durable_state.RETRY
     rows = []
     seen = set()
     raw_rows = data.get("observations")
@@ -4447,9 +4857,14 @@ def get_score_entry(name):
 
 def record_action(name, signature):
     """Log one performance-relevant action for variety tracking."""
+    # The loader truncates each string to 120 chars; do it at ingestion too so
+    # a 1 MB client argument is never held or persisted (#1688).
+    clean = _normalize_score_signature(signature)
+    if clean is None:
+        return
     entry = get_score_entry(name)
     hist = entry["history"]
-    hist.append(list(signature))
+    hist.append(clean)
     if len(hist) > ACTION_WINDOW:
         del hist[0]
 
@@ -4493,8 +4908,13 @@ def _attribute_commission_progress(name, npc_key):
             continue
         if str(c.get("target", "")).lower() not in npc_key:
             continue
-        prog = c.setdefault("progress", {})
-        prog[hunter] = prog.get(hunter, 0) + 1
+        prog = c.get("progress")
+        if not isinstance(prog, dict):
+            prog = c["progress"] = {}
+        count = prog.get(hunter, 0)
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            count = 0
+        prog[hunter] = count + 1
 
 
 def verified_npc_kills(name, target, since_ts):
@@ -4743,7 +5163,9 @@ async def award_xp(name, amount, reason):
 
 def _player_buff_amount(player, category):
     value = player.active_buffs.get(category, {})
-    return int(value.get("amount", 0)) if value.get("remaining", 0) > 0 else 0
+    # remaining == 0 is the buff's last action: the tick runs before the
+    # handler, so the command that reaches 0 still applies it (#1597).
+    return int(value.get("amount", 0)) if value.get("remaining", 0) >= 0 else 0
 
 
 def _command_ticks_buffs(cmd, msg):
@@ -4756,11 +5178,15 @@ def _command_ticks_buffs(cmd, msg):
 
 
 def _tick_player_buffs(player):
-    """Advance action-based crafted buffs once for an accepted command."""
+    """Advance action-based crafted buffs once for an accepted command.
+
+    A buff covers the command that takes remaining to 0 and is removed on the
+    next one, so duration N covers N commands (#1597).
+    """
     expired = []
     for category, value in player.active_buffs.items():
-        value["remaining"] = max(0, int(value.get("remaining", 0)) - 1)
-        if value["remaining"] == 0:
+        value["remaining"] = int(value.get("remaining", 0)) - 1
+        if value["remaining"] < 0:
             expired.append(category)
     for category in expired:
         del player.active_buffs[category]
@@ -4908,6 +5334,16 @@ def _player_damage_reduction(player):
     return _player_defense(player) + _player_buff_amount(player, "damage_reduction")
 
 
+def _incoming_damage(roll, victim):
+    """One landed hit after gear and buffs, never zero.
+
+    A hit that lands always costs something: a starter mob rolling 1-3 into
+    3-4 defense made every level-1 agent unkillable outside the frontier
+    (#590). Every hostile path shares this floor (#1598, #1600).
+    """
+    return max(1, roll - _player_damage_reduction(victim))
+
+
 @dataclass
 class Player:
     ws: object = None
@@ -4942,6 +5378,10 @@ class Player:
     # never enters match.players, so no scoring or seating path can see them.
     arena_watch: int = 0
     arena_spectating: bool = False
+    # Delivered fill claims whose item this session put in the pack (#2012).
+    # The disconnect bank records them even after the item was consumed, but
+    # never one that was not handed over.
+    pack_fill_claims: set = field(default_factory=set)
 
     def __post_init__(self):
         if self.outbound_event is None:
@@ -4966,6 +5406,9 @@ players = {}
 name_owners = {}  # lower name -> pid
 room_members = {}  # room_id -> set of pid
 players_by_name = {}  # lower name -> list of Player
+# Live handle_connection tasks, joined at shutdown before the final save so a
+# disconnect's bank deposit is not lost (#1588).
+_connection_tasks = set()
 
 
 def add_member(player):
@@ -5204,12 +5647,13 @@ async def _flee_dungeon(player, d):
         if hostiles:
             npc = hostiles[0]
             intent = _npc_swing(npc, player, "AGGRO")
-            await npc_apply(
-                npc,
-                intent,
-                {"targets": [player], "companions": []},
-                time.time(),
-            )
+            if intent is not None:
+                await npc_apply(
+                    npc,
+                    intent,
+                    {"targets": [player], "companions": []},
+                    time.time(),
+                )
         return False
     await send(player, {"type": "message", "text": f"You flee up! (odds {odds}%)"})
     if floor_no and floor_no > 1:
@@ -5338,10 +5782,12 @@ def _valid_claim_row(row, seen):
     if room not in ROOMS:
         return False
     value = row.get("value")
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or len(value) > CLAIM_VALUE_MAX:
         return False
     subject = row.get("subject")
-    if subject is not None and (not isinstance(subject, str) or not subject):
+    if subject is not None and (
+        not isinstance(subject, str) or not subject or len(subject) > CLAIM_SUBJECT_MAX
+    ):
         return False
     ts = _finite_number(row.get("ts"))
     if ts is None or ts > time.time() + SCORE_TIME_SKEW_SECONDS:
@@ -5361,6 +5807,8 @@ def _decode_claims(data, source, path):
     rows = []
     seen = set()
     raw = data.get("claims")
+    if _torn_collection(data, "claims", list, source):
+        return durable_state.RETRY
     if isinstance(raw, list):
         for row in raw:
             if not _valid_claim_row(row, seen):
@@ -5417,6 +5865,25 @@ def save_claims(path=None):
     return _CLAIMS_STORE.save(path)
 
 
+def _claim_drop_guild(guild):
+    """Drop one guild's claims: a recharter can reuse its id (#1805)."""
+    before = len(CLAIM_ROWS)
+    CLAIM_ROWS[:] = [row for row in CLAIM_ROWS if row.get("guild") != guild]
+    dropped = before - len(CLAIM_ROWS)
+    if dropped:
+        if save_claims():
+            # The save rotates the dead rows into .1; purge so a recovery
+            # cannot hand them to a rechartered id (#1886).
+            _CLAIMS_STORE.purge_backup()
+        else:
+            # The rows are gone for this run; the next send rewrites the file.
+            print(
+                "Warning: claims could not be saved after a guild dissolved",
+                flush=True,
+            )
+    return dropped
+
+
 def _valid_trust_receiver(receiver, record):
     if not isinstance(receiver, str) or not receiver or not isinstance(record, dict):
         return False
@@ -5448,8 +5915,27 @@ def _valid_reported_outcomes(raw):
     return loaded
 
 
+def _prune_reported_outcomes():
+    """Drop reports for claims that no longer exist; claim ids never reuse.
+
+    The set is persisted in trust.json, so a pair whose claim was evicted or
+    dissolved could never be reported again and would grow the file forever
+    (#1887).
+    """
+    live = {row.get("id") for row in CLAIM_ROWS if isinstance(row, dict)}
+    stale = {key for key in _REPORTED_OUTCOMES if key[1] not in live}
+    _REPORTED_OUTCOMES.difference_update(stale)
+    return len(stale)
+
+
 def _decode_trust(data, source, path):
     raw = data.get("receivers")
+    if _torn_collection(data, "receivers", dict, source):
+        return durable_state.RETRY
+    # A torn reported set would load empty and the next save would write it
+    # back, losing every duplicate-report guard (#1967).
+    if _torn_collection(data, "reported", list, source):
+        return durable_state.RETRY
     if not isinstance(raw, dict):
         return {}, None
     loaded = {}
@@ -5516,6 +6002,7 @@ def load_trust(path=None):
 
 
 def save_trust(path=None):
+    _prune_reported_outcomes()
     return _TRUST_STORE.save(path)
 
 
@@ -5559,6 +6046,10 @@ def _valid_market_row(row, owner_key, seen):
     price = row.get("price")
     if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
         return False
+    if price > MARKET_PRICE_MAX:
+        # The loader is the second entry point for the price. Unbounded, it
+        # mints escrow the command path would refuse (#1969).
+        return False
     ts = _finite_number(row.get("ts"))
     if ts is None or ts > time.time() + MARKET_TIME_SKEW_SECONDS:
         return False
@@ -5566,7 +6057,7 @@ def _valid_market_row(row, owner_key, seen):
     return True
 
 
-def _refund_market_row(row, owner_key, claim=None):
+def _refund_market_row(row, owner_key, claim=None, banked=None):
     """Return escrow from a row that cannot be restored, banking it offline."""
     if not isinstance(row, dict):
         return None
@@ -5580,7 +6071,12 @@ def _refund_market_row(row, owner_key, claim=None):
     if owner_key == "seller":
         iid = row.get("item")
         if isinstance(iid, str) and iid:
-            entry.setdefault("item_bank", []).append(iid)
+            seller = _online_player(owner)
+            if seller is not None:
+                if not _deliver_item_or_bank(seller, iid) and banked is not None:
+                    banked.append(iid)
+            else:
+                entry.setdefault("item_bank", []).append(iid)
             if row.get("gathered"):
                 _credit_gathered(owner, iid, 1)
             mark_scores_dirty()
@@ -5588,7 +6084,13 @@ def _refund_market_row(row, owner_key, claim=None):
     else:
         price = row.get("price")
         if isinstance(price, int) and not isinstance(price, bool) and price > 0:
-            entry["gold_bank"] = entry.get("gold_bank", 0) + price
+            # The loader rejects a row priced past MARKET_PRICE_MAX (#1969),
+            # and the command path never escrows more than that, so paying
+            # its face value would mint gold a corrupted row never held
+            # (#2010).
+            entry["gold_bank"] = entry.get("gold_bank", 0) + min(
+                price, MARKET_PRICE_MAX
+            )
             mark_scores_dirty()
             applied = True
     if not applied:
@@ -5602,40 +6104,136 @@ def _save_market_rows(path, orders, bids):
     return _atomic_json_write(
         path,
         {"version": MARKET_VERSION, "orders": orders, "bids": bids},
+        _market_generations(),
     )
 
 
-def _settle_market_rows(recovery_rows, claims=None):
+def _settle_market_rows(recovery_rows, claims=None, banked=None):
     satisfied = set()
     for index, (row, owner_key) in enumerate(recovery_rows):
         claim = claims[index] if claims is not None else None
-        done = _refund_market_row(row, owner_key, claim)
+        done = _refund_market_row(row, owner_key, claim, banked)
         if done is not None:
             satisfied.add(done)
     mark_market_dirty()
     return satisfied
 
 
+def _settle_bid_rows(rows, claims=None):
+    """Refund bid escrow once, to the purse when the buyer is online (#1829)."""
+    satisfied = set()
+    for index, row in enumerate(rows):
+        bid = row.get("row") if isinstance(row, dict) else None
+        if not isinstance(bid, dict):
+            continue
+        claim = claims[index] if claims is not None else None
+        entry = get_score_entry(str(bid.get("buyer", "")))
+        if claim is not None and _recovery_claimed(entry, claim):
+            satisfied.add(claim)
+            continue
+        price = bid.get("price")
+        if not isinstance(price, int) or isinstance(price, bool) or price <= 0:
+            continue
+        price = min(price, MARKET_PRICE_MAX)
+        buyer = _online_player(bid.get("buyer", ""))
+        if buyer is not None:
+            buyer.gold += price
+        else:
+            entry["gold_bank"] = entry.get("gold_bank", 0) + price
+        if claim is not None:
+            _recovery_record(entry, claim)
+            satisfied.add(claim)
+        mark_scores_dirty()
+    mark_market_dirty()
+    return satisfied
+
+
+def _settle_bid_refunds(bids):
+    """Refund bid escrow through the market recovery journal (#1829).
+
+    A bid leaves market.json while its refund lands in scores.json, and the
+    two save apart. The refund carries a claim recorded in the buyer's score
+    entry, and the sidecar stays until that entry is on disk, so a restart
+    cannot pay the same escrow twice. False when the journal cannot be written.
+    """
+    rows = [{"row": bid, "owner": "buyer"} for bid in bids]
+    recovery = _journaled_recovery(
+        "market",
+        MARKET_FILE,
+        {"version": MARKET_VERSION, "orders": market_orders, "bids": market_bids},
+        rows,
+        lambda claims: _settle_bid_rows(rows, claims),
+        write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
+    )
+    return _MARKET_STORE.settle_recovery(recovery)
+
+
+def _settle_ask_returns(asks, banked=None):
+    """Return ask items through the market recovery journal (#1873).
+
+    An ask leaves market.json while its item lands in the seller's pack or
+    item bank, and the two save apart. The return carries a claim recorded in
+    the seller's score entry, and the sidecar stays until that entry is on
+    disk, so a restart cannot return the item twice. False when the journal
+    cannot be written.
+    """
+    rows = [{"row": ask, "owner": "seller"} for ask in asks]
+    recovery = _journaled_recovery(
+        "market",
+        MARKET_FILE,
+        {"version": MARKET_VERSION, "orders": market_orders, "bids": market_bids},
+        rows,
+        lambda claims: _settle_market_rows(
+            [(ask, "seller") for ask in asks], claims, banked
+        ),
+        write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
+    )
+    return _MARKET_STORE.settle_recovery(recovery)
+
+
 def _decode_market(data, source, path):
     global _id_counter
     orders, bids = [], []
     seen = set()
+    kept = {}
     invalid = []
+    duplicates = []
     for key, owner_key, target in (
         ("orders", "seller", orders),
         ("bids", "buyer", bids),
     ):
         rows = data.get(key)
+        if _torn_collection(data, key, list, source):
+            return durable_state.RETRY
         if not isinstance(rows, list):
             continue
         for row in rows:
+            oid = row.get("id") if isinstance(row, dict) else None
+            if isinstance(oid, int) and not isinstance(oid, bool) and oid in seen:
+                # The kept row was normalized, so compare like with like.
+                ts = _finite_number(row.get("ts"))
+                if ts is not None:
+                    row["ts"] = ts
+                duplicates.append((row, owner_key))
+                continue
             if not _valid_market_row(row, owner_key, seen):
                 invalid.append((row, owner_key))
                 continue
             seen.add(row["id"])
+            kept[row["id"]] = row
             target.append(row)
+    # An identical copy is the same escrowed property as the kept row, so
+    # only a colliding row that differs may be refunded (#1712).
+    recovery_rows = []
+    for row, owner_key in invalid + duplicates:
+        oid = row.get("id") if isinstance(row, dict) else None
+        if isinstance(oid, int) and not isinstance(oid, bool) and row == kept.get(oid):
+            continue
+        if any(row == other for other, _ in recovery_rows):
+            continue
+        recovery_rows.append((row, owner_key))
     recovery = None
-    if invalid:
+    if recovery_rows:
         # The rows are journaled before the clean write and their refund
         # carries a claim, so a crash cannot lose or repeat it (#1485). A
         # failed write holds the rows and blocks market saves until it lands.
@@ -5643,8 +6241,8 @@ def _decode_market(data, source, path):
             "market",
             path,
             {"version": MARKET_VERSION, "orders": orders, "bids": bids},
-            [{"row": row, "owner": owner_key} for row, owner_key in invalid],
-            lambda claims: _settle_market_rows(invalid, claims),
+            [{"row": row, "owner": owner_key} for row, owner_key in recovery_rows],
+            lambda claims: _settle_market_rows(recovery_rows, claims),
             write=lambda: _save_market_rows(path, orders, bids),
         )
     if seen:
@@ -5725,12 +6323,42 @@ def _valid_commission_row(row, cid):
         return False
     if row["reward_xp"] > COMMISSION_MAX_XP:
         return False
+    if row["reward_gold"] > COMMISSION_MAX_GOLD or row["escrow"] > COMMISSION_MAX_GOLD:
+        return False
+    # A persisted progress map is read by kill attribution, the sibling sync
+    # and the dashboard snapshot; a list or a non-numeric count crashes the
+    # first two (#2061). Keep only real hunter -> count pairs.
+    progress = row.get("progress")
+    if progress is not None:
+        if not isinstance(progress, dict):
+            return False
+        for hunter, count in progress.items():
+            if not isinstance(hunter, str):
+                return False
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                return False
     if row.get("status") not in ("open", "completed", "cancelled", "expired"):
         return False
     if row["status"] == "open":
         if row["reward_gold"] <= 0 and row["reward_xp"] <= 0:
             return False
         if row["escrow"] != row["reward_gold"]:
+            return False
+    # prune_commissions does max(created_ts, filled_ts), so anything but a
+    # real number here kills the NPC tick loop after load (#1691).
+    filled_ts = row.get("filled_ts")
+    if filled_ts is not None and filled_ts != 0:
+        if isinstance(filled_ts, bool) or not isinstance(filled_ts, (int, float)):
+            return False
+        filled = _finite_number(filled_ts)
+        if filled is None or filled < 0:
+            return False
+    # tick_standing_bounties puts standing in a set, so a list is unhashable
+    # and crashes the same loop (#1691). Family keys vary in length, so only
+    # the type is checked.
+    standing = row.get("standing")
+    if standing:
+        if not isinstance(standing, str):
             return False
     ts = row.get("created_ts")
     return (
@@ -5750,6 +6378,21 @@ def _refund_commission_row(row, claim=None):
         return None
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
         return None
+    if escrow > COMMISSION_MAX_GOLD:
+        # A corrupted row or a lowered cap can leave escrow past the bound.
+        # The excess was never real escrow the command path could hold, so
+        # say what is dropped instead of minting it.
+        print(
+            f"Warning: commission #{row.get('id')} escrow {str(escrow)[:40]} is "
+            f"past the cap; refunding {COMMISSION_MAX_GOLD}",
+            flush=True,
+        )
+        escrow = COMMISSION_MAX_GOLD
+    if row.get("standing"):
+        # A standing bounty was funded by the treasury, not a player, so its
+        # escrow goes back there and there is no durable claim to keep.
+        _treasury_refund(escrow)
+        return None
     entry = get_score_entry(poster)
     if claim is not None and _recovery_claimed(entry, claim):
         return claim
@@ -5762,7 +6405,9 @@ def _refund_commission_row(row, claim=None):
 
 def _save_commission_rows(path, rows):
     return _atomic_json_write(
-        path, {"version": COMMISSIONS_VERSION, "commissions": rows}
+        path,
+        {"version": COMMISSIONS_VERSION, "commissions": rows},
+        _commissions_generations(),
     )
 
 
@@ -5785,30 +6430,44 @@ def _reset_commission_counter():
 def _decode_commissions(data, source, path):
     global _commission_counter
     rows = data.get("commissions")
+    if _torn_collection(data, "commissions", list, source):
+        return durable_state.RETRY
     if not isinstance(rows, list):
         return {}, None
     loaded = {}
     invalid = []
+    duplicates = []
     for row in rows:
         cid = row.get("id") if isinstance(row, dict) else None
+        if isinstance(cid, int) and not isinstance(cid, bool) and cid in loaded:
+            duplicates.append(row)
+            continue
         if (
             isinstance(cid, bool)
             or not isinstance(cid, int)
-            or cid in loaded
             or not _valid_commission_row(row, cid)
         ):
             invalid.append(row)
             continue
+        if row["status"] != "open" and row["escrow"] > 0:
+            # A terminal row that still holds escrow was saved between the
+            # status flip and the payout; journal the refund instead of
+            # loading it and pruning the gold later (#1830).
+            invalid.append(row)
+            continue
         loaded[cid] = row
+    # An identical copy is the same escrowed gold as the kept row, so only a
+    # colliding row that differs may be refunded (#1712).
+    recovery_rows = _distinct_recovery(invalid + duplicates, loaded)
     recovery = None
-    if invalid:
+    if recovery_rows:
         clean = list(loaded.values())
         recovery = _journaled_recovery(
             "commissions",
             path,
             {"version": COMMISSIONS_VERSION, "commissions": clean},
-            invalid,
-            lambda claims: _settle_commission_rows(invalid, claims),
+            recovery_rows,
+            lambda claims: _settle_commission_rows(recovery_rows, claims),
             write=lambda: _save_commission_rows(path, clean),
         )
     _commission_counter = itertools.count(max(loaded, default=0) + 1)
@@ -5912,6 +6571,7 @@ tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
 BANK_SAVE_SECONDS = 30.0
 _BANK_FILE_BLOCKED = False
+_BANK_RECOVERED_FROM_BACKUP = False
 _bank_dirty = False
 
 
@@ -5924,6 +6584,17 @@ def _set_bank_blocked(value):
     _BANK_FILE_BLOCKED = value
 
 
+def _set_bank_recovered(value):
+    global _BANK_RECOVERED_FROM_BACKUP
+    _BANK_RECOVERED_FROM_BACKUP = value
+
+
+def _bank_generations():
+    # The primary is still corrupt after a backup recovery. Rotating it into
+    # .1 would destroy the only readable copy before the new primary lands.
+    return 0 if _BANK_RECOVERED_FROM_BACKUP else 1
+
+
 def _set_bank_dirty(value):
     global _bank_dirty
     _bank_dirty = value
@@ -5934,18 +6605,25 @@ def _decode_bank(data, source, path):
     return (saved if saved is not None and saved > 0 else 0.0), None
 
 
+def _bank_payload():
+    """The bank file: the interest clock, never ahead of the saved credits."""
+    clock = _bank_clock_saved if _bank_clock_pending else _last_bank_interest_ts
+    return {"version": BANK_VERSION, "last_interest_ts": round(clock, 3)}
+
+
 _BANK_STORE = DURABLE.register(
     durable_state.Adapter(
         name="bank",
         path=lambda: BANK_FILE,
         decode=_decode_bank,
-        encode=lambda: {
-            "version": BANK_VERSION,
-            "last_interest_ts": round(_last_bank_interest_ts, 3),
-        },
+        encode=_bank_payload,
         empty=lambda: 0.0,
         versions=(BANK_VERSION,),
         blocked=durable_state.Ref(lambda: _BANK_FILE_BLOCKED, _set_bank_blocked),
+        recovered=durable_state.Ref(
+            lambda: _BANK_RECOVERED_FROM_BACKUP, _set_bank_recovered
+        ),
+        generations=_bank_generations,
         dirty=durable_state.Ref(lambda: _bank_dirty, _set_bank_dirty),
         clear_dirty_on_save=True,
     )
@@ -5970,13 +6648,54 @@ async def bank_save_loop():
 _saved_bank_ts = load_bank()
 
 
-def _bank_clock(saved, now=None):
-    """The interest clock to start from: never ahead of the wall clock."""
+def _bank_clock(saved, now=None, stamps=()):
+    """The interest clock to start from, never ahead of what was paid.
+
+    The saved clock lives in bank.json and the payout stamps in scores.json,
+    and the two files save apart. A clock ahead of every stamp means the last
+    payout's credit did not reach disk, so starting from the stamps pays it
+    once instead of skipping a period that was never paid (#1781).
+    """
     now = time.time() if now is None else now
-    return min(saved, now) if saved > 0 else now
+    if saved <= 0:
+        # No bank file: a fresh server, so the clock starts now.
+        return now
+    # A stamp from the future is no payment record (clock rollback or a
+    # corrupt value) and must not mask a real older one.
+    newest = max((stamp for stamp in stamps if 0 < stamp <= now), default=None)
+    clock = min(saved, now)
+    return min(clock, newest) if newest is not None else clock
 
 
-_last_bank_interest_ts = _bank_clock(_saved_bank_ts)
+def _bank_payout_stamps():
+    """Saved per-account payout stamps."""
+    for entry in SCORES.values():
+        if not isinstance(entry, dict):
+            continue
+        stamp = _finite_number(entry.get("bank_interest_ts", 0))
+        if stamp is not None and stamp > 0:
+            yield stamp
+
+
+_last_bank_interest_ts = _bank_clock(_saved_bank_ts, stamps=_bank_payout_stamps())
+# A paid tick may not persist its clock before the scores save that carries the
+# credit, or a crash between the two files skips the period (#1781).
+# _bank_clock_saved is the last clock backed by a scores save; while
+# _bank_clock_pending is set, bank.json keeps writing it.
+_bank_clock_pending = 0.0
+_bank_clock_saved = _last_bank_interest_ts
+
+
+def _release_bank_clock():
+    """Let a paid tick's clock reach bank.json once scores holds its credits."""
+    global _bank_clock_pending, _bank_clock_saved
+    if not _bank_clock_pending:
+        return
+    _bank_clock_saved = _bank_clock_pending
+    _bank_clock_pending = 0.0
+    mark_bank_dirty()
+
+
 # Lifetime interest accounting since process start (#1489). A sampled bank
 # balance cannot tell interest from a deposit or any other bank credit, so the
 # tick records what it paid and which source funded it.
@@ -6001,6 +6720,15 @@ RELIST_FEE_PCT = economy_rules.RELIST_FEE_PCT
 def _broker_fee(value, pct):
     """Sunk bid-management fee: percent of value, at least 1 gold."""
     return economy_rules.broker_fee(value, pct)
+
+
+def _bounded_price(value):
+    """A non-negative int price the fee float math can handle, or None.
+
+    int(value * pct / 100) overflows for an int past the double range, which
+    used to surface as "command failed on that input" (#1720).
+    """
+    return _finite_int(value, minimum=0, maximum=MARKET_PRICE_MAX)
 
 
 def item_suggested_price(iid):
@@ -7179,10 +7907,14 @@ def find_player_in_room(room_id, name_fragment):
     frag = (name_fragment or "").lower()
     if not frag:
         return None
+    partial = None
     for p in players_in_room(room_id):
-        if frag in p.name.lower():
+        folded = p.name.lower()
+        if folded == frag:
             return p
-    return None
+        if partial is None and frag in folded:
+            partial = p
+    return partial
 
 
 def find_player_anywhere(name_fragment):
@@ -7213,7 +7945,10 @@ def dungeon_room_view(room_id, dungeon):
     exits = {}
     if f and f.cleared:
         exits["up"] = "up"
-        exits["down"] = "down"
+        # The move handler refuses 'down' on the last floor, so the view must
+        # not advertise it (#1718).
+        if floor_no < DUNGEON_MAX_FLOOR:
+            exits["down"] = "down"
     elif floor_no == 1:
         exits["up"] = "up"
     return {
@@ -7299,7 +8034,7 @@ def _player_status_view(player):
         "buffs": {
             category: {"amount": value["amount"], "remaining": value["remaining"]}
             for category, value in player.active_buffs.items()
-            if value.get("remaining", 0) > 0
+            if value.get("remaining", 0) >= 0
         },
         "ammo": [
             {
@@ -7417,6 +8152,19 @@ def _sheltered_gold(name):
     return escrow + freight + bids + entry.get("gold_bank", 0) + vault
 
 
+def _death_gold_split(gold):
+    """Dropped and permanently lost gold from one purse (#1694).
+
+    The two percentages are independent knobs, so their sum can exceed 100.
+    The dropped pile is credited first because it is recoverable, and the
+    permanent loss takes only what is left: the purse never goes negative.
+    """
+    gold = max(0, gold)
+    dropped = (gold * DEATH_GOLD_DROP_PCT) // 100
+    lost = (gold * DEATH_GOLD_LOST_PCT) // 100
+    return dropped, min(lost, gold - dropped)
+
+
 def death_preview(player):
     """Worst-case death loss in the player's current room (telegraph, #334).
 
@@ -7437,8 +8185,7 @@ def death_preview(player):
         }
     entry = get_score_entry(player.name)
     gold = player.gold or 0
-    dropped = (gold * DEATH_GOLD_DROP_PCT) // 100
-    lost = (gold * DEATH_GOLD_LOST_PCT) // 100
+    dropped, lost = _death_gold_split(gold)
     risk = _room_is_risk(player.room)
     items_at_risk = []
     if risk:
@@ -7497,8 +8244,7 @@ async def respawn_player(player):
     )
     if len(DEATH_LOG) > DEATH_LOG_CAP:
         del DEATH_LOG[:-DEATH_LOG_CAP]
-    dropped = (player.gold * DEATH_GOLD_DROP_PCT) // 100
-    lost = (player.gold * DEATH_GOLD_LOST_PCT) // 100
+    dropped, lost = _death_gold_split(player.gold)
     player.gold -= dropped + lost
     # Credit the floor pile next to the debit, before any await: a crash
     # between here and the old credit site vaporized `dropped` (neither on
@@ -7657,6 +8403,35 @@ def _treasury_credit(amount):
     return sunk
 
 
+def _treasury_refund(amount):
+    """Return principal the treasury paid out, without counting it as income.
+
+    Banks like _treasury_credit, so the reserve sink still holds, but leaves
+    tax_collected_lifetime alone: this money was already the treasury's, and
+    counting it again inflates the lifetime tax reading on every post and
+    expire cycle (#1595).
+    """
+    global tax_treasury, tax_sunk_lifetime
+    # A persisted amount past the double range would raise OverflowError in
+    # round(); it cannot be real principal, so treat it as unusable.
+    raw = amount
+    amount = _finite_number(raw)
+    if amount is None:
+        print(
+            f"Warning: treasury refund {str(raw)[:40]!r} is not a usable number",
+            flush=True,
+        )
+        return
+    if amount <= 0:
+        return
+    banked = min(amount, max(0.0, TREASURY_RESERVE - tax_treasury))
+    sunk = round(amount - banked, 2)
+    if banked:
+        tax_treasury = round(tax_treasury + banked, 2)
+    if sunk:
+        tax_sunk_lifetime = round(tax_sunk_lifetime + sunk, 2)
+
+
 def bank_interest_amount(balance):
     """Interest due on one bank balance for a single tick, in whole gold.
 
@@ -7722,6 +8497,7 @@ async def tick_bank_interest(now=None, force=False):
     global _last_bank_interest_ts, tax_treasury
     global _bank_interest_ticks, _bank_interest_paid
     global _bank_interest_paid_treasury, _bank_interest_paid_mint
+    global _bank_clock_pending, _bank_clock_saved
     now = time.time() if now is None else now
     if not force and now - _last_bank_interest_ts < BANK_INTEREST_SECONDS:
         return []
@@ -7738,6 +8514,17 @@ async def tick_bank_interest(now=None, force=False):
     for key, entry in sorted(SCORES.items(), key=payout_order):
         balance = entry.get("gold_bank", 0)
         if not isinstance(balance, int) or isinstance(balance, bool) or balance <= 0:
+            continue
+        # The tick clock lives in bank.json, the payout stamp in scores.json
+        # with the balance it paid into. A crash between the two saves leaves
+        # the clock a period behind, so the stamp is the authority on whether
+        # this account was already paid (#1781).
+        stamp = _finite_number(entry.get("bank_interest_ts", 0))
+        if stamp is not None and stamp > now:
+            # The clock moved back or the value is corrupt. Trusting it would
+            # lock the account out until it passes, so it counts as stale.
+            stamp = 0.0
+        if not force and stamp is not None and now - stamp < BANK_INTEREST_SECONDS:
             continue
         due = bank_interest_amount(balance)
         if due <= 0:
@@ -7765,6 +8552,9 @@ async def tick_bank_interest(now=None, force=False):
             }
         )
     if payments:
+        # bank.json may not claim this tick until scores.json holds its
+        # credits; _release_bank_clock runs after that save (#1781).
+        _bank_clock_pending = now
         mark_scores_dirty()
         await broadcast_gm(
             {
@@ -7773,6 +8563,9 @@ async def tick_bank_interest(now=None, force=False):
                 "treasury": round(tax_treasury, 2),
             }
         )
+    elif not _bank_clock_pending:
+        # Nothing is waiting on a scores save, so the clock can move.
+        _bank_clock_saved = now
     return payments
 
 
@@ -8101,9 +8894,22 @@ async def cmd_login(player, msg):
     entry = SCORES.get(name.lower(), {})
     stored = entry.get("auth_token")
     has_progress = bool(entry.get("starting_purse_claimed"))
+    token_ok = False
+    reclaim = False
     if stored:
         candidate = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
-        if not hmac.compare_digest(candidate, stored):
+        token_ok = hmac.compare_digest(candidate, stored)
+        # A token this server issued on a first tokenless login is unconfirmed
+        # until a client proves it has it. If the welcome never reached the
+        # client, nothing does, so a tokenless login may replace it (#1687).
+        # The server-wide token gate stays authoritative.
+        reclaim = (
+            not token_ok
+            and not token
+            and bool(entry.get("auth_token_unconfirmed"))
+            and not AUTH_TOKEN_REQUIRED
+        )
+        if not token_ok and not reclaim:
             await send(
                 player,
                 {
@@ -8149,7 +8955,17 @@ async def cmd_login(player, msg):
     # account record and claim a first-time token.
     entry = get_score_entry(name)
     issued_token = None
-    if not stored and token:
+    if stored and token_ok:
+        if entry.pop("auth_token_unconfirmed", None) is not None:
+            mark_scores_dirty()
+    elif stored and reclaim:
+        # The unconfirmed token never reached a client: replace it with a
+        # fresh one and deliver that instead.
+        issued_token = secrets.token_urlsafe(24)
+        entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
+        entry["auth_token_unconfirmed"] = True
+        mark_scores_dirty()
+    elif not stored and token:
         token_hash = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
         entry["auth_token"] = token_hash
         mark_scores_dirty()
@@ -8159,6 +8975,7 @@ async def cmd_login(player, msg):
         # and hand the plaintext back so the client can persist it (#956).
         issued_token = secrets.token_urlsafe(24)
         entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
+        entry["auth_token_unconfirmed"] = True
         mark_scores_dirty()
     banked = list(entry.get("item_bank") or [])
     if not entry.get("starting_purse_claimed"):
@@ -8335,10 +9152,20 @@ async def cmd_move(player, msg):
     )
 
 
+def _attackable(npc):
+    """Whether a player may target this npc: not a giver, hostile or able to hit."""
+    if is_quest_giver(npc["id"]):
+        return False
+    return bool(npc.get("hostile")) or _npc_attack(npc) > 0
+
+
 async def cmd_attack(player, msg):
     # respawn_player restores HP only after its awaits; a dead player must
     # not re-enter here and charge the same death a second time (#893).
     if player.hp <= 0:
+        # The harness settles a command on a frame, so a silent return reads
+        # as a timeout after a hit that never happened (#1771).
+        await send(player, {"type": "error", "text": "You are dead."})
         return
     target_name = msg.get("target", "")
     npc = find_npc_in_room(player.room, target_name)
@@ -8362,6 +9189,18 @@ async def cmd_attack(player, msg):
             {
                 "type": "error",
                 "text": f"{npc['name']} is under the town's protection and cannot be attacked.",
+            },
+        )
+        return
+    # A peaceful npc that cannot hit back is not combat content: the market
+    # merchant alone paid a full kill reward every few seconds (#1715). The ML
+    # env already masks non-hostiles as never attackable.
+    if not _attackable(npc):
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"{npc['name']} is not a fighter and cannot be attacked.",
             },
         )
         return
@@ -8425,6 +9264,9 @@ async def cmd_attack(player, msg):
                     "text": f"Your {_iname(best)} restores {healed} HP.",
                 },
             )
+    # The assist leaves the killing blow to the owner: _companion_attack_npc
+    # caps at hp - 1 (#590), so a target at 1 HP has nothing the pet may take
+    # (#1594).
     if npc.get("hp", 0) > 1 and player.name.lower() in COMPANION_SUMMONED:
         rec = _companion_active(player.name)
         if rec is not None and not _companion_is_downed(rec):
@@ -8590,9 +9432,10 @@ async def cmd_attack(player, msg):
     # double-kill guard above (hp <= 0, alive already False) must not deal
     # damage from beyond the grave, let alone kill via respawn_player.
     elif npc.get("alive", True):
-        if npc["attack"] > 0:
-            retaliation = random.randint(1, npc["attack"])
-            retaliation = max(0, retaliation - _player_damage_reduction(player))
+        attack = _npc_attack(npc)
+        if attack > 0:
+            retaliation = random.randint(1, attack)
+            retaliation = _incoming_damage(retaliation, player)
             retaliation = _training_damage(retaliation)
             LAST_HIT[player.id] = (
                 npc["name"],
@@ -8803,7 +9646,8 @@ async def cmd_use(player, msg):
     player.inventory.remove(iid)
     _spend_gathered(player, iid)
     if heal > 0:
-        recovered = heal * _companion_heal_mult(player)
+        # The sheep blessing is a fraction; HP is an int everywhere else.
+        recovered = round(heal * _companion_heal_mult(player))
         before = player.hp
         player.hp = min(player.max_hp, player.hp + recovered)
         await send(
@@ -8817,8 +9661,15 @@ async def cmd_use(player, msg):
         category = effect["category"]
         player.active_buffs[category] = {
             "amount": int(effect.get("amount", 0)),
-            "remaining": int(effect.get("duration_actions", 1))
-            * _companion_heal_mult(player),
+            # Round once here: the tick applies an int, so a stored float
+            # truncated the sheep bonus for most durations (#1601).
+            "remaining": max(
+                1,
+                round(
+                    int(effect.get("duration_actions", 1))
+                    * _companion_heal_mult(player)
+                ),
+            ),
         }
         await send(
             player,
@@ -9783,15 +10634,15 @@ async def cmd_commission_post(player, msg):
     target = (msg.get("target") or "").strip().lower()
     try:
         required_kills = int(msg.get("required_kills") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         required_kills = 0
     try:
         reward_gold = int(msg.get("reward_gold") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reward_gold = 0
     try:
         reward_xp = int(msg.get("reward_xp") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         reward_xp = 0
     if not target:
         # ML env posts with no args; default to a simple rat bounty.
@@ -9800,12 +10651,11 @@ async def cmd_commission_post(player, msg):
     # Targets must name something real AND fillable: fills credit kills
     # from the name-keyed kill log, so an id-only fragment (NPC ids differ
     # from display names, e.g. "healer" vs "Sister Maren") would pass
-    # validation yet never fill, locking escrow forever. Quest givers are
-    # attack-immune, so their name fragments are unfillable too. Name-match only.
+    # validation yet never fill, locking escrow forever. Unattackable NPCs
+    # (quest givers, peaceful zero-attack ones) are unfillable too.
+    # Name-match only.
     if not any(
-        target in n.get("name", "").lower()
-        for n in all_npcs()
-        if not is_quest_giver(n["id"])
+        target in n.get("name", "").lower() for n in all_npcs() if _attackable(n)
     ):
         await send(
             player,
@@ -9849,6 +10699,15 @@ async def cmd_commission_post(player, msg):
             {
                 "type": "error",
                 "text": f"XP reward capped at {COMMISSION_MAX_XP} per bounty (asked {reward_xp}).",
+            },
+        )
+        return
+    if reward_gold > COMMISSION_MAX_GOLD:
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"Gold reward capped at {COMMISSION_MAX_GOLD} per bounty (asked {reward_gold}).",
             },
         )
         return
@@ -10041,9 +10900,12 @@ async def cmd_commission_fill(player, msg):
             _lost = sum(1 for key in consumed_keys if _other in key)
             if not _lost:
                 continue
-            _sp = _sib.setdefault("progress", {})
-            if _filler in _sp:
-                _sp[_filler] = max(0, _sp[_filler] - _lost)
+            _sp = _sib.get("progress")
+            if not isinstance(_sp, dict):
+                continue
+            _count = _sp.get(_filler)
+            if isinstance(_count, int) and not isinstance(_count, bool) and _count > 0:
+                _sp[_filler] = max(0, _count - _lost)
     # Anti-collusion: repeated poster+filler pairs earn diminishing rewards.
     # Any escrow remainder (posted gold minus reduced payout) is sunk to the
     # treasury as an additional collusion deterrent.
@@ -10445,6 +11307,9 @@ async def _guild_return_vault(player, record):
     record["vault_gold"] = 0
     for iid in items:
         _deliver_item_or_bank(player, iid)
+        if _guild_vault_take_gathered(record, iid):
+            _credit_gathered(player.name, iid, 1)
+    record["vault_gathered"] = {}
     if gold > 0:
         await credit_gold(player.name, gold)
         # The ledger counts vault exits, so a disband return is an out too.
@@ -10470,7 +11335,12 @@ _GUILD_AUDIT_WORDS = {
 
 def _guild_audit_line(entry):
     """One readable line per entry: the log is a list, never a JSON dump."""
-    stamp = time.strftime("%H:%M:%S", time.localtime(_guild_ts(entry.get("ts"))))
+    ts = _guild_ts(entry.get("ts"))
+    try:
+        stamp = time.strftime("%H:%M:%S", time.localtime(ts))
+    except (OSError, OverflowError, ValueError):
+        # The loader clamps, but a row can arrive from another path.
+        stamp = time.strftime("%H:%M:%S", time.localtime(0))
     actor = str(entry.get("actor") or "world")
     action = str(entry.get("action") or "?")
     target = str(entry.get("target") or "")
@@ -10487,7 +11357,7 @@ def _guild_audit_line(entry):
     elif action == "transfer_proposed":
         said = f"offered {target} {amount} gold"
     elif action == "transfer_incoming":
-        said = f"was offered {amount} gold by {target}"
+        said = f"offered {amount} gold from {target}"
     elif action == "transfer_sent":
         said = f"sent {amount} gold to {target}"
     elif action == "transfer_received":
@@ -10558,6 +11428,7 @@ def _guild_audit(
 
 
 def _guild_dissolve(record, now):
+    global _GUILDS_BACKUP_PURGE
     gid = record.get("id")
     GUILDS.pop(gid, None)
     GUILD_DISSOLVING.discard(gid)
@@ -10584,7 +11455,12 @@ def _guild_dissolve(record, now):
     _guild_index_drop(record)
     _guild_add_tombstone(record, now)
     _intel_drop_guild(record.get("id"))
+    _claim_drop_guild(record.get("id"))
     mark_guilds_dirty()
+    # The save rotates the pre-dissolve record into .1. Purge after it lands,
+    # also when the first save fails and the save loop retries (#1885).
+    _GUILDS_BACKUP_PURGE = True
+    save_guilds()
 
 
 def _guild_info_payload(player, record, online):
@@ -11339,6 +12215,29 @@ async def _guild_vault_withdraw_gold(player, record, raw):
     await send(player, stats_view(player))
 
 
+def _guild_vault_add_gathered(record, iid):
+    tracked = record.get("vault_gathered")
+    if not isinstance(tracked, dict):
+        tracked = {}
+        record["vault_gathered"] = tracked
+    tracked[iid] = _guild_int(tracked.get(iid)) + 1
+
+
+def _guild_vault_take_gathered(record, iid):
+    """Pop one harvest marker from the vault stack; True when it had one."""
+    tracked = record.get("vault_gathered")
+    if not isinstance(tracked, dict):
+        return False
+    held = _guild_int(tracked.get(iid))
+    if held <= 0:
+        return False
+    if held == 1:
+        tracked.pop(iid, None)
+    else:
+        tracked[iid] = held - 1
+    return True
+
+
 async def _guild_vault_deposit_item(player, record, raw):
     iid = find_item_by_name(_unequipped_inventory(player), raw)
     if not iid:
@@ -11357,8 +12256,14 @@ async def _guild_vault_deposit_item(player, record, raw):
             },
         )
         return
+    # The unit's harvest marker moves with it: spending it here and never
+    # returning it made a vault round trip launder the merchant discount
+    # (#1708).
+    was_gathered = int(_gather_credits(player.name).get(iid, 0) or 0) > 0
     player.inventory.remove(iid)
     _spend_gathered(player, iid)
+    if was_gathered:
+        _guild_vault_add_gathered(record, iid)
     vault_items.append(iid)
     _guild_audit(record, player.name, "deposit_item", amount=1, item=iid)
     mark_guilds_dirty()
@@ -11407,6 +12312,8 @@ async def _guild_vault_withdraw_item(player, record, raw):
         state["items"] = used + 1
     vault_items.remove(iid)
     in_pack = _deliver_item_or_bank(player, iid)
+    if _guild_vault_take_gathered(record, iid):
+        _credit_gathered(player.name, iid, 1)
     _guild_audit(record, player.name, "withdraw_item", amount=1, item=iid)
     mark_guilds_dirty()
     text = f"You withdraw {_iname(iid)}."
@@ -11837,8 +12744,14 @@ async def _cmd_guild_accept(player, msg):
     GUILD_TRANSFERS.pop(tid, None)
     GUILD_TRANSFERS_COMPLETED += 1
     GUILD_GOLD_TRANSFERRED += amount
+    # The vault left because Aria offered it; Dune only accepted. Naming the
+    # accepter here put a non-member's name on the sender's ledger (#1710).
     _guild_audit(
-        source, player.name, "transfer_sent", target=record["name"], amount=amount
+        source,
+        row.get("by") or player.name,
+        "transfer_sent",
+        target=record["name"],
+        amount=amount,
     )
     _guild_audit(
         record, player.name, "transfer_received", target=source["name"], amount=amount
@@ -12373,6 +13286,16 @@ async def _claim_send(player, msg):
     if not value:
         await _claim_refuse(player, "A claim needs a value.")
         return
+    if len(value) > CLAIM_VALUE_MAX:
+        await _claim_refuse(
+            player, f"A claim value can be at most {CLAIM_VALUE_MAX} characters."
+        )
+        return
+    if subject is not None and len(subject) > CLAIM_SUBJECT_MAX:
+        await _claim_refuse(
+            player, f"A claim subject can be at most {CLAIM_SUBJECT_MAX} characters."
+        )
+        return
     # The claim names a decision the receiver already makes, so a route is a
     # room exit and a price names a traded item. Neither grants a bonus.
     if kind == "route" and (
@@ -12440,6 +13363,13 @@ async def _claim_send(player, msg):
 
 
 async def _claim_query(player, msg):
+    # Reads follow the send gate (#1602): a claim is guild intel, so a
+    # guildless session gets nothing back.
+    record = _guild_for_member(player.name)
+    if record is None:
+        await _claim_refuse(player, CLAIM_NO_GUILD)
+        return
+    guild_id = record.get("id")
     room = str(msg.get("room") or "").strip() or player.room
     kind = str(msg.get("kind") or "").strip().lower() or None
     subject = str(msg.get("subject") or "").strip().lower() or None
@@ -12452,6 +13382,8 @@ async def _claim_query(player, msg):
         r
         for r in CLAIM_ROWS
         if r["room"] == room
+        # A row from before the guild field existed stays readable.
+        and r.get("guild") in (None, guild_id)
         and (kind is None or r["kind"] == kind)
         and (subject is None or r["subject"] == subject)
         and now - r["ts"] <= CLAIM_TTL_SECONDS
@@ -12490,6 +13422,7 @@ async def _claim_outcome(player, msg):
     if source != sender:
         await _claim_refuse(player, f"Claim {cid} was not sent by {source}.")
         return
+    _prune_reported_outcomes()
     key = (str(player.name).strip().lower(), cid)
     if key in _REPORTED_OUTCOMES:
         await _claim_refuse(player, f"You already reported claim {cid}.")
@@ -12708,7 +13641,9 @@ def prune_freight(now=None):
                 rec["refund"] = rec["fee"] + int(rec.get("bonus") or 0)
             FREIGHT_STATS["expired"] += 1
         else:
-            hauler = find_player_anywhere(rec.get("hauler"))
+            # The stored hauler is an exact lowercased name; a substring
+            # lookup would hand the package to a lookalike (#1717).
+            hauler = find_player_exact(rec.get("hauler"))
             room_id = hauler.room if hauler else rec["destination"]
             items = rec.pop("items", [])
             rec["items"] = []
@@ -14082,11 +15017,12 @@ except ImportError:
 _apply_config_or_exit()
 if __name__ == "__main__":
     # --config is a config source too: apply it before load_commissions()
-    # validates persisted bounties against the caps (#1560).
+    # validates persisted bounties against the caps (#1560). It is explicit,
+    # so a missing file is an error, not a silent fallback (#1696).
     _cli_config = _argv_config_path(sys.argv[1:])
-    if _cli_config and _cli_config != CONFIG_FILE:
+    if _cli_config:
         CONFIG_FILE = _cli_config
-        _apply_config_or_exit()
+        _apply_config_or_exit(required=True)
 _commissions = load_commissions()
 _sync_extra_spawns()
 _refresh_quests()
@@ -14094,25 +15030,31 @@ _refresh_quests()
 
 def _settle_recovery_rows(store, rows, claims):
     """Replay one journaled settlement; returns how many rows it paid."""
-    if store == "freight":
-        return _settle_freight_rows(rows, claims)
-    if store == "guilds":
-        return _settle_guild_rows(rows, claims)
-    if store == "market":
-        pairs = [
-            (row.get("row"), row.get("owner")) for row in rows if isinstance(row, dict)
-        ]
-        return _settle_market_rows(pairs, claims)
-    if store == "commissions":
-        return _settle_commission_rows(rows, claims)
-    return 0
+    _recovery_settle_begin(claims)
+    try:
+        if store == "freight":
+            return _settle_freight_rows(rows, claims)
+        if store == "guilds":
+            return _settle_guild_rows(rows, claims)
+        if store == "market":
+            pairs = [
+                (row.get("row"), row.get("owner"))
+                for row in rows
+                if isinstance(row, dict)
+            ]
+            return _settle_market_rows(pairs, claims)
+        if store == "commissions":
+            return _settle_commission_rows(rows, claims)
+        return 0
+    finally:
+        _recovery_settle_end(claims)
 
 
 def _read_recovery_sidecar(path, sidecar):
     try:
         with open(sidecar, encoding="utf-8") as handle:
             entry = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(entry, dict) or entry.get("version") != RECOVERY_VERSION:
         return None
@@ -14269,7 +15211,11 @@ async def cmd_quest(player, msg):
     quest = QUESTS[qid]
 
     def _giver_present():
-        return find_npc_in_room(player.room, quest["giver_npc"]) is not None
+        # Exact id: find_npc_in_room matches substrings, and a dungeon guard's
+        # name contains "guard", so a dungeon would count as Town Square.
+        return any(
+            npc.get("id") == quest["giver_npc"] for npc in npcs_in_room(player.room)
+        )
 
     def _record_turnin():
         global quest_feed_seq
@@ -14724,17 +15670,33 @@ async def _sweep_crossed_orders(iid):
             fill_price, via = best_bid["price"], "bid"
         else:
             fill_price, via = best_ask["price"], "ask"
+        journal = _market_fill_begin(
+            best_bid["buyer"],
+            best_ask["seller"],
+            iid,
+            fill_price,
+            refund=best_bid["price"] - fill_price,
+            order=best_ask,
+            bid=best_bid,
+        )
+        if journal is None:
+            return
         market_bids.remove(best_bid)
         market_orders.remove(best_ask)
         mark_market_dirty()
-        refund = best_bid["price"] - fill_price
-        if refund > 0:
-            await credit_gold(best_bid["buyer"], refund)
+        await _market_fill_refund(journal)
         buyer_obj = _online_player(best_bid["buyer"])
         seller_obj = _online_player(best_ask["seller"])
         await _settle_market_fill(
-            buyer_obj, best_bid["buyer"], best_ask["seller"], iid, fill_price, via
+            buyer_obj,
+            best_bid["buyer"],
+            best_ask["seller"],
+            iid,
+            fill_price,
+            via,
+            journal,
         )
+        _market_fill_finish(journal)
         if buyer_obj is not None:
             await send(
                 buyer_obj,
@@ -14761,10 +15723,10 @@ async def cmd_market_post(player, msg):
     if not iid:
         await send(player, {"type": "error", "text": "You don't have that."})
         return
-    try:
-        price = int(msg.get("price", 0) or 0)
-    except (TypeError, ValueError):
-        price = 0
+    price = _bounded_price(msg.get("price", 0) or 0)
+    if price is None:
+        await send(player, {"type": "error", "text": "That price is too large."})
+        return
     if price <= 0:
         price = item_suggested_price(iid)
     entry = get_score_entry(player.name)
@@ -14810,12 +15772,21 @@ async def cmd_market_post(player, msg):
     # exactly that, so there is no refund.
     bid = _best_bid_for_ask(iid, player.name, price)
     if bid is not None:
+        journal = _market_fill_begin(
+            bid["buyer"], player.name, iid, bid["price"], order=ask, bid=bid
+        )
+        if journal is None:
+            await send(
+                player, {"type": "error", "text": "The market is busy; try again."}
+            )
+            return
         market_orders.remove(ask)
         market_bids.remove(bid)
         buyer_obj = _online_player(bid["buyer"])
         await _settle_market_fill(
-            buyer_obj, bid["buyer"], player.name, iid, bid["price"], "bid"
+            buyer_obj, bid["buyer"], player.name, iid, bid["price"], "bid", journal
         )
+        _market_fill_finish(journal)
         if buyer_obj is not None:
             await send(
                 buyer_obj,
@@ -14856,18 +15827,24 @@ async def cmd_market_cancel(player, msg):
         # otherwise a variant-case seller's items strand un-cancellable.
         if o["id"] == oid and o["seller"].lower() == player.name.lower():
             market_orders.remove(o)
-            in_pack = _deliver_item_or_bank(player, o["item"])
-            if o.get("gathered"):
-                _credit_gathered(o["seller"], o["item"], 1)
-            mark_scores_dirty()
+            # Same journal as an expiry: the ask leaves market.json while the
+            # item lands in scores.json (#1873). A failed clean write stays
+            # pending and returns the item on the next market save.
+            banked = []
+            returned = _settle_ask_returns([o], banked)
             mark_market_dirty()
-            if in_pack:
-                text = f"Cancelled order #{oid}."
-            else:
+            if not returned:
+                text = (
+                    f"Cancelled order #{oid}; "
+                    f"{_iname(o['item'])} returns on the next save."
+                )
+            elif banked:
                 text = (
                     f"Cancelled order #{oid}; pack full, "
                     f"{_iname(o['item'])} deposited in your item bank."
                 )
+            else:
+                text = f"Cancelled order #{oid}."
             await send(player, {"type": "message", "text": text})
             await send(player, stats_view(player))
             return
@@ -14880,16 +15857,17 @@ async def cmd_market_cancel(player, msg):
                 )
                 return
             market_bids.remove(b)
-            await credit_gold(player.name, b["price"])
-            mark_scores_dirty()
+            # Same journal as an expiry: the bid leaves market.json while the
+            # refund lands in scores.json (#1829). A failed clean write stays
+            # pending and pays on the next market save.
+            refunded = _settle_bid_refunds([b])
             mark_market_dirty()
-            await send(
-                player,
-                {
-                    "type": "message",
-                    "text": f"Cancelled bid #{oid} (escrow {b['price']} refunded).",
-                },
+            text = (
+                f"Cancelled bid #{oid} (escrow {b['price']} refunded)."
+                if refunded
+                else f"Cancelled bid #{oid} (escrow {b['price']} refunds on the next save)."
             )
+            await send(player, {"type": "message", "text": text})
             await send(player, stats_view(player))
             return
     await send(player, {"type": "error", "text": f"No order #{oid} of yours."})
@@ -14899,6 +15877,15 @@ async def cmd_market_expand(player, msg):
     """Buy +1 market stall slot. Fee goes to the GM treasury (gold sink)."""
     entry = get_score_entry(player.name)
     slots = entry.get("market_slots", MARKET_ORDER_SLOTS_BASE)
+    if slots >= MARKET_SLOTS_MAX:
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"Your market stall already has the maximum {MARKET_SLOTS_MAX} slots.",
+            },
+        )
+        return
     price = market_slot_price(slots)
     if player.gold < price:
         await send(
@@ -14923,7 +15910,304 @@ async def cmd_market_expand(player, msg):
     await send(player, stats_view(player))
 
 
-async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
+# A fill spans two stores: the market row leaves market.json while the payout
+# and the goods land in scores.json. A crash in between sold the item and paid
+# nobody (#1591). Each fill journals itself first; claims recorded in the paid
+# entries make the settlement idempotent, and a sidecar stays until a scores
+# save holds every claim, like the loader recovery journal.
+MARKET_FILL_VERSION = 1
+MARKET_FILL_SUFFIX = ".fill"
+MARKET_FILL_CLAIMS = ("seller", "delivered", "refund")
+
+
+def _market_fill_sidecar(claim):
+    return f"{MARKET_FILE}{MARKET_FILL_SUFFIX}.{claim}"
+
+
+def _market_fill_claims(entry):
+    blob = json.dumps(
+        [entry["seq"], entry["buyer"], entry["seller"], entry["item"], entry["price"]],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return {
+        kind: hashlib.sha1(f"{kind}:{blob}".encode("utf-8")).hexdigest()[:16]
+        for kind in MARKET_FILL_CLAIMS
+    }
+
+
+def _market_fill_begin(
+    buyer_name,
+    seller_name,
+    iid,
+    price,
+    refund=0,
+    order=None,
+    bid=None,
+):
+    """Journal a fill before its rows leave memory; None when it cannot."""
+    if _finite_number(price) is None:
+        # The tax and payout math is float-based; a huge price must not leave
+        # a journal every restart would crash on.
+        return None
+    entry = {
+        "version": MARKET_FILL_VERSION,
+        "seq": time.time_ns(),
+        "buyer": str(buyer_name),
+        "seller": str(seller_name),
+        "item": str(iid),
+        "price": int(price),
+        "refund": max(0, int(refund)),
+        "order": order,
+        "bid": bid,
+    }
+    entry["claims"] = _market_fill_claims(entry)
+    path = _market_fill_sidecar(entry["claims"]["seller"])
+    if not _atomic_json_write(path, entry, generations=0):
+        return None
+    entry["_path"] = path
+    return entry
+
+
+async def _market_fill_refund(journal):
+    refund = journal["refund"]
+    if refund <= 0:
+        return
+    entry = get_score_entry(journal["buyer"])
+    claim = journal["claims"]["refund"]
+    if _recovery_claimed(entry, claim):
+        return
+    _recovery_settle_begin((claim,))
+    try:
+        await credit_gold(journal["buyer"], refund)
+        _recovery_record(entry, claim)
+    finally:
+        _recovery_settle_end((claim,))
+
+
+def _market_fill_finish(journal):
+    """Keep the sidecar until a scores save holds every claim it paid."""
+    buyer = get_score_entry(journal["buyer"])
+    seller = get_score_entry(journal["seller"])
+    claims = {
+        journal["claims"][kind]
+        for kind in MARKET_FILL_CLAIMS
+        if _recovery_claimed(buyer, journal["claims"][kind])
+    }
+    if _recovery_claimed(seller, journal["claims"]["seller"]):
+        claims.add(journal["claims"]["seller"])
+    _RECOVERY_APPLIED[journal["claims"]["seller"]] = (journal["_path"], claims)
+
+
+def _read_market_fill(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            entry = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or entry.get("version") != MARKET_FILL_VERSION:
+        return None
+    if not isinstance(entry.get("seq"), int):
+        return None
+    for key in ("buyer", "seller", "item"):
+        if not isinstance(entry.get(key), str) or not entry[key]:
+            return None
+    if not isinstance(entry.get("price"), int) or entry["price"] <= 0:
+        return None
+    if _finite_number(entry["price"]) is None:
+        return None
+    if (
+        # The refund is excess bid escrow over the fill price, so it can
+        # exceed the price itself; only the market bound applies.
+        not isinstance(entry.get("refund"), int)
+        or not 0 <= entry["refund"] <= MARKET_PRICE_MAX
+    ):
+        return None
+    claims = entry.get("claims")
+    if not isinstance(claims, dict) or not all(
+        isinstance(claims.get(kind), str) for kind in MARKET_FILL_CLAIMS
+    ):
+        return None
+    if claims != _market_fill_claims(entry):
+        return None
+    for key in ("order", "bid"):
+        if entry.get(key) is not None and not isinstance(entry[key], dict):
+            return None
+    return entry
+
+
+def _market_row_matches(held, row):
+    """True when held is the same market row as row (id, item, ts, owner)."""
+    if not isinstance(held, dict) or not isinstance(row, dict):
+        return False
+    if held.get("id") != row.get("id"):
+        return False
+    if held.get("item") != row.get("item"):
+        return False
+    # Not the price: a modified bid changed it in memory while the file
+    # still holds the old one. ts identifies the row's lifetime.
+    if held.get("ts") != row.get("ts"):
+        return False
+    owner = "buyer" if "buyer" in row else "seller"
+    return held.get(owner) == row.get(owner)
+
+
+def _market_drop_row(row, rows):
+    """Drop the journaled row, never a different one that reused its id."""
+    if not isinstance(row, dict):
+        return
+    for index, held in enumerate(rows):
+        if _market_row_matches(held, row):
+            del rows[index]
+            return
+
+
+def _market_row_saved(path):
+    """True while any row of the fill is still in the saved market file.
+
+    The fill sidecar may clear only after the market save drops every row it
+    journaled (an ask, a bid, or both): a crash in between restores them and
+    sells them a second time (#1961).
+    """
+    entry = _read_market_fill(path)
+    if entry is None:
+        return False
+    rows = [
+        (entry.get("order"), "orders"),
+        (entry.get("bid"), "bids"),
+    ]
+    rows = [(row, key) for row, key in rows if isinstance(row, dict)]
+    if not rows:
+        return False
+    try:
+        with open(MARKET_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        # Cannot prove the rows are gone: keep the sidecar.
+        return True
+    saved = data if isinstance(data, dict) else {}
+    for row, key in rows:
+        held = saved.get(key)
+        if not isinstance(held, list):
+            return True
+        if any(_market_row_matches(other, row) for other in held):
+            return True
+    return False
+
+
+def _replay_market_fill(path, entry):
+    """Finish a fill a crash interrupted before its payout was flushed."""
+    held = set(entry["claims"].values())
+    _recovery_settle_begin(held)
+    try:
+        return _replay_market_fill_rows(path, entry)
+    finally:
+        _recovery_settle_end(held)
+
+
+def _replay_market_fill_rows(path, entry):
+    _market_drop_row(entry.get("bid"), market_bids)
+    _market_drop_row(entry.get("order"), market_orders)
+    buyer = get_score_entry(entry["buyer"])
+    seller = get_score_entry(entry["seller"])
+    if not _recovery_claimed(seller, entry["claims"]["seller"]):
+        tax, payout = economy_rules.settle_sale(entry["price"], TAX_RATE, TAX_MINIMUM)
+        _treasury_credit(tax)
+        seller["gold_bank"] = seller.get("gold_bank", 0) + payout
+        _recovery_record(seller, entry["claims"]["seller"])
+    satisfied = {entry["claims"]["seller"]}
+    if not _recovery_claimed(buyer, entry["claims"]["delivered"]):
+        buyer.setdefault("item_bank", []).append(entry["item"])
+        _recovery_record(buyer, entry["claims"]["delivered"])
+    satisfied.add(entry["claims"]["delivered"])
+    if entry["refund"] > 0:
+        refund_claim = entry["claims"]["refund"]
+        if not _recovery_claimed(buyer, refund_claim):
+            buyer["gold_bank"] = buyer.get("gold_bank", 0) + entry["refund"]
+            _recovery_record(buyer, refund_claim)
+        # Already-claimed refunds must count too, or the sidecar never clears.
+        satisfied.add(refund_claim)
+    mark_scores_dirty()
+    mark_market_dirty()
+    _RECOVERY_APPLIED[entry["claims"]["seller"]] = (path, satisfied)
+    return 1
+
+
+def _bank_fill_claims(entry, player):
+    """Record fill claims for payouts moving from the session into the bank.
+
+    A pack and a purse are session state, so _settle_market_fill records no
+    claim for them. The disconnect bank makes them durable, and the claims
+    have to become durable with them or a surviving fill sidecar pays them
+    again (#1960). The delivered claim follows the pack delivery, not the
+    item: a buyer who consumed or sold it before disconnecting still received
+    the fill, and skipping the claim there let a replay mint a second copy
+    (#2012). player.pack_fill_claims proves the delivery happened.
+    """
+    pattern = glob.escape(MARKET_FILE) + MARKET_FILL_SUFFIX + ".*"
+    recorded = False
+    for path in sorted(glob.glob(pattern)):
+        journal = _read_market_fill(path)
+        if journal is None:
+            continue
+        claims = []
+        if journal["seller"].lower() == player.name.lower():
+            claims.append(journal["claims"]["seller"])
+        delivered = journal["claims"]["delivered"]
+        if (
+            journal["buyer"].lower() == player.name.lower()
+            and delivered in player.pack_fill_claims
+            and not _recovery_claimed(entry, delivered)
+        ):
+            claims.append(delivered)
+        for claim in claims:
+            if _recovery_claimed(entry, claim):
+                continue
+            _recovery_settle_begin((claim,))
+            try:
+                _recovery_record(entry, claim)
+            finally:
+                _recovery_settle_end((claim,))
+            recorded = True
+    return recorded
+
+
+def _bank_carried(player):
+    """Park carried gold and items in the bank on disconnect."""
+    entry = get_score_entry(player.name)
+    banked = _bank_fill_claims(entry, player)
+    if player.gold > 0:
+        entry["gold_bank"] = entry.get("gold_bank", 0) + player.gold
+        banked = True
+    if player.inventory:
+        entry.setdefault("item_bank", []).extend(player.inventory)
+        banked = True
+    if banked:
+        mark_scores_dirty()
+
+
+def _replay_market_fills():
+    entries = []
+    pattern = glob.escape(MARKET_FILE) + MARKET_FILL_SUFFIX + ".*"
+    for path in sorted(glob.glob(pattern)):
+        entry = _read_market_fill(path)
+        if entry is None:
+            print(
+                f"Warning: could not replay market fill journal "
+                f"{os.path.basename(path)}"
+            )
+            continue
+        entries.append((entry["seq"], path, entry))
+    for _seq, path, entry in sorted(entries):
+        _replay_market_fill(path, entry)
+
+
+_replay_market_fills()
+
+
+async def _settle_market_fill(
+    buyer, buyer_name, seller_name, iid, price, via, journal=None
+):
     """Settle one indivisible stack-lot fill at `price` (the resting side set
     it: `via` is 'bid' when a resting bid is lifted, 'ask' when a resting ask
     is taken). Gold movement for the trade itself stays with the caller
@@ -14942,15 +16226,36 @@ async def _settle_market_fill(buyer, buyer_name, seller_name, iid, price, via):
     seller_entry["tax_paid"] = seller_entry.get("tax_paid", 0.0) + tax
     # credit_gold pays live sellers directly (spendable immediately) and
     # banks it for offline ones.
-    await credit_gold(seller_name, seller_payout)
+    seller_claim = journal["claims"]["seller"] if journal else None
+    if seller_claim is None or not _recovery_claimed(seller_entry, seller_claim):
+        await credit_gold(seller_name, seller_payout)
+        # A live purse is session state, so a claim there would outlive its
+        # payout after a crash. The bank is durable and takes the claim.
+        if seller_claim is not None and _online_player(seller_name) is None:
+            _recovery_settle_begin((seller_claim,))
+            try:
+                _recovery_record(seller_entry, seller_claim)
+            finally:
+                _recovery_settle_end((seller_claim,))
     delivered = False
     if buyer is not None and not _pack_full(buyer):
         buyer.inventory.append(iid)
         delivered = True
+        if journal is not None:
+            # The claim is recorded at disconnect, but only for a delivery
+            # this session actually made (#2012).
+            buyer.pack_fill_claims.add(journal["claims"]["delivered"])
     if not delivered:
         # Offline or pack-full buyer: the item waits in their bank, handed
         # over at login (escrow already covered the price).
         buyer_entry.setdefault("item_bank", []).append(iid)
+        if journal is not None:
+            delivered_claim = journal["claims"]["delivered"]
+            _recovery_settle_begin((delivered_claim,))
+            try:
+                _recovery_record(buyer_entry, delivered_claim)
+            finally:
+                _recovery_settle_end((delivered_claim,))
     market_history.append(
         {
             "time": time.strftime("%H:%M:%S"),
@@ -15024,6 +16329,12 @@ async def cmd_market_buy(player, msg):
         await send(player, {"type": "error", "text": _pack_full_error()})
         return
     price = choice["price"]
+    journal = _market_fill_begin(
+        player.name, choice["seller"], choice["item"], price, order=choice
+    )
+    if journal is None:
+        await send(player, {"type": "error", "text": "The market is busy; try again."})
+        return
     player.gold -= price
     market_orders.remove(choice)
     mark_scores_dirty()
@@ -15036,8 +16347,9 @@ async def cmd_market_buy(player, msg):
         },
     )
     await _settle_market_fill(
-        player, player.name, choice["seller"], choice["item"], price, "ask"
+        player, player.name, choice["seller"], choice["item"], price, "ask", journal
     )
+    _market_fill_finish(journal)
     await send(player, stats_view(player))
 
 
@@ -15051,10 +16363,10 @@ async def cmd_market_buy_order(player, msg):
     if not iid:
         await send(player, {"type": "error", "text": "No such item."})
         return
-    try:
-        price = int(msg.get("price", 0) or 0)
-    except (TypeError, ValueError):
-        price = 0
+    price = _bounded_price(msg.get("price", 0) or 0)
+    if price is None:
+        await send(player, {"type": "error", "text": "That bid price is too large."})
+        return
     if price <= 0:
         price = item_suggested_price(iid)
     fee = _broker_fee(price, BROKER_FEE_PCT)
@@ -15099,15 +16411,28 @@ async def cmd_market_buy_order(player, msg):
     # refunded the difference from prepaid escrow.
     ask = _best_ask_for_bid(bid["item"], bid["buyer"], price)
     if ask is not None:
+        journal = _market_fill_begin(
+            player.name,
+            ask["seller"],
+            iid,
+            ask["price"],
+            refund=price - ask["price"],
+            order=ask,
+            bid=bid,
+        )
+        if journal is None:
+            await send(
+                player, {"type": "error", "text": "The market is busy; try again."}
+            )
+            return
         market_bids.remove(bid)
         market_orders.remove(ask)
-        refund = price - ask["price"]
-        if refund > 0:
-            await credit_gold(player.name, refund)
+        await _market_fill_refund(journal)
         seller_obj = _online_player(ask["seller"])
         await _settle_market_fill(
-            player, player.name, ask["seller"], iid, ask["price"], "ask"
+            player, player.name, ask["seller"], iid, ask["price"], "ask", journal
         )
+        _market_fill_finish(journal)
         if seller_obj is not None:
             await send(
                 seller_obj,
@@ -15156,10 +16481,10 @@ async def cmd_market_buy_modify(player, msg):
     if bid is None:
         await send(player, {"type": "error", "text": f"No bid #{msg.get('id')}."})
         return
-    try:
-        new_price = int(msg.get("price", 0) or 0)
-    except (TypeError, ValueError):
-        new_price = 0
+    new_price = _bounded_price(msg.get("price", 0) or 0)
+    if new_price is None:
+        await send(player, {"type": "error", "text": "That bid price is too large."})
+        return
     if new_price <= 0:
         new_price = item_suggested_price(bid["item"])
     fee = _broker_fee(new_price, RELIST_FEE_PCT)
@@ -15183,15 +16508,34 @@ async def cmd_market_buy_modify(player, msg):
     # Modify keeps id and queue position; sweep once like a new bid.
     ask = _best_ask_for_bid(bid["item"], bid["buyer"], new_price)
     if ask is not None:
+        journal = _market_fill_begin(
+            player.name,
+            ask["seller"],
+            bid["item"],
+            ask["price"],
+            refund=new_price - ask["price"],
+            order=ask,
+            bid=bid,
+        )
+        if journal is None:
+            await send(
+                player, {"type": "error", "text": "The market is busy; try again."}
+            )
+            return
         market_bids.remove(bid)
         market_orders.remove(ask)
-        refund = new_price - ask["price"]
-        if refund > 0:
-            await credit_gold(player.name, refund)
+        await _market_fill_refund(journal)
         seller_obj = _online_player(ask["seller"])
         await _settle_market_fill(
-            player, player.name, ask["seller"], bid["item"], ask["price"], "ask"
+            player,
+            player.name,
+            ask["seller"],
+            bid["item"],
+            ask["price"],
+            "ask",
+            journal,
         )
+        _market_fill_finish(journal)
         if seller_obj is not None:
             await send(
                 seller_obj,
@@ -15836,12 +17180,35 @@ def _normalize_rating_row(key, rec):
 def _decode_arena(data, source, path):
     ratings = {}
     raw_ratings = data.get("ratings")
+    if _torn_collection(data, "ratings", dict, source):
+        return durable_state.RETRY
     if isinstance(raw_ratings, dict):
         for key, rec in raw_ratings.items():
             row = _normalize_rating_row(key, rec)
-            if row is not None:
-                ratings[str(key).lower()] = row
+            if row is None:
+                continue
+            folded = str(key).lower()
+            if folded in ratings:
+                print(
+                    f"Warning: {os.path.basename(source)} duplicate arena key "
+                    f"{folded!r} from {key!r}; keeping the first entry"
+                )
+                continue
+            ratings[folded] = row
     raw_history = data.get("history")
+    if "version" in data and "history" in data and not isinstance(raw_history, list):
+        # Coercing it to [] would let the next save persist the empty
+        # history over the readable backup (#2022). Without a readable
+        # backup, keep the rest of the file and drop only the history.
+        retry = os.path.abspath(source) == os.path.abspath(path) and (
+            _backup_table(path, (ARENA_VERSION,)) is not None
+        )
+        print(
+            f"Warning: {os.path.basename(source)} history has the wrong type; "
+            f"{'trying backup' if retry else 'dropping it'}"
+        )
+        if retry:
+            return durable_state.RETRY
     history = (
         [row for row in raw_history if isinstance(row, dict)][-ARENA_HISTORY_MAX:]
         if isinstance(raw_history, list)
@@ -16414,6 +17781,11 @@ async def _arena_restore(player, rec):
     player.hp = min(player.max_hp, max(1, rec.get("entry_hp") or player.max_hp))
     remove_member(player)
     room = rec.get("entry_room")
+    dungeon = dungeon_for_room(room)
+    if dungeon is not None and dungeon.party_id != player.party_id:
+        # A party switch during the match leaves the fighter in the old
+        # party's dungeon, which can be deleted under them (#1978).
+        room = DUNGEON_ENTRANCE_ROOM
     player.room = _room_with_space(room if mode_room_ok(room) else START_ROOM)
     add_member(player)
     await send(player, room_view(player.room))
@@ -16469,15 +17841,26 @@ def _arena_winner(match):
     return 1 if match.scores[1] > match.scores[2] else 2
 
 
+def _arena_decided_winner(match):
+    """The scoreboard winner only once the match is decided.
+
+    A lead at 1-0 is not a win: a forfeit or disconnect there is a loss for
+    the leaver with the ordinary delta (#868, #1700).
+    """
+    if max(match.scores.values()) < ARENA_ROUNDS_TO_WIN:
+        return 0
+    return _arena_winner(match)
+
+
 async def _arena_end_round(match, winner_team, reason):
     match.state = "pause"
     match.timer = time.time() + ARENA_ROUND_PAUSE_SECONDS
     if winner_team:
         match.scores[winner_team] += 1
     line = f"{reason} Score {match.scores[1]}-{match.scores[2]}."
+    # _arena_send already reaches the fighters through their room.
     await _arena_send(match, line)
     for player, _ in _arena_live(match):
-        await send(player, {"type": "message", "text": line})
         await send(player, stats_view(player))
 
 
@@ -16492,7 +17875,6 @@ async def _arena_finish(match, winner_team, reason):
     deltas = _arena_rate_match(match, winner_team)
     await _end_match(match, winner_team)
     for player, rec in _arena_live(match):
-        await send(player, {"type": "message", "text": line})
         if player.name in deltas:
             await send(
                 player,
@@ -16615,8 +17997,10 @@ async def arena_attack(player, target_name):
             player, {"type": "error", "text": f"{target.name} is your team-mate."}
         )
         return True
-    dmg = max(1, random.randint(1, player.attack) - _player_defense(target))
-    target.hp -= dmg
+    dmg = _incoming_damage(random.randint(1, player.attack), target)
+    # Clamp before the stats frame goes out: a killing blow used to put a
+    # negative HP on the wire before the correction (#1701).
+    target.hp = max(0, target.hp - dmg)
     await send(player, {"type": "combat", "text": f"You hit {target.name} for {dmg}."})
     await broadcast_room(
         match.room_id,
@@ -16631,7 +18015,6 @@ async def arena_attack(player, target_name):
     )
     await send(target, stats_view(target))
     if target.hp <= 0:
-        target.hp = 0
         await _arena_end_round(
             match, match.team_of(player.id), f"{target.name} is down."
         )
@@ -16640,7 +18023,9 @@ async def arena_attack(player, target_name):
 
 async def _arena_forfeit(match, player, reason):
     team = match.team_of(player.id)
-    winner = _arena_winner(match) or (2 if team == 1 else (1 if team == 2 else 0))
+    winner = _arena_decided_winner(match) or (
+        2 if team == 1 else (1 if team == 2 else 0)
+    )
     rec = match.players.pop(player.id, None)
     await _arena_send(match, f"{player.name} {reason}.")
     if rec is not None:
@@ -16664,7 +18049,9 @@ async def arena_on_disconnect(player):
         player.arena_team = 0
         return
     team = match.team_of(player.id)
-    winner = _arena_winner(match) or (2 if team == 1 else (1 if team == 2 else 0))
+    winner = _arena_decided_winner(match) or (
+        2 if team == 1 else (1 if team == 2 else 0)
+    )
     match.players.pop(player.id, None)
     match.forfeits.append({"name": player.name, "team": team})
     player.arena_match = 0
@@ -16908,6 +18295,24 @@ def _guild_ticks_buffs(msg):
     return action != "vault" or bool(msg.get("op"))
 
 
+def _arena_ticks_buffs(msg):
+    action = str(msg.get("action") or msg.get("sub") or "status").lower()
+    return action not in ("status", "ladder")
+
+
+def _freight_ticks_buffs(msg):
+    # Same resolution as cmd_freight, so policy and handler cannot disagree.
+    action = str(msg.get("action", msg.get("sub", "list")) or "list").lower()
+    return action not in ("list", "quote", "status")
+
+
+def _companion_ticks_buffs(msg):
+    action = str(msg.get("action") or "status").strip().lower()
+    if action == "script":
+        return str(msg.get("sub") or "").strip().lower() != "show"
+    return action != "status"
+
+
 COMMANDS = {
     spec.name: spec
     for spec in (
@@ -16943,6 +18348,7 @@ COMMANDS = {
             "drop",
             game=cmd_drop,
             score_arg=_lower_arg("item"),
+            string_args=("item",),
             arena_blocked=True,
         ),
         Command("equip", game=cmd_equip, string_args=("item",), arena_blocked=True),
@@ -16960,11 +18366,17 @@ COMMANDS = {
             arena_blocked=True,
             ticks_buffs=_bank_ticks_buffs,
         ),
-        Command("companion", game=cmd_companion, arena_blocked=True),
+        Command(
+            "companion",
+            game=cmd_companion,
+            arena_blocked=True,
+            ticks_buffs=_companion_ticks_buffs,
+        ),
         Command(
             "buy",
             game=cmd_buy,
             score_arg=_lower_arg("item"),
+            string_args=("item",),
             arena_blocked=True,
         ),
         Command(
@@ -17032,6 +18444,7 @@ COMMANDS = {
             score_arg=lambda msg: str(
                 msg.get("target") or msg.get("required_kills", "")
             ).lower(),
+            string_args=("target",),
             arena_blocked=True,
         ),
         Command("commission_list", game=cmd_commission_list, ticks_buffs=False),
@@ -17059,8 +18472,11 @@ COMMANDS = {
                 msg.get("id", msg.get("contract_id", ""))
             ).lower(),
             arena_blocked=True,
+            ticks_buffs=_freight_ticks_buffs,
         ),
-        Command("arena", game=cmd_arena, watch_allowed=True),
+        Command(
+            "arena", game=cmd_arena, watch_allowed=True, ticks_buffs=_arena_ticks_buffs
+        ),
         # GM stream commands
         Command("gm_reward", gm=cmd_gm_reward),
         Command("gm_buff", gm=cmd_gm_buff),
@@ -17214,8 +18630,9 @@ def bad_string_arg(cmd, msg):
 
 # The dashboard has no auth, so it binds loopback unless the operator opts
 # into LAN exposure with TEXTMMO_HTTP_HOST or --http-host (#1146). The game
-# and GM listeners keep their own bind settings.
-HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST", "127.0.0.1")
+# and GM listeners keep their own bind settings. An empty value is the shell
+# idiom for unset, and it would bind every interface (#1804).
+HTTP_HOST = os.environ.get("TEXTMMO_HTTP_HOST") or "127.0.0.1"
 HTTP_PORT = 8766
 ACTIVITY_LOG_SIZE = 100
 TRACK_LOG_SIZE = 30
@@ -17425,7 +18842,16 @@ def _commission_progress(c):
     builders never mutate: the name resolves via a plain SCORES.get
     (get_score_entry would mint entries as a read side effect). Ties
     resolve to the earliest leader (dict insertion order)."""
-    prog = c.get("progress") or {}
+    prog = c.get("progress")
+    prog = (
+        {
+            hunter: count
+            for hunter, count in prog.items()
+            if isinstance(count, int) and not isinstance(count, bool)
+        }
+        if isinstance(prog, dict)
+        else {}
+    )
     required = c.get("required_kills", 0)
     if not prog:
         return {"leader": None, "kills": 0, "required": required}
@@ -17484,6 +18910,19 @@ def _companion_lineage_snapshot():
     """
     base, facts, entries = _lineage_state(_load_breeding_journal_payload())
     return _lineage_snapshot_from_summary(_lineage_with_window(base, entries, facts))
+
+
+def _market_spread(orders, bids):
+    """Top-of-book gap, reported only when both sides are the same item.
+
+    The highest bid and the lowest ask can belong to unrelated goods; the
+    difference between them is not a spread (#1719).
+    """
+    best_bid = max(bids, key=lambda b: b["price"], default=None)
+    best_ask = min(orders, key=lambda o: o["price"], default=None)
+    if best_bid is None or best_ask is None or best_bid["item"] != best_ask["item"]:
+        return {"best_bid": None, "best_ask": None}
+    return {"best_bid": best_bid["price"], "best_ask": best_ask["price"]}
 
 
 def world_snapshot():
@@ -17666,10 +19105,7 @@ def world_snapshot():
                 }
                 for b in market_bid_list
             ],
-            "spread": {
-                "best_bid": max((b["price"] for b in market_bid_list), default=None),
-                "best_ask": min((o["price"] for o in market_order_list), default=None),
-            },
+            "spread": _market_spread(market_order_list, market_bid_list),
             "history": list(market_history),
         },
         "combat": {
@@ -17863,6 +19299,10 @@ _ML_CONFIG_FILE = _config_file(join("ml", "ml_config.json"))
 _CONFIG_BODY_MAX = 64 * 1024
 _CONFIG_VALUES_MAX = 200
 _CONFIG_TEXT_MAX = 200
+# ThreadingHTTPServer runs each POST in its own thread, and a save is a
+# read-modify-write of the whole file: without this, two overlapping saves
+# both read the old text and the last writer drops the other's edit (#1770).
+_CONFIG_WRITE_LOCK = threading.Lock()
 
 
 def _config_path(file_id):
@@ -17875,6 +19315,11 @@ def _config_path(file_id):
     if file_id == "server":
         return CONFIG_FILE
     return _ML_CONFIG_FILE
+
+
+# Seconds a dashboard connection may sit idle or half-sent before its thread
+# is released (#1582).
+DASHBOARD_REQUEST_TIMEOUT = 10
 
 
 def _loopback_peer(host):
@@ -17890,19 +19335,30 @@ def _loopback_peer(host):
     would only cost the operator their own dashboard.
     """
     text = str(host).removeprefix("::ffff:")
+    # The trailing dot is the DNS root label, so localhost. is localhost
+    # (#1900). Only one dot can be the root.
+    text = text.removesuffix(".")
     if text == "localhost":
         return True
-    if ":" in text:
-        return text in ("::1", "0:0:0:0:0:0:0:1")
-    return text.startswith("127.") and text.count(".") == 3
+    try:
+        # Parse, never prefix-match: "127.0.evil.com" starts with 127. but is
+        # an attacker-owned name, and Host/Origin feed this a hostname.
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
 
 
-def _loopback_origin(origin):
+def _loopback_origin(origin, port=None):
     """True when a browser Origin names this machine's own dashboard.
 
     A cross-origin page POSTing to the dashboard sends its own Origin and
     cannot forge it, so refusing everything else is what stops a page the
     operator happens to be browsing from rewriting their config.
+
+    port is the one the caller serves on (#1581), so a loopback Origin from
+    some other local service is refused. None skips that check for a caller
+    that takes any loopback page, such as the GM stream, whose console only
+    needs the host to be local.
     """
     from urllib.parse import urlsplit
 
@@ -17910,12 +19366,61 @@ def _loopback_origin(origin):
         parts = urlsplit(origin)
     except ValueError:
         return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    if port is not None:
+        try:
+            got = parts.port
+        except ValueError:
+            return False
+        if got is None:
+            got = 80 if parts.scheme == "http" else 443
+        if got != port:
+            return False
     host = parts.hostname or ""
     # The GM gate matches IPs only because remote_address is an IP tuple. An
     # Origin carries a hostname, so "localhost" has to be accepted here or the
     # operator's own dashboard refuses its own writes in the common case.
-    local = host == "localhost" or _loopback_peer(host)
-    return parts.scheme in ("http", "https") and local
+    return host == "localhost" or _loopback_peer(host)
+
+
+def _loopback_host(host_header, bind_host):
+    """True when a Host header cannot be a DNS-rebinding name (#1585).
+
+    A page at evil.com that rebinds the name to 127.0.0.1 reaches the
+    dashboard with `Host: evil.com`; reads need no auth, so the Host check is
+    the only thing that stops it reading player and market state. Enforced
+    only for a loopback bind: a wildcard bind is an explicit exposure
+    decision where any Host is legitimate.
+    """
+    if not _loopback_peer(bind_host) or not host_header:
+        return True
+    from urllib.parse import urlsplit
+
+    try:
+        name = urlsplit("//" + host_header).hostname or ""
+    except ValueError:
+        return False
+    return name == "localhost" or _loopback_peer(name)
+
+
+def _host_port(host_header, fallback):
+    """The port the browser addressed, read from its Host header.
+
+    A forwarded port (SSH tunnel, reverse proxy) differs from HTTP_PORT, and
+    the browser's Origin carries the forwarded authority, so comparing the
+    Origin to the bind port refuses every write through the tunnel (#1957).
+    A Host without a port means the scheme default, 80 for this dashboard.
+    """
+    if not host_header:
+        return fallback
+    from urllib.parse import urlsplit
+
+    try:
+        port = urlsplit("//" + host_header).port
+    except ValueError:
+        return fallback
+    return 80 if port is None else port
 
 
 def _config_read(path):
@@ -17925,6 +19430,10 @@ def _config_read(path):
             text = handle.read()
     except FileNotFoundError:
         return None, "file not found"
+    except UnicodeDecodeError:
+        # Not UTF-8: the editor can still show the file as unreadable instead
+        # of dropping the connection (#2064).
+        return None, "unreadable (not UTF-8)"
     except OSError as exc:
         return None, f"unreadable ({exc.strerror or exc})"
     if not text.strip():
@@ -18076,7 +19585,8 @@ def _config_apply(file_id, edits):
         return 400, {"ok": False, "error": "; ".join(errors[:5])}
 
     path = _config_path(file_id)
-    ok, message, changed = config_write.write_edits(path, file_id, resolved)
+    with _CONFIG_WRITE_LOCK:
+        ok, message, changed = config_write.write_edits(path, file_id, resolved)
     if not ok:
         return 500, {"ok": False, "error": message}
     # No live apply, deliberately: both files say "restart after changes",
@@ -18154,16 +19664,18 @@ def _train_payload():
 
 def _trainers_payload(peer):
     """Schema, presets and pickable checkpoints for the Start Training panel."""
-    root = dirname(abspath(__file__))
+    package_root = dirname(abspath(__file__))
     payload = {"editable": bool(_loopback_peer(peer)), "ws_url": _train_ws_url()}
     try:
-        if join(root, "ml") not in sys.path:
-            sys.path.insert(0, join(root, "ml"))
+        if join(package_root, "ml") not in sys.path:
+            sys.path.insert(0, join(package_root, "ml"))
         import launcher
 
         payload.update(launcher.describe())
         payload["defaults"] = launcher.defaults()
-        payload["checkpoints"] = launcher.checkpoints(root)
+        # Checkpoints are caller state, not package state: a wheel install
+        # must not look for or write them inside site-packages (#1866).
+        payload["checkpoints"] = launcher.checkpoints(DATA_DIR)
     except Exception:  # noqa: BLE001 - the panel degrades instead of 500ing
         payload["error"] = "launcher unavailable"
     return payload
@@ -18174,19 +19686,21 @@ def _train_start(body):
     global _train_proc, _train_meta
     if not isinstance(body, dict):
         return 400, {"ok": False, "error": "body must be a JSON object"}
-    root = dirname(abspath(__file__))
+    package_root = dirname(abspath(__file__))
     try:
-        if join(root, "ml") not in sys.path:
-            sys.path.insert(0, join(root, "ml"))
+        if join(package_root, "ml") not in sys.path:
+            sys.path.insert(0, join(package_root, "ml"))
         import launcher
     except ImportError:
         return 500, {"ok": False, "error": "launcher unavailable"}
 
-    values, error = launcher.validate(body, root)
+    # Weights and cwd are caller state: a wheel install must not write into
+    # site-packages, so only the trainer script resolves against the package.
+    values, error = launcher.validate(body, DATA_DIR)
     if error:
         return 400, {"ok": False, "error": error}
 
-    argv = launcher.build_argv(values, root, _train_ws_url())
+    argv = launcher.build_argv(values, package_root, _train_ws_url())
     script = argv[0]
     if not os.path.exists(script):
         return 500, {"ok": False, "error": "trainer script not found"}
@@ -18199,7 +19713,7 @@ def _train_start(body):
                 "status": _train_payload(),
             }
         popen_kwargs = {
-            "cwd": root,
+            "cwd": DATA_DIR,
             # Detach the child's stdio from the server: a chatty trainer would
             # otherwise spam the server log, and under a piped stdout (CI,
             # systemd) a full pipe buffer would stall the trainer mid-run.
@@ -18285,9 +19799,11 @@ def _agent_slot(name, config):
     """`name:key=value,...`, the form ml.plugins.parse_slot reads.
 
     Booleans go over as true/false because that is what parse_slot's coerce
-    recognises. Keys and values are escaped so a string config such as
-    "hello, world" stays one parameter instead of becoming a second slot
-    entry; parse_slot unescapes with the mirror of this function.
+    recognises. Strings go over as JSON literals so parse_slot does not
+    re-infer them as numbers or booleans (#1983). Keys and values are
+    escaped so a string config such as "hello, world" stays one parameter
+    instead of becoming a second slot entry; parse_slot unescapes with the
+    mirror of this function.
     """
 
     def escape(text):
@@ -18297,6 +19813,10 @@ def _agent_slot(name, config):
     for key, value in config.items():
         if isinstance(value, bool):
             value = "true" if value else "false"
+        elif isinstance(value, str):
+            # parse_slot re-infers numbers and booleans from bare text; a
+            # JSON literal keeps a dashboard string a string (#1983).
+            value = json.dumps(value)
         parts.append(f"{escape(key)}={escape(value)}")
     return f"{name}:{','.join(parts)}" if parts else name
 
@@ -18347,7 +19867,9 @@ def _agents_start(body):
     try:
         agents = int(body.get("agents", 5))
         duration = float(body.get("duration", 300))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 1e400 parses to inf and a 400-digit int is too big for float; both
+        # are valid JSON numbers and must answer 400, not a traceback (#1803).
         return 400, {"ok": False, "error": "agents and duration must be numbers"}
     if not 1 <= agents <= _AGENT_MAX_AGENTS:
         return 400, {
@@ -18458,7 +19980,37 @@ def _agents_stop():
     return 200, {"ok": True, "message": "agents stopped", "status": _agent_payload()}
 
 
+def _content_lengths(headers):
+    return [
+        value for name, value in headers.items() if name.lower() == "content-length"
+    ]
+
+
+def _has_transfer_encoding(headers):
+    """True when any Transfer-Encoding header is present.
+
+    Message.get returns only the first value, so an empty header would hide a
+    later chunked one (#1958). Every value counts, like _content_lengths.
+    """
+    return any(name.lower() == "transfer-encoding" for name, _ in headers.items())
+
+
+def _bad_header_spacing(raw_headers):
+    """True when a header line has whitespace before its colon.
+
+    http.client.parse_headers silently drops such a line and every line after
+    it, so the handler never sees a Transfer-Encoding a front end would honour
+    (#2063).
+    """
+    for line in bytes(raw_headers).splitlines()[1:]:
+        name, colon, _ = line.partition(b":")
+        if colon and name != name.rstrip(b" \t"):
+            return True
+    return False
+
+
 def start_dashboard():
+    import socket
     import threading
 
     here = dirname(abspath(__file__))
@@ -18475,6 +20027,83 @@ def start_dashboard():
         # HTTP/1.1 keep-alive for everything (Content-Length is already
         # sent on all routes) + required framing for the SSE stream below.
         protocol_version = "HTTP/1.1"
+        # A peer that sends half a request line and stops must not pin its
+        # thread forever (#1582). StreamRequestHandler applies this to the
+        # socket, and handle_one_request drops the connection on timeout.
+        timeout = DASHBOARD_REQUEST_TIMEOUT
+
+        def setup(self):
+            import io
+
+            super().setup()
+            self._request_started = time.monotonic()
+            sock = self.connection
+            handler = self
+
+            class DeadlineRaw(io.RawIOBase):
+                """Arms the request deadline before every socket read (#1801).
+
+                The handler timeout is per recv, so a peer that trickles one
+                byte at a time never trips it and keeps its thread and
+                semaphore slot forever. The buffered reader keeps partial
+                lines, and an expired deadline raises TimeoutError, which
+                handle_one_request treats as a dropped connection.
+                """
+
+                def readable(self):
+                    return True
+
+                def readinto(self, buffer):
+                    left = DASHBOARD_REQUEST_TIMEOUT - (
+                        time.monotonic() - handler._request_started
+                    )
+                    if left <= 0:
+                        raise TimeoutError("dashboard request timed out")
+                    sock.settimeout(left)
+                    return sock.recv_into(buffer)
+
+            # Detach the plain socket reader so only the deadline-aware one
+            # is left on this socket.
+            self.rfile.detach()
+            self.rfile = io.BufferedReader(
+                DeadlineRaw(),
+                io.DEFAULT_BUFFER_SIZE if self.rbufsize < 0 else self.rbufsize,
+            )
+
+            class HeaderRecorder:
+                """Keeps the request line and header lines the parser reads.
+
+                Recording at the socket would miss a pipelined request already
+                sitting in the buffered reader, and could scan body bytes as
+                headers (#2063).
+                """
+
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def readline(self, *args):
+                    line = self._inner.readline(*args)
+                    if not handler._raw_done:
+                        handler._raw_headers += line
+                        if line in (b"\r\n", b"\n"):
+                            handler._raw_done = True
+                    return line
+
+                def read(self, *args):
+                    return self._inner.read(*args)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            self.rfile = HeaderRecorder(self.rfile)
+
+        def handle_one_request(self):
+            # A keep-alive connection starts a fresh request here, so the
+            # deadline resets per request rather than per connection.
+            self._request_started = time.monotonic()
+            self._raw_headers = bytearray()
+            self._raw_done = False
+            super().handle_one_request()
 
         def log_message(self, fmt, *args):
             if VERBOSE:
@@ -18485,8 +20114,9 @@ def start_dashboard():
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            # Another page must not frame the dashboard and overlay its own
-            # controls on Train and Save (#1579). XFO covers old browsers.
+            # The dashboard is a control surface, not embeddable content
+            # (#1579): a framed copy lets a hostile page overlay its own
+            # controls on the Train and Save buttons.
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.end_headers()
@@ -18501,13 +20131,37 @@ def start_dashboard():
             Content-Length decides before a byte is read, so an enormous
             declared length costs nothing; refusing an oversized body closes
             the connection because the unread bytes would otherwise be parsed
-            as the next keep-alive request.
+            as the next keep-alive request (#1580).
             """
+            if _has_transfer_encoding(self.headers):
+                # Chunked framing is never read here, so the chunks would be
+                # parsed as the next request.
+                self.close_connection = True
+                return None, "chunked bodies are not supported"
+            lengths = _content_lengths(self.headers)
+            if len(set(lengths)) > 1:
+                # Two different lengths make the message boundary ambiguous
+                # (RFC 9112 6.3); a proxy may honour the other one (#1871).
+                self.close_connection = True
+                return None, "conflicting Content-Length"
+            # RFC 9112 6.3 allows only 1*DIGIT. int() also takes 1_0, +5,
+            # surrounding space and non-ASCII digits, which an intermediary
+            # framing strictly would read differently (#1966).
+            text = lengths[0].strip(" \t") if lengths else "0"
+            if not text.isascii() or not text.isdigit():
+                self.close_connection = True
+                return None, "bad Content-Length"
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
+                length = int(text)
+            except ValueError:
+                # A digit string past the interpreter's int conversion limit
+                # is not a length any body could have (#2011).
+                self.close_connection = True
                 return None, "bad Content-Length"
             if length <= 0:
+                # The request is refused, and a zero or negative length is
+                # exactly how a disagreeing intermediary hides a body (#1802).
+                self.close_connection = True
                 return None, "empty body"
             if length > cap:
                 self.close_connection = True
@@ -18515,6 +20169,21 @@ def start_dashboard():
             return self.rfile.read(length), ""
 
         def do_GET(self):
+            if _bad_header_spacing(self._raw_headers):
+                self.close_connection = True
+                self.send_error(400, "whitespace before a header colon")
+                return
+            if not _loopback_host(self.headers.get("Host"), HTTP_HOST):
+                self.close_connection = True
+                self.send_error(403)
+                return
+            if any(
+                value != "0" for value in _content_lengths(self.headers)
+            ) or _has_transfer_encoding(self.headers):
+                # No GET route reads a body; leaving one in rfile would let it
+                # be parsed as the next request (#1580). Every declared length
+                # counts, not just the first (#1871).
+                self.close_connection = True
             path = self.path.split("?")[0]
             if path == "/api/state":
                 state = world_snapshot_json if world_snapshot_json is not None else "{}"
@@ -18601,10 +20270,19 @@ def start_dashboard():
             elif path == "/api/activity/stream":
                 peer = self.client_address[0] if self.client_address else ""
                 origin = self.headers.get("Origin")
-                if not _loopback_peer(peer) or (
-                    origin and not _loopback_origin(origin)
-                ):
+                allowed = _loopback_peer(peer) and not (
+                    origin
+                    and not _loopback_origin(
+                        origin, _host_port(self.headers.get("Host"), HTTP_PORT)
+                    )
+                )
+                if not allowed:
                     self.send_error(403)
+                elif "probe=1" in self.path.partition("?")[2].split("&"):
+                    # EventSource hides the stream's HTTP status, so the
+                    # page asks here whether a failure was a permanent
+                    # refusal or a retryable one (#1898).
+                    self._send_json({"allowed": True})
                 else:
                     self._serve_activity_stream()
             elif path == "/metrics" and METRICS_ENABLED:
@@ -18619,6 +20297,14 @@ def start_dashboard():
             # Config writes (#63) and training launches (#64). The first POST
             # routes in the repo: every other mutating path goes over the GM
             # WebSocket.
+            if _bad_header_spacing(self._raw_headers):
+                self.close_connection = True
+                self.send_error(400, "whitespace before a header colon")
+                return
+            if not _loopback_host(self.headers.get("Host"), HTTP_HOST):
+                self.close_connection = True
+                self.send_error(403)
+                return
             path = self.path.split("?")[0]
             if path not in (
                 "/api/config",
@@ -18627,14 +20313,19 @@ def start_dashboard():
                 "/api/agents/start",
                 "/api/agents/stop",
             ):
+                # The body is unread, so the connection cannot be reused.
+                self.close_connection = True
                 self.send_error(404)
                 return
             launching = path.startswith("/api/train")
             agents = path.startswith("/api/agents")
             # Keep the #63 /api/config error strings byte-for-byte: external
             # clients match on them. Each launcher gets its own wording.
+            # Every refusal before _read_body closes the connection, or the
+            # unread body becomes the next request (#1580).
             peer = self.client_address[0] if self.client_address else ""
             if not _loopback_peer(peer):
+                self.close_connection = True
                 self._send_json(
                     {
                         "ok": False,
@@ -18652,7 +20343,10 @@ def start_dashboard():
                 )
                 return
             origin = self.headers.get("Origin")
-            if origin and not _loopback_origin(origin):
+            if origin and not _loopback_origin(
+                origin, _host_port(self.headers.get("Host"), HTTP_PORT)
+            ):
+                self.close_connection = True
                 self._send_json(
                     {
                         "ok": False,
@@ -18677,6 +20371,7 @@ def start_dashboard():
                 (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             )
             if ctype != "application/json":
+                self.close_connection = True
                 self._send_json(
                     {"ok": False, "error": "Content-Type must be application/json"}, 415
                 )
@@ -18822,11 +20517,82 @@ def start_dashboard():
         refresh_snapshot_json()
         from http.server import ThreadingHTTPServer
 
-        httpd = ThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler)
+        class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+            """ThreadingHTTPServer with a hard cap on concurrent request threads.
+
+            ThreadingHTTPServer starts one thread per connection with no limit,
+            so slow or idle peers could hold threads and memory without bound
+            (#1582). A connection over the cap is answered 503 and closed
+            instead of being queued forever.
+            """
+
+            max_workers = 32
+
+            def __init__(self, *args, **kwargs):
+                self._slots = threading.BoundedSemaphore(self.max_workers)
+                super().__init__(*args, **kwargs)
+
+            def process_request(self, request, client_address):
+                if not self._slots.acquire(blocking=False):
+                    try:
+                        request.sendall(
+                            b"HTTP/1.1 503 Service Unavailable\r\n"
+                            b"Connection: close\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    except OSError:
+                        pass
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except Exception:
+                    self._slots.release()
+                    raise
+
+            def process_request_thread(self, request, client_address):
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    self._slots.release()
+
+            def handle_error(self, request, client_address):
+                error = sys.exc_info()[1]
+                if isinstance(
+                    error,
+                    (ConnectionResetError, ConnectionAbortedError, BrokenPipeError),
+                ):
+                    # A client that hangs up mid-response is routine; the
+                    # socketserver traceback per request is not (#2065).
+                    return
+                super().handle_error(request, client_address)
+
+        host = str(HTTP_HOST).strip("[]")
+        try:
+            infos = socket.getaddrinfo(
+                host, HTTP_PORT, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        except OSError:
+            infos = []
+        # Prefer IPv4 when the host resolves to both, so "localhost" keeps its
+        # old bind; an IPv6-only host gets AF_INET6 (#2066).
+        family = next(
+            (info[0] for info in infos if info[0] == socket.AF_INET),
+            infos[0][0] if infos else socket.AF_INET,
+        )
+
+        class DashboardServer(BoundedThreadingHTTPServer):
+            # --http-host is a plain bind address, so the family follows what
+            # it resolves to instead of always being AF_INET (#2066).
+            address_family = family
+
+        httpd = DashboardServer((host, HTTP_PORT), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        print(f"Live dashboard: http://localhost:{HTTP_PORT}/")
+        shown = f"[{host}]" if ":" in host else "localhost"
+        print(f"Live dashboard: http://{shown}:{HTTP_PORT}/")
+        return httpd
     except OSError as e:
         print(f"Warning: dashboard could not start on port {HTTP_PORT}: {e}")
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -18868,10 +20634,10 @@ def _standing_post(family_key, target, kills, reward_gold, reward_xp, now):
 
 
 def _standing_expire(commission, now):
-    """Expire one standing bounty, returning escrow through the reserve sink."""
+    """Expire one standing bounty, returning its escrow to the treasury."""
     _ = now
     commission["status"] = "expired"
-    _treasury_credit(commission.get("escrow", 0))
+    _treasury_refund(commission.get("escrow", 0))
     commission["escrow"] = 0
     mark_scores_dirty()
     mark_commissions_dirty()
@@ -19106,14 +20872,23 @@ def _npc_pick_target(npc, candidates, cfg):
     return random.choice(candidates)
 
 
+def _npc_attack(npc):
+    """A positive attack stat, or 0 when the npc cannot swing (#1716)."""
+    attack = npc.get("attack", 0)
+    if isinstance(attack, bool) or not isinstance(attack, int) or attack <= 0:
+        return 0
+    return attack
+
+
 def _npc_swing(npc, victim, state, event=None):
-    dmg = random.randint(1, npc["attack"])
-    if npc["attack"] > 0:
-        # A landed hit is never free. Gear (plus buffs) could absorb the whole
-        # roll from a starter mob -- 3-4 defense against atk 2-3 -- and that
-        # made every level-1 agent unkillable outside the frontier, which is
-        # why the gate's death floors read 0.35-0.43 (#590).
-        dmg = max(1, dmg - _player_damage_reduction(victim))
+    attack = _npc_attack(npc)
+    if attack <= 0:
+        # A supported config value of 0 makes the hostile miss instead of
+        # raising randint(1, 0) and killing the whole tick loop (#1716).
+        return None
+    dmg = random.randint(1, attack)
+    # A landed hit is never free (#590); the floor lives in _incoming_damage.
+    dmg = _incoming_damage(dmg, victim)
     dmg = _training_damage(dmg)
     intent = {
         "kind": "attack",
@@ -19277,19 +21052,22 @@ def npc_think(npc, ctx, now):
     companions = ctx.get("companions") or []
     if not targets and not companions:
         return None
+    attack = _npc_attack(npc)
+    if attack <= 0:
+        return None
     if companions and random.random() < COMPANION_AGGRO_SHARE:
         owner, _rec = random.choice(companions)
         return {
             "kind": "attack",
             "target": owner.id,
-            "dmg": random.randint(1, npc["attack"]),
+            "dmg": random.randint(1, attack),
             "companion": True,
         }
     if not targets:
         return None
     victim = random.choice(targets)
-    dmg = random.randint(1, npc["attack"])
-    dmg = max(0, dmg - _player_damage_reduction(victim))
+    dmg = random.randint(1, attack)
+    dmg = _incoming_damage(dmg, victim)
     dmg = _training_damage(dmg)
     return {"kind": "attack", "target": victim.id, "dmg": dmg, "companion": None}
 
@@ -19354,6 +21132,9 @@ async def npc_apply(npc, intent, ctx, now):
         return
     LAST_HIT[victim.id] = (npc["name"], npc["room"], dmg, victim.hp)
     victim.hp -= dmg
+    # The same damage window a player's attack opens (#1831): without it the
+    # victim regenerates between hits from a mob that is still attacking.
+    victim.last_damage_ts = now
     # Retaliation (#544 owner call A): a hit on the owner is an
     # owner-initiated fight, so the pet may answer it.
     _companion_retaliate(victim, npc["id"], now)
@@ -19379,6 +21160,10 @@ async def npc_apply(npc, intent, ctx, now):
 async def regen_players(now):
     """Restore HP for logged-in players outside the damage window."""
     for player in list(players.values()):
+        # The round owns a fighter's HP (reset at round start and scored on
+        # remaining HP), so world regen must not heal during a match (#1699).
+        if player.arena_match:
+            continue
         if player.logged_in and player.hp < player.max_hp:
             if now - player.last_regen_ts >= HP_REGEN_SECONDS:
                 if now - player.last_damage_ts >= HP_REGEN_DAMAGE_WINDOW:
@@ -19503,6 +21288,9 @@ async def handle_connection(ws):
     player = Player(ws=ws, id=pid)
     player.outbound_event = asyncio.Event()
     players[pid] = player
+    task = asyncio.current_task()
+    if task is not None:
+        _connection_tasks.add(task)
     writer_task = asyncio.create_task(_outbound_writer(player))
     vlog(f"connection {pid} opened from {getattr(ws, 'remote_address', '?')}")
     try:
@@ -19540,13 +21328,11 @@ async def handle_connection(ws):
                 COMPANION_SUMMONED.discard(player.name.lower())
                 COMPANION_TARGETS.pop(player.name.lower(), None)
                 await _leave_party_on_disconnect(player)
-                # Carried gold is session-scoped, so a disconnect would
-                # otherwise destroy it. Park it in the bank, where offline
-                # refunds and GM grants already land, instead of the purse.
-                if player.gold > 0:
-                    entry = get_score_entry(player.name)
-                    entry["gold_bank"] = entry.get("gold_bank", 0) + player.gold
-                    mark_scores_dirty()
+                # Carried gold and items are session-scoped, so a disconnect
+                # would otherwise destroy them. Park them in the bank, where
+                # offline refunds and GM grants already land; login drains the
+                # item bank back into the pack.
+                _bank_carried(player)
                 lvl = get_score_entry(player.name)["level"]
                 vlog(f"player {player.name} (lv{lvl}) disconnected")
             else:
@@ -19554,6 +21340,28 @@ async def handle_connection(ws):
         finally:
             LAST_HIT.pop(pid, None)
             players.pop(pid, None)
+            _connection_tasks.discard(asyncio.current_task())
+
+
+async def _drain_connection_tasks(timeout=SHUTDOWN_CONNECTION_TIMEOUT):
+    """Wait for connection handlers to finish their disconnect banking.
+
+    main() closes every player socket, and websockets' wait_closed() normally
+    joins the handlers too, but a cancellation during that wait can leave them
+    running. The handler's finally banks carried gold and items into the score
+    entry, so saving without this join can persist before that credit (#1588).
+    """
+    pending = [
+        t for t in _connection_tasks if t is not asyncio.current_task() and not t.done()
+    ]
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=timeout)
+        if pending:
+            print(
+                f"Warning: {len(pending)} connection handler(s) still running at "
+                "shutdown; saving anyway",
+                flush=True,
+            )
 
 
 async def _run_resilient(task_name, coro_factory):
@@ -19570,6 +21378,45 @@ async def _run_resilient(task_name, coro_factory):
                 flush=True,
             )
             await asyncio.sleep(TASK_RESTART_DELAY)
+
+
+def ws_serve_options():
+    """Liveness and handshake bounds for the player-facing WebSocket.
+
+    ping_interval/ping_timeout: an idle client that answers pings stays
+    (#330), a silent one is dropped instead of holding a slot forever
+    (#1578). open_timeout: a TCP connection that never sends the upgrade is
+    closed after WS_OPEN_TIMEOUT seconds instead of the library default
+    (#1584).
+    """
+    return {
+        "ping_interval": WS_PING_INTERVAL,
+        "ping_timeout": WS_PING_TIMEOUT,
+        "open_timeout": WS_OPEN_TIMEOUT,
+    }
+
+
+def _install_stop_handlers(loop, stop):
+    """Route the signals that request a graceful shutdown into stop (#55).
+
+    asyncio has no handler for the Windows console break, and a console
+    break is the only way to ask a onefile bundle to stop without
+    force-killing it, so it sets the same event through the loop (#1895).
+    """
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, ValueError, OSError, RuntimeError):
+            pass
+    if hasattr(signal, "SIGBREAK"):
+        try:
+            signal.signal(
+                signal.SIGBREAK, lambda *_: loop.call_soon_threadsafe(stop.set)
+            )
+        except (ValueError, OSError):
+            # signal.signal refuses off the main thread; the KeyboardInterrupt
+            # fallback in __main__ still covers that case.
+            pass
 
 
 async def main():
@@ -19597,11 +21444,7 @@ async def main():
     # KeyboardInterrupt in __main__.
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, ValueError, OSError, RuntimeError):
-            pass
+    _install_stop_handlers(loop, stop)
     # A process that never bound a listener must not write state: the
     # snapshot it loaded can be older than the running server's, and the
     # first save also rotates the backup generations (#1527).
@@ -19612,13 +21455,12 @@ async def main():
                 f"Server 0.5 (instanced dungeon, parties, market, GM) on ws://{HOST}:{PORT}"
             )
             print(f"GM stream on ws://{GM_HOST}:{GM_PORT}")
-        # ping_interval=None: never proactively drop idle clients (#330). The
-        # default 20s ping/20s timeout killed any client that doesn't pong
-        # (raw-ws wanderers, slow loops), while the library clients auto-pong
-        # and were fine. A TCP-close still ends handle_connection (cleanup in
-        # its finally), and _outbound_writer reaps a dead socket on send-fail.
+        # Ping-based liveness (#1578): the default pair killed clients that
+        # don't pong (#330), but never pinging let a silent socket hold a
+        # player slot forever. ws_serve_options() keeps idle clients that
+        # answer and bounds the pre-handshake window (#1584).
         game_server = await websockets.serve(
-            handle_connection, HOST, PORT, ping_interval=None
+            handle_connection, HOST, PORT, **ws_serve_options()
         )
         try:
             gm_server = await websockets.serve(
@@ -19667,6 +21509,8 @@ async def main():
                         await ws.close()
                     except Exception:
                         pass
+            # Give the handlers time to bank carried gold and items (#1588).
+            await _drain_connection_tasks()
             for t in bg_tasks:
                 t.cancel()
             for t in bg_tasks:
@@ -19698,6 +21542,16 @@ def parse_args(argv=None):
     (TEXTMMO_GM_HOST=0.0.0.0 opts into docker-network reachability, #71)."""
     import argparse
 
+    def port_number(value):
+        """Same range check as start.py's launcher type (#1937, #2009)."""
+        try:
+            port = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid port: {value!r}") from None
+        if not 0 <= port <= 65535:
+            raise argparse.ArgumentTypeError(f"port must be 0-65535, got {port}")
+        return port
+
     ap = argparse.ArgumentParser(description="Text MMO engine.")
     ap.add_argument(
         "--host",
@@ -19706,10 +21560,12 @@ def parse_args(argv=None):
         "(default 0.0.0.0; use 127.0.0.1 for "
         "localhost-only training without firewall prompts)",
     )
-    ap.add_argument("--port", type=int, default=PORT, help="game port")
+    ap.add_argument("--port", type=port_number, default=PORT, help="game port")
     ap.add_argument("--http-host", default=HTTP_HOST, help="dashboard bind address")
-    ap.add_argument("--http-port", type=int, default=HTTP_PORT, help="dashboard port")
-    ap.add_argument("--gm-port", type=int, default=GM_PORT, help="GM port")
+    ap.add_argument(
+        "--http-port", type=port_number, default=HTTP_PORT, help="dashboard port"
+    )
+    ap.add_argument("--gm-port", type=port_number, default=GM_PORT, help="GM port")
     ap.add_argument(
         "--metrics",
         action="store_true",
@@ -19749,9 +21605,15 @@ def parse_args(argv=None):
 
 
 if __name__ == "__main__":
+    # A frozen bundle cannot start a plain Python child with -c (#1999):
+    # sys.executable is this program, so child callers pass a marker.
+    from ml import child_proc
+
+    if child_proc.run_child(sys.argv[1:]):
+        raise SystemExit(0)
     _args = parse_args()
     HOST, PORT = _args.host, _args.port
-    HTTP_HOST, HTTP_PORT = _args.http_host, _args.http_port
+    HTTP_HOST, HTTP_PORT = _args.http_host or "127.0.0.1", _args.http_port
     GM_PORT = _args.gm_port
     METRICS_ENABLED = _args.metrics
     if _args.migrate_config:
@@ -19784,5 +21646,10 @@ if __name__ == "__main__":
             raise SystemExit(2) from None
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, OSError) as e:
+    except KeyboardInterrupt:
+        pass
+    except OSError as e:
+        # A failed bind means no listener ever started, so the exit code has
+        # to say so to a supervisor (#2024).
         print(f"Could not start server: {e}")
+        raise SystemExit(1) from None

@@ -129,6 +129,8 @@ def trace_step(row):
         "reward": _finite(row.get("reward")),
         "done": bool(row.get("done")),
         "prev_obs": row.get("prev_obs"),
+        "obs": row.get("obs"),
+        "info": row.get("info"),
     }
 
 
@@ -149,6 +151,8 @@ def trace_fingerprint(steps):
             step.get("reward"),
             step.get("done"),
             step.get("prev_obs"),
+            step.get("obs"),
+            step.get("info"),
         ]
         for step in steps
     ]

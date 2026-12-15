@@ -121,7 +121,24 @@ def test_pacing_preserves_recorded_wall_clock():
     backward = [{"elapsed_s": 0.0}, {"elapsed_s": 1.0}, {"elapsed_s": 0.5}]
     delays.clear()
     list(play(backward, sleep=fake_sleep))
-    assert delays == [1.0], "backward timestamps must not request a wait"
+    # Waits follow the chronological timeline, so a backward row neither
+    # waits nor resets the clock: the total is still the span (#1907).
+    assert delays == [0.5, 0.5], delays
+    assert sum(delays) == 1.0
+
+    # An overlapping transcript (two incarnations) plays back in trajectory
+    # order, and its waits still add up to the span of the trace.
+    overlap = [
+        {"elapsed_s": 10.0, "step": 10},
+        {"elapsed_s": 12.0, "step": 11},
+        {"elapsed_s": 1.0, "step": 0},
+        {"elapsed_s": 2.0, "step": 1},
+    ]
+    delays.clear()
+    emitted = list(play(overlap, sleep=fake_sleep))
+    assert emitted == overlap, "playback must emit the recorded rows unchanged"
+    assert round(sum(delays), 6) == 11.0, delays
+    assert replay_artifact(overlap)["elapsed_s"] == 11.0
 
     delays.clear()
     fast = list(play(steps, realtime=False, sleep=fake_sleep))
@@ -250,6 +267,20 @@ def test_cli_fast_reports_fingerprint():
         )
         assert absent.returncode == 1, absent.stdout
         assert "cannot read transcript" in absent.stderr, absent.stderr
+
+        bad = os.path.join(tmp, "bad.jsonl")
+        with open(bad, "wb") as fh:
+            fh.write(b"{}\n\xff\n")
+        corrupt = subprocess.run(
+            [sys.executable, "-m", "ml.replay", bad, "--fast"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert corrupt.returncode == 1, corrupt.stdout
+        assert "cannot read transcript" in corrupt.stderr, corrupt.stderr
+        assert "Traceback" not in corrupt.stderr, corrupt.stderr
     print("REPLAY_CLI_OK")
 
 

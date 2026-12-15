@@ -5,11 +5,15 @@ Covers #177: the inventory the Plugins tab reads, the slot string the launch
 route builds, and the validation that happens before any child is spawned.
 """
 
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -80,7 +84,7 @@ print("INVENTORY_REJECT_OK")
 slot = server._agent_slot(
     "linear", {"checkpoint": "X.pt", "epsilon": 0.2, "verbose": True}
 )
-assert slot == "linear:checkpoint=X.pt,epsilon=0.2,verbose=true", slot
+assert slot == 'linear:checkpoint="X.pt",epsilon=0.2,verbose=true', slot
 parsed = parse_slot(slot)
 assert parsed["plugin"] == "linear"
 assert parsed["config"]["checkpoint"] == "X.pt"
@@ -90,6 +94,18 @@ assert server._agent_slot("gather", {}) == "gather"
 tricky = {"msg": "hello, world", "eq": "a=b", "path": "C:\\tmp\\new"}
 slot = server._agent_slot("linear", tricky)
 assert parse_slot(slot)["config"] == tricky, (slot, parse_slot(slot))
+# #1983: a dashboard string that looks numeric or boolean must stay a string.
+typed = {
+    "looks_int": "00123",
+    "looks_bool": "true",
+    "padded": "  x  ",
+    "blank": " ",
+    "nan": "nan",
+    "inf": "inf",
+    "quoted": '"literal"',
+}
+slot = server._agent_slot("linear", typed)
+assert parse_slot(slot)["config"] == typed, (slot, parse_slot(slot))
 print("AGENT_SLOT_OK")
 
 # --- validation refuses before a child is spawned -------------------------
@@ -101,6 +117,9 @@ cases = (
     ({"plugin": "linear", "agents": 201}, "between 1 and"),
     ({"plugin": "linear", "duration": -1}, "between 0 and"),
     ({"plugin": "linear", "duration": 86401}, "between 0 and"),
+    # Valid JSON numbers that overflow int()/float() must answer 400 too.
+    ({"plugin": "linear", "duration": 10**400}, "must be numbers"),
+    ({"plugin": "linear", "agents": float("inf")}, "must be numbers"),
     ({"plugin": "linear", "config": [1, 2]}, "config must be a JSON object"),
     ({"plugin": "not-a-plugin"}, "is not admitted"),
 )
@@ -290,5 +309,50 @@ with tempfile.TemporaryDirectory() as tmp:
         dashboard_inventory.reset_cache()
         plugin_inventory.reset_cache()
 print("INVENTORY_REFRESH_OK")
+
+# --- a frozen bundle starts children through its own entry point (#1999) --
+from ml import child_proc  # noqa: E402
+
+assert child_proc.is_frozen() is False
+assert child_proc.code_argv("print(1)", "a", 2) == [
+    sys.executable,
+    "-c",
+    "print(1)",
+    "a",
+    "2",
+]
+with mock.patch.object(sys, "frozen", True, create=True):
+    assert child_proc.is_frozen() is True
+    assert child_proc.code_argv("print(1)", "a", 2) == [
+        sys.executable,
+        child_proc.CHILD_FLAG,
+        "print(1)",
+        "a",
+        "2",
+    ]
+assert child_proc.run_child(["--not-a-child"]) is False
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    handled = child_proc.run_child(
+        [child_proc.CHILD_FLAG, "import sys; print(sys.argv[1])", "child-arg"]
+    )
+assert handled is True
+assert out.getvalue().strip() == "child-arg", out.getvalue()
+
+# The entry point must dispatch before it parses its own arguments.
+dispatch = subprocess.run(
+    [
+        sys.executable,
+        os.path.join(ROOT, "server.py"),
+        child_proc.CHILD_FLAG,
+        "print('CHILD_DISPATCH_OK')",
+    ],
+    capture_output=True,
+    text=True,
+    timeout=120,
+)
+assert dispatch.returncode == 0, dispatch.stderr
+assert "CHILD_DISPATCH_OK" in dispatch.stdout, dispatch.stdout
+print("CHILD_PROC_OK")
 
 print("ALL_PLUGIN_INVENTORY_OK")

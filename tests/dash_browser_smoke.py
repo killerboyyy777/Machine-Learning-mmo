@@ -22,13 +22,36 @@ import urllib.request
 
 import websockets
 import websockets.exceptions
-from playwright.sync_api import TimeoutError as PlaywrightTimeout
-from playwright.sync_api import sync_playwright
+
+
+async def read_welcome(ws, timeout=2):
+    """Return the welcome event, or fail when the server never sends one.
+
+    The receive loop used to swallow every timeout and the caller printed OK
+    anyway, so a mute server passed the smoke (#1725).
+    """
+    for _ in range(5):
+        try:
+            raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+        except (
+            asyncio.TimeoutError,
+            ConnectionResetError,
+            OSError,
+            websockets.exceptions.ConnectionClosed,
+        ):
+            break
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            continue
+        if message.get("type") == "welcome":
+            return message
+    raise RuntimeError("SmokeBot never received the welcome event")
 
 
 async def bot(ws_url):
-    # Drain/read timeouts and dropped sockets end the bot quietly; anything
-    # else fails loudly (CI must not swallow real breakage).
+    # Move timeouts and dropped sockets end the movement loop quietly;
+    # anything else fails loudly (CI must not swallow real breakage).
     quiet = (
         asyncio.TimeoutError,
         ConnectionResetError,
@@ -37,11 +60,7 @@ async def bot(ws_url):
     )
     async with websockets.connect(ws_url) as ws:
         await ws.send(json.dumps({"cmd": "login", "name": "SmokeBot"}))
-        for _ in range(5):
-            try:
-                await asyncio.wait_for(ws.recv(), timeout=2)
-            except quiet:
-                break
+        await read_welcome(ws)
         for direction in ("north", "south", "east"):
             await ws.send(json.dumps({"cmd": "move", "dir": direction}))
             try:
@@ -53,6 +72,9 @@ async def bot(ws_url):
 
 
 def main():
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+    from playwright.sync_api import sync_playwright
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8766")
     ap.add_argument("--ws", default="ws://127.0.0.1:8765")
@@ -130,4 +152,5 @@ def main():
     print("BROWSER_SMOKE_OK", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

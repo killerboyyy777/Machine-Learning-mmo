@@ -53,6 +53,11 @@ def _json_equal(a, b):
 
 
 def _read(path):
+    """The file's text, "" when it does not exist, None when it cannot be read.
+
+    A failed read must not look like an empty file: write_edits would rewrite
+    the whole config from the edited section alone (#1770).
+    """
     try:
         # newline="" keeps the file's own line endings: without it, Windows
         # text mode rewrites every LF to CRLF on write and the whole file's
@@ -60,8 +65,12 @@ def _read(path):
         # to avoid.
         with open(path, encoding="utf-8", newline="") as handle:
             return handle.read()
-    except OSError:
+    except FileNotFoundError:
         return ""
+    except (OSError, UnicodeDecodeError):
+        # A file that is not UTF-8 cannot be edited safely either; callers
+        # already treat None as unreadable (#2064).
+        return None
 
 
 def _indent_of(line):
@@ -264,10 +273,23 @@ def write_edits(path, file_id, edits):
             wanted[(section, key)] = value
 
     original = _read(path)
+    if original is None:
+        # A read that failed (a sharing violation during another save, a
+        # permission error) says nothing about the file's contents, so there
+        # is no safe base to edit from.
+        return False, f"could not read {os.path.basename(path)}", []
     try:
         before = json.loads(original) if original.strip() else {}
     except ValueError as exc:
         return False, f"{os.path.basename(path)} is not valid JSON ({exc})", []
+    if not isinstance(before, dict):
+        # The loader already refuses this file with a ConfigError; the writer
+        # must answer the editor the same way instead of raising (#1695).
+        return (
+            False,
+            f"{FILES[file_id]['label']}: top-level value must be an object",
+            [],
+        )
 
     lines = original.splitlines()
     changed = []
@@ -315,6 +337,8 @@ def write_edits(path, file_id, edits):
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(updated)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(tmp, path)
     except OSError as exc:
         try:
@@ -408,6 +432,8 @@ def migrate_file(path, file_id):
     """
     label = FILES[file_id]["label"] if file_id in FILES else os.path.basename(path)
     original = _read(path)
+    if original is None:
+        return "error", f"{label}: could not read"
     if not original.strip():
         return "error", f"{label}: missing or empty"
     try:
@@ -443,6 +469,8 @@ def migrate_file(path, file_id):
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="") as out:
             out.write(updated)
+            out.flush()
+            os.fsync(out.fileno())
         os.replace(tmp, path)
     except OSError as exc:
         try:

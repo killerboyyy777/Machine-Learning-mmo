@@ -1,13 +1,23 @@
 name: Dependabot auto-merge
 
 # Auto-approve + auto-merge Dependabot patch/minor updates once CI is
-# green (#89). Major updates still need a human. Requires the repo
-# allow_auto_merge setting (public/Pro); the approve step below satisfies
-# review-gated branches, and is a harmless no-op where no approval is
-# required (this repo's ruleset currently requires none -- solo-dev
-# deadlock otherwise; see CONTRIBUTING and enable-protection.sh).
+# green (#89). Major updates still need a human.
+#
+# pull_request_target is blocked on this public repository by the Actions
+# policy (#1820), so run after the Tests workflow instead: workflow_run
+# executes the default branch's copy of this file in the base repository's
+# context with a write token, and this job never checks out or executes
+# pull request code. It only reads PR metadata over the API and acts on
+# Dependabot PRs.
 on:
-  pull_request_target
+  workflow_run:
+    workflows: ["Tests"]
+    types: [completed]
+
+# Two Tests runs on one PR must not both enable auto-merge.
+concurrency:
+  group: automerge-${{ github.event.workflow_run.pull_requests[0].number }}
+  cancel-in-progress: false
 
 permissions:
   pull-requests: write
@@ -15,23 +25,68 @@ permissions:
 
 jobs:
   automerge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.pull_requests[0].number
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
-        id: meta
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Approve patch/minor
-        if: ${{ steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor' }}
-        run: gh pr review --approve "$PR_URL"
+      - name: Approve and enable auto-merge for patch/minor updates
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Enable auto-merge
-        if: ${{ steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor' }}
-        run: gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/$REPO/pull/$PR"
+          author=$(gh api "repos/$REPO/pulls/$PR" --jq .user.login)
+          if [ "$author" != "dependabot[bot]" ]; then
+            echo "#$PR is by $author, not Dependabot; nothing to do"
+            exit 0
+          fi
+          head=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          if [ "$head" != "$SHA" ]; then
+            echo "#$PR moved past the tested commit; the next run decides"
+            exit 0
+          fi
+          state=$(gh pr view "$url" --json state --jq .state)
+          if [ "$state" != "OPEN" ]; then
+            echo "#$PR is $state; nothing to do"
+            exit 0
+          fi
+          # Only Dependabot's own commits: a human push to the branch makes
+          # the update type and the diff someone else's to judge.
+          others=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+            --jq '.[].author.login' | grep -v '^dependabot\[bot\]$' || true)
+          if [ -n "$others" ]; then
+            echo "#$PR has non-Dependabot commits ($others); leaving it for a human"
+            exit 0
+          fi
+          # Dependabot embeds the update metadata in its commit messages.
+          # A rebase merge commit carries none, so read every commit.
+          message=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+            --jq '.[].commit.message')
+          types=$(printf '%s\n' "$message" |
+            sed -n 's/^[[:space:]]*update-type:[[:space:]]*//p')
+          if [ -z "$types" ]; then
+            echo "no Dependabot update metadata on #$PR; leaving it for a human"
+            exit 0
+          fi
+          # Fail closed: anything that is not patch or minor stays.
+          bad=$(printf '%s\n' "$types" |
+            grep -vE '^version-update:semver-(patch|minor)$' || true)
+          if [ -n "$bad" ]; then
+            echo "#$PR has a non-patch/minor update ($bad); leaving it for a human"
+            exit 0
+          fi
+          if [ "$(gh pr view "$url" --json reviewDecision --jq .reviewDecision)" != "APPROVED" ]; then
+            # A repository setting may refuse GITHUB_TOKEN approvals; the
+            # ruleset here requires none, so keep going after a refusal.
+            gh pr review --approve "$url" ||
+              echo "approval refused; continuing to auto-merge"
+          fi
+          if [ "$(gh pr view "$url" --json autoMergeRequest --jq '.autoMergeRequest != null')" != "true" ]; then
+            gh pr merge --auto --squash "$url"
+          fi

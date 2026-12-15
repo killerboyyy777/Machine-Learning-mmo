@@ -145,6 +145,52 @@ def test_infinite_audit_seq(tmp):
     print("GUILD_AUDIT_SEQ_VALIDATED_OK")
 
 
+def test_out_of_range_audit_ts(tmp):
+    path = os.path.join(tmp, "guilds.json")
+    now = time.time()
+    record = srv.new_guild_record(1, "Good Guild", "Aria", now)
+    record["audit"] = [
+        {"seq": 1, "ts": now, "actor": "Aria", "action": "create"},
+        {"seq": 2, "ts": 1e18, "actor": "Aria", "action": "join"},
+        {"seq": 3, "ts": -5, "actor": "Aria", "action": "join"},
+    ]
+    _write(path, _payload({"1": record}))
+    loaded, _ = srv.load_guilds(path)
+    rows = loaded[1]["audit"]
+    assert [row["ts"] for row in rows] == [now, 0.0, 0.0], rows
+    for row in rows:
+        srv._guild_audit_line(row)
+    # A row that bypasses the loader still cannot hide the whole log.
+    srv._guild_audit_line({"seq": 4, "ts": 1e18, "actor": "Aria", "action": "join"})
+    print("GUILD_AUDIT_TS_VALIDATED_OK")
+
+
+def test_torn_members_map(tmp):
+    path = os.path.join(tmp, "guilds.json")
+    record = srv.new_guild_record(1, "Torn Guild", "Aria", 1.0)
+    record["vault_gold"] = 75
+    record["vault_items"] = ["rusty_sword"]
+    record["members"] = None
+    _write(path, _payload({"1": record}))
+    srv.SCORES.pop("aria", None)
+    loaded, _ = srv.load_guilds(path)
+    # A memberless guild would keep its vault locked forever, so the row is
+    # settled like a duplicate: the vault goes to the founder (#2023).
+    assert loaded == {}, loaded
+    entry = srv.get_score_entry("Aria")
+    assert entry["gold_bank"] == 75, entry
+    assert entry["item_bank"] == ["rusty_sword"], entry
+    # With no founder to bank to, the row is kept so its vault is not deleted.
+    ownerless = srv.new_guild_record(2, "Ownerless", "Ghost", 1.0)
+    ownerless["members"] = None
+    ownerless["founder"] = ""
+    ownerless["vault_gold"] = 5
+    _write(path, _payload({"2": ownerless}))
+    loaded, _ = srv.load_guilds(path)
+    assert 2 in loaded and loaded[2]["vault_gold"] == 5, loaded
+    print("GUILD_TORN_MEMBERS_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +198,8 @@ def main():
             test_bad_tombstones(tmp)
             test_bad_vault_items(tmp)
             test_infinite_audit_seq(tmp)
+            test_out_of_range_audit_ts(tmp)
+            test_torn_members_map(tmp)
     finally:
         _restore()
     print("ALL_GUILD_LOADER_DEFECTS_OK")

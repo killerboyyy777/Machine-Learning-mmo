@@ -18,6 +18,7 @@ import websockets
 from ml.transcript import TranscriptWriter
 
 from .lifecycle import AgentLifecycle, LaunchSpec, _PolicyExecutor
+from .registry_backend import RegistryBusy
 
 # Reconnect backoff for dropped server connections (#290, slice 6/6):
 # exponential per consecutive failure, capped, plus a deterministic
@@ -95,6 +96,7 @@ class AgentTask:
         reward_hook=None,
         transcript_writer=None,
         episode_offset=0,
+        step_offset=0,
         telemetry=None,
         fault_policy_fn=None,
     ):
@@ -158,7 +160,10 @@ class AgentTask:
         self._policy_arity = None  # probed from the fn signature once
         self.task = None
         self.total_reward = 0.0
-        self.steps = 0
+        # A restart rebuilds this task for the same agent, so carry the steps
+        # it already ran: the soak gate reads this field and a reset would
+        # report a working agent as having done nothing (#1881).
+        self.steps = step_offset
         # PBT restarts rebuild this task for the same agent. Carry the
         # episode count so the shared transcript keeps a monotonic key
         # instead of starting a second episode-1 sequence (#703 review).
@@ -191,9 +196,44 @@ class AgentTask:
         """
         if self.policy_timeout is None:
             return self.policy_fn(*args)
-        fut = asyncio.get_running_loop().run_in_executor(
-            self.policy_executor(), self.policy_fn, *args
-        )
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        executor = self.policy_executor()
+
+        def call():
+            # The budget bounds the policy's own execution, so mark the
+            # moment the worker picks the call up: time spent queued behind
+            # another agent's slow call is not this policy's fault (#1880).
+            executor.note_call_started(self.policy_timeout)
+            try:
+                loop.call_soon_threadsafe(started.set)
+                return self.policy_fn(*args)
+            finally:
+                executor.note_call_finished()
+
+        fut = loop.run_in_executor(executor, call)
+        queued_at = time.monotonic()
+        try:
+            while not started.is_set():
+                # Queue time is free while the worker's call is inside its
+                # own budget (#1880), but a call that already blew it keeps
+                # the worker forever: after this call's own budget, give up
+                # like any other expiry (#1931).
+                if (
+                    executor.running_past_budget()
+                    and time.monotonic() - queued_at >= self.policy_timeout
+                ):
+                    fut.cancel()
+                    raise PolicyTimeout(self.policy_timeout, self.episodes + 1)
+                try:
+                    await asyncio.wait_for(started.wait(), 0.05)
+                except TimeoutError:
+                    continue
+        except asyncio.CancelledError:
+            # Still queued: cancelling the future makes the worker skip it,
+            # so an abandoned agent does not run its policy later.
+            fut.cancel()
+            raise
         done, _pending = await asyncio.wait({fut}, timeout=self.policy_timeout)
         if not done:
             # Cancels the future, not the thread: Python cannot interrupt a
@@ -280,6 +320,15 @@ class AgentTask:
                         # fleet down; the task has to die for that, or the
                         # next episode retries the same wedged call.
                         self.last_error = str(exc)
+                        raise PolicyFailure(self.last_error) from None
+                    except SystemExit as exc:
+                        # A plugin calling sys.exit() is a policy fault, not
+                        # an order to end the conductor; KeyboardInterrupt
+                        # stays an interrupt (#1706).
+                        self.last_error = (
+                            f"plugin exited {exc.code!r} "
+                            f"(episode {self.episodes + 1})"
+                        )
                         raise PolicyFailure(self.last_error) from None
                     except Exception as exc:
                         # The plugin raised inside act(). Retrying in place
@@ -478,6 +527,10 @@ class Supervisor:
     def _tasks(self):
         return self._lifecycle.tasks
 
+    def has_agent(self, agent_id):
+        """True while a task for agent_id is live."""
+        return agent_id in self._tasks
+
     @property
     def _specs(self):
         return self._lifecycle.specs
@@ -597,7 +650,8 @@ class Supervisor:
         learn_hook=None,
         reward_hook=None,
         episode_offset=0,
-        transcript_incarnation=0,
+        step_offset=0,
+        transcript_incarnation=None,
         transcript_started=None,
         telemetry=None,
         fault_policy_fn=None,
@@ -615,6 +669,10 @@ class Supervisor:
             if len(self._tasks) >= self.max_concurrent:
                 return False
             disabled = self.policy_disabled(policy_fn)
+            if disabled is None and fault_policy_fn is not None:
+                # A rebuilt closure still belongs to the slot plugin that
+                # faulted, so refusal follows the fault identity (#1947).
+                disabled = self.policy_disabled(fault_policy_fn)
             if disabled is not None:
                 # A retired plugin gets no new agent (#176): the crash would
                 # only repeat the fault that retired it.
@@ -677,6 +735,7 @@ class Supervisor:
                 reward_hook=reward_hook,
                 transcript_writer=writer,
                 episode_offset=episode_offset,
+                step_offset=step_offset,
                 telemetry=telemetry,
                 fault_policy_fn=fault_policy_fn,
             )
@@ -692,11 +751,19 @@ class Supervisor:
                     reward_hook=reward_hook,
                     policy_timeout=policy_timeout,
                     telemetry=telemetry,
+                    fault_policy_fn=fault_policy_fn,
                 ),
                 at,
             )
             at.task = asyncio.ensure_future(self._run_with_recovery(at))
             return True
+
+    def _retire(self, agent_id):
+        """Mark a row dead, tolerating a peer's registry lock (#2014)."""
+        try:
+            self.registry.mark_dead(agent_id)
+        except RegistryBusy:
+            pass
 
     async def _run_with_recovery(self, at):
         """Run an agent task, handling crashes gracefully."""
@@ -723,7 +790,7 @@ class Supervisor:
                     # Keep the idle task registered so reap() still closes
                     # its env and accounts the churn death.
                     if entry is not None:
-                        self.registry.mark_dead(at.agent_id)
+                        self._retire(at.agent_id)
                     expired = True
                     at.done.set()
                 if self._mixer is not None:
@@ -740,13 +807,13 @@ class Supervisor:
             # is attributed to the plugin so a repeat retires it (#176).
             entry = self.registry.get(at.agent_id)
             if entry:
-                self.registry.mark_dead(at.agent_id)
+                self._retire(at.agent_id)
             self._log_death(at.agent_id, at.episodes, at.total_reward, error=str(exc))
             self._record_policy_fault(fault_policy, str(exc))
         except Exception:
             entry = self.registry.get(at.agent_id)
             if entry:
-                self.registry.mark_dead(at.agent_id)
+                self._retire(at.agent_id)
             self._log_death(
                 at.agent_id, at.episodes, at.total_reward, error=traceback.format_exc()
             )
@@ -777,6 +844,14 @@ class Supervisor:
     async def _shutdown(self, at):
         """Cancel a task and close its env (bounded, idempotent, no raise)."""
         await self._lifecycle.shutdown(at)
+        if at is not None and self._mixer is not None:
+            # A task cancelled before its first step never runs its own
+            # teardown, so the mixer drop there would be skipped and a floor
+            # would keep an id with no task behind it (#1743).
+            try:
+                self._mixer.remove_agent(at.agent_id)
+            except Exception:
+                pass
 
     async def stop_agent(self, agent_id):
         async with self._lock:
@@ -812,21 +887,26 @@ class Supervisor:
         if entry is None or not entry.alive:
             self._lifecycle.drop_specs((agent_id,))
             return False
-        if self.policy_disabled(spec[1]):
+        if self.policy_disabled(spec.fault_policy_fn or spec.policy_fn):
             # PBT must not hand a retired plugin another agent (#176): the
-            # restart would fault again and trip the same limit.
+            # restart would fault again and trip the same limit. The fault
+            # identity is the slot closure, not a rebuilt one (#1947).
             return False
         async with self._lock:
             at = self._lifecycle.pop_task(agent_id)
-        fault_policy_fn = at.fault_policy_fn if at is not None else None
-        # A PBT restart reuses the agent's transcript file. Carry its episode
-        # count, incarnation and start clock so the next generation extends
-        # one timeline instead of overwriting the key space (#703 review).
-        episode_offset = 0
+        # A restart continues the agent's episode sequence, whatever path
+        # took it here (resume, floor move, reload, PBT): a reset to 0 would
+        # repeat episode numbers in metrics and timeout messages (#1825).
+        episode_offset = at.episodes if at is not None else 0
+        # Steps continue for the same reason (#1881): the soak gate and its
+        # report read the live task's count.
+        step_offset = at.steps if at is not None else 0
+        # A PBT restart reuses the agent's transcript file. Carry its
+        # incarnation and start clock so the next generation extends one
+        # timeline instead of overwriting the key space (#703 review).
         incarnation = 0
         transcript_started = None
         if at is not None and at.transcript_writer is not None:
-            episode_offset = at.episodes
             incarnation = at.transcript_writer.incarnation + 1
             transcript_started = at.transcript_writer.started
         await self._shutdown(at)
@@ -840,6 +920,7 @@ class Supervisor:
             reward_hook,
             policy_timeout,
             telemetry,
+            fault_policy_fn,
         ) = spec
         if env_factory is None:
             env_factory = stored_env_factory
@@ -869,6 +950,7 @@ class Supervisor:
             learn_hook=learn_hook,
             reward_hook=reward_hook,
             episode_offset=episode_offset,
+            step_offset=step_offset,
             transcript_incarnation=incarnation,
             transcript_started=transcript_started,
             telemetry=telemetry,
@@ -888,7 +970,7 @@ class Supervisor:
             # cap. Retire it so the next churn tick can replace it.
             entry = self.registry.get(agent_id)
             if entry is not None and entry.alive:
-                self.registry.mark_dead(agent_id)
+                self._retire(agent_id)
             self._drop_specs((agent_id,))
         return started
 
@@ -939,7 +1021,11 @@ class Supervisor:
         return {
             "running": len(self._tasks),
             "agents": {
-                aid: {"episodes": at.episodes, "reward": round(at.total_reward, 2)}
+                aid: {
+                    "episodes": at.episodes,
+                    "steps": at.steps,
+                    "reward": round(at.total_reward, 2),
+                }
                 for aid, at in self._tasks.items()
             },
         }

@@ -570,9 +570,28 @@ def test_replay_stays_out_of_soak():
     print("EQUAL_COST_NO_SOAK_COUPLING_OK")
 
 
+def test_fingerprint_covers_final_obs_and_info():
+    # #1738: the digest is documented to cover observations but dropped the
+    # final obs and the whole info block before hashing.
+    base = row(0, 1, elapsed=1.0)
+    base["obs"] = {"hp": 19}
+    changed_obs = dict(base, obs={"hp": 1, "room_id": "dungeon"})
+    changed_info = dict(base, info={"reward_vector": {"score": 1.0}})
+    prints = {
+        trace_fingerprint([trace_step(item)])
+        for item in (base, changed_obs, changed_info)
+    }
+    assert len(prints) == 3, prints
+    assert trace_fingerprint([trace_step(base)]) == trace_fingerprint(
+        [trace_step(dict(base))]
+    )
+    print("EQUAL_COST_FINGERPRINT_OK")
+
+
 def main():
     test_manifest_validation_and_cost()
     test_ordering_keys_and_duplicates()
+    test_fingerprint_covers_final_obs_and_info()
     test_budget_prefix_is_equal_cost()
     test_compare_is_deterministic_and_informational()
     test_cli_compare_never_fails_on_disagreement()

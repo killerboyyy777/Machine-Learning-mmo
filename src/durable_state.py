@@ -15,6 +15,7 @@ cannot pay the same claim twice.
 """
 
 import asyncio
+import errno
 import json
 import os
 import shutil
@@ -165,11 +166,34 @@ class Opened:
     recovery: object = None
 
 
+def fsync_file(path):
+    """Flush one file's bytes before a rename can publish it."""
+    with open(path, "r+b") as handle:
+        os.fsync(handle.fileno())
+
+
+def fsync_dir(path):
+    """Flush a rename's directory entry, where the platform supports it."""
+    if os.name == "nt":
+        # Windows refuses to open a directory, so there is no fd to flush.
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        # A filesystem that cannot fsync a directory has nothing to flush.
+        if exc.errno not in (errno.EINVAL, getattr(errno, "ENOTSUP", errno.EINVAL)):
+            raise
+    finally:
+        os.close(fd)
+
+
 def atomic_write(path, payload, generations=0, json_kwargs=None):
     """Write one payload through tmp+fsync, rotate copies, then replace.
 
     Backups are copied, never moved: the live path must stay present even if
-    the final replace or a backup copy fails.
+    the final replace or a backup copy fails. A False return after the final
+    rename means only that the directory entry could not be flushed.
     """
     tmp = path + ".tmp"
     try:
@@ -181,13 +205,22 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
             src = path if index == 1 else f"{path}.{index - 1}"
             dst = f"{path}.{index}"
             if os.path.exists(src):
+                backup_tmp = dst + ".tmp"
                 try:
-                    if os.path.exists(dst):
-                        os.remove(dst)
-                    shutil.copyfile(src, dst)
+                    # Copy aside first: a torn copy over dst would destroy
+                    # the last readable generation.
+                    shutil.copyfile(src, backup_tmp)
+                    # A rename can survive a power loss while the copied
+                    # bytes do not, and recovery reads exactly this copy.
+                    fsync_file(backup_tmp)
+                    os.replace(backup_tmp, dst)
                 except OSError:
-                    pass
+                    try:
+                        os.remove(backup_tmp)
+                    except OSError:
+                        pass
         os.replace(tmp, path)
+        fsync_dir(os.path.dirname(path) or ".")
     except (OSError, TypeError, ValueError):
         try:
             os.remove(tmp)
@@ -273,7 +306,7 @@ class Store:
                 data = json.load(handle)
         except (
             FileNotFoundError,
-            json.JSONDecodeError,
+            ValueError,
             OSError,
             UnicodeDecodeError,
             RecursionError,
@@ -296,7 +329,10 @@ class Store:
                     data = json.load(handle)
             except FileNotFoundError:
                 continue
-            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as error:
+            # json.load raises plain ValueError for an integer literal past the
+            # digit limit and RecursionError for deep nesting; both are a failed
+            # read like JSONDecodeError and must try the backup (#1690).
+            except (ValueError, OSError, UnicodeDecodeError, RecursionError) as error:
                 if not adapter.quiet_read_errors:
                     print(
                         f"Warning: could not load {os.path.basename(candidate)}: "
@@ -369,11 +405,27 @@ class Store:
         """Clean the file, then settle once. A failed clean defers both."""
         adapter = self.adapter
         pending = self._pending()
+        if pending is not None and pending is not recovery:
+            # One pending slot per store: retire the older recovery first, or
+            # this one would replace it and lose its payout.
+            if not self._settle(pending):
+                return False
+        if self._newer_on_disk(recovery.path) is not None:
+            # A file this build cannot read is never cleaned away: the clean
+            # write would replace newer state (#1973). The payout stays
+            # pending so a later save retries it.
+            if pending is not recovery:
+                print(
+                    f"Warning: {os.path.basename(recovery.path)} is newer; "
+                    "not overwriting"
+                )
+            self._set_pending(recovery)
+            return False
         if recovery.write():
             recovery.settle()
-            # The old cleanup cleared the pending record and the blocked flag
-            # only when the pending path was the one it had just cleaned.
-            if pending is not None and pending.path == recovery.path:
+            # Only the recovery that is pending may clear the slot: another
+            # one for the same path settled nothing it owns.
+            if pending is recovery:
                 self._set_pending(None)
                 if adapter.block_on_pending_failure:
                     self._set_blocked(False)
@@ -387,6 +439,26 @@ class Store:
         if adapter.block_on_pending_failure:
             self._set_blocked(True)
         return False
+
+    def purge_backup(self):
+        """Overwrite the rotated copy with the current payload.
+
+        A save rotates the pre-save file into .1, so a deletion that only
+        reaches the primary comes back when open() recovers from that backup.
+        Call this after the clean primary has landed.
+        """
+        adapter = self.adapter
+        write = adapter.write or atomic_write
+        return write(f"{self._path(None)}.1", adapter.encode(), 0, adapter.json_kwargs)
+
+    def settle_recovery(self, recovery):
+        """Clean a journaled file and pay it, retrying on the next save.
+
+        For a recovery started after open, such as an expiry or cancel
+        refund: a failed clean write is kept as pending, so the following
+        save finishes it before writing anything else.
+        """
+        return self._settle(recovery)
 
     def save(self, path=None, payload=None):
         adapter = self.adapter

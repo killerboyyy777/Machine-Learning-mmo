@@ -6,6 +6,7 @@ holdout-gated promotion, market-volume hour soak.
 
 import asyncio
 import time
+import uuid
 from pathlib import Path
 
 from .churn import ChurnManager, wave_startup
@@ -13,8 +14,8 @@ from .lifecycle import AgentLifecycle
 from .metrics import MetricsLogger
 from .mixer import Mixer
 from .pbt import PBTManager
-from .reload import CheckpointWatcher
-from .registry_backend import create_registry_backend
+from .reload import CheckpointWatcher, canonical_path
+from .registry_backend import RegistryBusy, create_registry_backend
 from .supervisor import Supervisor
 
 
@@ -93,6 +94,9 @@ def _materialize_slot(slot, url):
             "save_hook": (
                 plugin.save if callable(getattr(plugin, "save", None)) else None
             ),
+            # Seed genes for PBT explore; mutated hparams are overlaid on
+            # this config by the restart-time policy factory (#1767).
+            "hparams": dict(slot.get("config", {})),
             "step_timeout": slot.get("step_timeout"),
             "policy_timeout": slot.get("policy_timeout"),
         }
@@ -106,6 +110,7 @@ def _materialize_slot(slot, url):
         "learn_hook": slot.get("learn_hook"),
         "reward_hook": slot.get("reward_hook"),
         "save_hook": slot.get("save_hook"),
+        "hparams": dict(slot.get("hparams") or {}),
         "step_timeout": slot.get("step_timeout"),
         "policy_timeout": slot.get("policy_timeout"),
     }
@@ -143,7 +148,16 @@ class Conductor:
         self.registry = create_registry_backend(
             self.base_dir, max_agents, backend=registry_backend
         )
+        # One id per conductor instance. Shared registry rows carry it, so
+        # a peer conductor never adopts this process's live agents (#1807).
+        self._owner_id = uuid.uuid4().hex
         self._pending_resume = []
+        self._unclaimed = []
+        # Rows this conductor claimed but could not start because a peer held
+        # the registry lock. The lease keeps them out of the retry scan, so
+        # the retry pass reads them from here (#2014).
+        self._deferred_starts = set()
+        self._resume_taken = False
         if resume:
             # Resume-by-default (#293, slice 4/6): pick up the previous
             # run's population (entries, goals, parents) instead of
@@ -157,11 +171,28 @@ class Conductor:
             # backend the rows exist regardless, and this keeps both
             # backends behaving the same.
             self.registry.reset_state(reset)
+        if not resume:
+            # A fresh population must not inherit rows the shared backend
+            # keeps across processes: they hold cap slots and the retry
+            # scan would adopt them anyway (#1874). Rows under a live peer
+            # lease stay, since a peer runs them.
+            self.registry.retire_orphans()
         if resume:
             # Live entries have no task yet. run() restarts them before its
             # startup wave so they do not silently count against the cap
             # (#995). Read after the reset: a wiped population has none.
             self._pending_resume = [a.agent_id for a in self.registry.alive_agents()]
+        # Counters the rows already carried before this run: a resumed
+        # population keeps its lifetime totals, and a caller reporting this
+        # run's own episodes subtracts them (#1879).
+        self._resume_baseline = {
+            a["agent_id"]: (
+                a.get("created_at"),
+                a["episodes"],
+                a.get("total_reward", a["mean_reward"] * a["episodes"]),
+            )
+            for a in self.registry.snapshot()["agents"]
+        }
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
         self.metrics = MetricsLogger(str(self.base_dir / "metrics.jsonl"))
         self.churn = ChurnManager(
@@ -177,6 +208,8 @@ class Conductor:
             structured_log=structured_log,
             lifecycle=self.lifecycle,
         )
+        # Last live supervisor status, captured before teardown (#1604).
+        self.supervisor_at_end = None
         self._agent_saves = {}
         # Slots (#152): weighted round-robin over agent kinds. `runners`
         # is a list of slot specs (plugin or raw); legacy `runner` is one
@@ -227,6 +260,10 @@ class Conductor:
 
     def _save_pbt_checkpoint(self, agent_id):
         """Persist one agent's weights so an exploit can copy them."""
+        if self.pbt is not None and self.pbt.is_pending_exploit(agent_id):
+            # Its checkpoint holds the winner's copied weights and the old
+            # task has not been restarted yet; saving would overwrite them.
+            return
         entry = self.registry.get(agent_id)
         if entry is None or not entry.checkpoint_path:
             return
@@ -242,12 +279,58 @@ class Conductor:
         if saved:
             if self._watcher is not None:
                 self._watcher.note_write(entry.checkpoint_path)
-            self.metrics.log(
+            self._log_metric(
+                self.metrics.log,
                 "pbt_checkpoint",
                 agent_id=agent_id,
                 path=entry.checkpoint_path,
                 session_id=self._pbt_session_id,
             )
+
+    async def _apply_pbt_ops(self, ops):
+        """Restart exploit losers on their copied weights and new genes.
+
+        The losers keep training while the round restarts them one by one,
+        and every finished episode saves its checkpoint. PBTManager holds
+        each loser pending until its restart, so a later loser cannot
+        overwrite the winner's copied weights with its own (#1808).
+        """
+        try:
+            for op in ops:
+                if op.get("weights_copied") and self._watcher is not None:
+                    # The exploit copy is this process's own write, not an
+                    # external change (#1350).
+                    copied = self.registry.get(op["loser"])
+                    if copied is not None and copied.checkpoint_path:
+                        self._watcher.note_write(copied.checkpoint_path)
+                # Reload the loser's task so the copied weights + hparams
+                # actually take effect at runtime (#228).
+                restarted = await self.supervisor.restart_agent(
+                    op["loser"], hparams=op.get("hparams")
+                )
+                # The old task is gone, so the replacement may report and
+                # save at once; waiting for the whole round would drop its
+                # first episodes (#1861 review). A refused restart leaves
+                # the old task running, so its guard must stay (#1933).
+                if restarted or not self.supervisor.has_agent(op["loser"]):
+                    self.pbt.exploit_done(op["loser"])
+                try:
+                    self.metrics.log(
+                        "pbt_reload",
+                        agent_id=op["loser"],
+                        restarted=restarted,
+                        session_id=self._pbt_session_id,
+                    )
+                    if self.structured_log is not None:
+                        self.structured_log.log(
+                            "pbt_reload", ids=[op["loser"]], restarted=restarted
+                        )
+                except Exception:
+                    pass
+        finally:
+            for op in ops:
+                if not self.supervisor.has_agent(op["loser"]):
+                    self.pbt.exploit_done(op["loser"])
 
     def _next_slot(self):
         """Next slot in weighted round-robin order (None when slotless).
@@ -268,6 +351,18 @@ class Conductor:
             return slot
         return None
 
+    def _retire_agent(self, agent_id):
+        """Mark a row dead, tolerating a peer's registry lock.
+
+        The lock can still be held by a peer's save after a start failed.
+        Leaving the row alive is recoverable: the retry pass adopts rows with
+        no live owner, while raising here would end the run (#2014).
+        """
+        try:
+            self.registry.mark_dead(agent_id)
+        except RegistryBusy:
+            pass
+
     async def _maybe_start(self, agent_id, episode_offset=0):
         """Start a supervised task for an agent.
 
@@ -277,10 +372,19 @@ class Conductor:
         (#230): without a task their episode-based lifetime never ages,
         so alive-without-task ghosts would inflate `alive` forever.
         """
+        claimed = False
         try:
+            if not self._cycle:
+                # Track-only mode has no task to start, and a refused start
+                # must not retire the row (#1950).
+                return False
+            if not self.registry.claim_agent(agent_id, self._owner_id):
+                # A peer conductor runs this row; it is not ours to start.
+                return False
+            claimed = True
             slot = self._next_slot()
             if slot is None:
-                self.registry.mark_dead(agent_id)
+                self._retire_agent(agent_id)
                 return False
             entry = self.registry.set_agent_type(agent_id, slot["agent_type"])
             # Log in as the stable character name (#291, slice 2/6), not
@@ -291,7 +395,9 @@ class Conductor:
             # pre-#291 rows): identical to the old behavior.
             login = (entry.character if entry is not None else None) or agent_id
             # Enroll before the task starts so its first episode has a member.
-            self.enroll_pbt(agent_id)
+            # The slot config seeds the genes PBT explores; an empty dict
+            # made explore a no-op in the shipped path (#1767).
+            self.enroll_pbt(agent_id, slot.get("hparams"))
             self._agent_saves[agent_id] = slot.get("save_hook")
             base_factory = slot["env_factory"]
             if login != agent_id:
@@ -337,17 +443,32 @@ class Conductor:
             )
             if not started:
                 self._agent_saves.pop(agent_id, None)
-                self.registry.mark_dead(agent_id)
+                self._retire_agent(agent_id)
                 return False
             self._agent_slots[agent_id] = env_factory
-            return started
+        except RegistryBusy:
+            # A peer's save holds the lock. The row stays for the retry
+            # pass; retiring a healthy agent over contention is worse. A
+            # claim already taken keeps the row out of that scan, so hold
+            # it here instead.
+            if claimed:
+                self._deferred_starts.add(agent_id)
+            return False
         except Exception as e:
             try:
                 self.metrics.log("spawn_error", agent_id=agent_id, error=str(e)[-300:])
             except Exception:
                 pass
-            self.registry.mark_dead(agent_id)
+            self._retire_agent(agent_id)
             return False
+        # Bound crash loss: a kill that skips unwinding still leaves a
+        # resumable row table on disk (#1826). Outside the try, so a failed
+        # snapshot cannot retire an agent that started.
+        try:
+            self.registry.save_snapshot()
+        except Exception:
+            pass
+        return True
 
     def _floor_env_factory(self, base, floor):
         """Wrap a per-agent factory with the spawn target for a floor move."""
@@ -405,7 +526,12 @@ class Conductor:
             if not restarted:
                 self._agent_slots.pop(aid, None)
                 self.mixer.remove_agent(aid)
-                self.mixer.assign_one(aid, floor=old)
+                entry = self.registry.get(aid)
+                # A refusal can leave the old task running; re-add only then.
+                # A failed start marks the row dead, and re-adding it would
+                # leave a corpse in the mixer that reap() cannot see (#1769).
+                if entry is not None and entry.alive:
+                    self.mixer.assign_one(aid, floor=old)
                 continue
             self.mixer.remove_agent(aid)
             self.mixer.assign_one(aid, floor=new)
@@ -416,28 +542,138 @@ class Conductor:
         """Restart tasks for entries restored by registry.load() (#995).
 
         A stop/save leaves entries alive; without a task they still occupy
-        the cap and the startup wave then fails with "Registry full".
+        the cap and the startup wave then stops at "Registry full".
         Rehydrate each one with its goal, character, checkpoint and a fresh
         episode lifetime, then let run() spawn only the missing slots.
+        Rows a peer owns stay queued in `_unclaimed`: its lease may lapse or
+        be released later in this run (#1807).
         """
+        if not self._slots:
+            # Track-only mode supervises nothing, so the loaded rows keep
+            # their state instead of being retired by a start that cannot run
+            # (#1950).
+            return
+        if self._resume_taken:
+            # A second run() on this object must restart the live population:
+            # the first run consumed the init snapshot and spawned rows it
+            # never saw (#1766).
+            self._pending_resume = [
+                a.agent_id
+                for a in self.registry.alive_agents()
+                if a.agent_id not in self._agent_slots
+            ]
+        self._resume_taken = True
         pending, self._pending_resume = self._pending_resume, []
         for agent_id in pending:
+            try:
+                resumed = await self._resume_one(agent_id)
+            except RuntimeError as e:
+                # A peer's save holds the shared registry lock. Keep the row
+                # queued for the retry pass instead of ending startup (#2014).
+                print(f"[conductor] resume of {agent_id} deferred: {e}")
+                resumed = False
+            if not resumed:
+                self._unclaimed.append(agent_id)
+
+    async def _resume_one(self, agent_id):
+        """Resume one restored row. False while a peer conductor owns it."""
+        if agent_id in self._agent_slots:
+            # Already running here, queued by an earlier run: a second start
+            # would be refused and the row then marked dead (#1766 review).
+            return True
+        entry = self.registry.get(agent_id)
+        if entry is None or not entry.alive:
+            return True
+        if not self.registry.claim_agent(agent_id, self._owner_id):
+            # Running it here would charge the same agent twice (#1807).
+            return False
+        self.churn.seed_lifetime(agent_id)
+        if not await self._maybe_start(agent_id, episode_offset=entry.episodes):
+            return True
+        self._log_metric(
+            self.metrics.log_agent_spawn, agent_id, entry.agent_type, entry.branch
+        )
+        self.mixer.assign_one(agent_id)
+        if not entry.checkpoint_path or not Path(entry.checkpoint_path).is_file():
+            return True
+        # The slot's plugin loads its own checkpoint; the agent's saved
+        # weights live at entry.checkpoint_path and need a rebuild.
+        if not await self.supervisor.restart_agent(agent_id):
+            self._retire_agent(agent_id)
+            await self.supervisor.stop_agent(agent_id)
+            self.mixer.remove_agent(agent_id)
+        return True
+
+    async def _retry_unclaimed(self):
+        """Retry peer-owned rows; a lapsed or released lease frees them.
+
+        The scan adds rows a peer created after this conductor's startup
+        snapshot, so a survivor adopts them once that peer exits (#1807).
+        """
+        for agent_id in self.registry.claimable_agents():
+            if agent_id in self._agent_slots or agent_id in self._unclaimed:
+                continue
+            self._unclaimed.append(agent_id)
+        retry, self._unclaimed = self._unclaimed, []
+        for agent_id in retry:
+            if not await self._resume_one(agent_id):
+                self._unclaimed.append(agent_id)
+        for agent_id in list(self._deferred_starts):
+            if agent_id in self._agent_slots:
+                self._deferred_starts.discard(agent_id)
+                continue
+            if await self._maybe_start(agent_id):
+                self._deferred_starts.discard(agent_id)
+                entry = self.registry.get(agent_id)
+                if entry is not None:
+                    self._log_metric(
+                        self.metrics.log_agent_spawn,
+                        agent_id,
+                        entry.agent_type,
+                        entry.branch,
+                    )
+                    self.mixer.assign_one(agent_id)
+                continue
             entry = self.registry.get(agent_id)
             if entry is None or not entry.alive:
+                self._deferred_starts.discard(agent_id)
+
+    async def _owner_heartbeat(self, interval):
+        """Keep this conductor's registry lease alive for the whole run.
+
+        Runs beside the main loop, so a startup wave or a pause cannot let
+        the lease lapse. A lapsed lease is reclaimed per running agent; a
+        row a peer took over meanwhile is stopped here rather than charged
+        twice (#1807).
+        """
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if self.registry.refresh_owner(self._owner_id) is False:
+                    await self._reclaim_lease()
+            except Exception as e:
+                self._log_metric(
+                    self.metrics.log, "owner_refresh_error", error=str(e)[-300:]
+                )
+
+    async def _reclaim_lease(self):
+        """After a lapsed lease, keep only rows no peer has claimed."""
+        for agent_id in list(self._agent_slots):
+            if self.registry.claim_agent(agent_id, self._owner_id):
                 continue
-            self.churn.seed_lifetime(agent_id)
-            if not await self._maybe_start(agent_id, episode_offset=entry.episodes):
-                continue
-            self.metrics.log_agent_spawn(agent_id, entry.agent_type, entry.branch)
-            self.mixer.assign_one(agent_id)
-            if not entry.checkpoint_path or not Path(entry.checkpoint_path).is_file():
-                continue
-            # The slot's plugin loads its own checkpoint; the agent's saved
-            # weights live at entry.checkpoint_path and need a rebuild.
-            if not await self.supervisor.restart_agent(agent_id):
-                self.registry.mark_dead(agent_id)
+            self._log_metric(self.metrics.log, "owner_lost", agent_id=agent_id)
+            try:
                 await self.supervisor.stop_agent(agent_id)
+            finally:
                 self.mixer.remove_agent(agent_id)
+                self._agent_slots.pop(agent_id, None)
+                self._agent_saves.pop(agent_id, None)
+                # The peer owns the row now. Leaving it in these books would
+                # let a later PBT round rank it and copy weights over the
+                # peer's checkpoint (#1862).
+                self.churn.forget(agent_id)
+                if self.pbt is not None:
+                    self.pbt.drop(agent_id)
 
     def report_fitness(self, agent_id, fitness, episodes=1, vector=None):
         """Feed an evaluation result into the PBT population (no-op when
@@ -455,12 +691,21 @@ class Conductor:
         try:
             changed = self._watcher.poll()
         except Exception as e:
-            self.metrics.log("checkpoint_reload_error", error=str(e)[-300:])
+            self._log_metric(
+                self.metrics.log, "checkpoint_reload_error", error=str(e)[-300:]
+            )
             return
         for path, digest in changed:
-            applied = True
+            retry = False
+            path = canonical_path(path)
             for entry in self.registry.alive_agents():
-                if entry.checkpoint_path != path:
+                entry_path = canonical_path(entry.checkpoint_path)
+                if entry_path != path:
+                    continue
+                if self.registry.owned_elsewhere(entry.agent_id, self._owner_id):
+                    # A peer conductor runs this row. Its restart is refused
+                    # here, so requeueing the path would retry and log it
+                    # forever (#1877).
                     continue
                 # A watcher reload must carry PBT's current genes, or an
                 # exploit's checkpoint copy undoes them (#849).
@@ -477,8 +722,9 @@ class Conductor:
                     else:
                         restarted = await self.supervisor.restart_agent(entry.agent_id)
                 except Exception as e:
-                    applied = False
-                    self.metrics.log(
+                    retry = True
+                    self._log_metric(
+                        self.metrics.log,
                         "checkpoint_reload_error",
                         agent_id=entry.agent_id,
                         path=path,
@@ -486,8 +732,13 @@ class Conductor:
                     )
                     continue
                 if not restarted:
-                    applied = False
-                self.metrics.log(
+                    # A refused restart keeps the change visible only while a
+                    # task could still consume it: requeueing a row with no
+                    # supervised task retries and logs it on every poll
+                    # forever (#2034).
+                    retry = retry or self.supervisor.has_agent(entry.agent_id)
+                self._log_metric(
+                    self.metrics.log,
                     "checkpoint_reload",
                     agent_id=entry.agent_id,
                     path=path,
@@ -501,10 +752,22 @@ class Conductor:
                         path=path,
                         sha256=digest,
                     )
-            if not applied:
+            if retry:
                 # The watcher already committed this file as seen; put it
                 # back so the next poll retries the refused restart (#1353).
                 self._watcher.requeue(path)
+
+    def _log_metric(self, write, *args, **kwargs):
+        """Write one metric event, ignoring a failing writer.
+
+        A full disk, a permission error or a rotated segment held open
+        must not end the run: buffered events stay for a later retry, and
+        teardown already treats the writer as best effort (#1949, #1953).
+        """
+        try:
+            return write(*args, **kwargs)
+        except Exception:
+            return None
 
     async def run(self, duration_seconds=3600, wave_size=10, wave_delay=5.0):
         """Run the conductor for a fixed duration.
@@ -513,6 +776,10 @@ class Conductor:
         """
         self.lifecycle.start()
         self._start_time = time.time()
+        heartbeat = None
+        interval = self.registry.owner_refresh_interval
+        if interval:
+            heartbeat = asyncio.create_task(self._owner_heartbeat(interval))
         try:
             await self._run_loop(duration_seconds, wave_size, wave_delay)
         except asyncio.CancelledError:
@@ -528,6 +795,10 @@ class Conductor:
             # path. stop() keeps the first reason, so an interrupt is not
             # overwritten by this teardown request.
             self.lifecycle.stop("run ended")
+            # Capture the supervisor's last live state before stop_all empties
+            # it: after teardown every status reads running=0, which is true but
+            # useless for a report (#1604).
+            self.supervisor_at_end = self.supervisor.status()
             try:
                 await self.supervisor.stop_all()
             finally:
@@ -536,8 +807,47 @@ class Conductor:
                 self._agent_saves.clear()
                 # A second Ctrl-C can cancel stop_all itself: the record is
                 # written even then.
-                self.registry.save()
-                self.metrics.flush()
+                try:
+                    self.registry.save()
+                except Exception as e:
+                    # Teardown still completes: a failed final save must not
+                    # keep the lease, the buffered metrics or the lifecycle
+                    # open (#1876). The same disk usually breaks the metrics
+                    # writer, so the report itself is best effort (#1949).
+                    try:
+                        self.metrics.log("registry_save_error", error=str(e)[-300:])
+                    except Exception:
+                        pass
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    try:
+                        await heartbeat
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as e:
+                        # Defensive: a heartbeat task that dies for any
+                        # reason must not skip the release and the flush.
+                        self._log_metric(
+                            self.metrics.log, "heartbeat_error", error=str(e)[-300:]
+                        )
+                # Tasks are stopped, so a peer may resume these rows now.
+                try:
+                    self.registry.release_owner(self._owner_id)
+                except Exception as e:
+                    # A lost Redis connection fails the DELETE. The lease
+                    # lapses on its own, and the buffered metrics and the
+                    # lifecycle record still have to land (#2033).
+                    self._log_metric(
+                        self.metrics.log,
+                        "release_owner_error",
+                        error=str(e)[-300:],
+                    )
+                try:
+                    self.metrics.flush()
+                except Exception:
+                    # A full disk breaks the flush as well; the lifecycle
+                    # must still finish (#1949, #1953).
+                    pass
                 self.lifecycle.finish()
         elapsed = time.time() - self._start_time
         print(
@@ -555,12 +865,20 @@ class Conductor:
     async def _run_loop(self, duration_seconds, wave_size, wave_delay):
         """Startup waves, then the churn/rebalance/PBT main loop."""
         target = self.registry.max_agents
+        # No slots is track-only mode: nothing is supervised, so the loop
+        # must not spawn agents (#1950).
+        track_only = not self._slots
 
         print(f"[conductor] Starting up to {target} agents in waves of {wave_size}...")
         if self.structured_log is not None:
             self.structured_log.log("startup", target=target, wave_size=wave_size)
         await self._resume_live_entries()
-        needed = max(0, target - len(self.registry.alive_agents()))
+        # A resumed task may already be finished (a short lifetime, a
+        # one-step episode): reap before the wave counts capacity, or a
+        # healthy spawn is refused and then marked dead (#2055).
+        await self.supervisor.reap()
+        self._drop_finished_agents()
+        needed = 0 if track_only else max(0, target - len(self.registry.alive_agents()))
         wave_count = 0
         for delay in wave_startup(needed, wave_size, wave_delay):
             await self._wait_while_paused()
@@ -570,18 +888,32 @@ class Conductor:
             await self._wait_while_paused()
             if self.lifecycle.stopping:
                 break
-            agent_id = self.churn._spawn_one()
+            try:
+                agent_id = self.churn._spawn_one()
+            except RuntimeError as e:
+                # A peer filled the registry between the alive count and the
+                # register. Churn tolerates that; the startup wave must not
+                # abort the run for it (#2035).
+                print(f"[conductor] Startup wave stopped: {e}")
+                break
             entry = self.registry.get(agent_id)
             # Log + assign only for agents that actually started
             # (_maybe_start kills failed starts outright, #230).
             if entry and await self._maybe_start(agent_id):
-                self.metrics.log_agent_spawn(agent_id, entry.agent_type, entry.branch)
+                self._log_metric(
+                    self.metrics.log_agent_spawn,
+                    agent_id,
+                    entry.agent_type,
+                    entry.branch,
+                )
                 self.mixer.assign_one(agent_id)
             wave_count += 1
             if wave_count % wave_size == 0:
                 alive = len(self.registry.alive_agents())
                 print(f"[conductor] Wave complete: {alive}/{target} agents alive")
-                self.metrics.log_wave(wave_count // wave_size, wave_size, alive)
+                self._log_metric(
+                    self.metrics.log_wave, wave_count // wave_size, wave_size, alive
+                )
                 if self.structured_log is not None:
                     self.structured_log.log(
                         "wave",
@@ -599,22 +931,54 @@ class Conductor:
         rebalance_interval = 60.0  # seconds between rebalance checks
         last_rebalance = time.time()
         last_pbt = time.time()
+        retry_interval = 30.0  # how often peer-owned resume rows are retried
+        last_retry = time.time()
+        snapshot_interval = 300.0  # bounds what a hard kill can lose (#1826)
+        last_snapshot = time.time()
 
         while not self.lifecycle.stopping and time.time() < end_time:
             await asyncio.sleep(1.0)
+            now = time.time()
+            if now - last_snapshot >= snapshot_interval:
+                # Keep persisting while paused too: live tasks still record
+                # episodes into the registry. A transient disk error skips
+                # this snapshot instead of ending the run (#1867).
+                try:
+                    self.registry.save_snapshot()
+                except Exception as e:
+                    try:
+                        self.metrics.log("snapshot_error", error=str(e)[-300:])
+                    except Exception:
+                        pass
+                last_snapshot = now
             if self.lifecycle.paused:
                 continue
-            now = time.time()
-
-            # Churn: spawn new agents, kill expired ones
-            arrived = self.churn.tick(1.0)
-            for aid in arrived:
-                entry = self.registry.get(aid)
-                if entry and await self._maybe_start(aid):
-                    self.metrics.log_agent_spawn(aid, entry.agent_type, entry.branch)
-                    self.mixer.assign_one(aid)
+            # Reap before any start attempt: a just-expired task still counts
+            # against max_concurrent and would refuse a healthy spawn (#1954).
             await self.supervisor.reap()
             self._drop_finished_agents()
+            if not track_only and now - last_retry >= retry_interval:
+                try:
+                    await self._retry_unclaimed()
+                except Exception as e:
+                    self._log_metric(
+                        self.metrics.log, "resume_retry_error", error=str(e)[-300:]
+                    )
+                last_retry = now
+
+            if not track_only:
+                # Churn: spawn new agents, kill expired ones
+                arrived = self.churn.tick(1.0)
+                for aid in arrived:
+                    entry = self.registry.get(aid)
+                    if entry and await self._maybe_start(aid):
+                        self._log_metric(
+                            self.metrics.log_agent_spawn,
+                            aid,
+                            entry.agent_type,
+                            entry.branch,
+                        )
+                        self.mixer.assign_one(aid)
 
             if self._watcher is not None:
                 await self._reload_checkpoints()
@@ -623,9 +987,10 @@ class Conductor:
                 moves = self.mixer.rebalance()
                 if moves:
                     applied = await self._apply_moves(moves)
-                    self.metrics.log_rebalance(moves)
+                    self._log_metric(self.metrics.log_rebalance, moves)
                     if applied:
-                        self.metrics.log(
+                        self._log_metric(
+                            self.metrics.log,
                             "rebalance_applied",
                             moves=[
                                 {"agent": a, "from": f, "to": t} for a, f, t in applied
@@ -641,33 +1006,7 @@ class Conductor:
             if self.pbt is not None and now - last_pbt >= self._pbt_interval:
                 self.pbt.prune(e.agent_id for e in self.registry.alive_agents())
                 ops = self.pbt.step()
-                for op in ops:
-                    if op.get("weights_copied") and self._watcher is not None:
-                        # The exploit copy is this process's own write, not
-                        # an external change (#1350).
-                        copied = self.registry.get(op["loser"])
-                        if copied is not None and copied.checkpoint_path:
-                            self._watcher.note_write(copied.checkpoint_path)
-                    # Reload the loser's task so the copied weights +
-                    # hparams actually take effect at runtime (#228).
-                    restarted = await self.supervisor.restart_agent(
-                        op["loser"], hparams=op.get("hparams")
-                    )
-                    try:
-                        self.metrics.log(
-                            "pbt_reload",
-                            agent_id=op["loser"],
-                            restarted=restarted,
-                            session_id=self._pbt_session_id,
-                        )
-                        if self.structured_log is not None:
-                            self.structured_log.log(
-                                "pbt_reload",
-                                ids=[op["loser"]],
-                                restarted=restarted,
-                            )
-                    except Exception:
-                        pass
+                await self._apply_pbt_ops(ops)
                 if ops:
                     print(
                         f"[conductor] PBT: {len(ops)} exploit(s) "
@@ -687,7 +1026,7 @@ class Conductor:
                 last_pbt = now
 
             alive = len(self.registry.alive_agents())
-            if alive < target * 0.8:
+            if not track_only and alive < target * 0.8:
                 print(f"[conductor] Low agent count: {alive}/{target}")
 
     async def _wait_while_paused(self):
@@ -709,6 +1048,15 @@ class Conductor:
     def resume(self):
         """Leave a pause."""
         return self.lifecycle.resume()
+
+    def resume_baseline(self):
+        """Per-agent counters the population carried at construction.
+
+        A report of this run's own episodes (the soak) subtracts them, so a
+        resumed population does not attribute the previous run's work to
+        this one (#1879).
+        """
+        return dict(self._resume_baseline)
 
     def status(self):
         snap = self.registry.snapshot()
@@ -732,6 +1080,7 @@ class Conductor:
             "registry": snap,
             "by_type": by_type,
             "supervisor": self.supervisor.status(),
+            "supervisor_at_end": self.supervisor_at_end,
             "mixer": self.mixer.snapshot(),
             "pbt": self.pbt.snapshot() if self.pbt is not None else None,
         }

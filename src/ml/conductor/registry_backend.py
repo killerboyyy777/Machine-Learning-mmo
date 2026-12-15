@@ -16,6 +16,16 @@ REDIS_URL_ENV = "TEXTMMO_REDIS_URL"
 MEMORY_BACKENDS = ("", "memory", "inprocess", "in-process")
 
 
+class RegistryBusy(RuntimeError):
+    """A shared backend's lock is held by a peer, so retry on the next tick.
+
+    RuntimeError on purpose: churn and the startup wave already treat a full
+    registry as transient, and lock contention is the same "try later".
+    redis-py's LockError is a ValueError, which those guards would miss
+    (#2014).
+    """
+
+
 class RegistryBackend(ABC):
     """Surface the conductor stack needs from an agent registry.
 
@@ -89,6 +99,14 @@ class RegistryBackend(ABC):
     def save(self, path=None):
         """Persist the registry and its lineages."""
 
+    def save_snapshot(self):
+        """Persist the row table without the lineage copies.
+
+        Called while a run is live, so a kill that skips unwinding still
+        leaves a resumable population; the full save() runs at shutdown.
+        """
+        self.save()
+
     @abstractmethod
     def load(self, path=None):
         """Restore persisted state."""
@@ -108,6 +126,45 @@ class RegistryBackend(ABC):
     @abstractmethod
     def reset_state(self, mode="none"):
         """Wipe persisted state per the reset ladder."""
+
+    def claim_agent(self, agent_id, owner_id):
+        """Reserve a live row for this conductor; True when it may run it.
+
+        False means a peer holds the row (or it is gone), so starting it
+        here would charge the same agent twice. Only a backend shared
+        between conductors refuses; the default backend is single-process,
+        so every row is its own.
+        """
+        return True
+
+    # How often a conductor must renew its claims; None for a backend
+    # without a lease.
+    owner_refresh_interval = None
+
+    def refresh_owner(self, owner_id):
+        """Keep this conductor's claims alive (no-op without a lease)."""
+        return None
+
+    def release_owner(self, owner_id):
+        """Drop this conductor's claims so the next conductor resumes them."""
+        return None
+
+    def claimable_agents(self):
+        """Live ids whose recorded owner holds no lease (none by default)."""
+        return []
+
+    def owned_elsewhere(self, agent_id, owner_id):
+        """True when a peer conductor holds this row's lease (never here)."""
+        return False
+
+    def retire_orphans(self):
+        """Drop rows no live owner can resume; a fresh run starts without them.
+
+        Only a backend shared across processes keeps rows after their process
+        is gone. The default backend holds one process's rows, so there is
+        nothing to retire.
+        """
+        return []
 
 
 def create_registry_backend(base_dir, max_agents, backend=None):

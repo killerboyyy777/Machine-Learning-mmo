@@ -5,6 +5,8 @@ Uses a simple proportional controller: floors with higher average reward get
 more agents, floors with lower reward lose agents.
 """
 
+import math
+
 
 class Mixer:
     """Adaptive floor reallocation for dungeon-based agent distribution."""
@@ -43,9 +45,18 @@ class Mixer:
                 agents.remove(agent_id)
 
     def record_reward(self, floor_id, agent_id, reward):
-        """Record an episode reward for a specific floor."""
+        """Record an episode reward for a specific floor.
+
+        A non-finite reward is environment output, not a reason to end the
+        run at the next rebalance: drop it here (#1707)."""
+        try:
+            value = float(reward)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(value):
+            return
         if floor_id in self._floor_rewards:
-            self._floor_rewards[floor_id].append(reward)
+            self._floor_rewards[floor_id].append(value)
             if len(self._floor_rewards[floor_id]) > 100:
                 self._floor_rewards[floor_id] = self._floor_rewards[floor_id][-100:]
 

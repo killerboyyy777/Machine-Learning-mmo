@@ -94,16 +94,21 @@ def version_notes(saved, obs_size, n_actions, root=None):
     unchanged so their older provenance stays comparable. A non-dict
     version (foreign or hand-edited checkpoint) has no comparable
     fields, so it produces no notes instead of crashing."""
-    if not saved or not isinstance(saved, dict):
+    if not isinstance(saved, dict) or not saved:
         return []
     cur = checkpoint_version(obs_size, n_actions, root=root)
     notes = []
-    if saved.get("git_sha") != cur["git_sha"]:
-        notes.append(
-            f"git {str(saved.get('git_sha'))[:8]} " f"vs current {cur['git_sha'][:8]}"
-        )
-    if saved.get("config_hash") != cur["config_hash"]:
+    saved_git = saved.get("git_sha")
+    if not isinstance(saved_git, str) or saved_git != cur["git_sha"]:
+        notes.append(f"git {str(saved_git)[:8]} vs current {cur['git_sha'][:8]}")
+    saved_config = saved.get("config_hash")
+    if not isinstance(saved_config, str) or saved_config != cur["config_hash"]:
         notes.append("config differs")
-    if saved.get("world_hash") and saved["world_hash"] != cur["world_hash"]:
-        notes.append("world differs")
+    saved_world = saved.get("world_hash")
+    if saved_world is not None:
+        # Field values are as untrusted as the version itself.
+        if not isinstance(saved_world, str):
+            saved_world = str(saved_world)
+        if saved_world and saved_world != cur["world_hash"]:
+            notes.append("world differs")
     return notes

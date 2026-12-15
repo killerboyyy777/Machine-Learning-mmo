@@ -184,6 +184,17 @@ def test_intrinsic_and_rnd():
     print("INTRINSIC_RND_OK")
 
 
+def test_none_info_is_tolerated():
+    """A custom env or plugin may return info=None; the shaper's contract
+    (the `(info or {})` guard) must hold for the whole method (#1605)."""
+    shaper = TransitionShaper()
+    shaper.reset({"gold_raw": 10.0, "inv_names": []})
+    shaped = shaper.shape(_agent(), {"gold_raw": 5.0, "inv_names": []}, [], None)
+    assert shaped.market_pnl == 0.0, shaped
+    assert shaped.quest_reward == 0.0, shaped
+    print("NONE_INFO_OK")
+
+
 def test_reset_reseeds():
     shaper = TransitionShaper()
     shaper.prev_gold = 99.0
@@ -216,6 +227,7 @@ test_charm_loot()
 test_market_attribution()
 test_quest_targets()
 test_intrinsic_and_rnd()
+test_none_info_is_tolerated()
 test_reset_reseeds()
 test_one_owner_in_the_torch_stack()
 print("ALL_SHAPING_OK")

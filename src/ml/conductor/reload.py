@@ -13,6 +13,20 @@ _CHUNK = 1 << 20
 _SUFFIXES = (".pt", ".json")
 
 
+def canonical_path(path):
+    """One spelling for a path, whatever root spelling the caller used.
+
+    The watcher builds keys with os.path.join from the raw watch root, so a
+    root of ``C:/...`` or ``./...`` produced mixed keys that never matched
+    the normalized checkpoint paths from pathlib (#1976).
+
+    A junction root or a differently cased spelling names the same file,
+    so the path is resolved to its real target and case-folded too: two
+    spellings must never become two keys (#2031).
+    """
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
 def _hash_file(path):
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -43,7 +57,7 @@ class CheckpointWatcher:
                     continue
                 if not name.endswith(_SUFFIXES):
                     continue
-                path = os.path.join(root, name)
+                path = canonical_path(os.path.join(root, name))
                 try:
                     st = os.stat(path)
                     if not os.path.isfile(path):
@@ -62,6 +76,7 @@ class CheckpointWatcher:
         """
         if self._baseline is None:
             return
+        path = canonical_path(path)
         try:
             st = os.stat(path)
         except OSError:
@@ -77,7 +92,7 @@ class CheckpointWatcher:
         visible instead of waiting for another write (#1353).
         """
         if self._baseline is not None:
-            self._baseline.pop(path, None)
+            self._baseline.pop(canonical_path(path), None)
 
     def poll(self):
         now = time.monotonic()

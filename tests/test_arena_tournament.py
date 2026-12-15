@@ -196,7 +196,11 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
 
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(
-            {"version": t.STATE_VERSION, "tournaments": [{"id": 5, "season": 2}]},
+            {
+                "version": t.STATE_VERSION,
+                "league": t.new_state()["league"],
+                "tournaments": [{"id": 5, "season": 2}],
+            },
             handle,
         )
     numbered = t.load_state(path)
@@ -567,6 +571,74 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
     assert record.flush() is False, "a failed write must keep retrying"
     record.path = good_path
     assert record.flush() is True
+
+    # #1968: a torn write falls back to the previous copy instead of
+    # silently starting a new season, and the write is fsynced.
+    with open(path + ".1", encoding="utf-8") as handle:
+        backup_payload = json.load(handle)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write('{"version": 2, "league": {')
+    recovered = t.SeasonRecord(path=path, matches_per_season=8)
+    assert (
+        recovered.state["league"]["season_matches"]
+        == backup_payload["league"]["season_matches"]
+    )
+    synced = []
+    real_fsync = t.os.fsync
+    t.os.fsync = lambda fd: synced.append(fd) or real_fsync(fd)
+    try:
+        assert recovered.record(["A"], ["E"], 1)["saved"] is True
+    finally:
+        t.os.fsync = real_fsync
+    assert synced, "the season write was not fsynced"
+    with open(path + ".1", encoding="utf-8") as handle:
+        assert json.load(handle) == backup_payload, "the torn primary overwrote .1"
+    # A non-object file starts fresh instead of crashing the snapshot path.
+    junk_path = os.path.join(tmp, "junk.json")
+    with open(junk_path, "w", encoding="utf-8") as handle:
+        handle.write("[]")
+    assert t.SeasonRecord(path=junk_path).state["league"]["season"] == 1
+
+    # #2021: a version 2 record whose nested league is null or missing is
+    # torn, so the standings survive and the next save does not rotate the
+    # good backup away.
+    for drop in ("null", "missing"):
+        with open(path + ".1", encoding="utf-8") as handle:
+            backup_payload = json.load(handle)
+        torn = dict(backup_payload)
+        if drop == "null":
+            torn["league"] = None
+        else:
+            del torn["league"]
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(torn, handle)
+        recovered = t.SeasonRecord(path=path, matches_per_season=8)
+        assert (
+            recovered.state["league"]["season_matches"]
+            == backup_payload["league"]["season_matches"]
+        ), drop
+        assert recovered.record(["A"], ["E"], 1)["saved"] is True
+        with open(path + ".1", encoding="utf-8") as handle:
+            assert (
+                json.load(handle) == backup_payload
+            ), f"the torn league ({drop}) overwrote .1"
+    # #2045: a primary that parses to null or an empty object is torn too,
+    # so the standings in .1 survive and the next save keeps the backup.
+    for junk in ("null", "{}"):
+        with open(path + ".1", encoding="utf-8") as handle:
+            backup_payload = json.load(handle)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(junk)
+        recovered = t.SeasonRecord(path=path, matches_per_season=8)
+        assert (
+            recovered.state["league"]["season_matches"]
+            == backup_payload["league"]["season_matches"]
+        ), junk
+        assert recovered.record(["A"], ["E"], 1)["saved"] is True
+        with open(path + ".1", encoding="utf-8") as handle:
+            assert (
+                json.load(handle) == backup_payload
+            ), f"the empty primary ({junk}) overwrote .1"
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

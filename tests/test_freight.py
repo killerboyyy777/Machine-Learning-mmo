@@ -443,6 +443,35 @@ assert ITEM in real.inventory, real.inventory
 assert real.gold == 100, real.gold
 print("PLAYER_NAMESAKE_CANCEL_OK")
 
+# --- #1717: an expired carried contract goes to the real hauler, not a namesake
+_reset()
+poster = _player("Poster", ORIGIN, 100, [ITEM], pid=914)
+lookalike = _player("Malice", ORIGIN, 50, [], pid=915)
+hauler = _player("Alice", ORIGIN, 50, [], pid=916)
+for p in (poster, lookalike, hauler):
+    srv.players[p.id] = p
+    srv.add_member(p)
+try:
+    _run(poster, action="post", destination=DEST, fee=10, items=[ITEM])
+    rec = _only_contract()
+    _run(hauler, action="accept", id=rec["id"])
+    assert rec["state"] == "carried", rec["state"]
+    hauler.room = DEST
+    for rid in (ORIGIN, DEST):
+        for iid in list(srv._ground_items(rid)):
+            srv._remove_ground(rid, iid)
+    rec["expires_at"] = time.time() - 1
+    srv._freight_station_at = time.time()
+    srv.prune_freight(time.time())
+    assert rec["state"] == "lost", rec["state"]
+    assert ITEM not in srv._ground_items(ORIGIN), srv._ground_items(ORIGIN)
+    assert ITEM in srv._ground_items(DEST), srv._ground_items(DEST)
+finally:
+    for p in (poster, lookalike, hauler):
+        srv.remove_member(p)
+        srv.players.pop(p.id, None)
+print("CARRIED_EXPIRY_EXACT_HAULER_OK")
+
 # --- expired contracts are refused until the prune settles them ---------------
 # #906: accept and deliver checked only state, so a contract past its expiry
 # could still be acted on during the prune window.
@@ -764,7 +793,9 @@ def _loader_keeps_newest_rows():
         cap = srv.FREIGHT_MAX_CONTRACTS
         rows = [dict(template, id=row_id) for row_id in range(1, cap + 2)]
         loaded, recovery = srv._decode_freight({"contracts": rows}, "trim-test", None)
-        assert recovery is None, recovery
+        # The trimmed row still holds escrow, so it is journaled rather than
+        # silently discarded (#1713); the payload keeps the newest rows.
+        assert isinstance(recovery, srv.durable_state.Recovery), recovery
         assert len(loaded) == cap, len(loaded)
         assert 1 not in loaded, min(loaded)  # the oldest row is trimmed
         assert cap + 1 in loaded, loaded.get(cap + 1)  # the newest row stays
@@ -782,7 +813,45 @@ def _loader_keeps_newest_rows():
         srv._freight_dirty = dirty
 
 
+def _recovery_keeps_large_escrow():
+    # #1964: a fee up to FREIGHT_MAX_GOLD is legitimate and must be refunded.
+    for fee in (999, 1000, 1001, 5000):
+        row = {
+            "fee": fee,
+            "deposit": max(1, fee * srv.FREIGHT_DEPOSIT_PCT // 100),
+            "bonus": 0,
+            "refund": 0,
+        }
+        money = srv._freight_recovery_money(row)
+        assert money["fee"] == fee, (fee, money)
+        assert money["deposit"] == row["deposit"], (fee, money)
+    # A lost contract refunds fee + deposit + bonus, past one field's bound.
+    rich = {"fee": 100000, "deposit": 25000, "bonus": 100000, "refund": 225000}
+    money = srv._freight_recovery_money(rich)
+    assert money["refund"] == 225000, money
+    # A row whose deposit does not match its fee still recovers nothing.
+    assert srv._freight_recovery_money({"fee": 5000, "deposit": 1}) == {
+        "fee": 0,
+        "deposit": 0,
+        "bonus": 0,
+        "refund": 0,
+    }
+    # A non-numeric refund is untrusted but still yields every key, or
+    # _recover_freight_row would raise KeyError on a terminal row.
+    for forged in (None, "forged", True, 10**400):
+        money = srv._freight_recovery_money(
+            {"fee": 20, "deposit": 5, "bonus": 0, "refund": forged}
+        )
+        assert set(money) == {"fee", "deposit", "bonus", "refund"}, (forged, money)
+        if forged == 10**400:
+            assert money["fee"] == 20 and money["refund"] == 25, money
+        else:
+            assert money["fee"] == 0, (forged, money)
+    print("FREIGHT_RECOVERY_ESCROW_OK")
+
+
 _gathered_marker_reserved()
 _loader_keeps_newest_rows()
+_recovery_keeps_large_escrow()
 
 print("FREIGHT_CONSERVATION_OK")

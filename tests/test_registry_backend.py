@@ -7,11 +7,13 @@ and the Redis backend against a fake client. The optional redis package and
 a Redis server are never needed or contacted.
 """
 
+import asyncio
 import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import types
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -64,15 +66,74 @@ def expect_raises(error, call):
 class FakeLock:
     def __init__(self):
         self.held = False
+        self.timeout = 10
+        self.extends = 0
 
-    def __enter__(self):
+    def acquire(self, blocking=True, blocking_timeout=None):
         if self.held:
             raise AssertionError("reentrant lock")
         self.held = True
+        return True
+
+    def release(self):
+        self.held = False
+
+    def extend(self, additional_time, replace_ttl=False):
+        self.extends += 1
+        return True
+
+    def __enter__(self):
+        self.acquire()
         return self
 
     def __exit__(self, *exc):
-        self.held = False
+        self.release()
+        return False
+
+
+class LockError(Exception):
+    """Same name as redis-py's LockError, which the backend matches by name."""
+
+
+class BlockingLock(FakeLock):
+    """Lock that refuses while a peer owns it, like redis-py with a timeout."""
+
+    def __init__(self):
+        super().__init__()
+        self.owner = None
+
+    def acquire(self, blocking=True, blocking_timeout=None):
+        if self.owner is not None:
+            return False
+        self.owner = object()
+        return True
+
+    def release(self):
+        self.owner = None
+
+    def __enter__(self):
+        if self.acquire():
+            return self
+        raise LockError("Unable to acquire lock within the time specified")
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+class LimitedLock(BlockingLock):
+    """Lock that grants at most `limit` acquisitions until the limit moves."""
+
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+        self.grants = 0
+
+    def acquire(self, blocking=True, blocking_timeout=None):
+        if self.owner is None and self.grants < self.limit:
+            self.grants += 1
+            self.owner = object()
+            return True
         return False
 
 
@@ -83,9 +144,20 @@ class FakeRedis:
         self.hashes = {}
         self.lists = {}
         self.locks = {}
+        self.strings = {}
 
     def lock(self, name, **kwargs):
+        self.lock_kwargs = kwargs
         return self.locks.setdefault(name, FakeLock())
+
+    def set(self, name, value, ex=None, xx=False):
+        if xx and name not in self.strings:
+            return None
+        self.strings[name] = value
+        return True
+
+    def exists(self, name):
+        return 1 if name in self.strings else 0
 
     def hget(self, name, key):
         return self.hashes.get(name, {}).get(key)
@@ -122,9 +194,10 @@ class FakeRedis:
         return before - len(bucket)
 
     def delete(self, name):
+        strings = 1 if self.strings.pop(name, None) is not None else 0
         hashes = len(self.hashes.pop(name, {}))
         lists = len(self.lists.pop(name, []))
-        return hashes + lists
+        return strings + hashes + lists
 
 
 def test_default_path(tmp):
@@ -284,6 +357,27 @@ def test_redis_backend_with_fake(tmp):
     assert p2.get("s2").character == "role_1"
     assert len(p2.alive_agents()) == 2
 
+    # #1742: a crafted row already in Redis never steers a write outside
+    # the registry root, and the explicit opt-in keeps an external path.
+    victim = os.path.join(tmp, "victim.txt")
+    with open(victim, "w") as f:
+        f.write("keep me")
+    row = p2._row_or_none("s2")
+    row["checkpoint"] = victim
+    p2._put("s2", row)
+    assert p2.get("s2").checkpoint_path is None
+    assert all(
+        e.checkpoint_path is None for e in p2.alive_agents() if e.agent_id == "s2"
+    )
+    opted = RedisRegistry(
+        os.path.join(tmp, "redis-opt"),
+        max_agents=2,
+        client=FakeRedis(),
+        allow_external_checkpoints=True,
+    )
+    opted.register("o1", "linear", checkpoint=victim)
+    assert opted.get("o1").checkpoint_path == victim
+
     removed = backend.remove("a3")
     assert removed is not None and removed.alive is False
     assert backend.get("a3") is None
@@ -363,11 +457,30 @@ def test_backends_share_persistence_policy(tmp):
     for snapshot in snapshots:
         for agent in snapshot["agents"]:
             agent["checkpoint"] = "<ckpt>"
+            # Wall-clock spawn time differs between the two backends.
+            agent["created_at"] = "<ts>"
     assert snapshots[0] == snapshots[1], snapshots
     assert goals == [{"w_score": 1.0}, {"w_score": 1.0}], goals
     assert parents == ["root", "root"], parents
     assert copies == ["weights", "weights"], copies
     print("SHARED_PERSISTENCE_OK")
+
+
+def test_lineage_parent_id_round_trips_unicode(tmp):
+    """#2030: a parent id outside the locale encoding stays exact on disk."""
+    parent = "parent\u4e2d"
+    for backend in _both_backends(tmp):
+        backend.register("a", "linear", parent_id=parent)
+        backend.save()
+        lineage = os.path.join(backend.base_dir, "lineages", "a")
+        with open(os.path.join(lineage, "parent_id"), "rb") as f:
+            assert f.read() == parent.encode("utf-8")
+        assert backend.load_lineage("a")["parent_id"] == parent
+        # A record written in the old locale encoding keeps its bytes.
+        with open(os.path.join(lineage, "parent_id"), "wb") as f:
+            f.write(b"legacy\xe9")
+        assert backend.load_lineage("a")["parent_id"] == "legacy\udce9"
+    print("LINEAGE_PARENT_UTF8_OK")
 
 
 def test_redis_load_validates_rows(tmp):
@@ -430,6 +543,19 @@ def test_redis_url_uses_shared_constant(tmp):
     print("REDIS_URL_CONSTANT_OK")
 
 
+def test_created_at_round_trips(tmp):
+    """A reloaded row keeps its incarnation stamp (#2053)."""
+    from ml.conductor.registry import Registry
+
+    registry = Registry(tmp)
+    stamp = registry.register("a", "linear").created_at
+    registry.save()
+    reloaded = Registry(tmp)
+    reloaded.load()
+    assert reloaded.get("a").created_at == stamp
+    print("CREATED_AT_ROUND_TRIP_OK")
+
+
 def test_redis_torn_rows_are_skipped(tmp):
     """A valid-JSON row with torn fields must not raise from read paths (#1179)."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -470,6 +596,160 @@ def test_redis_torn_rows_are_skipped(tmp):
     snap = backend.snapshot()
     assert snap["total"] == 1 and snap["agents"][0]["agent_id"] == "good"
     print("REDIS_TORN_ROWS_OK")
+
+
+def test_redis_history_is_capped(tmp):
+    """#1765: the shared hash retires dead rows like the file backend."""
+    from ml.conductor import registry as registry_mod
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=3, client=client)
+    cap = registry_mod.REGISTRY_HISTORY_CAP
+    try:
+        registry_mod.REGISTRY_HISTORY_CAP = 5
+        backend.register("live", "linear")
+        for cycle in range(4):
+            for i in range(2):
+                backend.register(f"a{cycle}_{i}", "linear")
+                backend.mark_dead(f"a{cycle}_{i}")
+    finally:
+        registry_mod.REGISTRY_HISTORY_CAP = cap
+    order = client.lrange(backend._order_key, 0, -1)
+    assert len(order) == 5, order
+    assert "live" in order, order
+    assert "a0_0" not in order and "a1_1" not in order, order
+    assert "a2_0" in order and "a3_1" in order, order
+    assert len(client.hashes[backend._agents_key]) == 5
+    snap = backend.snapshot()
+    assert snap["total"] == 5 and snap["alive"] == 1, snap
+    print("REDIS_HISTORY_CAP_OK")
+
+
+def test_redis_history_retires_invalid_live_row(tmp):
+    """#2051: a row that cannot decode is retired past the cap, not kept."""
+    from ml.conductor import registry as registry_mod
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    cap = registry_mod.REGISTRY_HISTORY_CAP
+    try:
+        registry_mod.REGISTRY_HISTORY_CAP = 3
+        client.hset(
+            backend._agents_key,
+            "torn",
+            json.dumps({"agent_id": "torn", "agent_type": 123, "alive": True}),
+        )
+        client.rpush(backend._order_key, "torn")
+        for i in range(5):
+            backend.register(f"d{i}", "linear")
+            backend.mark_dead(f"d{i}")
+        assert "torn" not in client.hgetall(backend._agents_key)
+        entry = backend.register("torn", "linear")
+        assert entry is not None and entry.agent_id == "torn", entry
+    finally:
+        registry_mod.REGISTRY_HISTORY_CAP = cap
+    print("REDIS_HISTORY_TORN_OK")
+
+
+def test_redis_load_replaces_torn_row(tmp):
+    """#1813: a torn row must not mask the snapshot's good copy."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    torn = {"agent_id": "a", "agent_type": 123, "episodes": 1, "total_reward": 1.0}
+    client.hset(backend._agents_key, "a", json.dumps(torn))
+    client.rpush(backend._order_key, "a")
+    good = {
+        "agent_id": "a",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 7,
+        "total_reward": 9.0,
+        "alive": True,
+    }
+    path = os.path.join(tmp, "snapshot.json")
+    with open(path, "w") as f:
+        json.dump({"agents": [good]}, f)
+    backend.load(path)
+    entry = backend.get("a")
+    assert entry is not None and entry.episodes == 7, entry
+    assert client.lrange(backend._order_key, 0, -1) == ["a"]
+    print("REDIS_TORN_SNAPSHOT_OK")
+
+
+def test_redis_mutations_skip_torn_rows(tmp):
+    """#1813, #1942: mutations skip a torn row the way reads do."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    client.hset(backend._agents_key, "bad-shape", json.dumps([1, 2, 3]))
+    results = (
+        backend.record_episode("bad-shape", 1.0),
+        backend.mark_dead("bad-shape"),
+        backend.promote("bad-shape"),
+        backend.demote("bad-shape"),
+        backend.set_agent_type("bad-shape", "torch"),
+        backend.remove("bad-shape"),
+    )
+    assert results == (None, None, False, False, None, None), results
+    assert client.hget(backend._agents_key, "bad-shape") is not None
+
+    torn = {
+        "agent_id": "torn",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": "5",
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    client.hset(backend._agents_key, "torn", json.dumps(torn))
+    assert backend.record_episode("torn", 1.0) is None
+    assert json.loads(client.hget(backend._agents_key, "torn"))["episodes"] == "5"
+
+    junk = {"agent_id": "junk", "agent_type": "linear", "owner": ["owner-1"]}
+    client.hset(backend._agents_key, "junk", json.dumps(junk))
+    assert backend.claim_agent("junk", "owner-1") is False
+    assert "junk" not in backend.claimable_agents()
+    assert json.loads(client.hget(backend._agents_key, "junk"))["owner"] == ["owner-1"]
+    print("REDIS_TORN_MUTATIONS_OK")
+
+
+def test_redis_deeply_nested_rows_are_skipped(tmp):
+    """#1939: a deeply nested hash value is a torn row, not a crash."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    client.hset(backend._agents_key, "deep", "[" * 200000)
+    assert backend._rows() == {}
+    assert backend._row_or_none("deep") is None
+    assert backend.alive_agents() == []
+    print("REDIS_DEEPLY_NESTED_OK")
+
+
+def test_redis_order_has_no_duplicates(tmp):
+    """#1814: a stale order entry must not list one agent twice."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    backend.register("a", "linear")
+    client.hdel(backend._agents_key, "a")  # crash between hdel and lrem
+    backend.register("a", "linear")
+    assert client.lrange(backend._order_key, 0, -1) == ["a"]
+    snap = backend.snapshot()
+    assert snap["total"] == 1 and snap["alive"] == 1, snap
+    path = os.path.join(tmp, "snap.json")
+    backend.save(path)
+    with open(path) as f:
+        assert [row["agent_id"] for row in json.load(f)["agents"]] == ["a"]
+    print("REDIS_ORDER_UNIQUE_OK")
 
 
 def test_redis_uses_shared_row_decoder(tmp):
@@ -540,6 +820,147 @@ def test_redis_save_skips_non_dict_rows(tmp):
     assert [a["agent_id"] for a in data["agents"]] == ["good"], data
     assert backend.get("good") is not None
     print("REDIS_SAVE_NON_DICT_OK")
+
+
+def test_redis_save_renews_the_lock(tmp):
+    """#1974: a save longer than the lock TTL keeps its critical section."""
+    import time as _time
+    from ml.conductor.redis_registry import RedisRegistry
+
+    class ExpiringLock:
+        """Lock whose hold lapses after its timeout unless extended.
+
+        ``token_shared`` mirrors redis-py's ``thread_local``: with the
+        default a token is visible only to the thread that acquired, so an
+        extend from the renewer thread must fail like the real library.
+        """
+
+        def __init__(self, timeout, token_shared, lose=False):
+            self.timeout = timeout
+            self.token_shared = token_shared
+            self.lose = lose
+            self.expires = 0.0
+            self.owner = None
+            self.owner_thread = None
+            self.extends = 0
+            self._mu = threading.Lock()
+
+        def acquire(self, blocking=True, blocking_timeout=None):
+            deadline = _time.monotonic() + (
+                blocking_timeout if blocking_timeout is not None else 1.0
+            )
+            while True:
+                now = _time.monotonic()
+                with self._mu:
+                    if self.owner is None or self.expires <= now:
+                        self.owner = object()
+                        self.owner_thread = threading.current_thread()
+                        self.expires = now + self.timeout
+                        return True
+                if _time.monotonic() >= deadline:
+                    return False
+                _time.sleep(0.01)
+
+        def extend(self, additional_time, replace_ttl=False):
+            with self._mu:
+                if self.owner is None:
+                    raise AssertionError("extended an unheld lock")
+                if (
+                    not self.token_shared
+                    and threading.current_thread() is not self.owner_thread
+                ):
+                    raise RuntimeError("lock token is thread local")
+                if self.lose:
+                    raise LockNotOwnedError("lock was lost")
+                self.extends += 1
+                self.expires = _time.monotonic() + additional_time
+                return True
+
+        def release(self):
+            with self._mu:
+                self.owner = None
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+            return False
+
+    class LockNotOwnedError(Exception):
+        pass
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=3, client=client)
+    backend._lock()  # real construction, recorded by the fake client
+    shared = client.lock_kwargs.get("thread_local") is False
+    lock = ExpiringLock(timeout=0.3, token_shared=shared)
+    backend._lock = lambda: lock
+    backend.register("a", "linear")
+    real_save_lineage = backend._store.save_lineage
+
+    def slow_save_lineage(*args, **kwargs):
+        _time.sleep(1.0)
+        return real_save_lineage(*args, **kwargs)
+
+    backend._store.save_lineage = slow_save_lineage
+    saver = threading.Thread(target=backend.save)
+    saver.start()
+    _time.sleep(0.5)  # past the lock's TTL unless the save renewed it
+    started = _time.monotonic()
+    backend.register("b", "linear")
+    waited = _time.monotonic() - started
+    saver.join()
+    assert lock.extends >= 1, lock.extends
+    assert waited >= 0.3, waited
+
+    # A lock a peer took over is reported, not ignored.
+    lost = ExpiringLock(timeout=0.3, token_shared=True, lose=True)
+    backend._lock = lambda: lost
+    try:
+        backend.save()
+    except RuntimeError as exc:
+        assert "lost" in str(exc), exc
+    else:
+        raise AssertionError("a lost lock did not surface")
+    print("REDIS_LOCK_RENEWED_OK")
+
+
+def test_legacy_reward_overflow_is_rejected_at_load(tmp):
+    """#1975: a reconstruction that overflows must not persist Infinity."""
+    from ml.conductor.registry import Registry
+
+    base = os.path.join(tmp, "registry")
+    os.makedirs(base)
+    path = os.path.join(base, "registry.json")
+    row = {
+        "agent_id": "legacy",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 10,
+        "mean_reward": 1e308,
+        "alive": True,
+    }
+    with open(path, "w") as f:
+        json.dump({"agents": [row]}, f)
+    reg = Registry(base, max_agents=3)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        reg.load()
+    assert reg.get("legacy") is None
+    assert "skipping malformed" in out.getvalue(), out.getvalue()
+    reg.save()
+    with open(path) as f:
+        raw = f.read()
+    assert "Infinity" not in raw, raw
+    again = Registry(base, max_agents=3)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        again.load()
+    assert out.getvalue().strip() == "", out.getvalue()
+    print("LEGACY_REWARD_OVERFLOW_OK")
 
 
 def test_redis_capacity_count_tolerates_non_dict_row(tmp):
@@ -785,6 +1206,32 @@ def test_checkpoint_traversal_stays_inside(tmp):
     print("CHECKPOINT_TRAVERSAL_OK")
 
 
+def test_redis_reset_cell_removes_snapshot_checkpoints(tmp):
+    """--reset cell forgets weights only the snapshot still references (#1878)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    base = os.path.join(tmp, "snapshot-reset")
+    ckpt = os.path.join(base, "keep", "checkpoint.pt")
+    os.makedirs(os.path.dirname(ckpt))
+    with open(ckpt, "w") as f:
+        f.write("weights")
+    row = {
+        "agent_id": "keep",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": ckpt,
+        "episodes": 1,
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    with open(os.path.join(base, "registry.json"), "w") as f:
+        json.dump({"agents": [row]}, f)
+    backend = RedisRegistry(base, max_agents=2, client=FakeRedis())
+    assert ckpt in backend.reset_state("cell")
+    assert not os.path.isfile(ckpt)
+    print("REDIS_RESET_CELL_SNAPSHOT_OK")
+
+
 def test_file_backend_skips_non_finite_rows(tmp):
     """Inf and NaN fields are skipped before save can write invalid JSON (#1274)."""
     path = os.path.join(tmp, "registry.json")
@@ -928,6 +1375,240 @@ def test_redis_lineage_stays_inside(tmp):
     print("REDIS_LINEAGE_CONTAINMENT_OK")
 
 
+def test_lineage_copy_is_atomic(tmp):
+    """#1810: a torn copy cannot replace the last good lineage checkpoint."""
+    from ml.conductor import registry_store as store_mod
+
+    reg = Registry(os.path.join(tmp, "registry"), max_agents=5)
+    entry = reg.register("a", "linear", goal={"w_score": 1.0})
+    os.makedirs(os.path.dirname(entry.checkpoint_path), exist_ok=True)
+    with open(entry.checkpoint_path, "wb") as f:
+        f.write(b"v1-weights")
+    reg.save()
+    assert open(reg.load_lineage("a")["ckpt"], "rb").read() == b"v1-weights"
+
+    with open(entry.checkpoint_path, "wb") as f:
+        f.write(b"v2-weights-long")
+    real_copy = store_mod.shutil.copyfile
+
+    def torn_copy(src, dst):
+        with open(dst, "wb") as handle:
+            handle.write(b"v2")
+        raise OSError("simulated crash during copy")
+
+    store_mod.shutil.copyfile = torn_copy
+    try:
+        expect_raises(OSError, reg.save)
+    finally:
+        store_mod.shutil.copyfile = real_copy
+    lineage = reg.load_lineage("a")
+    assert open(lineage["ckpt"], "rb").read() == b"v1-weights"
+    leftovers = [
+        name
+        for name in os.listdir(os.path.dirname(lineage["ckpt"]))
+        if name.endswith(".tmp")
+    ]
+    assert leftovers == [], leftovers
+
+    os.remove(entry.checkpoint_path)
+    reg.save()
+    assert reg.load_lineage("a")["ckpt"] is None, "stale lineage copy kept"
+    print("LINEAGE_ATOMIC_OK")
+
+
+def test_concurrent_snapshot_saves_keep_one_snapshot(tmp):
+    """Two savers must not share one temp file and mix registry.json (#1875)."""
+    from ml.conductor import registry_store as store_mod
+
+    store = store_mod.RegistryStore(tmp)
+    path = os.path.join(tmp, "registry.json")
+    snap_a = {"total": 1, "alive": 1, "agents": [{"agent_id": "a" * 32}]}
+    snap_b = {"total": 1, "alive": 1, "agents": [{"agent_id": "b" * 32}]}
+    real_dump = store_mod.json.dump
+    barrier = threading.Barrier(2, timeout=10)
+    temp_names = []
+    errors = []
+
+    def recording_dump(obj, f, **kwargs):
+        # Both writers are inside their dump, so both files are open.
+        temp_names.append(str(f.name))
+        barrier.wait()
+        real_dump(obj, f, **kwargs)
+
+    def saver(snapshot, name):
+        try:
+            store.write_snapshot(snapshot)
+        except Exception as exc:  # the losing shared replace raises on Windows
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+
+    store_mod.json.dump = recording_dump
+    real_replace = store_mod.os.replace
+    replace_lock = threading.Lock()
+
+    def locked_replace(src, dst):
+        # The registry lock serializes saves in production; the test only
+        # probes the temp name, so keep the destination replace serialized.
+        with replace_lock:
+            real_replace(src, dst)
+
+    store_mod.os.replace = locked_replace
+    try:
+        threads = [
+            threading.Thread(target=saver, args=(snap_a, "A")),
+            threading.Thread(target=saver, args=(snap_b, "B")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        store_mod.json.dump = real_dump
+        store_mod.os.replace = real_replace
+
+    assert len(temp_names) == 2, temp_names
+    assert len(set(temp_names)) == 2, temp_names
+    assert errors == [], errors
+    with open(path, encoding="utf-8") as f:
+        final = json.load(f)
+    assert final in (snap_a, snap_b), final
+    print("CONCURRENT_SNAPSHOT_OK")
+
+
+def test_windows_device_names_are_rejected(tmp):
+    """#1811, #2029: device names, aliases and over-long ids are not safe."""
+    from ml.conductor.registry_store import is_safe_agent_id
+
+    for bad in (
+        "con",
+        "CON",
+        "aux",
+        "nul",
+        "com1",
+        "lpt9",
+        # Windows reserves the superscript device forms too (#2029).
+        "COM\u00b9",
+        "com\u00b2.txt",
+        "LPT\u00b3",
+        "con.txt",
+        "a.",
+        "a ",
+        "a..",
+        # The lineage dir nests temp files named after the id (#2029).
+        "x" * 300,
+        # Windows counts UTF-16 units, so 128 astral chars are 256 units.
+        "\U0001F600" * 128,
+    ):
+        assert not is_safe_agent_id(bad), bad
+    for good in ("a", "con1", "console", "agent_1", "com10", "x" * 128, "\u4e2d" * 128):
+        assert is_safe_agent_id(good), good
+
+    base = os.path.join(tmp, "device")
+    os.makedirs(base)
+    row = {
+        "agent_id": "con",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 1,
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    keeper = dict(row, agent_id="keeper")
+    with open(os.path.join(base, "registry.json"), "w") as f:
+        json.dump({"agents": [row, keeper]}, f)
+    reg = Registry(base, max_agents=5)
+    reg.load()
+    assert [entry.agent_id for entry in reg.alive_agents()] == ["keeper"]
+    reg.save()
+
+    reg2 = Registry(os.path.join(tmp, "alias"), max_agents=5)
+    reg2.register("a", "linear", goal={"w_score": 1.0})
+    expect_raises(ValueError, lambda: reg2.register("a.", "linear"))
+    print("WINDOWS_DEVICE_NAMES_OK")
+
+
+def test_windows_invalid_characters_are_rejected(tmp):
+    """#1940: characters Windows refuses in a name are not safe ids."""
+    from ml.conductor.registry_store import is_safe_agent_id
+
+    for bad in ("a*b", "a?b", "a<b", "a>b", "a|b", 'a"b', "a\x01b", "a\tb"):
+        assert not is_safe_agent_id(bad), repr(bad)
+    for good in ("a b", "a-b", "a_b", "a.b", "agent_1"):
+        assert is_safe_agent_id(good), good
+
+    reg = Registry(os.path.join(tmp, "chars"), max_agents=5)
+    expect_raises(ValueError, lambda: reg.register("a*b", "linear"))
+    print("WINDOWS_INVALID_CHARS_OK")
+
+
+def test_registry_reserved_ids_are_rejected(tmp):
+    """#1943: an id may not name the snapshot file or the lineage root."""
+    from ml.conductor.registry_store import is_safe_agent_id
+
+    for bad in ("registry.json", "REGISTRY.JSON", "lineages"):
+        assert not is_safe_agent_id(bad), bad
+    reg = Registry(os.path.join(tmp, "reserved"), max_agents=5)
+    for bad in ("registry.json", "lineages"):
+        expect_raises(ValueError, lambda bad=bad: reg.register(bad, "linear"))
+    reg.register("keep", "linear")
+    reg.save()
+    assert reg.get("keep") is not None
+    print("REGISTRY_RESERVED_IDS_OK")
+
+
+def test_case_variant_ids_are_rejected(tmp):
+    """#1941: ids that differ only by case would share one lineage dir."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    base = os.path.join(tmp, "case")
+    reg = Registry(base, max_agents=5)
+    reg.register("agent_x", "linear", parent_id="parent_a")
+    expect_raises(
+        ValueError, lambda: reg.register("AGENT_X", "linear", parent_id="parent_b")
+    )
+    reg.save_lineage("agent_x")
+    assert reg.load_lineage("agent_x")["parent_id"] == "parent_a"
+
+    row = {
+        "agent_id": "AGENT_X",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 1,
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    path = os.path.join(base, "registry.json")
+    with open(path, "w") as f:
+        json.dump({"agents": [dict(row, agent_id="agent_x"), row]}, f)
+    again = Registry(base, max_agents=5)
+    with redirect_stdout(io.StringIO()) as out:
+        again.load(path)
+    assert "differs only by case" in out.getvalue(), out.getvalue()
+    assert again.snapshot()["total"] == 1
+
+    client = FakeRedis()
+    shared = RedisRegistry(os.path.join(tmp, "redis-case"), max_agents=5, client=client)
+    shared.register("agent_y", "linear")
+    expect_raises(ValueError, lambda: shared.register("AGENT_Y", "linear"))
+
+    snap = os.path.join(tmp, "redis-snapshot.json")
+    with open(snap, "w") as f:
+        json.dump(
+            {"agents": [dict(row, agent_id="agent_y"), dict(row, agent_id="AGENT_Y")]},
+            f,
+        )
+    empty = RedisRegistry(
+        os.path.join(tmp, "redis-load"), max_agents=5, client=FakeRedis()
+    )
+    with redirect_stdout(io.StringIO()) as out:
+        empty.load(snap)
+    assert "differs only by case" in out.getvalue(), out.getvalue()
+    assert [e.agent_id for e in empty.alive_agents()] == ["agent_y"]
+    assert empty._client.lrange(empty._order_key, 0, -1) == ["agent_y"]
+    print("CASE_VARIANT_IDS_OK")
+
+
 def _reset_shapes():
     """Registry shapes that used to crash reset_state before load (#1277)."""
     return (
@@ -1024,6 +1705,449 @@ def test_conductor_reset_survives_torn_registry(tmp):
     print("CONDUCTOR_RESET_TORN_OK")
 
 
+def _runner():
+    class _Env:
+        def __init__(self):
+            self._n = 0
+
+        async def reset(self):
+            await asyncio.sleep(0)
+            self._n = 0
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            self._n += 1
+            return {"obs": self._n}, 1.0, True, {}
+
+        async def close(self):
+            pass
+
+    return {
+        "env_factory": lambda aid: _Env(),
+        "policy_fn": lambda obs, aid: 0,
+        "weight": 1,
+    }
+
+
+def test_shared_registry_resume_is_owned(tmp):
+    """A second conductor must not run a peer's live agents (#1807)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        first = RedisRegistry(os.path.join(tmp, "shared"), max_agents=4, client=client)
+        second = RedisRegistry(os.path.join(tmp, "shared"), max_agents=4, client=client)
+        cond1 = Conductor(
+            tmp,
+            max_agents=4,
+            arrivals_per_minute=0,
+            mean_lifetime_episodes=10**9,
+            runners=[_runner()],
+            registry_backend=first,
+            resume=False,
+        )
+        aid = cond1.churn._spawn_one()
+        assert await cond1._maybe_start(aid) is True
+        assert aid in cond1.supervisor._tasks
+
+        cond2 = Conductor(
+            tmp,
+            max_agents=4,
+            arrivals_per_minute=0,
+            mean_lifetime_episodes=10**9,
+            runners=[_runner()],
+            registry_backend=second,
+        )
+        assert aid in cond2._pending_resume
+        await cond2._resume_live_entries()
+        assert aid not in cond2.supervisor._tasks
+        assert cond2._unclaimed == [aid]
+
+        # The owner crashes: its task is gone and its lease lapses.
+        await cond1.supervisor.stop_agent(aid)
+        client.delete(first._owner_key(cond1._owner_id))
+        await cond2._retry_unclaimed()
+        assert aid in cond2.supervisor._tasks
+        assert cond2._unclaimed == []
+
+        # A row a peer creates after cond2 started is found by the scan and
+        # adopted once that peer is gone.
+        late = cond1.churn._spawn_one()
+        assert await cond1._maybe_start(late) is True
+        await cond1.supervisor.stop_agent(late)
+        client.delete(first._owner_key(cond1._owner_id))
+        await cond2._retry_unclaimed()
+        assert late in cond2.supervisor._tasks
+
+        await cond1.supervisor.stop_all()
+        await cond2.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("SHARED_REGISTRY_RESUME_OWNED_OK")
+
+
+def test_owner_lease(tmp):
+    """One live lease per row; a lapsed lease frees it for a peer (#1807)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    first = RedisRegistry(os.path.join(tmp, "lease"), max_agents=2, client=client)
+    second = RedisRegistry(os.path.join(tmp, "lease"), max_agents=2, client=client)
+    first.register("a", "linear")
+    assert first.claim_agent("a", "owner-1") is True
+    assert second.claim_agent("a", "owner-2") is False
+    assert first.refresh_owner("owner-1") is True
+    assert second.claim_agent("a", "owner-2") is False
+    client.delete(first._owner_key("owner-1"))
+    assert first.refresh_owner("owner-1") is False
+    assert second.claim_agent("a", "owner-2") is True
+    assert first.claim_agent("a", "owner-1") is False
+    second.release_owner("owner-2")
+    assert first.claim_agent("a", "owner-1") is True
+    print("OWNER_LEASE_OK")
+
+
+def test_ownerless_live_row_is_claimable(tmp):
+    """A live row nobody owns is adopted by a running peer (#1869)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(os.path.join(tmp, "ownerless"), max_agents=1, client=client)
+    backend.register("stuck", "linear")
+    assert backend.claimable_agents() == ["stuck"]
+    try:
+        backend.register("next", "linear")
+    except RuntimeError as exc:
+        assert "Registry full" in str(exc)
+    else:
+        raise AssertionError("the ownerless row should hold the only slot")
+    assert backend.claim_agent("stuck", "peer") is True
+    assert backend.claimable_agents() == []
+    print("OWNERLESS_ROW_CLAIMABLE_OK")
+
+
+def test_owner_lease_reconciles_after_lapse(tmp):
+    """A row a peer took over is stopped, not run twice (#1807)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        first = RedisRegistry(os.path.join(tmp, "reclaim"), max_agents=4, client=client)
+        second = RedisRegistry(
+            os.path.join(tmp, "reclaim"), max_agents=4, client=client
+        )
+        cond1 = Conductor(
+            tmp,
+            max_agents=4,
+            arrivals_per_minute=0,
+            mean_lifetime_episodes=10**9,
+            runners=[_runner()],
+            registry_backend=first,
+            resume=False,
+            pbt={},
+        )
+        aid = cond1.churn._spawn_one()
+        assert await cond1._maybe_start(aid) is True
+        assert aid in cond1.pbt.snapshot()
+        assert aid in cond1.churn._lifetimes
+        # The lease lapses and a peer claims the row before the heartbeat
+        # notices.
+        client.delete(first._owner_key(cond1._owner_id))
+        assert second.claim_agent(aid, "peer-owner") is True
+        await cond1._reclaim_lease()
+        assert aid not in cond1.supervisor._tasks
+        assert aid not in cond1._agent_slots
+        # #1862: the peer's row leaves this conductor's PBT and churn books,
+        # so a later exploit cannot overwrite the peer's checkpoint.
+        assert aid not in cond1.pbt.snapshot()
+        assert aid not in cond1.churn._lifetimes
+        # Once the peer releases it, the retry scan picks the row up again.
+        second.release_owner("peer-owner")
+        await cond1._retry_unclaimed()
+        assert aid in cond1.supervisor._tasks
+        await cond1.supervisor.stop_all()
+
+    asyncio.run(scenario())
+    print("OWNER_LEASE_RECONCILED_OK")
+
+
+def test_peer_owned_row_is_not_reloaded(tmp):
+    """A peer conductor's row is skipped, not requeued and logged forever (#1877)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    async def scenario():
+        client = FakeRedis()
+        base = os.path.join(tmp, "reload")
+        regdir = os.path.join(base, "registry")
+        ckpt = os.path.join(regdir, "peer", "checkpoint.pt")
+        os.makedirs(os.path.dirname(ckpt))
+        with open(ckpt, "w") as f:
+            f.write("weights")
+
+        backend = RedisRegistry(regdir, 2, client=client)
+        backend.register("peer", "linear", checkpoint=ckpt)
+        assert backend.claim_agent("peer", "peer-owner") is True
+
+        cond = Conductor(
+            base,
+            max_agents=2,
+            arrivals_per_minute=0,
+            runners=[_runner()],
+            registry_backend=RedisRegistry(regdir, 2, client=client),
+            reload=regdir,
+        )
+        cond._watcher.interval = 0.0
+        assert cond._watcher.poll() == []
+
+        calls = []
+
+        class FakeSupervisor:
+            async def restart_agent(self, agent_id, hparams=None):
+                calls.append(agent_id)
+                return False
+
+        cond.supervisor = FakeSupervisor()
+        with open(ckpt, "w") as f:
+            f.write("weights v2")
+        await cond._reload_checkpoints()
+        assert calls == [], calls
+        cond.metrics.flush()
+        rows = []
+        if os.path.exists(cond.metrics.path):
+            with open(cond.metrics.path) as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        assert [r for r in rows if r.get("event") == "checkpoint_reload"] == []
+        # The path stays committed: the next poll does not report it again.
+        assert cond._watcher.poll() == []
+
+    asyncio.run(scenario())
+    print("PEER_ROW_NOT_RELOADED_OK")
+
+
+def test_no_resume_retires_orphans(tmp):
+    """A fresh run does not inherit the previous population (#1874)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    base = os.path.join(tmp, "fresh")
+    previous = RedisRegistry(base, max_agents=2, client=client)
+    previous.register("old", "linear")
+    assert previous.claim_agent("old", "old-owner") is True
+    previous.release_owner("old-owner")  # clean exit: row alive, lease gone
+    peer = RedisRegistry(base, max_agents=2, client=client)
+    peer.register("peer_row", "linear")
+    assert peer.claim_agent("peer_row", "peer-owner") is True
+
+    cond = Conductor(
+        tmp,
+        max_agents=2,
+        registry_backend=RedisRegistry(base, max_agents=2, client=client),
+        resume=False,
+    )
+    left = [a.agent_id for a in cond.registry.alive_agents()]
+    assert left == ["peer_row"], left
+    assert cond.registry.get("old") is None
+    # The retired row frees its slot for the fresh population.
+    assert cond.registry.register("next", "linear") is not None
+    print("NO_RESUME_RETIRES_ORPHANS_OK")
+
+
+def test_file_backend_keeps_non_finite_reward_row(tmp):
+    """A bad reward no longer erases its row on the next load (#1809)."""
+    base = os.path.join(tmp, "reward")
+    reg = Registry(base, max_agents=2)
+    reg.register("victim", "linear")
+    for reward in (float("inf"), float("nan"), 1e308, 1e308):
+        reg.record_episode("victim", reward)
+    reg.save()
+    again = Registry(base, max_agents=2)
+    with redirect_stdout(io.StringIO()) as out:
+        again.load()
+    assert out.getvalue() == "", out.getvalue()
+    entry = again.get("victim")
+    assert entry is not None and entry.episodes == 4, entry
+    assert entry.total_reward == 1e308, entry.total_reward
+    print("FILE_NONFINITE_REWARD_KEPT_OK")
+
+
+def test_redis_backend_keeps_non_finite_reward_row(tmp):
+    """A poisoned Redis row no longer holds a capacity slot (#1809)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(
+        os.path.join(tmp, "redis-reward"), max_agents=1, client=client
+    )
+    backend.register("victim", "linear")
+    for reward in (float("nan"), float("inf"), 1e308, 1e308):
+        backend.record_episode("victim", reward)
+    row = json.loads(client.hget(backend._agents_key, "victim"))
+    assert row["episodes"] == 4 and row["total_reward"] == 1e308, row
+    assert backend.get("victim") is not None
+
+    # A row poisoned by an older writer stays invisible and takes no slot.
+    row["total_reward"] = float("nan")
+    client.hset(backend._agents_key, "victim", json.dumps(row))
+    entry = backend.register("new", "linear")
+    assert entry is not None and entry.agent_id == "new"
+    print("REDIS_NONFINITE_REWARD_OK")
+
+
+def test_snapshot_save_fsyncs_before_replace(tmp):
+    """#2018: a rename can be durable while the snapshot bytes are not."""
+    from ml.conductor import registry_store as store_mod
+
+    store = store_mod.RegistryStore(tmp)
+    calls = []
+    real_fsync, real_replace = store_mod.os.fsync, store_mod.os.replace
+
+    def record_fsync(fd):
+        calls.append("fsync")
+        return real_fsync(fd)
+
+    def record_replace(src, dst):
+        calls.append("replace")
+        return real_replace(src, dst)
+
+    store_mod.os.fsync, store_mod.os.replace = record_fsync, record_replace
+    try:
+        store.write_snapshot({"total": 1, "alive": 1, "agents": [{"agent_id": "a"}]})
+    finally:
+        store_mod.os.fsync, store_mod.os.replace = real_fsync, real_replace
+    assert "fsync" in calls, calls
+    assert calls.index("fsync") < calls.index("replace"), calls
+    if os.name != "nt":
+        # The rename's directory entry is flushed after it, on POSIX.
+        assert calls.count("fsync") >= 2, calls
+        assert calls[-1] == "fsync", calls
+    print("SNAPSHOT_FSYNC_OK")
+
+
+def test_churn_tick_survives_a_held_registry_lock(tmp):
+    """#2014: a peer's long save must not end the run from churn.tick."""
+    from ml.conductor.churn import ChurnManager
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=4, client=client)
+    lock = BlockingLock()
+    client.locks[backend._lock_name] = lock
+    assert lock.acquire()  # a peer holds the registry lock
+    try:
+        churn = ChurnManager(backend, arrivals_per_minute=100000)
+        assert churn.tick(1.0) == []
+    finally:
+        lock.release()
+    print("CHURN_LOCK_CONTENTION_OK")
+
+
+def test_record_episode_survives_a_held_registry_lock(tmp):
+    """#2014: a lost counter update must not kill the agent task."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    backend.register("a", "linear")
+    lock = BlockingLock()
+    client.locks[backend._lock_name] = lock
+    assert lock.acquire()
+    try:
+        backend.record_episode("a", 2.5)
+    finally:
+        lock.release()
+    print("RECORD_EPISODE_CONTENTION_OK")
+
+
+def test_maybe_start_defers_instead_of_retiring(tmp):
+    """#2014: contention after a claim keeps the row for the retry pass."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=2, client=client)
+    runner = {
+        "env_factory": lambda aid: None,
+        "policy_fn": lambda obs, aid: 0,
+        "weight": 1,
+    }
+    cond = Conductor(
+        os.path.join(tmp, "defer"),
+        max_agents=2,
+        arrivals_per_minute=0,
+        runners=[runner],
+        registry_backend=backend,
+        resume=False,
+    )
+    backend.register("a", "linear")
+    lock = LimitedLock(limit=1)  # the claim gets the lock, the next call does not
+    client.locks[backend._lock_name] = lock
+    started = asyncio.run(cond._maybe_start("a"))
+    assert started is False
+    assert "a" in cond._deferred_starts
+    assert backend.get("a").alive is True, "a busy start retired a healthy row"
+    # The lease keeps the row out of claimable_agents, so the deferred set is
+    # what lets the retry pass find it again.
+    assert backend.claimable_agents() == []
+    lock.limit = 100
+    asyncio.run(cond._retry_unclaimed())
+    assert "a" not in cond._deferred_starts
+    print("MAYBE_START_DEFERS_OK")
+
+
+def test_startup_wave_stops_at_a_full_shared_registry(tmp):
+    """#2035: a peer filling the registry must not end the other's run."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    class FakeEnv:
+        async def reset(self):
+            await asyncio.sleep(0)
+            return {"obs": 0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return {"obs": 1}, 1.0, True, {}
+
+        async def close(self):
+            pass
+
+    def runner():
+        return {
+            "env_factory": lambda aid: FakeEnv(),
+            "policy_fn": lambda obs, aid: 0,
+            "weight": 1,
+        }
+
+    async def run_pair():
+        client = FakeRedis()
+        cap = 4
+        conds = [
+            Conductor(
+                os.path.join(tmp, f"c{rank}"),
+                max_agents=cap,
+                arrivals_per_minute=0,
+                runners=[runner()],
+                registry_backend=RedisRegistry(
+                    os.path.join(tmp, "shared"), max_agents=cap, client=client
+                ),
+                resume=False,
+                url="ws://localhost:9",
+            )
+            for rank in (0, 1)
+        ]
+        results = await asyncio.gather(
+            *(c.run(duration_seconds=0.3, wave_size=1, wave_delay=0.0) for c in conds),
+            return_exceptions=True,
+        )
+        for cond in conds:
+            await cond.supervisor.stop_all()
+        return results
+
+    results = asyncio.run(run_pair())
+    failures = [result for result in results if isinstance(result, BaseException)]
+    assert failures == [], failures
+    print("STARTUP_WAVE_CAP_OK")
+
+
 if __name__ == "__main__":
     test_default_path(tempfile.mkdtemp())
     test_default_without_redis_package(tempfile.mkdtemp())
@@ -1033,12 +2157,22 @@ if __name__ == "__main__":
     test_entries_are_read_only(tempfile.mkdtemp())
     test_set_agent_type_is_a_transition(tempfile.mkdtemp())
     test_backends_share_persistence_policy(tempfile.mkdtemp())
+    test_lineage_parent_id_round_trips_unicode(tempfile.mkdtemp())
     test_redis_load_validates_rows(tempfile.mkdtemp())
     test_redis_url_uses_shared_constant(tempfile.mkdtemp())
+    test_created_at_round_trips(tempfile.mkdtemp())
     test_redis_torn_rows_are_skipped(tempfile.mkdtemp())
+    test_redis_history_is_capped(tempfile.mkdtemp())
+    test_redis_history_retires_invalid_live_row(tempfile.mkdtemp())
+    test_redis_load_replaces_torn_row(tempfile.mkdtemp())
+    test_redis_mutations_skip_torn_rows(tempfile.mkdtemp())
+    test_redis_deeply_nested_rows_are_skipped(tempfile.mkdtemp())
+    test_redis_order_has_no_duplicates(tempfile.mkdtemp())
     test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
     test_redis_register_torn_row_is_skipped(tempfile.mkdtemp())
     test_redis_save_skips_non_dict_rows(tempfile.mkdtemp())
+    test_redis_save_renews_the_lock(tempfile.mkdtemp())
+    test_legacy_reward_overflow_is_rejected_at_load(tempfile.mkdtemp())
     test_redis_capacity_count_tolerates_non_dict_row(tempfile.mkdtemp())
     test_redis_role_pool_tolerates_broken_rows(tempfile.mkdtemp())
     test_decoder_requires_boolean_alive()
@@ -1047,12 +2181,32 @@ if __name__ == "__main__":
     test_redis_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
     test_redis_raw_rows_skip_malformed_checkpoints(tempfile.mkdtemp())
     test_checkpoint_traversal_stays_inside(tempfile.mkdtemp())
+    test_redis_reset_cell_removes_snapshot_checkpoints(tempfile.mkdtemp())
     test_file_backend_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_hash_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_capacity_ignores_string_alive(tempfile.mkdtemp())
     test_decoder_rejects_unsafe_agent_id()
     test_file_backend_lineage_stays_inside(tempfile.mkdtemp())
     test_redis_lineage_stays_inside(tempfile.mkdtemp())
+    test_lineage_copy_is_atomic(tempfile.mkdtemp())
+    test_concurrent_snapshot_saves_keep_one_snapshot(tempfile.mkdtemp())
+    test_snapshot_save_fsyncs_before_replace(tempfile.mkdtemp())
+    test_churn_tick_survives_a_held_registry_lock(tempfile.mkdtemp())
+    test_record_episode_survives_a_held_registry_lock(tempfile.mkdtemp())
+    test_maybe_start_defers_instead_of_retiring(tempfile.mkdtemp())
+    test_startup_wave_stops_at_a_full_shared_registry(tempfile.mkdtemp())
+    test_windows_device_names_are_rejected(tempfile.mkdtemp())
+    test_windows_invalid_characters_are_rejected(tempfile.mkdtemp())
+    test_registry_reserved_ids_are_rejected(tempfile.mkdtemp())
+    test_case_variant_ids_are_rejected(tempfile.mkdtemp())
     test_reset_survives_torn_agent_shapes(tempfile.mkdtemp())
     test_conductor_reset_survives_torn_registry(tempfile.mkdtemp())
+    test_shared_registry_resume_is_owned(tempfile.mkdtemp())
+    test_owner_lease(tempfile.mkdtemp())
+    test_ownerless_live_row_is_claimable(tempfile.mkdtemp())
+    test_owner_lease_reconciles_after_lapse(tempfile.mkdtemp())
+    test_no_resume_retires_orphans(tempfile.mkdtemp())
+    test_peer_owned_row_is_not_reloaded(tempfile.mkdtemp())
+    test_file_backend_keeps_non_finite_reward_row(tempfile.mkdtemp())
+    test_redis_backend_keeps_non_finite_reward_row(tempfile.mkdtemp())
     print("REGISTRY_BACKEND_OK")

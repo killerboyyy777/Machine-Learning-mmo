@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import sys
 import threading
@@ -24,6 +25,9 @@ MINIMAL = {"type": "object", "properties": {}, "additionalProperties": False}
 # message frame, so these commands must also settle on one (#1340).
 STATE_OR_MESSAGE = ("room", "stats", "death", "message")
 ACTION_FRAMES = ("room", "stats", "death")
+# An attack can answer with only combat text (an arena hit) or a message,
+# so it must settle on those too (#1771).
+ATTACK_FRAMES = ACTION_FRAMES + ("combat", "message")
 _DISPATCH = "dispatch"
 
 TOOLS = [
@@ -74,7 +78,7 @@ TOOLS = [
         "dispatch": {
             "command": "attack",
             "args": ("target",),
-            "expect": ACTION_FRAMES,
+            "expect": ATTACK_FRAMES,
         },
         "title": "Attack a target",
         "description": "Attack a target NPC in the current room.",
@@ -433,6 +437,9 @@ class McpServer:
         if has_id and (
             isinstance(request_id, bool)
             or not isinstance(request_id, (str, int, float, type(None)))
+            # A float id that overflowed to infinity is echoed verbatim and
+            # is not JSON, so a strict client cannot parse the response.
+            or (isinstance(request_id, float) and not math.isfinite(request_id))
         ):
             return _error(None, -32600, "invalid request")
         # A message that cannot be parsed as a Request object gets the
@@ -577,13 +584,17 @@ def _feed_stdin(stream, loop, lines):
             if not raw:
                 put(None)
                 return
-            if len(raw) > MAX_LINE_BYTES:
+            # readline counts the newline against its limit while the fd path
+            # measures the line without it, so strip it before the cap check
+            # and both backends accept the same line (#1773).
+            line = raw[:-1] if raw.endswith(b"\n") else raw
+            if len(line) > MAX_LINE_BYTES:
                 if not put(_LINE_TOO_LONG):
                     return
                 while raw and not raw.endswith(b"\n"):
                     raw = stream.readline(MAX_LINE_BYTES + 1)
                 continue
-            if not put(raw):
+            if not put(line):
                 return
     pending = b""
     discarding = False

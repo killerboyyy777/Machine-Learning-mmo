@@ -80,6 +80,11 @@ def test_oversized_player_metadata(tmp):
 
 def test_non_list_companions(tmp):
     path = os.path.join(tmp, "companions.json")
+    good = {
+        "version": srv.COMPANION_VERSION,
+        "players": {"alice": {"companions": [_rec(hp=7)], "active": 0}},
+    }
+    _write(path + ".1", good)
     _write(
         path,
         {
@@ -91,8 +96,37 @@ def test_non_list_companions(tmp):
             },
         },
     )
-    assert set(srv.load_companions(path)) == {"alice"}
+    # A torn roster is a torn file: loading it as empty would let the next
+    # save persist the loss over the readable backup (#2020).
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        loaded = srv.load_companions(path)
+    assert set(loaded) == {"alice"}, loaded
+    assert loaded["alice"]["companions"][0]["hp"] == 7, loaded["alice"]
+    assert "trying backup" in out.getvalue(), out.getvalue()
+    # With no readable backup the torn row is dropped and the rest survives.
+    os.remove(path + ".1")
+    loaded = srv.load_companions(path)
+    assert set(loaded) == {"alice"}, loaded
     print("COMPANION_NON_LIST_OK")
+
+
+def test_case_variant_keys(tmp):
+    path = os.path.join(tmp, "companions.json")
+    _write(
+        path,
+        {
+            "version": srv.COMPANION_VERSION,
+            "players": {
+                "Alice": {"companions": [_rec(hp=7)], "active": 0, "updated_at": 2.0},
+                "alice": {"companions": [_rec(hp=1)], "active": 0, "updated_at": 1.0},
+            },
+        },
+    )
+    loaded = srv.load_companions(path)
+    assert set(loaded) == {"alice"}, loaded
+    assert loaded["alice"]["companions"][0]["hp"] == 7, loaded["alice"]
+    print("COMPANION_CASE_VARIANT_OK")
 
 
 def test_far_future_downed(tmp):
@@ -292,6 +326,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             test_oversized_player_metadata(tmp)
             test_non_list_companions(tmp)
+            test_case_variant_keys(tmp)
             test_far_future_downed(tmp)
             test_backup_rotation_and_recovery(tmp)
             test_backup_survives_save_after_recovery(tmp)

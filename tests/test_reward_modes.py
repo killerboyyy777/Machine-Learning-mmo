@@ -565,7 +565,7 @@ _fm = TextMMOEnv("DslFormation", reward_formula="formation")
 _fm._state.update(party_size=2, other_players=1, score=0.0)
 _fm._step_count = 10
 _fm._last_formation_step = -(10**9)
-assert _sig(_fm)["formation"] == FORMATION_BONUS
+assert _sig(_fm, party_before=1)["formation"] == FORMATION_BONUS
 assert _fm._last_formation_step == -(10**9), "computing the signal moved the cursor"
 _fm._step_count = 11
 _r = _fm._compute_reward(
@@ -574,15 +574,21 @@ _r = _fm._compute_reward(
     levels=0,
     gold_delta=0.0,
     inv_delta=0.0,
-    party_before=2,
-    signals=_sig(_fm),
+    party_before=1,
+    signals=_sig(_fm, party_before=1),
 )
 assert _r == FORMATION_BONUS, _r
 assert _fm._last_formation_step == 11, "a paid pulse did not consume the cooldown"
-# inside the cooldown the term is worth nothing, and after it, it pays again
-assert _sig(_fm)["formation"] == 0.0, "the cooldown did not suppress a second pulse"
+# inside the cooldown the term is worth nothing, and after it, a join pays again
+assert (
+    _sig(_fm, party_before=1)["formation"] == 0.0
+), "the cooldown did not suppress a second pulse"
 _fm._step_count = 11 + FORMATION_COOLDOWN_STEPS
-assert _sig(_fm)["formation"] == FORMATION_BONUS, "the cooldown never expired"
+assert (
+    _sig(_fm, party_before=1)["formation"] == FORMATION_BONUS
+), "the cooldown never expired"
+# staying grouped is not a join, so the pulse never repeats for it (#1972)
+assert _sig(_fm, party_before=2)["formation"] == 0.0, "a persisting party paid again"
 
 # a formula that does not name `formation` leaves the cursor alone, and so
 # does a hook: there the hook's return value is the reward, not the signal
@@ -700,5 +706,23 @@ try:
 except RewardFormulaError as e:
     assert "xp_delta" in str(e), e
 print("CLOSEST_OK")
+
+# --- 5: a flat chain is bounded by tree depth, not only by parentheses ---
+try:
+    compile_formula("+".join(["1"] * 2000))
+    raise SystemExit("FAIL: 2000-term chain compiled")
+except RewardFormulaError as e:
+    assert "nests 2000 levels" in str(e), e
+assert compile_formula("+".join(["1"] * 50)).evaluate({}) == 50
+print("FLAT_CHAIN_DEPTH_OK")
+
+# --- 6: floor/ceil of a non-finite value is a formula error, not a crash ---
+for bad in ("floor(1e308*1e308)", "ceil(1e308*1e308-1e308*1e308)"):
+    try:
+        compile_formula(bad).evaluate({})
+        raise SystemExit(f"FAIL: {bad} evaluated")
+    except RewardFormulaError as e:
+        assert "cannot evaluate" in str(e), e
+print("NON_FINITE_FUNCTION_OK")
 
 print("ALL_REWARD_MODES_OK")

@@ -12,6 +12,7 @@ when no budget is configured.
 import asyncio
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(
@@ -208,7 +209,7 @@ def test_supervisor_carries_the_budget_and_its_specs():
         assert started
         task = sup._tasks["sup"]
         assert task.policy_timeout == 0.2, task.policy_timeout
-        assert len(sup._specs["sup"]) == 9, sup._specs["sup"]
+        assert len(sup._specs["sup"]) == 10, sup._specs["sup"]
         await asyncio.sleep(0.6)
         assert "sup" not in sup._tasks
         return metrics
@@ -307,6 +308,117 @@ def test_restart_retires_unused_policy_executors():
             continue
         raise AssertionError("retired policy worker still accepts work")
     print("POLICY_BUDGET_RESTART_EXECUTORS_OK")
+
+
+def test_timed_out_worker_is_not_replaced():
+    """#1823: a timed-out call keeps its worker until it returns.
+
+    Retiring the worker at zero users started a second thread inside the
+    same shared plugin while the abandoned call was still running.
+    """
+    gate = threading.Event()
+    lock = threading.Lock()
+    calls = []
+    active = [0]
+    peak = [0]
+
+    def shared(obs, agent_id):
+        with lock:
+            calls.append(agent_id)
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        gate.wait(10)
+        with lock:
+            active[0] -= 1
+        return 0
+
+    async def main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=2)
+        assert await sup.start_agent(
+            "wedge-a", lambda aid: FakeEnv(), shared, policy_timeout=0.05
+        )
+        for _ in range(500):
+            if calls or "wedge-a" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["wedge-a"], calls
+        for _ in range(500):
+            if "wedge-a" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert "wedge-a" not in sup._tasks
+        # A long budget: b must queue behind a's abandoned call, not time out.
+        assert await sup.start_agent(
+            "wedge-b", lambda aid: FakeEnv(), shared, policy_timeout=10.0
+        )
+        # The replacement call must queue behind the abandoned one instead
+        # of entering the same plugin on a second thread.
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and len(calls) < 2:
+            await asyncio.sleep(0.01)
+        overlap = list(calls)
+        gate.set()
+        for _ in range(200):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await sup.stop_agent("wedge-b")
+        for _ in range(200):
+            if not sup._policy_executors:
+                break
+            await asyncio.sleep(0.01)
+        executors = dict(sup._policy_executors)
+        await sup.stop_all()
+        return overlap, calls, executors
+
+    overlap, calls, executors = asyncio.run(main())
+    assert overlap == ["wedge-a"], "a second thread entered the shared policy"
+    assert calls[:2] == ["wedge-a", "wedge-b"], calls
+    assert not executors, executors
+    assert peak[0] == 1, peak
+    print("POLICY_BUDGET_TIMEOUT_NO_OVERLAP_OK")
+
+
+def test_timed_out_worker_retires_after_return():
+    """#1823: the kept worker retires once its abandoned call returns."""
+    gate = threading.Event()
+    entered = threading.Event()
+    calls = []
+
+    def shared(obs, agent_id):
+        calls.append(agent_id)
+        entered.set()
+        gate.wait(10)
+        return 0
+
+    async def main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=1)
+        assert await sup.start_agent(
+            "wedge", lambda aid: FakeEnv(), shared, policy_timeout=0.05
+        )
+        for _ in range(500):
+            if entered.is_set() or "wedge" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["wedge"], calls
+        for _ in range(500):
+            if "wedge" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert "wedge" not in sup._tasks
+        assert sup._policy_executors, "worker retired while its call still ran"
+        gate.set()
+        for _ in range(200):
+            if not sup._policy_executors:
+                break
+            await asyncio.sleep(0.01)
+        executors = dict(sup._policy_executors)
+        await sup.stop_all()
+        return executors
+
+    executors = asyncio.run(main())
+    assert not executors, executors
+    print("POLICY_BUDGET_TIMEOUT_RETIRE_OK")
 
 
 def test_unhashable_policy_retires_its_own_executor():
@@ -508,10 +620,145 @@ test_arity_dispatch_survives_the_thread_hop()
 test_supervisor_carries_the_budget_and_its_specs()
 test_shared_policy_is_called_one_at_a_time()
 test_restart_retires_unused_policy_executors()
+test_timed_out_worker_is_not_replaced()
+test_timed_out_worker_retires_after_return()
 test_unhashable_policy_retires_its_own_executor()
 test_wedged_plugins_do_not_starve_healthy_ones()
 test_policy_raising_timeout_is_not_a_budget_expiry()
 test_aclose_retires_plugin_state_for_its_env()
 test_a_raising_policy_is_retired_after_the_fault_limit()
 test_a_completed_episode_resets_the_fault_count()
+
+
+def test_queued_policy_call_does_not_burn_its_budget():
+    # #1880: the budget starts when the worker runs the call, not when the
+    # call is queued behind a slow neighbour.
+    gate = threading.Event()
+    calls = []
+
+    def shared(obs, agent_id):
+        calls.append(agent_id)
+        if agent_id == "slow":
+            gate.wait(10)
+        return 0
+
+    async def queued_main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=8)
+        assert await sup.start_agent(
+            "slow", lambda aid: FakeEnv(), shared, policy_timeout=10.0
+        )
+        for _ in range(500):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["slow"], calls
+        for i in range(3):
+            assert await sup.start_agent(
+                f"q{i}", lambda aid: FakeEnv(), shared, policy_timeout=0.2
+            )
+        await asyncio.sleep(0.4)
+        queued = sorted(a for a in sup._tasks if a != "slow")
+        disabled = sup.disabled_policies()
+        gate.set()
+        await asyncio.sleep(0.3)
+        await sup.stop_all()
+        return queued, disabled
+
+    queued, disabled = asyncio.run(queued_main())
+    assert queued == ["q0", "q1", "q2"], queued
+    assert not disabled, disabled
+    print("POLICY_BUDGET_QUEUE_WAIT_OK")
+
+
+test_queued_policy_call_does_not_burn_its_budget()
+
+
+def test_queued_call_behind_a_wedged_call_still_times_out():
+    # #1931: queue time is free only while the worker's call is inside its
+    # own budget. Once that call blew it, the queued call expires too.
+    gate = threading.Event()
+    calls = []
+
+    def shared(obs, agent_id):
+        calls.append(agent_id)
+        if agent_id == "wedged":
+            gate.wait(10)
+        return 0
+
+    async def main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=8)
+        assert await sup.start_agent(
+            "wedged", lambda aid: FakeEnv(), shared, policy_timeout=0.05
+        )
+        for _ in range(500):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["wedged"], calls
+        for _ in range(500):
+            if "wedged" not in sup._tasks:
+                break
+            await asyncio.sleep(0.01)
+        assert "wedged" not in sup._tasks
+        assert await sup.start_agent(
+            "queued", lambda aid: FakeEnv(), shared, policy_timeout=0.1
+        )
+        try:
+            for _ in range(200):
+                if "queued" not in sup._tasks:
+                    break
+                await asyncio.sleep(0.01)
+            return "queued" in sup._tasks
+        finally:
+            gate.set()
+            await asyncio.sleep(0.2)
+            await sup.stop_all()
+
+    still_alive = asyncio.run(main())
+    assert (
+        still_alive is False
+    ), "queued call outlived its budget behind a wedged worker"
+    print("POLICY_BUDGET_QUEUE_BEHIND_WEDGED_OK")
+
+
+test_queued_call_behind_a_wedged_call_still_times_out()
+
+
+def test_restart_refuses_a_retired_fault_policy():
+    # #1947: the slot closure is the fault identity, but a PBT rebuild puts a
+    # fresh closure in the spec. The refusal must follow the slot closure.
+    class Entry:
+        alive = True
+        checkpoint_path = None
+        goal = None
+        agent_type = "linear"
+
+    class AliveRegistry:
+        def get(self, agent_id):
+            return Entry()
+
+    def slot(obs, agent_id):
+        raise ValueError("slot plugin is broken")
+
+    def rebuilt(obs, agent_id):
+        raise ValueError("rebuilt plugin is broken")
+
+    async def main():
+        sup = Supervisor(AliveRegistry(), max_concurrent=4)
+        assert await sup.start_agent(
+            "a", lambda aid: FakeEnv(), rebuilt, fault_policy_fn=slot
+        )
+        for _ in range(3):
+            sup._record_policy_fault(slot, "slot plugin fault")
+        assert sup.policy_disabled(slot) is not None
+        assert sup.policy_disabled(rebuilt) is None
+        restarted = await sup.restart_agent("a")
+        await sup.stop_all()
+        return restarted
+
+    assert asyncio.run(main()) is False
+    print("POLICY_BUDGET_RESTART_FAULT_IDENTITY_OK")
+
+
+test_restart_refuses_a_retired_fault_policy()
 print("ALL_POLICY_BUDGET_OK")

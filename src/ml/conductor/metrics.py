@@ -37,8 +37,19 @@ class MetricsLogger:
     def _write_line(self, event):
         event["_ts"] = time.time()
         line = json.dumps(event, default=str) + "\n"
-        with open(self.path, "a") as f:
-            f.write(line)
+        start = os.path.getsize(self.path) if os.path.exists(self.path) else 0
+        try:
+            with open(self.path, "a") as f:
+                f.write(line)
+        except OSError:
+            # A half-written line would glue the retry to it, losing both
+            # events for JSONL readers; cut back to the last full line (#1955).
+            try:
+                with open(self.path, "r+b") as f:
+                    f.truncate(start)
+            except OSError:
+                pass
+            raise
 
     def log(self, event_type, **kwargs):
         """Log a metric event (auto-flushes on size or every flush_every)."""
@@ -63,20 +74,37 @@ class MetricsLogger:
         for i in range(self.keep_files - 1, 0, -1):
             src = f"{self.path}.{i}"
             if os.path.exists(src):
-                os.replace(src, f"{self.path}.{i + 1}")
+                # Best effort like the final rename below: a reader holding
+                # an old segment open must not end the run (#1883).
+                try:
+                    os.replace(src, f"{self.path}.{i + 1}")
+                except OSError:
+                    # The segments below did not move, so shifting one of
+                    # them here would overwrite this one (#1930).
+                    return
         try:
             os.replace(self.path, f"{self.path}.1")
         except OSError:
-            pass
+            return
         extra = f"{self.path}.{self.keep_files + 1}"
         if os.path.exists(extra):
-            os.remove(extra)
+            try:
+                os.remove(extra)
+            except OSError:
+                pass
 
     def flush(self):
         with self._lock:
-            for event in self._buffer:
-                self._write_line(event)
-            self._buffer.clear()
+            # Drop only the events that reached the file: a write that raises
+            # midway must not leave the earlier ones buffered, or the retry
+            # appends them twice (#1882).
+            written = 0
+            try:
+                for event in self._buffer:
+                    self._write_line(event)
+                    written += 1
+            finally:
+                del self._buffer[:written]
             self._last_flush = time.time()
             self._maybe_rotate()
 

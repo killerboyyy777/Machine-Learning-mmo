@@ -14,17 +14,56 @@ import copy
 import json
 import math
 import os
-from pathlib import Path
+import threading
+import time
 
-WEIGHTS_NAME = "ml_weights.json"
+# The torch agent's own names. They must not match the linear trainers'
+# (ml_client and ml_botfarm use ml_weights.json / ml_best.json): each
+# loader refuses the other format and the next save overwrites it (#2013).
+WEIGHTS_NAME = "ml_torch_weights.pt"
+BEST_NAME = "ml_torch_best.pt"
+# The pre-split names the torch agent shared with the linear trainers. Read
+# once when the new file is absent; every save targets the new name.
+LEGACY_WEIGHTS_NAME = "ml_weights.json"
+LEGACY_BEST_NAME = "ml_best.json"
+
+# The largest step counter a float holds exactly. Epsilon decay and the RND
+# decay horizon divide the counter as a float, so a larger value is no longer
+# exact and a far larger one overflows them (#2039).
+MAX_COUNTER = 2**53
+
 FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
 FARM_BEST_NAME = "ml_farm_best.pt"
 SIDECAR_SUFFIX = ".farm.json"
 
 
 def default_weights_path():
-    """Where a single agent saves when the caller names no path."""
-    return str(Path(__file__).with_name(WEIGHTS_NAME))
+    """Where a single agent saves when the caller names no path.
+
+    Beside the server's mutable data files, never inside the installed
+    package: a read-only install fails the first save and a pip upgrade
+    deletes the weights (#1614).
+    """
+    from server import DATA_DIR
+
+    return os.path.join(DATA_DIR, WEIGHTS_NAME)
+
+
+def default_best_path():
+    """The single agent's peak snapshot, beside its weights."""
+    from server import DATA_DIR
+
+    return os.path.join(DATA_DIR, BEST_NAME)
+
+
+def default_farm_paths():
+    """Farm weights and best snapshot, under the same #1614 policy."""
+    from server import DATA_DIR
+
+    return (
+        os.path.join(DATA_DIR, FARM_WEIGHTS_NAME),
+        os.path.join(DATA_DIR, FARM_BEST_NAME),
+    )
 
 
 def sidecar_path(weights):
@@ -46,6 +85,27 @@ def weights_present(weights):
     if not weights:
         return False
     return os.path.exists(weights) or _legacy_weights_path(weights) is not None
+
+
+def resolve_read_path(path):
+    """The file to read for a checkpoint name, including the pre-split name.
+
+    Before the torch agent got its own checkpoint names it wrote the linear
+    trainers' ml_weights.json / ml_best.json. When the new file is absent,
+    read the old one as a fallback; a load never writes it back (#2013).
+    Paths with any other name are returned unchanged.
+    """
+    if not path or weights_present(path):
+        return path
+    name = os.path.basename(str(path))
+    legacy_name = {
+        WEIGHTS_NAME: LEGACY_WEIGHTS_NAME,
+        BEST_NAME: LEGACY_BEST_NAME,
+    }.get(name)
+    if legacy_name is None:
+        return path
+    legacy = os.path.join(os.path.dirname(str(path)), legacy_name)
+    return legacy if os.path.exists(legacy) else path
 
 
 def resolve_device(override=None, config=None):
@@ -103,6 +163,26 @@ def _payload(agent):
     }
 
 
+def _replace_with_retry(src, dst, attempts=10, delay=0.2):
+    """os.replace, waiting out a reader that holds the destination open.
+
+    On Windows the rename needs delete access on the destination, so a
+    reader (the conductor's checkpoint watcher, eval, a dashboard) makes it
+    raise PermissionError for as long as its handle lives (#2017). The
+    destination stays intact until the rename lands, so retrying is safe.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            # A directory destination or a missing parent never clears up by
+            # waiting; only an existing file can be released by its reader.
+            if attempt + 1 >= attempts or not os.path.isfile(dst):
+                raise
+            time.sleep(delay)
+
+
 def save(agent, path=None):
     """Write the agent's full checkpoint atomically."""
     if path is None:
@@ -112,7 +192,11 @@ def save(agent, path=None):
     tmp = str(path) + ".tmp"
     try:
         torch.save(_payload(agent), tmp)
-        os.replace(tmp, path)
+        # A crash can make the rename durable while the file data is not, so
+        # the contents reach the disk before the live path is replaced (#1797).
+        with open(tmp, "rb+") as handle:
+            os.fsync(handle.fileno())
+        _replace_with_retry(tmp, path)
     except BaseException:
         # The serialize step can fail too (a full disk, a bad tensor), and a
         # partial .tmp beside the weights is exactly what recovery must not
@@ -160,6 +244,38 @@ def _restore(agent, snapshot):
     agent.best_score = snapshot["best_score"]
 
 
+def _reconcile_optimizer_state(optimizer, state):
+    """Fill keys a saved param group omits or leaves unusable.
+
+    ``Optimizer.load_state_dict`` replaces each saved group wholesale and
+    only re-points ``params``, so a group saved without e.g. ``lr``, or with
+    ``lr=None``, leaves Adam.step() reading None and crashing on the first
+    update after a load that looked successful (#1980, #2036). Missing keys
+    and None values, including a None inside a tuple such as ``betas``, take
+    the live value. A tuple ``param_groups`` is reconciled as a list.
+    """
+    if not isinstance(state, dict):
+        return state
+    groups = state.get("param_groups")
+    if isinstance(groups, tuple):
+        groups = state["param_groups"] = list(groups)
+    if not isinstance(groups, list):
+        return state
+    live = optimizer.param_groups
+    for index, group in enumerate(groups):
+        if index >= len(live) or not isinstance(group, dict):
+            continue
+        for key, value in live[index].items():
+            if key == "params":
+                continue
+            saved = group.get(key)
+            if saved is None or (
+                isinstance(saved, (tuple, list)) and any(v is None for v in saved)
+            ):
+                group[key] = value
+    return state
+
+
 def _load_rnd(agent, ckpt, path):
     """Reconcile the RND group as one unit.
 
@@ -176,9 +292,9 @@ def _load_rnd(agent, ckpt, path):
         try:
             agent.rnd_target.load_state_dict(ckpt["rnd_target_state_dict"])
             rnd_target_ok = True
-        except RuntimeError as e:
+        except (RuntimeError, AttributeError, TypeError) as e:
             agent.rnd_target.load_state_dict(target_before)
-            print(f"RND target shape changed, starting fresh: {e}")
+            print(f"rnd_target_state_dict unusable, starting fresh: {e}")
     else:
         print(
             f"Checkpoint {path} predates RND target state; the fresh "
@@ -190,22 +306,84 @@ def _load_rnd(agent, ckpt, path):
         try:
             agent.rnd_pred.load_state_dict(ckpt["rnd_pred_state_dict"])
             rnd_pred_ok = True
-        except RuntimeError as e:
+        except (RuntimeError, AttributeError, TypeError) as e:
             agent.rnd_pred.load_state_dict(pred_before)
-            print(f"RND predictor shape changed, starting fresh: {e}")
+            print(f"rnd_pred_state_dict unusable, starting fresh: {e}")
+    if not rnd_pred_ok:
+        # The target was adopted above, but the predictor that pairs with it
+        # was not: keeping the file's target against the live predictor is a
+        # matched-shape, mismatched feature space (#2038).
+        agent.rnd_target.load_state_dict(target_before)
     if rnd_pred_ok and "rnd_opt_state_dict" in ckpt:
+        # The optimizer state carries its own lr; keep the user's --rnd-lr
+        # from being discarded without a word (#1908).
+        requested_lr = agent.rnd_opt.param_groups[0].get("lr")
         try:
-            agent.rnd_opt.load_state_dict(ckpt["rnd_opt_state_dict"])
-        except (RuntimeError, ValueError, KeyError):
+            agent.rnd_opt.load_state_dict(
+                _reconcile_optimizer_state(agent.rnd_opt, ckpt["rnd_opt_state_dict"])
+            )
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
             pass
+        else:
+            loaded_lr = agent.rnd_opt.param_groups[0].get("lr")
+            if requested_lr is not None and loaded_lr != requested_lr:
+                print(
+                    f"Checkpoint {path} restored rnd lr={loaded_lr}, "
+                    f"overriding the requested {requested_lr}."
+                )
     if rnd_pred_ok:
-        agent._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
-        agent._rnd_var = float(ckpt.get("rnd_var", 1.0))
+        try:
+            mean = float(ckpt.get("rnd_mean", 0.0))
+            var = float(ckpt.get("rnd_var", 1.0))
+        except (TypeError, ValueError, OverflowError) as e:
+            print(f"rnd_mean/rnd_var unreadable ({e}); using fresh defaults")
+            mean, var = 0.0, 1.0
+        # Checkpoints are untrusted input: a non-finite or negative running
+        # variance would poison every later bonus (#1790).
+        if not (math.isfinite(mean) and math.isfinite(var) and var >= 0.0):
+            print(f"RND stats {mean}/{var} unusable; using fresh defaults")
+            mean, var = 0.0, 1.0
+        agent._rnd_mean = mean
+        agent._rnd_var = var
     else:
         # The stats normalize this predictor's error, so a fresh predictor
         # starts from a fresh distribution too.
         agent._rnd_mean = 0.0
         agent._rnd_var = 1.0
+
+
+def _counter_refusal(ckpt):
+    """The first unusable step counter, or None.
+
+    Epsilon and RND decay divide the counter as a float: above MAX_COUNTER
+    it stops being exact, and far above it the division overflows, crashing
+    every later use and save (#2039).
+    """
+    for key in ("training_steps", "learn_step"):
+        raw = ckpt.get(key, 0)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError, RuntimeError):
+            return f"{key}={raw!r} is not an integer"
+        if value < 0 or value > MAX_COUNTER:
+            return f"{key}={raw!r} is outside 0..{MAX_COUNTER}"
+    return None
+
+
+def _float_field(ckpt, key, path):
+    """A numeric metadata field, or None (with a warning) when unusable."""
+    raw = ckpt.get(key)
+    if raw is None:
+        return None
+    try:
+        number = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        print(f"Checkpoint {path} has a non-numeric {key}={raw!r}; ignoring it.")
+        return None
+    if not math.isfinite(number):
+        print(f"Checkpoint {path} has a non-finite {key}={number}; ignoring it.")
+        return None
+    return number
 
 
 def _warn_objective_drift(agent, ckpt, path):
@@ -222,34 +400,37 @@ def _warn_objective_drift(agent, ckpt, path):
                 f"Checkpoint {path} predates td_norm provenance; it was "
                 f"fit unconditioned, this run uses td_norm=True."
             )
-    elif bool(saved_norm) != bool(agent.td_norm):
+    else:
+        try:
+            saved_norm_flag = bool(saved_norm)
+        except (RuntimeError, ValueError, TypeError):
+            # A multi-element tensor is not a flag; ignore the field.
+            print(f"Checkpoint {path} has an unreadable td_norm; ignoring it.")
+        else:
+            if saved_norm_flag != bool(agent.td_norm):
+                print(
+                    f"Checkpoint {path} was saved with td_norm={saved_norm_flag} "
+                    f"but this run uses td_norm={bool(agent.td_norm)}; the loaded "
+                    f"weights were fit under a different TD conditioning."
+                )
+    saved_clip = _float_field(ckpt, "td_clip", path)
+    if saved_clip is not None and saved_clip != float(agent.td_clip) and agent.td_norm:
         print(
-            f"Checkpoint {path} was saved with td_norm={bool(saved_norm)} "
-            f"but this run uses td_norm={bool(agent.td_norm)}; the loaded "
-            f"weights were fit under a different TD conditioning."
-        )
-    saved_clip = ckpt.get("td_clip")
-    if (
-        saved_clip is not None
-        and float(saved_clip) != float(agent.td_clip)
-        and agent.td_norm
-    ):
-        print(
-            f"Checkpoint {path} used td_clip={float(saved_clip)}, this run "
+            f"Checkpoint {path} used td_clip={saved_clip}, this run "
             f"uses {agent.td_clip}."
         )
-    saved_noop = ckpt.get("noop_penalty")
-    if saved_noop is None:
+    saved_noop = _float_field(ckpt, "noop_penalty", path)
+    if ckpt.get("noop_penalty") is None:
         if agent.noop_penalty:
             print(
                 f"Checkpoint {path} predates noop penalty provenance; it "
                 f"was fit unpenalized, this run uses "
                 f"noop_penalty={agent.noop_penalty}."
             )
-    elif float(saved_noop) != float(agent.noop_penalty):
+    elif saved_noop is not None and saved_noop != float(agent.noop_penalty):
         print(
             f"Checkpoint {path} was saved with "
-            f"noop_penalty={float(saved_noop)}, this run uses "
+            f"noop_penalty={saved_noop}, this run uses "
             f"{agent.noop_penalty}; the loaded weights were fit under a "
             f"different TD target."
         )
@@ -267,12 +448,44 @@ def _dim_int(value):
     return int(number)
 
 
+# The checkpoint contract a resume checks: the fields _refusal() names.
+# Two agents can share agent_type "torch" and still disagree on these.
+FORMAT_METADATA_KEYS = (
+    "format_version",
+    "obs_size",
+    "n_actions",
+    "policy_input_size",
+    "her",
+)
+
+
+def read_format_metadata(path):
+    """The format contract of a checkpoint, or None when it cannot be read.
+
+    PBT overwrites one agent's checkpoint with another's. Comparing these
+    fields first keeps a winner the loser's plugin would refuse from
+    replacing the loser's own weights (#2052).
+    """
+    try:
+        import torch
+
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        # No torch, or bytes that are not a torch checkpoint: the format is
+        # unknown, so the caller keeps the old copy path.
+        return None
+    if not isinstance(ckpt, dict):
+        return None
+    return {key: ckpt.get(key) for key in FORMAT_METADATA_KEYS}
+
+
 def _refusal(agent, ckpt):
     """The first named reason this checkpoint cannot resume the agent.
 
     Every reason names the field it is about (format_version, obs_size,
-    n_actions, policy_input_size or her), so a log line identifies the
-    contract that was broken. A payload without a format_version is format 1.
+    n_actions, policy_input_size, her or a step counter), so a log line
+    identifies the contract that was broken. A payload without a
+    format_version is format 1.
     """
     from gcrl import checkpoint_refusal
     from ml_env import N_ACTIONS, OBS_SIZE
@@ -290,6 +503,9 @@ def _refusal(agent, ckpt):
     saved_actions = ckpt.get("n_actions")
     if saved_actions is not None and _dim_int(saved_actions) != N_ACTIONS:
         return f"n_actions={saved_actions!r} but this build has {N_ACTIONS}"
+    counter = _counter_refusal(ckpt)
+    if counter:
+        return counter
     refusal = checkpoint_refusal(ckpt, agent.her)
     if refusal:
         return refusal
@@ -312,6 +528,7 @@ def load(agent, path=None):
     """
     if path is None:
         path = default_weights_path()
+    path = resolve_read_path(path)
     if not weights_present(path):
         print(f"No weights file at {path}, starting fresh.")
         return False
@@ -334,7 +551,11 @@ def load(agent, path=None):
         else:
             agent.target.load_state_dict(agent.q.state_dict())
         if "optimizer_state_dict" in ckpt:
-            agent.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            agent.optimizer.load_state_dict(
+                _reconcile_optimizer_state(
+                    agent.optimizer, ckpt["optimizer_state_dict"]
+                )
+            )
         _load_rnd(agent, ckpt, path)
         agent.ckpt_version = ckpt.get("version")
         notes = version_notes(agent.ckpt_version, OBS_SIZE, N_ACTIONS)
@@ -342,7 +563,24 @@ def load(agent, path=None):
             print(f"Checkpoint {path} version notes: " + "; ".join(notes))
         agent.t_step = int(ckpt.get("training_steps", 0))
         agent.learn_step = int(ckpt.get("learn_step", 0))
-        agent.best_score = float(ckpt.get("best_score", agent.best_score))
+        raw_best = ckpt.get("best_score")
+        if raw_best is not None:
+            try:
+                saved_best = float(raw_best)
+            except (TypeError, ValueError, OverflowError):
+                saved_best = None
+            # nan never compares greater and inf can never be beaten, so
+            # either one would stop the best file from ever being written
+            # again (#1946). -inf is the documented "no peak" value.
+            if saved_best is not None and (
+                math.isfinite(saved_best) or saved_best == float("-inf")
+            ):
+                agent.best_score = saved_best
+            else:
+                print(
+                    f"Checkpoint {path} has an unusable "
+                    f"best_score={raw_best!r}; ignoring it."
+                )
         _warn_objective_drift(agent, ckpt, path)
     except Exception as e:
         # Checkpoint bytes are untrusted: a shape mismatch, a truncated
@@ -370,6 +608,7 @@ def read_best_score(path, agent=None):
     With an agent, a best file that refuses this policy shape is ignored:
     a leftover from another run must not pin the peak forever.
     """
+    path = resolve_read_path(path)
     if not weights_present(path):
         return float("-inf")
     if not os.path.exists(path):
@@ -381,7 +620,12 @@ def read_best_score(path, agent=None):
         if agent is not None and _refusal(agent, ckpt):
             return float("-inf")
         value = ckpt.get("best_score")
-        return float(value) if value is not None else float("-inf")
+        if value is None:
+            return float("-inf")
+        value = float(value)
+        # The best file is untrusted too: inf would pin the peak forever and
+        # nan would poison every later comparison (#1946).
+        return value if math.isfinite(value) else float("-inf")
     except Exception:
         # Same untrusted bytes as load(): a truncated or foreign file only
         # means there is no peak to adopt.
@@ -395,6 +639,8 @@ def resume(agent, weights, best_weights=None):
     fresh primary is never masked by an older peak. Its recorded peak still
     counts when the primary loads: the primary may predate the best save.
     """
+    weights = resolve_read_path(weights)
+    best_weights = resolve_read_path(best_weights)
     if load(agent, weights):
         agent.best_score = max(agent.best_score, read_best_score(best_weights, agent))
         return True, False
@@ -408,9 +654,12 @@ def read_farm_state(weights, model_steps, window):
 
     Persisted counters survive restarts: --steps is a lifetime total, so
     resume continues the count instead of restarting it. The sidecar can
-    outlive the weights it described, and a few reserved steps in flight at
-    save time are normal. Beyond that window the model's own lifetime is the
-    only honest count, and the stale save mark would suppress the next
+    outlive the weights it described, so one that names another model step is
+    stale. A sidecar from this model may lead it by any number of reserved
+    attempts: in-flight steps plus steps lost to a dropped connection never
+    advance t_step. Legacy sidecars without a model step keep the old window
+    rule, where a lead past the window means the model's own lifetime is the
+    only honest count and the stale save mark would suppress the next
     checkpoint.
     """
     try:
@@ -431,24 +680,51 @@ def read_farm_state(weights, model_steps, window):
         if not isinstance(state, dict):
             raise TypeError("sidecar root must be an object")
         saved = int(state.get("steps", 0))
-        if 0 <= saved - int(model_steps) <= max(1, int(window)):
+        saved_model = state.get("model_steps")
+        if saved_model is not None:
+            # The sidecar names the model it was saved with. A match means
+            # the lead is reserved attempts (in flight plus lost connections,
+            # which never advance t_step), however large; a different model
+            # makes it stale (#1734).
+            if int(saved_model) == int(model_steps) and saved >= int(model_steps):
+                return saved, int(state.get("last_save_step", -1))
+            return None
+        # A zero window is zero tolerance (an exact match), not one step.
+        if 0 <= saved - int(model_steps) <= max(0, int(window)):
             return saved, int(state.get("last_save_step", -1))
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         pass
     return None
 
 
-def write_farm_state(weights, steps):
+def write_farm_state(weights, steps, model_steps=None):
     """Persist the counters the saved weights describe, ignoring a full disk."""
+    payload = {"steps": steps, "last_save_step": steps}
+    if model_steps is not None:
+        payload["model_steps"] = int(model_steps)
+    path = sidecar_path(weights)
+    # One temp name per writer: two overlapping checkpoint calls would
+    # otherwise interleave their bytes in one file (#1909).
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        with open(sidecar_path(weights), "w") as f:
-            json.dump({"steps": steps, "last_save_step": steps}, f)
+        # Truncating the sidecar in place would destroy the last good counters
+        # when the write fails, so the new payload lands through a rename.
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
     except OSError:
-        pass
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def reconcile_rnd(agent, average_pair):
     """Average RND running stats across ranks into every local agent."""
     mean, var = average_pair(agent._rnd_mean, agent._rnd_var)
     agent._rnd_mean = mean
-    agent._rnd_var = var
+    # E[x^2] - mean^2 can round below zero; a negative variance would be
+    # persisted and then rejected on the next load (#1790).
+    agent._rnd_var = max(0.0, var)

@@ -95,6 +95,8 @@ def test_interest_tranches_and_treasury_floor():
         "BANK_INTEREST_SOURCE",
         "tax_treasury",
         "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
         "SCORES",
     )
     saved = {key: getattr(srv, key) for key in keys}
@@ -130,7 +132,14 @@ def test_interest_tranches_and_treasury_floor():
 
 
 def test_interest_mint_is_opt_in():
-    keys = ("BANK_INTEREST_SOURCE", "tax_treasury", "SCORES")
+    keys = (
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "SCORES",
+    )
     saved = {key: getattr(srv, key) for key in keys}
     try:
         srv.BANK_INTEREST_SOURCE = 1
@@ -157,6 +166,8 @@ def test_interest_counters_in_snapshot():
         "BANK_INTEREST_SOURCE",
         "tax_treasury",
         "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
         "SCORES",
         "_bank_interest_ticks",
         "_bank_interest_paid",
@@ -225,6 +236,48 @@ def test_interest_clock_persists():
             srv._last_bank_interest_ts, srv._bank_dirty = saved
 
 
+def test_backup_recovery_does_not_rotate():
+    """#1962: a save after recovering the clock from .1 must not rotate it."""
+    import durable_state
+
+    saved = (
+        srv._last_bank_interest_ts,
+        srv._bank_dirty,
+        getattr(srv, "_BANK_RECOVERED_FROM_BACKUP", False),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "bank.json")
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{")
+            with open(path + ".1", "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "last_interest_ts": 1234567.0}, fh)
+            assert srv.load_bank(path) == 1234567.0
+            assert getattr(srv, "_BANK_RECOVERED_FROM_BACKUP", False) is True
+            real_replace = durable_state.os.replace
+
+            def failing_replace(src, dst, *args, **kwargs):
+                if os.path.basename(dst) == "bank.json":
+                    raise OSError("simulated crash before the final replace")
+                return real_replace(src, dst, *args, **kwargs)
+
+            durable_state.os.replace = failing_replace
+            try:
+                assert srv.save_bank(path) is False
+            finally:
+                durable_state.os.replace = real_replace
+            # The readable backup is still there for the next start.
+            with open(path + ".1", encoding="utf-8") as fh:
+                assert json.load(fh)["last_interest_ts"] == 1234567.0
+            print("BANK_BACKUP_RECOVERY_OK")
+        finally:
+            (
+                srv._last_bank_interest_ts,
+                srv._bank_dirty,
+                srv._BANK_RECOVERED_FROM_BACKUP,
+            ) = saved
+
+
 def test_interest_pays_oldest_first():
     keys = (
         "BANK_INTEREST_RATES",
@@ -233,6 +286,8 @@ def test_interest_pays_oldest_first():
         "BANK_INTEREST_SOURCE",
         "tax_treasury",
         "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
         "SCORES",
     )
     saved = {key: getattr(srv, key) for key in keys}
@@ -302,6 +357,8 @@ def test_floor_gold_overflow_sink_long_horizon():
         "tax_collected_lifetime",
         "tax_sunk_lifetime",
         "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
         "SCORES",
     )
     saved = {key: getattr(srv, key) for key in keys}
@@ -427,6 +484,11 @@ def test_snapshot_and_gm_stream():
             assert tables["bank"]["funding"] in ("treasury", "mint")
             saved_source = srv.BANK_INTEREST_SOURCE
             saved_treasury = srv.tax_treasury
+            saved_clock = (
+                srv._last_bank_interest_ts,
+                srv._bank_clock_pending,
+                srv._bank_clock_saved,
+            )
             try:
                 srv.BANK_INTEREST_SOURCE = 0
                 srv.tax_treasury = 100.0
@@ -435,6 +497,11 @@ def test_snapshot_and_gm_stream():
             finally:
                 srv.BANK_INTEREST_SOURCE = saved_source
                 srv.tax_treasury = saved_treasury
+                (
+                    srv._last_bank_interest_ts,
+                    srv._bank_clock_pending,
+                    srv._bank_clock_saved,
+                ) = saved_clock
         finally:
             srv.GM_STREAMS.discard(dummy)
             srv.send = original
@@ -488,16 +555,158 @@ def test_ml_bank_state_mask_and_observation():
     print("ML_BANK_MASK_OK")
 
 
+def test_interest_clock_holds_for_scores():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "SCORES",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    try:
+        srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+        srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+        srv.BANK_INTEREST_CAP = 500
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 10000.0
+        srv.SCORES = {}
+        srv._last_bank_interest_ts = 1000.0
+        srv._bank_clock_saved = 1000.0
+        srv._bank_clock_pending = 0.0
+        entry = srv.get_score_entry("HeldClock")
+        entry["gold_bank"] = 10000
+        paid = asyncio.run(
+            srv.tick_bank_interest(1000.0 + srv.BANK_INTEREST_SECONDS + 1)
+        )
+        assert [row["amount"] for row in paid] == [200], paid
+        assert srv._bank_clock_pending > 0, srv._bank_clock_pending
+        # An idle tick, nothing due and no treasury, must not move the held
+        # clock past a credit the scores save has not carried yet.
+        srv.tax_treasury = 0.0
+        assert (
+            asyncio.run(srv.tick_bank_interest(2000.0 + 2 * srv.BANK_INTEREST_SECONDS))
+            == []
+        )
+        assert srv._bank_clock_saved == 1000.0, srv._bank_clock_saved
+        print("BANK_INTEREST_HELD_CLOCK_OK")
+    finally:
+        for key, value in saved.items():
+            setattr(srv, key, value)
+
+
+def test_interest_restart_no_double_pay():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "SCORES",
+        "SCORES_FILE",
+        "BANK_FILE",
+        "_bank_dirty",
+        "_scores_dirty",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+            srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+            srv.BANK_INTEREST_CAP = 500
+            srv.BANK_INTEREST_SOURCE = 0
+            scores_path = os.path.join(tmp, "scores.json")
+            srv.SCORES_FILE = scores_path
+            srv.BANK_FILE = os.path.join(tmp, "bank.json")
+            srv.SCORES = {}
+            srv.tax_treasury = 10000.0
+            srv._last_bank_interest_ts = 1000.0
+            srv._bank_clock_saved = 1000.0
+            srv._bank_clock_pending = 0.0
+            entry = srv.get_score_entry("RestartSaver")
+            entry["gold_bank"] = 10000
+            # A previous payout, so the scores file carries a stamp.
+            entry["bank_interest_ts"] = 500.0
+            assert srv.save_bank()
+            assert srv.save_scores()
+            with open(scores_path, "rb") as fh:
+                untouched = fh.read()
+
+            now = 1000.0 + srv.BANK_INTEREST_SECONDS + 1
+            paid = asyncio.run(srv.tick_bank_interest(now))
+            assert [row["amount"] for row in paid] == [200], paid
+            assert entry["gold_bank"] == 10200, entry
+
+            # While the credit is unsaved, a bank save keeps the old clock.
+            assert srv.save_bank()
+            assert srv.load_bank() == 1000.0, srv.load_bank()
+            # The scores save releases it.
+            assert srv.save_scores()
+            assert srv._bank_clock_pending == 0.0
+            assert srv.save_bank()
+            assert srv.load_bank() == now, srv.load_bank()
+
+            # Crash after the scores save, before the bank save: the clock on
+            # disk is a period behind and the stamp stops a second payout.
+            srv.SCORES = srv.load_scores()
+            srv._last_bank_interest_ts = srv._bank_clock(
+                srv.load_bank(), stamps=srv._bank_payout_stamps()
+            )
+            again = asyncio.run(srv.tick_bank_interest(now + 1))
+            assert again == [], again
+            assert srv.get_score_entry("RestartSaver")["gold_bank"] == 10200
+
+            # Legacy file: the clock is ahead of the stamps, but the credit
+            # never reached the scores. Startup starts from the stamps and the
+            # lost period is paid once.
+            with open(scores_path, "wb") as fh:
+                fh.write(untouched)
+            srv.SCORES = srv.load_scores()
+            srv._last_bank_interest_ts = now
+            srv._bank_clock_saved = now
+            assert srv.save_bank()
+            srv._last_bank_interest_ts = srv._bank_clock(
+                srv.load_bank(), stamps=srv._bank_payout_stamps()
+            )
+            recovered = asyncio.run(srv.tick_bank_interest(now + 1))
+            assert [row["amount"] for row in recovered] == [200], recovered
+            assert srv.get_score_entry("RestartSaver")["gold_bank"] == 10200
+
+            # A stamp from the future (clock rollback or a corrupt value)
+            # counts as stale, so it cannot lock the account out.
+            future = srv.get_score_entry("FutureSaver")
+            future["gold_bank"] = 10000
+            future["bank_interest_ts"] = now + 10**6
+            srv.tax_treasury = 10000.0
+            srv._last_bank_interest_ts = 0.0
+            paid = asyncio.run(srv.tick_bank_interest(now + 1))
+            assert [row["player"] for row in paid] == ["FutureSaver"], paid
+            print("BANK_INTEREST_RESTART_OK")
+        finally:
+            for key, value in saved.items():
+                setattr(srv, key, value)
+
+
 if __name__ == "__main__":
     test_deposit_withdraw_and_stats()
     test_interest_tranches_and_treasury_floor()
     test_interest_mint_is_opt_in()
     test_interest_counters_in_snapshot()
     test_interest_clock_persists()
+    test_backup_recovery_does_not_rotate()
     test_interest_pays_oldest_first()
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()
     test_bank_persistence_old_and_current()
+    test_interest_clock_holds_for_scores()
+    test_interest_restart_no_double_pay()
     test_snapshot_and_gm_stream()
     test_ml_bank_state_mask_and_observation()
     print("BANK_PURSE_OK")

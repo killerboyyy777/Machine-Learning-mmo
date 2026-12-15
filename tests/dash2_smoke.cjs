@@ -78,6 +78,7 @@ const sandbox = {
     addEventListener(t, fn) { (docHandlers[t] ||= []).push(fn); },
   },
   window: { devicePixelRatio: 1, addEventListener() {} },
+  location: { hostname: "127.0.0.1" },
   uPlot: class {
     constructor(o, d) { this.opts = o; this.data = d; this.constructor.created++; }
     setData(d) { this.data = d; this.constructor.updated++; }
@@ -149,7 +150,11 @@ const live = {
       reward_xp: 3, status: "open", filled_by: null, created_ts: 1700000000 },
   ],
   arena: {
-    live: [], ladder: [], recent: [],
+    // Saved history rows are kept verbatim, so an old or hand-edited row can
+    // lack scores; the panel must render it instead of throwing (#1938).
+    live: [{ match_id: 3, team_size: 1, state: "fighting", round: 2 }],
+    ladder: [],
+    recent: [{ match_id: 7, winner: 1, team_size: 1 }],
     tournaments: {
       version: 2, season: 3, season_matches: 5, season_limit: 24, clamps: 1,
       standings: [{ name: "A", rating: 1016, peak: 1020, wins: 1, losses: 0,
@@ -253,6 +258,23 @@ vm.runInContext("renderMarket", sandbox)(live.market);
 const oDesc = els["orders"]._html;
 if (!oDesc.includes(">9<") || !oDesc.includes(">12<") ||
     oDesc.indexOf(">9<") < oDesc.indexOf(">12<")) { failed++; console.error("FAIL orders flip not price-desc"); }
+// Posted cells show an age, not raw epoch seconds; ts stays the sort key (#1723).
+const nowSec = Math.floor(Date.now() / 1000);
+vm.runInContext("renderMarket", sandbox)({
+  treasury: 0, history: [],
+  orders: [{ id: 7, item: "Herb", price: 3, seller: "S", ts: nowSec - 120 }],
+  bids: [{ id: 8, item: "Herb", price: 2, buyer: "B", ts: nowSec - 3600 }],
+});
+if (!els["orders"]._html.includes("2m ago") ||
+    els["orders"]._html.includes(String(nowSec - 120))) {
+  failed++; console.error("FAIL order posted not an age: " + els["orders"]._html);
+}
+if (!els["bidOrders"]._html.includes("1h ago") ||
+    els["bidOrders"]._html.includes(String(nowSec - 3600))) {
+  failed++; console.error("FAIL bid posted not an age: " + els["bidOrders"]._html);
+}
+vm.runInContext('delete sortState["orders"]', sandbox);
+vm.runInContext("renderMarket", sandbox)(live.market);
 // Tournament view (#1322): bracket, standings and closed seasons render from
 // the arena snapshot, and the legend names the season.
 const bracketHtml = els["arenaBrackets"]._html;
@@ -588,6 +610,15 @@ const escNote = vm.runInContext("bestRunNote", sandbox)(
   "score", true);
 if (escNote.includes("&amp;") || escNote.includes("&lt;")) {
   failed++; console.error("FAIL bestRunNote double-escapes: " + escNote);
+}
+// A tie at the top counts only the runs sharing the top value (#1722).
+const tieNote = vm.runInContext("bestRunNote", sandbox)(
+  [{ run_id: "a", metrics: { score: 10 } },
+   { run_id: "b", metrics: { score: 10 } },
+   { run_id: "c", metrics: { score: 5 } }],
+  "score", true);
+if (tieNote !== "a ties 1 other run on score at 10") {
+  failed++; console.error("FAIL bestRunNote tie count: " + tieNote);
 }
 // ...and switching to a loss metric must flip it, not keep crowning the same
 // run, since the direction comes from the server rather than the column name.
@@ -1052,7 +1083,7 @@ function tabCase() {
   console.log("TAB_KEYS_OK");
 }
 
-function activityStreamRestartCase() {
+async function activityStreamRestartCase() {
   // A restart resets the server's activity_seq while the client still holds
   // a high-water mark: the first post-restart frame has a lower seq and must
   // reset the cursor, not be dropped as a duplicate (#932).
@@ -1099,19 +1130,124 @@ function activityStreamRestartCase() {
       failed++; console.error("FAIL activity stream dropped while reconnecting");
     }
     src.readyState = sandbox.EventSource.CLOSED;
+    sandbox.fetch = async () => ({ status: 200 });
     src.onerror();
     if (vm.runInContext("actSource", sandbox) !== null || !src.closed) {
       failed++; console.error("FAIL dead activity stream not released");
     }
+    // #1898: no rebuild until the probe says the failure was retryable.
+    vm.runInContext("actStream()", sandbox);
+    if (sources.length !== 1) {
+      failed++; console.error("FAIL activity stream reopened before the probe");
+    }
+    await null;
+    await null;
     vm.runInContext("actStream()", sandbox);
     if (sources.length !== 2 || vm.runInContext("actSource", sandbox) !== sources[1]) {
       failed++; console.error("FAIL activity stream did not reconnect");
     }
+    // A 403 is permanent: the poll must not open another stream.
+    const refused = sources[1];
+    refused.readyState = sandbox.EventSource.CLOSED;
+    sandbox.fetch = async () => ({ status: 403 });
+    refused.onerror();
+    await null;
+    await null;
+    vm.runInContext("actStream()", sandbox);
+    if (sources.length !== 2) {
+      failed++; console.error("FAIL activity stream reopened after a 403");
+    }
   }
+  // #1959: the DNS root dot is the same loopback host the server accepts.
+  sandbox.location.hostname = "localhost.";
+  vm.runInContext("actSource = null; actStreamBlocked = false", sandbox);
+  vm.runInContext("actStream()", sandbox);
+  if (sources.length !== 3) {
+    failed++; console.error("FAIL activity stream refused localhost.");
+  }
+  sandbox.location.hostname = "127.0.0.1";
   console.log("ACTIVITY_SSE_RESTART_OK");
 }
 
-configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(tabCase).then(activityStreamRestartCase).then(() => {
+function auditRenderCase() {
+  // #1795: a commission row without a timestamp renders "-", not "- ago".
+  vm.runInContext("renderCommissions", sandbox)([
+    { id: 9, target: "wolf", required_kills: 1, reward_gold: 1, reward_xp: 1,
+      poster: "P", status: "open", created_ts: 0 },
+  ]);
+  const cHtml = els["commissions"]._html;
+  if (cHtml.includes("- ago")) {
+    failed++; console.error("FAIL commission without a timestamp: " + cHtml);
+  }
+  if (!cHtml.includes("<td>-</td>")) {
+    failed++; console.error("FAIL commission timestamp cell: " + cHtml);
+  }
+  // #1796: the empty marker only when nothing else is rendered.
+  vm.runInContext("renderRooms", sandbox)([
+    { id: "a", name: "Gold Room", players: [], npcs: [], items: [], gold: 5, exits: [] },
+    { id: "b", name: "Exit Room", players: [], npcs: [], items: [], gold: 0,
+      exits: [{ dir: "north", to: "x", to_name: "X" }] },
+    { id: "c", name: "Empty Room", players: [], npcs: [], items: [], gold: 0, exits: [] },
+  ]);
+  const rHtml = els["rooms"]._html;
+  const empties = (rHtml.match(/class="empty"/g) || []).length;
+  if (empties !== 1) {
+    failed++; console.error("FAIL empty markers=" + empties);
+  }
+  if (!rHtml.includes("5 gold (death drop)") || !rHtml.includes("north -> X")) {
+    failed++; console.error("FAIL room tags missing");
+  }
+  // #1794: a failed trainers load leaves an empty form; Start stays disabled
+  // and a click posts nothing.
+  vm.runInContext(
+    "trainData = {editable: true, ws_url: 'ws://x', error: 'launcher unavailable'};" +
+      "trainStatusData = {running: false}; renderTrainStatus()",
+    sandbox
+  );
+  if (els["trainStart"].disabled !== true) {
+    failed++; console.error("FAIL Start enabled after a failed trainers load");
+  }
+  // Stop only signals the child, so a degraded trainers payload must not
+  // take away the only control over a running job.
+  vm.runInContext("trainStatusData = {running: true}; renderTrainStatus()", sandbox);
+  if (els["trainStop"].disabled !== false) {
+    failed++; console.error("FAIL Stop disabled by a failed trainers load");
+  }
+  vm.runInContext("trainStatusData = {running: false}; renderTrainStatus()", sandbox);
+  const posted = [];
+  sandbox.fetch = async url => {
+    posted.push(String(url));
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  vm.runInContext("startTraining()", sandbox);
+  if (posted.some(url => url.includes("/api/train/start"))) {
+    failed++; console.error("FAIL Start posted after a failed trainers load");
+  }
+  // #1793: the loopback-only activity stream is never opened off-box, where
+  // its 403 is permanent and indistinguishable from the retryable 503.
+  const sources = [];
+  sandbox.EventSource = function (url) {
+    this.url = url;
+    this.readyState = 1;
+    this.close = () => {};
+    sources.push(this);
+  };
+  sandbox.EventSource.CLOSED = 2;
+  vm.runInContext("actSource = null; actStreamBlocked = false", sandbox);
+  sandbox.location.hostname = "192.168.1.20";
+  vm.runInContext("actStream()", sandbox);
+  if (sources.length !== 0) {
+    failed++; console.error("FAIL off-box activity stream opened");
+  }
+  sandbox.location.hostname = "127.0.0.2";
+  vm.runInContext("actStream()", sandbox);
+  if (sources.length !== 1) {
+    failed++; console.error("FAIL loopback activity stream missing");
+  }
+  console.log("AUDIT_RENDER_OK");
+}
+
+configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(tabCase).then(activityStreamRestartCase).then(auditRenderCase).then(() => {
   if (failed) {
     console.error("PROVE_FAIL (" + failed + ")");
     process.exitCode = 1;

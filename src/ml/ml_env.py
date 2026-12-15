@@ -254,6 +254,44 @@ def _parse_commissions(text):
     return economy_rules.parse_commission_list(text)
 
 
+def _invited_to_guild(text):
+    """The guild name in the server's invite line, or "" for prose.
+
+    Chat is "Speaker: text": the actor segment of a quoted line either ends
+    with ":" (the marker's leading space is consumed by partition) or
+    contains ": ". A player name may contain spaces or a bare colon, so
+    those are accepted; a name that ends with ":" or contains ": " is
+    refused as indistinguishable from chat. A multi-word emote is
+    indistinguishable from a legal name, the same residual the kick
+    mirror accepts (#1729, #1987, #2048).
+    """
+    actor, marker, tail = text.partition(" invites you to join ")
+    suffix = ". Send guild join to accept."
+    if not marker or not tail.endswith(suffix):
+        return ""
+    if not actor or actor.endswith(":") or ": " in actor:
+        return ""
+    return tail[: -len(suffix)].strip()
+
+
+def _kicked_from_guild(text, guild):
+    """True for the server's "{actor} removes you from {guild}." line.
+
+    Chat is "Speaker: text", so a quoted line leaves a trailing ":" or
+    ": " in the actor segment and is refused; a legal name may contain
+    spaces or a bare colon (#1729, #2048).
+    """
+    actor, marker, tail = text.partition(" removes you from ")
+    return (
+        bool(marker)
+        and bool(guild)
+        and tail == f"{guild}."
+        and bool(actor)
+        and not actor.endswith(":")
+        and ": " not in actor
+    )
+
+
 # Market tax terms, read from the engine at import so the env (and any
 # importer) computes exactly what a trade nets; the formula lives in
 # economy_rules. The getattr fallbacks keep this file importable even if the
@@ -434,6 +472,19 @@ def market_net(price):
     return price - market_tax(price)
 
 
+def _price_float(price):
+    """A market number as a finite float, or None past the float range.
+
+    A price that large cannot be paid, so its order is never a sale to
+    attribute; dropping it keeps the step math finite (#1727).
+    """
+    try:
+        value = float(price or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def attribute_market_pnl(
     prev_orders, cur_orders, gold_delta, pending_gold=0.0, inv_names=()
 ):
@@ -452,12 +503,14 @@ def attribute_market_pnl(
     """
     prev = {o.get("id"): o for o in (prev_orders or [])}
     cur = {o.get("id"): o for o in (cur_orders or [])}
-    nets = {
-        o.get("id"): market_net(float(o.get("price", 0) or 0))
-        for o in list(prev.values()) + list(cur.values())
-    }
+    nets = {}
+    for order in list(prev.values()) + list(cur.values()):
+        price = _price_float(order.get("price"))
+        if price is not None:
+            nets[order.get("id")] = market_net(price)
     pool = min(
-        max(0.0, float(pending_gold)) + max(0.0, float(gold_delta)),
+        max(0.0, _price_float(pending_gold) or 0.0)
+        + max(0.0, _price_float(gold_delta) or 0.0),
         sum(nets.values()),
     )
     returned = list(inv_names or ())
@@ -466,6 +519,10 @@ def attribute_market_pnl(
         if oid in cur or net > pool:
             continue
         name = srv.ITEM_DEFS.get(prev[oid].get("item"), {}).get("name")
+        if name is None:
+            # Market order rows carry the display name, which is not an
+            # ITEM_DEFS key, so fall back to it as-is (#1606).
+            name = prev[oid].get("item")
         if name and name in returned:
             # The item came back: a cancel or an expiry, not a sale.
             returned.remove(name)
@@ -474,7 +531,11 @@ def attribute_market_pnl(
         credited += net
     # Gold beyond the value of what is still listed cannot be sale proceeds;
     # drop it so a much later cancel cannot spend an old kill's gold.
-    outstanding = sum(market_net(float(o.get("price", 0) or 0)) for o in cur.values())
+    outstanding = 0.0
+    for order in cur.values():
+        price = _price_float(order.get("price"))
+        if price is not None:
+            outstanding += market_net(price)
     return credited, min(pool, outstanding)
 
 
@@ -726,6 +787,9 @@ HEALER_NAME = "Sister Maren"
 # Carry-cap mirror (server authoritative; this only gates masks the same way
 # cmd_take/gather/buy/market_buy reject: worn gear and up to 5 arrows ride free).
 INVENTORY_CAP = getattr(srv, "INVENTORY_CAP", 24)
+# stats_view truncates the inventory to this many display names
+# (src/server.py), so at the cap the obs list cannot show a new item.
+INV_NAMES_CAP = 20
 AMMO_EXEMPT_COUNT = getattr(srv, "AMMO_EXEMPT_COUNT", 5)
 PARTY_MAX_MEMBERS = getattr(srv, "PARTY_MAX_MEMBERS", 4)
 AMMO_IDS = frozenset(
@@ -743,7 +807,9 @@ AMMO_IDS = frozenset(
 )
 # Server combat reads ITEM_DEFS[best]["ammo_effect"]["kind"]. The "none"
 # slot covers an uneffected arrow or no fired arrow at all. The other slots
-# follow the kinds present in world data, so a new effect grows OBS_SIZE.
+# follow the kinds present in world data; the frozen OBS_SIZE check below
+# fails loudly if a world edit adds one, and a rename with the same count
+# reorders the flags, so it is a 2.0 change too.
 AMMO_EFFECT_KINDS = ("none",) + tuple(
     sorted(
         {
@@ -1178,9 +1244,25 @@ def flatten_obs(obs):
     return out
 
 
-OBS_SIZE = sum(field.width for field in OBS_FIELDS)
 # Frozen for the 1.x line (#1493): adding a field, even an optional one,
-# changes the policy input and is a 2.0 checkpoint-format change.
+# changes the policy input and is a 2.0 checkpoint-format change. A literal
+# rather than a sum, so a world edit that widens a derived field (ammo effect
+# kinds, room or item lists) is refused by assert_obs_size instead of
+# silently invalidating every checkpoint (#1609).
+OBS_SIZE = 228
+
+
+def assert_obs_size(fields, size=OBS_SIZE):
+    """Fail loudly when the declared schema no longer matches the frozen
+    width: every 1.x checkpoint is keyed to `size`."""
+    width = sum(field.width for field in fields)
+    if width != size:
+        raise RuntimeError(
+            f"observation schema drifted: fields sum to {width}, but the "
+            f"frozen OBS_SIZE is {size}; a new field or ammo effect kind "
+            f"invalidates every 1.x checkpoint"
+        )
+    return size
 
 
 def declared_obs(obs):
@@ -1227,16 +1309,23 @@ class TextMMOEnv:
             raise ValueError(
                 f"reward_mode must be one of {REWARD_MODES}, got {reward_mode!r}"
             )
+        # The world tables this schema was built from are fixed by now (a
+        # plugin or test may have changed them after import): refuse to build
+        # an env whose observation width no longer matches the 1.x contract.
+        assert_obs_size(OBS_FIELDS)
         if curriculum_stage not in (0, 1, 2, 3):
             raise ValueError(f"curriculum_stage must be 0-3, got {curriculum_stage!r}")
         if spawn_room is not None and spawn_room not in srv.ROOMS:
             raise ValueError(f"spawn_room {spawn_room!r} is not a room in world.json")
-        self.name = name
+        self.name = str(name).strip()
         # Stable per-character token so reconnects (after death/disconnect)
         # are not rejected by the token-takeover protection added in #557.
         # Harness names are not human accounts; determinism from the name is
         # enough to keep the same character authenticated across episodes.
-        self._auth_token = hashlib.sha256(f"harness:{name}".encode()).hexdigest()[:32]
+        # The token follows the stripped name the server will store (#2050).
+        self._auth_token = hashlib.sha256(f"harness:{self.name}".encode()).hexdigest()[
+            :32
+        ]
         self.url = url
         self.step_delay = step_delay
         self.max_steps = max_steps
@@ -1274,12 +1363,16 @@ class TextMMOEnv:
         self.telemetry = telemetry
         self.ws = None
         self._reader_task = None
+        # Set when the reader ends on a closed connection: a masked action
+        # sends nothing, so step() must see the loss without a send error.
+        self._socket_closed = False
         self._state = {
             "room_id": None,
             "exits": [],
             "npc_names": [],
             "item_names": [],
             "player_names": [],
+            "arena": {},
             "is_dungeon": False,
             "dungeon_floor": 0,
             "party_size": 1,
@@ -1358,6 +1451,16 @@ class TextMMOEnv:
             False  # refresh market snapshot after market actions
         )
         self._pending_arena = None  # queued arena command (enter/leave/status)
+        # Order ids this step already asked to cancel; the market snapshot
+        # only refreshes when the next step's market_list reply lands, so
+        # without this two cancels in a row target the same id (#1903).
+        self._cancelled_order_ids = set()
+        # The last cancel sent, so the server's rejection can free it again.
+        self._last_cancel_id = None
+        # Ask price the server reported for this step's standing-bid fill
+        # (None while the bid rests). Gold alone cannot tell a sweep refund
+        # from an unrelated inflow in the same step (#2049).
+        self._bid_fill_price = None
         # Per-step death economics (#68). The server already sends the whole
         # accounting on the death event; the env read only the counter, so a
         # formula had no way to ask what a death cost.
@@ -1393,7 +1496,9 @@ class TextMMOEnv:
                     print(f"[{self.name}] reader event error: {e}", flush=True)
                     continue
         except websockets.ConnectionClosed:
-            pass
+            # Remember the loss: a masked action maps to no command and
+            # would never send, so step() must end the episode anyway (#1776).
+            self._socket_closed = True
 
     def _apply_event(self, event):
         """Fold one server event into state. Split out of _reader so event
@@ -1410,9 +1515,13 @@ class TextMMOEnv:
             self._state["room_gold"] = event.get("gold", 0) or 0
             self._state["gatherables"] = event.get("gatherables") or []
             self._state["player_names"] = event["players"]
+            # Only the arena pit room view carries this; a normal room clears
+            # it so a stale match cannot keep offering player targets.
+            self._state["arena"] = event.get("arena") or {}
             self._state["is_dungeon"] = event.get("is_dungeon", False)
             self._state["dungeon_floor"] = event.get("dungeon_floor") or 0
-            self._state["party_size"] = event.get("party_size", 1)
+            # The room view's party_size is the first partied player's, not
+            # this agent's: the stats event owns our own size (#1774).
             self._state["shelter"] = bool(event.get("shelter", False))
             self._state["wild"] = bool(event.get("wild", False))
             self._state["other_players"] = max(0, len(event["players"]) - 1)
@@ -1431,6 +1540,11 @@ class TextMMOEnv:
             self._state["party_size"] = event.get(
                 "party_size", self._state["party_size"]
             )
+            if self._state["party_size"] <= 1:
+                # cmd_party_leave sends a stats event, not a party event; a
+                # stale roster would keep counting old members as in-room
+                # friendlies (#1906 review).
+                self._state["party_info"] = None
             self._state["inv_names"] = event.get("inv", [])
             if "ammo" not in event:
                 self._state["ammo_counts"] = None
@@ -1529,8 +1643,27 @@ class TextMMOEnv:
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
+            # A list reply can predate a cancel sent after it was requested:
+            # keep only ids this snapshot still lists. An id that is gone was
+            # cancelled and can be forgotten; one still listed is in flight
+            # and must stay skipped (#1903 review).
+            live = set()
+            for key in ("orders", "bids"):
+                rows = event.get(key)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if isinstance(row, dict) and row.get("id") is not None:
+                        live.add(row["id"])
+            self._cancelled_order_ids &= live
         elif t == "party":
             self._state["party_info"] = event
+            members = event.get("members")
+            if isinstance(members, list):
+                # The roster is authoritative for the party size: a
+                # membership change does not send a stats event, so the
+                # stats mirror would stay stale (#1905).
+                self._state["party_size"] = max(1, len(members))
         elif t == "guild":
             payload = event or {}
             self._state["guild_name"] = str(
@@ -1560,6 +1693,7 @@ class TextMMOEnv:
             # list stays stale until the next list call (fill/cancel treat
             # it as advisory).
             text = event.get("text", "")
+            guild = str(self._state.get("guild_name") or "")
             rows = event.get("commissions")
             if rows is not None:
                 self._state["open_commissions"] = list(rows)
@@ -1568,9 +1702,7 @@ class TextMMOEnv:
             elif "No open commissions" in text:
                 self._state["open_commissions"] = []
             elif " invites you to join " in text:
-                invited = (
-                    text.split(" invites you to join ", 1)[1].split(".")[0].strip()
-                )
+                invited = _invited_to_guild(text)
                 if invited:
                     self._state["guild_invite"] = invited
                     self._state["guild_invite_at"] = time.time()
@@ -1588,25 +1720,39 @@ class TextMMOEnv:
                 self._state["guild_members"] = max(
                     2, int(self._state.get("guild_members", 0) or 0)
                 )
-            elif (
-                text.startswith("You leave ")
-                or text.endswith((" is disbanded.", " is dissolved."))
-                or " removes you from " in text
+            elif guild and (
+                text == f"You leave {guild}."
+                or (
+                    text.startswith(f"{guild} ")
+                    and text.endswith((" is disbanded.", " is dissolved."))
+                )
+                or _kicked_from_guild(text, guild)
             ):
-                # A disband reaches members as silence, so the periodic
-                # guild_info call is what really notices it; these texts just
-                # make the common paths immediate.
+                # Anchored on the mirrored guild name: "You leave the party."
+                # and chat prose like "Wolf: Foo is disbanded." are not guild
+                # state (#1729). A disband reaches members as silence, so the
+                # periodic guild_info call is what really notices it; these
+                # texts just make the common paths immediate.
                 self._clear_guild()
-            elif " vault: " in text or " The vault holds " in text:
+            elif guild and text.startswith(f"{guild} vault: "):
                 try:
-                    rest = (
-                        text.split(" vault: ", 1)[1]
-                        if " vault: " in text
-                        else text.split(" The vault holds ", 1)[1]
-                    )
+                    rest = text.split(" vault: ", 1)[1]
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
                 except (IndexError, ValueError):
                     pass
+            elif text.startswith(("You deposit ", "You withdraw ")) and (
+                " The vault holds " in text
+            ):
+                # The server confirms a deposit or withdraw with
+                # "You deposit N gold. The vault holds M gold."; anchoring on
+                # "You " keeps chat and emote prose out of the mirror (#1729).
+                try:
+                    rest = text.split(" The vault holds ", 1)[1]
+                    self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
+                except (IndexError, ValueError):
+                    pass
+            elif text.startswith(("Your bid #", "Bid #")):
+                self._note_bid_reply(text)
         elif t == "xp":
             self._pending_xp += event.get("gained", 0.0) or 0.0
             self._state["level"] = event.get("level", self._state["level"])
@@ -1617,6 +1763,15 @@ class TextMMOEnv:
         elif t == "level_up":
             self._pending_levels += 1
             self._state["level"] = event.get("level", self._state["level"])
+            # The event carries the new caps, and a stats event may not
+            # follow (only present contributors get one), so a stale max_hp
+            # would make hp_frac exceed 1 (#1780).
+            max_hp = event.get("max_hp")
+            if max_hp:
+                self._state["max_hp"] = max_hp
+            attack = event.get("attack")
+            if attack is not None:
+                self._state["attack"] = attack
         elif t == "death":
             self._state["hp"] = self._state["max_hp"]
             self._state["deaths"] = self._state.get("deaths", 0) + 1
@@ -1627,6 +1782,13 @@ class TextMMOEnv:
             self._pending_xp_lost += _as_float(event.get("xp_lost"))
         elif t == "error":
             text = event.get("text", "")
+            if self._last_cancel_id is not None and (
+                "No order #" in text or "Bids are managed" in text
+            ):
+                # The server refused the cancel, so the order is still
+                # listed and must stay cancelable (#1971).
+                self._cancelled_order_ids.discard(self._last_cancel_id)
+                self._last_cancel_id = None
             if "Login rejected" in text or "already in use" in text:
                 self._login_error = text
             elif "disbanded recently" in text:
@@ -1713,11 +1875,22 @@ class TextMMOEnv:
         self._pending_gold_lost = 0.0
         self._pending_gold_dropped = 0.0
         self._pending_xp_lost = 0.0
+        # Commands queued by the last step of the old episode belong to it,
+        # not to the fresh one (#1899).
+        self._pending_market_list = False
+        self._pending_arena = None
+        # A cancel the old episode sent may never have reached the server;
+        # the fresh episode must be able to cancel that order again (#1971).
+        self._cancelled_order_ids.clear()
+        self._last_cancel_id = None
         # No death yet this episode, so this equals steps (both start at
         # 0 and advance in lockstep until the first death resets it).
         # A bare 0 is ambiguous with "died this step", so disambiguate
         # via deaths_total: 0/0 means never died, 0/N means died this step.
         self._steps_since_death = 0
+        # deaths_total is documented as "deaths so far this episode" and
+        # 0/0 as episode start, so the death mirror starts over too (#1775).
+        self._state["deaths"] = 0
         self._step_count = 0
         self.custom_reward_errors = 0
         if getattr(self, "_formula", None) is not None:
@@ -1743,6 +1916,7 @@ class TextMMOEnv:
                 f"{self.name}: connect failed after {self.connect_retries} tries: {last_error}"
             )
 
+        self._socket_closed = False
         self._reader_task = asyncio.create_task(self._reader())
         await record_ws_rtt(self.telemetry, self.ws, agent_id=self.name)
         await self._send(
@@ -1798,6 +1972,8 @@ class TextMMOEnv:
                 episode_done = True
         action = ACTIONS[action_idx]
         cmd = self._action_to_cmd(action)
+        if cmd and cmd.get("cmd") == "market_cancel":
+            self._last_cancel_id = cmd["id"]
         gold_before = self._state["gold"]
         inv_before = list(self._state["inv_names"] or [])
         credits_before = dict(self._state.get("gathered_units") or {})
@@ -1808,10 +1984,15 @@ class TextMMOEnv:
             for k in (akey, rkey)
         }
         party_before = self._state.get("party_size", 1)
+        self._bid_fill_price = None
         if cmd:
             try:
                 await self._send(**cmd)
             except CONNECTION_ERRORS:
+                if cmd.get("cmd") == "market_cancel":
+                    # The cancel never reached the server, so the order is
+                    # still ours to cancel (#1971).
+                    self._cancelled_order_ids.discard(cmd["id"])
                 # Either side can end the connection (server restart/kick,
                 # clean handshake, dropped socket). End the episode instead
                 # of crashing the whole farm process -- a trainer's
@@ -1842,6 +2023,7 @@ class TextMMOEnv:
                 gold_dropped=self._pending_gold_dropped,
                 xp_lost=self._pending_xp_lost,
                 steps_since_death=steps_since_death,
+                party_before=party_before,
             )
         reward = self._compute_reward(
             self._pending_reward,
@@ -1936,7 +2118,7 @@ class TextMMOEnv:
             "tax_rate": self._state["tax_rate"],
             "tax_min": self._state["tax_min"],
             # Buy fill detected this step (or None): {"side": "buy", "cost": N}.
-            "market_fill": self._detect_fill(action, gold_before, inv_before),
+            "market_fill": self._detect_fill(action, gold_before, inv_before, cmd),
             # Our standing sell orders with exact after-tax net. Snapshot may
             # be stale until the next market_list; trainers should diff ids
             # across steps to spot completed sales.
@@ -2010,8 +2192,10 @@ class TextMMOEnv:
                 },
             },
         }
-        done = episode_done or (
-            self.max_steps is not None and self._step_count >= self.max_steps
+        done = (
+            episode_done
+            or self._socket_closed
+            or (self.max_steps is not None and self._step_count >= self.max_steps)
         )
         info.update(self._version_info())
         info["action_mask"] = 1 if cmd is not None else 0
@@ -2122,13 +2306,16 @@ class TextMMOEnv:
         gold_dropped,
         xp_lost,
         steps_since_death,
+        party_before=None,
     ):
         """The per-step signal dict a custom reward sees (#68).
 
         `social` and `formation` are the exact terms the "score" mode would
         have paid, computed here so a formula can opt back into them rather
         than silently losing group-play shaping. Computing does not consume
-        the formation cooldown; see _consume_formation_pulse.
+        the formation cooldown; see _consume_formation_pulse. `formation`
+        is a join pulse, so it needs the pre-step party size and pays
+        nothing without it.
         """
         state = self._state
         social = 0.0
@@ -2137,7 +2324,9 @@ class TextMMOEnv:
             social = SOCIAL_PER_ALLY * allies * diminish_factor(state.get("score", 0.0))
         formation = 0.0
         if (
-            state.get("party_size", 1) > 1
+            party_before is not None
+            and party_before <= 1
+            and state.get("party_size", 1) > 1
             and self._step_count - self._last_formation_step >= FORMATION_COOLDOWN_STEPS
         ):
             formation = FORMATION_BONUS * diminish_factor(state.get("score", 0.0))
@@ -2274,6 +2463,15 @@ class TextMMOEnv:
                 flush=True,
             )
 
+    def _is_me(self, name):
+        """True when a server-side name is this player's, whatever its case.
+
+        The server strips the login name and folds case when it matches
+        identities (``_own_open_orders``), so every mirror comparison here
+        must fold too or party, guild and own-order state desync (#2050).
+        """
+        return str(name or "").strip().lower() == self.name.lower()
+
     def _own_orders(self):
         """Our standing sell orders with exact after-tax net, from the latest
         `market` snapshot. The item id lets trainers tell a fill (item gone)
@@ -2281,7 +2479,7 @@ class TextMMOEnv:
         ms = self._state.get("market_state") or {}
         out = []
         for o in ms.get("orders") or []:
-            if o.get("seller") == self.name:
+            if self._is_me(o.get("seller")):
                 price = o.get("price", 0)
                 out.append(
                     {
@@ -2349,15 +2547,55 @@ class TextMMOEnv:
             )
         self._flip_table = rows
 
-    def _detect_fill(self, action, gold_before, inv_before):
+    def _note_bid_reply(self, text):
+        """Track the server's answer to our standing bid (#2049).
+
+        A swept bid reports the ask it paid; a resting bid reports its
+        price. Gold alone cannot tell a sweep refund from an unrelated
+        inflow landing in the same step, so the reply is the evidence.
+        """
+        if " fills immediately at " in text:
+            try:
+                self._bid_fill_price = float(
+                    text.split(" fills immediately at ", 1)[1].split(" gold")[0]
+                )
+                return
+            except ValueError:
+                pass
+        self._bid_fill_price = None
+
+    def _detect_fill(self, action, gold_before, inv_before, cmd=None):
         """Heuristic fill detection for our own market_buy / market_buy_order:
-        inventory grew and gold dropped => we bought at
-        gold_before - gold_after (bid fills include the sunk broker fee)."""
+        gold left the purse => we bought at gold_before - gold_after (bid
+        fills include the sunk broker fee). A gain can be a new name or one
+        more copy of an existing one, and the inventory list is capped at
+        INV_NAMES_CAP display names, so at the cap a bought item can be
+        invisible: a visible gain is evidence, its absence is not (#1608).
+        A standing bid's fill reply wins over gold: an unrelated inflow can
+        hide the spend entirely (#2049)."""
         if action != "market_buy" and action != "market_buy_order":
             return None
         after = self._state["inv_names"] or []
-        if len(after) > len(inv_before):
-            return {"side": "buy", "cost": max(0.0, gold_before - self._state["gold"])}
+        spent = max(0.0, gold_before - self._state["gold"])
+        gained = len(after) > len(inv_before) or set(after) - set(inv_before)
+        # At the display cap a bought item can be invisible (#1608), but a
+        # bid only escrows gold: no item is acquired, so leaving the purse
+        # is not a fill and must not book a negative market P&L (#1904).
+        if action == "market_buy_order":
+            # The server's reply is the only sound evidence: a sweep refunds
+            # price - ask, but an unrelated sale in the same step looks the
+            # same in gold, and can even hide the spend (#1904, #1970, #2049).
+            if self._bid_fill_price is not None:
+                price = (cmd or {}).get("price")
+                fee = broker_fee(float(price)) if price is not None else 0.0
+                return {"side": "buy", "cost": self._bid_fill_price + fee}
+            # Without the reply a visible item gain is still evidence; at
+            # the display cap its absence is not (#1608).
+            return {"side": "buy", "cost": spent} if gained and spent > 0 else None
+        if spent <= 0:
+            return None
+        if gained or len(inv_before) >= INV_NAMES_CAP:
+            return {"side": "buy", "cost": spent}
         return None
 
     async def close(self):
@@ -2467,6 +2705,10 @@ class TextMMOEnv:
         cmd, refresh_market = self._plan_action(action)
         if refresh_market:
             self._pending_market_list = True
+        # Only the command path consumes an id: planning (the mask) must
+        # stay pure, so a second cancel after this one skips it (#1903).
+        if action == "market_cancel" and cmd is not None:
+            self._cancelled_order_ids.add(cmd["id"])
         return cmd
 
     def _action_cmd(self, action):
@@ -2544,6 +2786,29 @@ class TextMMOEnv:
                         max(1, int(spec.get("attack", 1) or 1)),
                     )
                 )
+            # In a pit the opponent is a player, not an NPC. The room view
+            # carries the arena teams and live hp, so the other side is a
+            # target too, or the arena role can never fight (#1730).
+            arena = s.get("arena") or {}
+            teams = arena.get("teams") or {}
+            if arena.get("state") == "fighting" and teams:
+                mine = next(
+                    (
+                        side
+                        for side, names in teams.items()
+                        if any(self._is_me(n) for n in names or [])
+                    ),
+                    None,
+                )
+                hp_by_name = arena.get("hp") or {}
+                for side, names in teams.items():
+                    if side == mine:
+                        continue
+                    for pname in names or []:
+                        hp = hp_by_name.get(pname)
+                        if self._is_me(pname) or not hp or hp <= 0:
+                            continue
+                        hostiles.append((pname, max(1, int(hp)), player_atk))
             if not hostiles:
                 return None
             incoming_avg = sum(
@@ -2897,7 +3162,9 @@ class TextMMOEnv:
             if s.get("room_id") != getattr(srv, "GUILD_ROOM", "guild_hall"):
                 return None
             cands = [
-                c for c in (s.get("open_commissions") or []) if c["poster"] != self.name
+                c
+                for c in (s.get("open_commissions") or [])
+                if not self._is_me(c["poster"])
             ]
             if not cands:
                 return None
@@ -2906,7 +3173,7 @@ class TextMMOEnv:
         if action == "commission_cancel":
             # Cancel our own oldest open bounty, if the last listing showed one.
             mine = [
-                c for c in (s.get("open_commissions") or []) if c["poster"] == self.name
+                c for c in (s.get("open_commissions") or []) if self._is_me(c["poster"])
             ]
             if not mine:
                 return None
@@ -2953,11 +3220,11 @@ class TextMMOEnv:
             own_open = sum(
                 1
                 for o in ((s.get("market_state") or {}).get("orders") or [])
-                if o.get("seller") == self.name
+                if self._is_me(o.get("seller"))
             ) + sum(
                 1
                 for b in ((s.get("market_state") or {}).get("bids") or [])
-                if b.get("buyer") == self.name
+                if self._is_me(b.get("buyer"))
             )
             if own_open >= s.get("market_slots", MARKET_SLOTS_BASE):
                 return None
@@ -2992,7 +3259,7 @@ class TextMMOEnv:
             # snapshot yet) still goes through; the server decides.
             ms = s.get("market_state") or {}
             if ms.get("orders") is not None:
-                others = [o for o in ms["orders"] if o.get("seller") != self.name]
+                others = [o for o in ms["orders"] if not self._is_me(o.get("seller"))]
                 if not others:
                     return None
                 cheapest = min(o.get("price", 0) for o in others)
@@ -3009,12 +3276,12 @@ class TextMMOEnv:
             ms = s.get("market_state") or {}
             bids = ms.get("bids") or []
             asks = ms.get("orders") or []
-            own_open = sum(1 for o in asks if o.get("seller") == self.name) + sum(
-                1 for b in bids if b.get("buyer") == self.name
+            own_open = sum(1 for o in asks if self._is_me(o.get("seller"))) + sum(
+                1 for b in bids if self._is_me(b.get("buyer"))
             )
             if own_open >= s.get("market_slots", MARKET_SLOTS_BASE):
                 return None
-            others = [o for o in asks if o.get("seller") != self.name]
+            others = [o for o in asks if not self._is_me(o.get("seller"))]
             if not others:
                 return None
             top = max(others, key=lambda o: o.get("price", 0))
@@ -3027,16 +3294,30 @@ class TextMMOEnv:
             return {"cmd": "market_buy_order", "item": top.get("item"), "price": price}
         if action == "market_cancel":
             # Cancel our own cheapest standing order if we have any (asks
-            # first; bids need the market room, like server-side).
+            # first; bids need the market room, like server-side). Skip ids
+            # already cancelled this snapshot: the refresh reply is not
+            # back yet, so a second cancel would repeat the first id and
+            # error server-side (#1903).
             ms = s.get("market_state")
+            cancelled = self._cancelled_order_ids
             if ms and ms.get("orders"):
-                mine = [o for o in ms["orders"] if o.get("seller") == self.name]
+                mine = [
+                    o
+                    for o in ms["orders"]
+                    if self._is_me(o.get("seller")) and o.get("id") not in cancelled
+                ]
                 if mine:
-                    return {"cmd": "market_cancel", "id": mine[0]["id"]}
+                    cheapest = min(mine, key=lambda o: o.get("price", 0))
+                    return {"cmd": "market_cancel", "id": cheapest["id"]}
             if s.get("room_id") == "market" and ms and ms.get("bids"):
-                mine_b = [b for b in ms["bids"] if b.get("buyer") == self.name]
+                mine_b = [
+                    b
+                    for b in ms["bids"]
+                    if self._is_me(b.get("buyer")) and b.get("id") not in cancelled
+                ]
                 if mine_b:
-                    return {"cmd": "market_cancel", "id": mine_b[0]["id"]}
+                    cheapest = min(mine_b, key=lambda b: b.get("price", 0))
+                    return {"cmd": "market_cancel", "id": cheapest["id"]}
             return None
         if action == "market_list":
             return {"cmd": "market_list"}
@@ -3067,11 +3348,11 @@ class TextMMOEnv:
             own_open = sum(
                 1
                 for o in ((s.get("market_state") or {}).get("orders") or [])
-                if o.get("seller") == self.name
+                if self._is_me(o.get("seller"))
             ) + sum(
                 1
                 for b in ((s.get("market_state") or {}).get("bids") or [])
-                if b.get("buyer") == self.name
+                if self._is_me(b.get("buyer"))
             )
             if own_open < slots:
                 return None
@@ -3080,7 +3361,7 @@ class TextMMOEnv:
             return None
         if action == "party_invite":
             for pname in s.get("player_names") or []:
-                if pname != self.name:
+                if not self._is_me(pname):
                     return {"cmd": "party_invite", "target": pname}
             return None
         if action == "party_accept":
@@ -3089,7 +3370,7 @@ class TextMMOEnv:
             return {"cmd": "party_accept"}
         if action == "party_leave":
             # Deliberately ungated: membership isn't client-verifiable.
-            # party_size arrives on room events, which lag membership
+            # party_size comes from stats events, which lag membership
             # changes -- gating on it blocks the valid leave/info right
             # after joining (stale size 1), which is exactly how the live
             # env test broke. Partyless errors stay server-side signal.
@@ -3116,7 +3397,7 @@ class TextMMOEnv:
                 if not guild or rank not in GUILD_OUTRANK:
                     return None
                 for pname in s.get("player_names") or []:
-                    if pname != self.name:
+                    if not self._is_me(pname):
                         return {"cmd": "guild", "action": "invite", "target": pname}
                 return None
             if action == "guild_join":
@@ -3174,10 +3455,28 @@ class TextMMOEnv:
             threshold = getattr(srv, "FLEE_THRESHOLD", 0.25)
             if hp < max_hp * threshold:
                 return {"cmd": "flee"}
-            party_size = max(1, int(s.get("party_size", 1) or 1))
             companion = s.get("companion") or {}
-            friendly = 1 + (party_size - 1)
+            party_size = max(1, int(s.get("party_size", 1) or 1))
+            in_room = {str(n).lower() for n in (s.get("player_names") or []) if n}
+            friendly = 1
+            info = s.get("party_info") or {}
+            members = info.get("members") if isinstance(info, dict) else None
+            if isinstance(members, list):
+                roster = {
+                    str(m.get("name") or "").lower()
+                    for m in members
+                    if isinstance(m, dict) and m.get("name")
+                }
+                # The server counts only party members in this room plus
+                # summoned companions (cmd_flee). Counting the whole party
+                # would keep an outnumbered agent in the fight (#1906).
+                friendly += len((roster - {self.name.lower()}) & in_room)
+            else:
+                # No roster yet: cap the party by the players actually here.
+                friendly += min(party_size - 1, max(0, len(in_room) - 1))
             if companion.get("summoned"):
+                # Only our own companion sheet is known; companions of other
+                # party members stay uncounted.
                 friendly += 1
             if hostile_count > friendly:
                 return {"cmd": "flee"}
@@ -3270,7 +3569,7 @@ class TextMMOEnv:
         own_net = sum(
             market_net(o.get("price", 0))
             for o in orders
-            if o.get("seller") == self.name
+            if self._is_me(o.get("seller"))
         )
 
         # --- Disposition features: quicksell vs hold vs speculate ---

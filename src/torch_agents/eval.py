@@ -2,12 +2,12 @@
 mean/std reports over N seeds. Answers "is agent A better than B?" by
 running both checkpoints on identical seeds.
 
-Live (needs the server)::
+Live (needs the server), from the repo root::
 
     python src/server.py                                  # terminal 1
-    python -m torch_agents.eval --checkpoint src/torch_agents/ml_best.json --seeds 10
-    python -m torch_agents.eval --checkpoint A.pt --baseline B.pt --seeds 10
-    python -m torch_agents.eval --checkpoint goal.pt --her --seeds 10
+    python src/torch_agents/eval.py --checkpoint ml_torch_best.pt --seeds 10
+    python src/torch_agents/eval.py --checkpoint A.pt --baseline B.pt --seeds 10
+    python src/torch_agents/eval.py --checkpoint goal.pt --her --seeds 10
 
 Seeds control agent-side RNG only (action sampling is off at epsilon=0,
 but torch/linear tie-breaks and env timing still vary); the world itself
@@ -74,6 +74,8 @@ def _load_agent(policy, checkpoint, her=False):
     so the caller stops instead of evaluating random weights.
     """
     if policy == "linear":
+        if her:
+            raise ValueError("--her needs --policy torch")
         from ml.ml_client import LinearQAgent
         from ml.ml_env import N_ACTIONS, OBS_SIZE
 
@@ -322,7 +324,8 @@ def compare(champ_scores, base_scores, alpha=0.05, min_n=5, isolated=True):
     two-sided p-value, Cohen's d (paired), 95% CI on the mean diff, and a
     SIGNIFICANT/INCONCLUSIVE verdict. A zero paired spread makes t and d
     undefined, and those are stored as null so the record stays strict
-    JSON (#1425). Fewer than min_n seeds (or a
+    JSON (#1425); a nonzero identical shift is labelled `consistent`
+    instead of significant (#1610). Fewer than min_n seeds (or a
     length mismatch) yields INCONCLUSIVE without statistics. The
     comparative-only path (isolated=False) keeps the same schema with
     t/p_value/ci95 set to null, so consumers never KeyError on a
@@ -360,20 +363,17 @@ def compare(champ_scores, base_scores, alpha=0.05, min_n=5, isolated=True):
         out.update(t=None, p_value=None, ci95=None)
         return out
     if sd == 0.0:
-        # A zero spread makes t and d infinite; keep the verdict but store
-        # null for the undefined values so the record stays strict JSON
-        # (#1425). mean_diff still carries the direction.
+        # A zero spread makes t and d undefined; store null for them so the
+        # record stays strict JSON (#1425). Every pair moved by the same
+        # amount is a consistent shift, not a significance claim: t is
+        # undefined, so there is no p-value and no SIGNIFICANT verdict
+        # (#1610). mean_diff still carries the direction.
         if mean_d == 0.0:
-            t_stat, d_stat = 0.0, 0.0
+            out.update(t=0.0, p_value=1.0, cohen_d=0.0, ci95=[0.0, 0.0])
         else:
-            t_stat, d_stat = None, None
-        out.update(
-            t=t_stat,
-            p_value=0.0 if mean_d != 0.0 else 1.0,
-            cohen_d=d_stat,
-            ci95=[mean_d, mean_d],
-        )
-        out["verdict"] = "SIGNIFICANT" if mean_d != 0.0 else "INCONCLUSIVE"
+            out.update(t=None, p_value=None, cohen_d=None, ci95=[mean_d, mean_d])
+            out["consistent"] = True
+            out["reason"] = "zero paired variance: every pair moved by the same amount"
         return out
     se = sd / math.sqrt(n)
     t = mean_d / se
@@ -421,6 +421,10 @@ def main():
     args = p.parse_args()
     if args.seeds < 1:
         p.error("--seeds must be >= 1")
+    if args.her and args.policy != "torch":
+        # The linear policy has no goal input; a record saying her: true
+        # would describe conditioning that never happened (#1791).
+        p.error("--her needs --policy torch")
 
     seeds = list(range(args.seeds))
     print(

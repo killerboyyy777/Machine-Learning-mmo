@@ -58,6 +58,49 @@ def test_save_resumes_epsilon():
 
 test_save_resumes_epsilon()
 
+
+def test_best_meta_is_auxiliary():
+    # #1944: the best file is a hint, not a contract. A malformed one must
+    # not abort startup or poison the evaluator's peak comparison.
+    with tempfile.TemporaryDirectory() as tmp:
+        w = os.path.join(tmp, "ml_weights.json")
+        best = os.path.join(tmp, "ml_best.json")
+        ml_botfarm.WEIGHTS_FILE = w
+        ml_botfarm.BEST_FILE = best
+        Farm(_args(w)).save_weights()
+        for bad in (
+            "[1]",
+            "[" * 200000,
+            '{"fitness": "high"}',
+            '{"fitness": NaN}',
+            '{"fitness": %s}' % ("9" * 400),
+            '{"fitness": true, "best_score": false}',
+            '{"best_score": "high"}',
+        ):
+            with open(best, "w") as f:
+                f.write(bad)
+            farm = Farm(_args(w))
+            assert farm.best_fitness == float("-inf"), (bad, farm.best_fitness)
+            assert farm.best_score == float("-inf"), (bad, farm.best_score)
+            assert max([1.0]) > farm.best_fitness + 1e-6
+        with open(best, "wb") as f:
+            f.write(b"\x81")
+        assert Farm(_args(w)).best_fitness == float("-inf")
+        os.remove(best)
+        os.makedirs(best)
+        try:
+            assert Farm(_args(w)).best_fitness == float("-inf")
+        finally:
+            os.rmdir(best)
+        with open(best, "w") as f:
+            json.dump({"fitness": 1.5, "best_score": 3.0}, f)
+        farm = Farm(_args(w))
+        assert (farm.best_fitness, farm.best_score) == (1.5, 3.0)
+        print("FARM_BEST_META_OK")
+
+
+test_best_meta_is_auxiliary()
+
 # --- TorchFarm save/resume: steps + best_score survive restart ---
 # Torch-gated (HAVE_TORCH pattern like tests/test_training_loops.py):
 # importing torch_farm pulls in torch via dqn_agent, so skip cleanly
@@ -177,9 +220,73 @@ if HAVE_TORCH:
             assert TorchFarm(_torch_args(w, b)).agent.best_score == 500.0
             print("TORCHFARM_BEST_PEAK_OK")
 
+    def test_torchfarm_keeps_sidecar_ahead_by_lost_steps():
+        # Lost-connection steps reserve without advancing t_step, so a
+        # sidecar can legitimately lead the model by more than the agent
+        # count; a sidecar that names another model is still stale (#1734).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            farm = TorchFarm(_torch_args(w, b))
+            farm.agent.t_step = 100
+            farm.steps = 110
+            asyncio.run(farm.checkpoint(force=True))
+            resumed = TorchFarm(_torch_args(w, b))
+            assert resumed.steps == 110, resumed.steps
+            assert resumed.last_save_step == 110, resumed.last_save_step
+            with open(w + ".farm.json", "w") as f:
+                json.dump(
+                    {"steps": 1_000, "last_save_step": 1_000, "model_steps": 50}, f
+                )
+            stale = TorchFarm(_torch_args(w, b))
+            assert stale.steps == 100, stale.steps
+            print("TORCHFARM_RESERVED_AHEAD_OK")
+
+    def test_torchfarm_ignores_malformed_sidecar():
+        # Non-finite counters and deeply nested JSON raise OverflowError and
+        # RecursionError, not ValueError, and must not abort startup (#1888).
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            farm = TorchFarm(_torch_args(w, b))
+            farm.agent.t_step = 7
+            asyncio.run(farm.checkpoint(force=True))
+            for bad in (
+                '{"steps": Infinity, "last_save_step": 5, "model_steps": 10}',
+                "[" * 200000,
+            ):
+                with open(w + ".farm.json", "w") as f:
+                    f.write(bad)
+                resumed = TorchFarm(_torch_args(w, b))
+                assert resumed.steps == 7, resumed.steps
+                assert resumed.last_save_step == -1, resumed.last_save_step
+            print("TORCHFARM_MALFORMED_SIDECAR_OK")
+
+    def test_torchfarm_ignores_nan_best():
+        # #1946: a nan peak makes every comparison false, so the best file
+        # would never be written again after a resume.
+        import checkpoint
+        from dqn_agent import TorchDQNAgent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            w = os.path.join(tmp, "farm.pt")
+            b = os.path.join(tmp, "farm_best.pt")
+            agent = TorchDQNAgent(rnd_lambda=1.0)
+            agent.best_score = float("nan")
+            checkpoint.save(agent, w)
+            resumed = TorchFarm(_torch_args(w, b))
+            assert resumed.last_best_score == float("-inf"), resumed.last_best_score
+            resumed._apply_best(999.0)
+            assert resumed.last_best_score == 999.0
+            assert os.path.exists(b), "best file never written after resume"
+            print("TORCHFARM_NAN_BEST_OK")
+
     test_torchfarm_resume()
+    test_torchfarm_keeps_sidecar_ahead_by_lost_steps()
     test_torchfarm_ignores_sidecar_without_weights()
     test_torchfarm_model_lifetime_is_a_floor()
     test_torchfarm_resume_keeps_best_peak()
+    test_torchfarm_ignores_malformed_sidecar()
+    test_torchfarm_ignores_nan_best()
 
 print("ALL_FARM_RESUME_OK")

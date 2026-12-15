@@ -53,11 +53,12 @@ def test_launch_spec_is_named_and_tuple_compatible():
     policy_fn = object()
     spec = LaunchSpec(env_factory=env_factory, policy_fn=policy_fn)
     assert spec.max_steps == 2000 and spec.step_timeout is None
-    assert len(spec) == 9
+    assert len(spec) == 10
     assert tuple(spec)[0] is env_factory
     first, second, *_rest = spec
     assert first is env_factory and second is policy_fn
     assert spec._fields[0] == "env_factory" and spec._fields[8] == "telemetry"
+    assert spec._fields[9] == "fault_policy_fn"
     try:
         spec.max_steps = 1
     except AttributeError:
@@ -196,14 +197,14 @@ def test_conductor_run_state():
         )
         assert cond._running is False
         assert cond.pause() is False  # nothing is running yet
-        ticks = []
-        tick = cond.churn.tick
+        beats = []
+        reap = cond.supervisor.reap
 
-        def counting(*args, **kwargs):
-            ticks.append(1)
-            return tick(*args, **kwargs)
+        async def counting(*args, **kwargs):
+            beats.append(1)
+            return await reap(*args, **kwargs)
 
-        cond.churn.tick = counting
+        cond.supervisor.reap = counting
         run = asyncio.create_task(
             cond.run(duration_seconds=15, wave_size=1, wave_delay=0.01)
         )
@@ -215,12 +216,12 @@ def test_conductor_run_state():
         assert cond.pause() is True
         assert cond.lifecycle.paused and cond._running is True
         await asyncio.sleep(0.3)
-        held = len(ticks)
+        held = len(beats)
         await asyncio.sleep(1.5)
-        assert len(ticks) == held, (len(ticks), held)
+        assert len(beats) == held, (len(beats), held)
         assert cond.resume() is True
         await asyncio.sleep(1.5)
-        assert len(ticks) > held
+        assert len(beats) > held
         assert cond.pause() is True
         assert cond.stop("test") is True
         await run
