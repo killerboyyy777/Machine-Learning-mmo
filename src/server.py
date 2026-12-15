@@ -3684,7 +3684,12 @@ def _normalize_freight_record(row):
     items = rec.get("items")
     if not isinstance(items, list):
         return None
-    rec["items"] = [str(iid) for iid in items if isinstance(iid, str)]
+    # The post path caps a package at FREIGHT_MAX_PACKAGE_UNITS, and the claim
+    # pays every unit, so a persisted row can never legitimately hold more
+    # (#2062).
+    rec["items"] = [str(iid) for iid in items if isinstance(iid, str)][
+        :FREIGHT_MAX_PACKAGE_UNITS
+    ]
     gathered = rec.get("gathered_items")
     # A genuine loss drops the units before claim, so items is empty while the
     # marker still describes units that left the poster's pack as harvests.
@@ -18370,6 +18375,7 @@ COMMANDS = {
             "buy",
             game=cmd_buy,
             score_arg=_lower_arg("item"),
+            string_args=("item",),
             arena_blocked=True,
         ),
         Command(

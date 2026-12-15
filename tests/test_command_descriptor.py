@@ -88,6 +88,9 @@ def main():
     assert srv.bad_string_arg("move", {"dir": 3}) == "dir"
     assert srv.bad_string_arg("move", {"dir": "north"}) is None
     assert srv.bad_string_arg("take", {"item": "gold", "amount": 5}) is None
+    # #2026: buy is an item command like take or sell.
+    assert srv.COMMANDS["buy"].string_args == ("item",)
+    assert srv.bad_string_arg("buy", {"item": 5}) == "item"
     print("COMMAND_DESCRIPTOR_ARGS_OK")
 
     class Watching:

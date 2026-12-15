@@ -406,6 +406,30 @@ def test_station_rows_not_persisted(tmp):
     print("FREIGHT_STATION_NOT_PERSISTED_OK")
 
 
+def test_oversized_package_capped(tmp):
+    path = os.path.join(tmp, "freight.json")
+    _write(
+        path,
+        {
+            "version": srv.FREIGHT_VERSION,
+            "contracts": [
+                _row(
+                    9,
+                    state="delivered",
+                    hauler="Hauler",
+                    items=[ITEM] * 100,
+                )
+            ],
+            "stats": {},
+        },
+    )
+    loaded = srv.load_freight(path)
+    # The post path caps a package at FREIGHT_MAX_PACKAGE_UNITS and the claim
+    # pays every unit, so the loader must cap too (#2062).
+    assert loaded[9]["items"] == [ITEM] * srv.FREIGHT_MAX_PACKAGE_UNITS, loaded[9]
+    print("FREIGHT_PACKAGE_CAP_OK")
+
+
 def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -420,6 +444,7 @@ def main():
             test_carried_restart_no_double_refund(tmp)
             test_station_reject_returns_ground(tmp)
             test_station_rows_not_persisted(tmp)
+            test_oversized_package_capped(tmp)
     finally:
         _restore()
     print("ALL_FREIGHT_LOADER_DEFECTS_OK")
