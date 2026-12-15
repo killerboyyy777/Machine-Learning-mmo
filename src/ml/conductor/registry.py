@@ -17,7 +17,7 @@ from collections import deque
 from pathlib import Path
 
 from .registry_backend import RegistryBackend
-from .registry_store import RegistryStore, is_safe_agent_id
+from .registry_store import RegistryStore, case_variant_of, is_safe_agent_id
 
 # Reset ladder for the resume CLI (#290, slice 6/6): increasing wipe
 # scope over the registry tree, applied before load. Modes after `none`
@@ -284,6 +284,11 @@ class Registry(RegistryBackend):
         with self._lock:
             if agent_id in self._agents:
                 return self._agents[agent_id]
+            variant = case_variant_of(agent_id, self._agents)
+            if variant is not None:
+                raise ValueError(
+                    f"agent_id {agent_id!r} differs only by case from {variant!r}"
+                )
             # Cap counts LIVE agents only: churn-killed entries stay in the
             # dict as history, so counting corpses would wedge long runs
             # (no arrivals ever again once max_agents have died).
@@ -509,5 +514,13 @@ class Registry(RegistryBackend):
                 entry = _drop_escaping_checkpoint(
                     self._store, entry, os.path.basename(path)
                 )
+                variant = case_variant_of(entry.agent_id, self._agents)
+                if variant is not None:
+                    print(
+                        f"Warning: {os.path.basename(path)}: skipping agent "
+                        f"{entry.agent_id!r}, which differs only by case from "
+                        f"{variant!r}"
+                    )
+                    continue
                 self._agents[entry.agent_id] = entry
             self._retire_history()

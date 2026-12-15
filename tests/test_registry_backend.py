@@ -563,7 +563,7 @@ def test_redis_load_replaces_torn_row(tmp):
 
 
 def test_redis_mutations_skip_torn_rows(tmp):
-    """#1813: mutations skip a torn row the way reads do."""
+    """#1813, #1942: mutations skip a torn row the way reads do."""
     from ml.conductor.redis_registry import RedisRegistry
 
     client = FakeRedis()
@@ -579,7 +579,38 @@ def test_redis_mutations_skip_torn_rows(tmp):
     )
     assert results == (None, None, False, False, None, None), results
     assert client.hget(backend._agents_key, "bad-shape") is not None
+
+    torn = {
+        "agent_id": "torn",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": "5",
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    client.hset(backend._agents_key, "torn", json.dumps(torn))
+    assert backend.record_episode("torn", 1.0) is None
+    assert json.loads(client.hget(backend._agents_key, "torn"))["episodes"] == "5"
+
+    junk = {"agent_id": "junk", "agent_type": "linear", "owner": ["owner-1"]}
+    client.hset(backend._agents_key, "junk", json.dumps(junk))
+    assert backend.claim_agent("junk", "owner-1") is False
+    assert json.loads(client.hget(backend._agents_key, "junk"))["owner"] == ["owner-1"]
     print("REDIS_TORN_MUTATIONS_OK")
+
+
+def test_redis_deeply_nested_rows_are_skipped(tmp):
+    """#1939: a deeply nested hash value is a torn row, not a crash."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(tmp, max_agents=5, client=client)
+    client.hset(backend._agents_key, "deep", "[" * 200000)
+    assert backend._rows() == {}
+    assert backend._row_or_none("deep") is None
+    assert backend.alive_agents() == []
+    print("REDIS_DEEPLY_NESTED_OK")
 
 
 def test_redis_order_has_no_duplicates(tmp):
@@ -1227,6 +1258,73 @@ def test_windows_device_names_are_rejected(tmp):
     print("WINDOWS_DEVICE_NAMES_OK")
 
 
+def test_windows_invalid_characters_are_rejected(tmp):
+    """#1940: characters Windows refuses in a name are not safe ids."""
+    from ml.conductor.registry_store import is_safe_agent_id
+
+    for bad in ("a*b", "a?b", "a<b", "a>b", "a|b", 'a"b', "a\x01b", "a\tb"):
+        assert not is_safe_agent_id(bad), repr(bad)
+    for good in ("a b", "a-b", "a_b", "a.b", "agent_1"):
+        assert is_safe_agent_id(good), good
+
+    reg = Registry(os.path.join(tmp, "chars"), max_agents=5)
+    expect_raises(ValueError, lambda: reg.register("a*b", "linear"))
+    print("WINDOWS_INVALID_CHARS_OK")
+
+
+def test_registry_reserved_ids_are_rejected(tmp):
+    """#1943: an id may not name the snapshot file or the lineage root."""
+    from ml.conductor.registry_store import is_safe_agent_id
+
+    for bad in ("registry.json", "REGISTRY.JSON", "lineages"):
+        assert not is_safe_agent_id(bad), bad
+    reg = Registry(os.path.join(tmp, "reserved"), max_agents=5)
+    for bad in ("registry.json", "lineages"):
+        expect_raises(ValueError, lambda bad=bad: reg.register(bad, "linear"))
+    reg.register("keep", "linear")
+    reg.save()
+    assert reg.get("keep") is not None
+    print("REGISTRY_RESERVED_IDS_OK")
+
+
+def test_case_variant_ids_are_rejected(tmp):
+    """#1941: ids that differ only by case would share one lineage dir."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    base = os.path.join(tmp, "case")
+    reg = Registry(base, max_agents=5)
+    reg.register("agent_x", "linear", parent_id="parent_a")
+    expect_raises(
+        ValueError, lambda: reg.register("AGENT_X", "linear", parent_id="parent_b")
+    )
+    reg.save_lineage("agent_x")
+    assert reg.load_lineage("agent_x")["parent_id"] == "parent_a"
+
+    row = {
+        "agent_id": "AGENT_X",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": "",
+        "episodes": 1,
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    path = os.path.join(base, "registry.json")
+    with open(path, "w") as f:
+        json.dump({"agents": [dict(row, agent_id="agent_x"), row]}, f)
+    again = Registry(base, max_agents=5)
+    with redirect_stdout(io.StringIO()) as out:
+        again.load(path)
+    assert "differs only by case" in out.getvalue(), out.getvalue()
+    assert again.snapshot()["total"] == 1
+
+    client = FakeRedis()
+    shared = RedisRegistry(os.path.join(tmp, "redis-case"), max_agents=5, client=client)
+    shared.register("agent_y", "linear")
+    expect_raises(ValueError, lambda: shared.register("AGENT_Y", "linear"))
+    print("CASE_VARIANT_IDS_OK")
+
+
 def _reset_shapes():
     """Registry shapes that used to crash reset_state before load (#1277)."""
     return (
@@ -1627,6 +1725,7 @@ if __name__ == "__main__":
     test_redis_history_is_capped(tempfile.mkdtemp())
     test_redis_load_replaces_torn_row(tempfile.mkdtemp())
     test_redis_mutations_skip_torn_rows(tempfile.mkdtemp())
+    test_redis_deeply_nested_rows_are_skipped(tempfile.mkdtemp())
     test_redis_order_has_no_duplicates(tempfile.mkdtemp())
     test_redis_uses_shared_row_decoder(tempfile.mkdtemp())
     test_redis_register_torn_row_is_skipped(tempfile.mkdtemp())
@@ -1649,6 +1748,9 @@ if __name__ == "__main__":
     test_lineage_copy_is_atomic(tempfile.mkdtemp())
     test_concurrent_snapshot_saves_keep_one_snapshot(tempfile.mkdtemp())
     test_windows_device_names_are_rejected(tempfile.mkdtemp())
+    test_windows_invalid_characters_are_rejected(tempfile.mkdtemp())
+    test_registry_reserved_ids_are_rejected(tempfile.mkdtemp())
+    test_case_variant_ids_are_rejected(tempfile.mkdtemp())
     test_reset_survives_torn_agent_shapes(tempfile.mkdtemp())
     test_conductor_reset_survives_torn_registry(tempfile.mkdtemp())
     test_shared_registry_resume_is_owned(tempfile.mkdtemp())

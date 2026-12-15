@@ -15,7 +15,7 @@ from pathlib import Path
 from . import registry as _registry
 from .registry import RESET_MODES, AgentEntry
 from .registry_backend import REDIS_URL_ENV, RegistryBackend
-from .registry_store import RegistryStore, is_safe_agent_id
+from .registry_store import RegistryStore, case_variant_of, is_safe_agent_id
 
 
 def _text(value):
@@ -129,10 +129,12 @@ class RedisRegistry(RegistryBackend):
         exists: either way there is nothing to start here.
         """
         with self._lock():
-            row = self._row_or_none(agent_id)
+            row = self._mutable_row(agent_id)
             if row is None:
                 return False
             owner = row.get("owner")
+            if owner is not None and not isinstance(owner, str):
+                return False
             if (
                 owner
                 and owner != owner_id
@@ -228,7 +230,7 @@ class RedisRegistry(RegistryBackend):
         for key, value in raw.items():
             try:
                 rows[_text(key)] = json.loads(_text(value))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 continue
         return rows
 
@@ -238,13 +240,15 @@ class RedisRegistry(RegistryBackend):
             return None
         try:
             return json.loads(_text(raw))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return None
 
     def _mutable_row(self, agent_id):
         """A row a mutation can edit, or None when it is missing or torn."""
         row = self._row_or_none(agent_id)
-        return row if isinstance(row, dict) else None
+        if not isinstance(row, dict) or _safe_entry(row) is None:
+            return None
+        return row
 
     def _order_ids(self):
         return [_text(value) for value in self._client.lrange(self._order_key, 0, -1)]
@@ -304,6 +308,11 @@ class RedisRegistry(RegistryBackend):
             rows = self._rows()
             if agent_id in rows:
                 return _safe_entry(rows[agent_id])
+            variant = case_variant_of(agent_id, rows)
+            if variant is not None:
+                raise ValueError(
+                    f"agent_id {agent_id!r} differs only by case from {variant!r}"
+                )
             live = _alive_rows(rows)
             if len(live) >= self.max_agents:
                 raise RuntimeError(f"Registry full ({self.max_agents} agents)")
@@ -494,6 +503,14 @@ class RedisRegistry(RegistryBackend):
                     self._client.rpush(self._order_key, agent_id)
                     order.add(agent_id)
                 if agent_id in rows and _safe_entry(rows[agent_id]) is not None:
+                    continue
+                variant = case_variant_of(agent_id, rows)
+                if variant is not None:
+                    print(
+                        f"Warning: {os.path.basename(path)}: skipping agent "
+                        f"{agent_id!r}, which differs only by case from "
+                        f"{variant!r}"
+                    )
                     continue
                 # A torn row must not mask the snapshot's good copy (#1813).
                 self._put(agent_id, _row(entry))
