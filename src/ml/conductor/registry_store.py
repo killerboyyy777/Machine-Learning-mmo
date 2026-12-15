@@ -106,7 +106,7 @@ class RegistryStore:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        tmp = f"{path}.tmp"
+        tmp = _tmp_beside(Path(path))
         with open(tmp, "w") as f:
             json.dump(snapshot, f, indent=2)
         os.replace(tmp, path)
@@ -241,7 +241,7 @@ class RegistryStore:
                         )
                         continue
                     row["parent_id"] = None
-                tmp = f"{reg_path}.tmp"
+                tmp = _tmp_beside(reg_path)
                 with open(tmp, "w") as f:
                     json.dump(data, f, indent=2)
                 os.replace(tmp, reg_path)

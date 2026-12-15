@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import types
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -913,6 +914,32 @@ def test_checkpoint_traversal_stays_inside(tmp):
     print("CHECKPOINT_TRAVERSAL_OK")
 
 
+def test_redis_reset_cell_removes_snapshot_checkpoints(tmp):
+    """--reset cell forgets weights only the snapshot still references (#1878)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    base = os.path.join(tmp, "snapshot-reset")
+    ckpt = os.path.join(base, "keep", "checkpoint.pt")
+    os.makedirs(os.path.dirname(ckpt))
+    with open(ckpt, "w") as f:
+        f.write("weights")
+    row = {
+        "agent_id": "keep",
+        "agent_type": "linear",
+        "branch": "experimental",
+        "checkpoint": ckpt,
+        "episodes": 1,
+        "total_reward": 1.0,
+        "alive": True,
+    }
+    with open(os.path.join(base, "registry.json"), "w") as f:
+        json.dump({"agents": [row]}, f)
+    backend = RedisRegistry(base, max_agents=2, client=FakeRedis())
+    assert ckpt in backend.reset_state("cell")
+    assert not os.path.isfile(ckpt)
+    print("REDIS_RESET_CELL_SNAPSHOT_OK")
+
+
 def test_file_backend_skips_non_finite_rows(tmp):
     """Inf and NaN fields are skipped before save can write invalid JSON (#1274)."""
     path = os.path.join(tmp, "registry.json")
@@ -1095,6 +1122,64 @@ def test_lineage_copy_is_atomic(tmp):
     reg.save()
     assert reg.load_lineage("a")["ckpt"] is None, "stale lineage copy kept"
     print("LINEAGE_ATOMIC_OK")
+
+
+def test_concurrent_snapshot_saves_keep_one_snapshot(tmp):
+    """Two savers must not share one temp file and mix registry.json (#1875)."""
+    from ml.conductor import registry_store as store_mod
+
+    store = store_mod.RegistryStore(tmp)
+    path = os.path.join(tmp, "registry.json")
+    snap_a = {"total": 1, "alive": 1, "agents": [{"agent_id": "a" * 32}]}
+    snap_b = {"total": 1, "alive": 1, "agents": [{"agent_id": "b" * 32}]}
+    real_dump = store_mod.json.dump
+    barrier = threading.Barrier(2, timeout=10)
+    temp_names = []
+    errors = []
+
+    def recording_dump(obj, f, **kwargs):
+        # Both writers are inside their dump, so both files are open.
+        temp_names.append(str(f.name))
+        barrier.wait()
+        real_dump(obj, f, **kwargs)
+
+    def saver(snapshot, name):
+        try:
+            store.write_snapshot(snapshot)
+        except Exception as exc:  # the losing shared replace raises on Windows
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+
+    store_mod.json.dump = recording_dump
+    real_replace = store_mod.os.replace
+    replace_lock = threading.Lock()
+
+    def locked_replace(src, dst):
+        # The registry lock serializes saves in production; the test only
+        # probes the temp name, so keep the destination replace serialized.
+        with replace_lock:
+            real_replace(src, dst)
+
+    store_mod.os.replace = locked_replace
+    try:
+        threads = [
+            threading.Thread(target=saver, args=(snap_a, "A")),
+            threading.Thread(target=saver, args=(snap_b, "B")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        store_mod.json.dump = real_dump
+        store_mod.os.replace = real_replace
+
+    assert len(temp_names) == 2, temp_names
+    assert len(set(temp_names)) == 2, temp_names
+    assert errors == [], errors
+    with open(path, encoding="utf-8") as f:
+        final = json.load(f)
+    assert final in (snap_a, snap_b), final
+    print("CONCURRENT_SNAPSHOT_OK")
 
 
 def test_windows_device_names_are_rejected(tmp):
@@ -1341,6 +1426,25 @@ def test_owner_lease(tmp):
     print("OWNER_LEASE_OK")
 
 
+def test_ownerless_live_row_is_claimable(tmp):
+    """A live row nobody owns is adopted by a running peer (#1869)."""
+    from ml.conductor.redis_registry import RedisRegistry
+
+    client = FakeRedis()
+    backend = RedisRegistry(os.path.join(tmp, "ownerless"), max_agents=1, client=client)
+    backend.register("stuck", "linear")
+    assert backend.claimable_agents() == ["stuck"]
+    try:
+        backend.register("next", "linear")
+    except RuntimeError as exc:
+        assert "Registry full" in str(exc)
+    else:
+        raise AssertionError("the ownerless row should hold the only slot")
+    assert backend.claim_agent("stuck", "peer") is True
+    assert backend.claimable_agents() == []
+    print("OWNERLESS_ROW_CLAIMABLE_OK")
+
+
 def test_owner_lease_reconciles_after_lapse(tmp):
     """A row a peer took over is stopped, not run twice (#1807)."""
     from ml.conductor.redis_registry import RedisRegistry
@@ -1535,6 +1639,7 @@ if __name__ == "__main__":
     test_redis_backend_skips_malformed_decoder_rows(tempfile.mkdtemp())
     test_redis_raw_rows_skip_malformed_checkpoints(tempfile.mkdtemp())
     test_checkpoint_traversal_stays_inside(tempfile.mkdtemp())
+    test_redis_reset_cell_removes_snapshot_checkpoints(tempfile.mkdtemp())
     test_file_backend_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_hash_skips_non_finite_rows(tempfile.mkdtemp())
     test_redis_capacity_ignores_string_alive(tempfile.mkdtemp())
@@ -1542,11 +1647,13 @@ if __name__ == "__main__":
     test_file_backend_lineage_stays_inside(tempfile.mkdtemp())
     test_redis_lineage_stays_inside(tempfile.mkdtemp())
     test_lineage_copy_is_atomic(tempfile.mkdtemp())
+    test_concurrent_snapshot_saves_keep_one_snapshot(tempfile.mkdtemp())
     test_windows_device_names_are_rejected(tempfile.mkdtemp())
     test_reset_survives_torn_agent_shapes(tempfile.mkdtemp())
     test_conductor_reset_survives_torn_registry(tempfile.mkdtemp())
     test_shared_registry_resume_is_owned(tempfile.mkdtemp())
     test_owner_lease(tempfile.mkdtemp())
+    test_ownerless_live_row_is_claimable(tempfile.mkdtemp())
     test_owner_lease_reconciles_after_lapse(tempfile.mkdtemp())
     test_no_resume_retires_orphans(tempfile.mkdtemp())
     test_peer_owned_row_is_not_reloaded(tempfile.mkdtemp())

@@ -152,18 +152,20 @@ class RedisRegistry(RegistryBackend):
         return bool(renewed)
 
     def claimable_agents(self):
-        """Live ids whose recorded owner holds no lease.
+        """Live ids no conductor currently owns.
 
         A row can be left behind by a peer that crashed or exited after this
         conductor started, so the conductor rescans instead of trusting its
-        startup snapshot (#1807).
+        startup snapshot (#1807). A row with no owner is unclaimed by anyone:
+        claim_agent accepts it, and skipping it here stranded it while it held
+        a capacity slot (#1869).
         """
         claimable = []
         for agent_id, row in self._rows().items():
             if not isinstance(row, dict):
                 continue
             owner = row.get("owner")
-            if not owner or self._client.exists(self._owner_key(owner)):
+            if owner and self._client.exists(self._owner_key(owner)):
                 continue
             entry = _safe_entry(row)
             if entry is not None and entry.alive:
@@ -547,4 +549,16 @@ class RedisRegistry(RegistryBackend):
                     checkpoint = self._store.remove_checkpoint(entry.checkpoint_path)
                     if checkpoint:
                         removed.append(checkpoint)
+                # A --no-resume start never loaded the snapshot, but the
+                # ladder promises to forget learned weights: also remove the
+                # checkpoints the persisted rows still reference (#1827, #1878).
+                for row in self._store.read_snapshot() or []:
+                    if not isinstance(row, dict):
+                        continue
+                    checkpoint = row.get("checkpoint")
+                    if not isinstance(checkpoint, str):
+                        continue
+                    cp = self._store.remove_checkpoint(checkpoint)
+                    if cp:
+                        removed.append(cp)
         return removed
