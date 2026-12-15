@@ -84,7 +84,10 @@ def linear_bad_checkpoint_check(folder):
     # The bound is exclusive and exact: 2**53 loads, one more is refused.
     from ml_client import MAX_TRAINING_STEPS
 
-    for steps, expected in ((MAX_TRAINING_STEPS, True), (MAX_TRAINING_STEPS + 1, False)):
+    for steps, expected in (
+        (MAX_TRAINING_STEPS, True),
+        (MAX_TRAINING_STEPS + 1, False),
+    ):
         bounded = LinearQAgent(3, 2)
         bounded.training_steps = steps
         bounded.save(path)
