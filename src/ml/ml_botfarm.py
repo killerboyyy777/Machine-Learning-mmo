@@ -507,17 +507,9 @@ def parse_args():
     p.add_argument(
         "--scripted",
         default="none",
-        choices=(
-            "none",
-            "gather",
-            "dungeon",
-            "market",
-            "commissioner",
-            "quester",
-            "crafter",
-            "party_leader",
-            "mixed",
-        ),
+        # One list for the CLI and the registry: a role added there is
+        # selectable here without a second edit (#2047).
+        choices=("none", *SCRIPTED_NAMES, "mixed"),
         help="run fixed behavior-tree baselines instead of training "
         "(one role each, or round-robin with 'mixed')",
     )
