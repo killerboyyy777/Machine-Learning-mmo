@@ -1016,6 +1016,12 @@ def _slot_quoted_delimiters_2043():
     # A hand-written slot-level \" is one escaped quote too.
     slot = parse_slot(r'probe:k="a\"b",n=2')
     assert slot["config"] == {"k": 'a"b', "n": 2}, slot
+    # json.dumps escapes non-ASCII and control characters; the escape covers
+    # one character, so the literal still closes after it.
+    slot = parse_slot(r'probe:k="caf\\u00e9",n=2')
+    assert slot["config"] == {"k": "caf\u00e9", "n": 2}, slot
+    slot = parse_slot(r'probe:k="a\\nb",n=2')
+    assert slot["config"] == {"k": "a\nb", "n": 2}, slot
     print("SLOT_QUOTED_OK")
 
 

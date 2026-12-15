@@ -674,7 +674,12 @@ def _split_params(text):
                 json_escape = False
             else:
                 quoted = False
-        elif not quoted:
+        elif quoted:
+            # A JSON escape covers exactly one character, whatever it is:
+            # \uXXXX and \n must consume it too, or the closing quote looks
+            # escaped and the literal never ends.
+            json_escape = False
+        else:
             if ch == "(":
                 depth += 1
             elif ch == ")":
