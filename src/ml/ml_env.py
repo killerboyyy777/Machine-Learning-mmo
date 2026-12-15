@@ -1322,7 +1322,10 @@ class TextMMOEnv:
         # are not rejected by the token-takeover protection added in #557.
         # Harness names are not human accounts; determinism from the name is
         # enough to keep the same character authenticated across episodes.
-        self._auth_token = hashlib.sha256(f"harness:{name}".encode()).hexdigest()[:32]
+        # The token follows the stripped name the server will store (#2050).
+        self._auth_token = hashlib.sha256(f"harness:{self.name}".encode()).hexdigest()[
+            :32
+        ]
         self.url = url
         self.step_delay = step_delay
         self.max_steps = max_steps
@@ -2467,7 +2470,7 @@ class TextMMOEnv:
         identities (``_own_open_orders``), so every mirror comparison here
         must fold too or party, guild and own-order state desync (#2050).
         """
-        return str(name or "").lower() == self.name.lower()
+        return str(name or "").strip().lower() == self.name.lower()
 
     def _own_orders(self):
         """Our standing sell orders with exact after-tax net, from the latest

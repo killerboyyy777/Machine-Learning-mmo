@@ -767,6 +767,12 @@ def test_own_identity_folds_case():
     assert own._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 5}
     own._state["market_state"]["orders"] = []
     assert own._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 7}
+    own._state["market_state"]["bids"] = []
+    own._state["market_state"]["orders"] = [
+        {"id": 9, "seller": "OtherBot", "item": "Healing Herb", "price": 10}
+    ]
+    assert own._own_orders() == []
+    assert own._action_to_cmd("market_cancel") is None
     print("OWN_NAMES_OK")
 
 
