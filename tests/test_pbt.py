@@ -22,6 +22,16 @@ from ml.conductor.pbt import PBTManager
 from ml.conductor.registry import Registry
 from ml.structured_log import StructuredLog
 
+
+def _with_shaping(cls):
+    """Give a DQN fake the shaper's slice of the agent interface."""
+    cls.intrinsic_accept = 0.1
+    cls.intrinsic_progress = 0.2
+    cls._rnd_weight = lambda self: 0.0
+    cls.rnd_bonus = lambda self, features: 0.0
+    return cls
+
+
 tmpdir = tempfile.mkdtemp()
 reg = Registry(os.path.join(tmpdir, "reg"), max_agents=10)
 mlog = MetricsLogger(os.path.join(tmpdir, "m.jsonl"))
@@ -609,7 +619,7 @@ def test_gcrl_opt_in_flag():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
     with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
         plugin = torch_plugin.TorchPlugin()
         assert plugin.her is False
@@ -715,7 +725,7 @@ def test_gcrl_plugin_captures_step_info():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self):
@@ -766,7 +776,7 @@ def test_gcrl_plugin_reset_and_goal_fallback():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self):
@@ -828,7 +838,7 @@ def test_gcrl_plugin_episode_identity():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self, score):
@@ -873,7 +883,7 @@ def test_gcrl_plugin_learn_without_reset():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
     env = SimpleNamespace(goal={"w_score": 1.0})
     with patch.dict(sys.modules, {"torch_agents.dqn_agent": fake}):
         with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
@@ -1159,7 +1169,7 @@ def test_gcrl_plugin_keeps_episode_goal():
             pass
 
     fake = ModuleType("torch_agents.dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
 
     class Env:
         def __init__(self):
@@ -1225,7 +1235,7 @@ def test_gcrl_farm_goals_stay_with_runner():
             pass
 
     fake = ModuleType("dqn_agent")
-    fake.TorchDQNAgent = Recorder
+    fake.TorchDQNAgent = _with_shaping(Recorder)
     with patch.dict(sys.modules, {"dqn_agent": fake}):
         import torch_farm
 

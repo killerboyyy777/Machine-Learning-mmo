@@ -1287,6 +1287,8 @@ print("LEARN_LINEAR_OK")
 _tp = _TorchPlugin.__new__(_TorchPlugin)
 _tp.learn_every = 4
 _tp._lock = _th.Lock()
+_tp._step_context = None
+_tp._shapers = {}
 
 
 class _StubDQN:

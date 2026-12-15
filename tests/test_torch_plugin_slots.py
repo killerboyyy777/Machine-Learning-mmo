@@ -17,6 +17,9 @@ from ml.plugins import torch_plugin  # noqa: E402
 
 class _FakeDQNAgent:
     load_ok = True
+    # The shaper's slice of the TorchDQNAgent interface.
+    intrinsic_accept = 0.1
+    intrinsic_progress = 0.2
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -39,6 +42,12 @@ class _FakeDQNAgent:
 
     def learn(self):
         self.learn_calls += 1
+
+    def _rnd_weight(self):
+        return 0.0
+
+    def rnd_bonus(self, features):
+        return 0.0
 
     def load_weights(self, path):
         self.load_paths.append(path)
@@ -149,8 +158,9 @@ def test_closing_envs_releases_per_env_state():
                 assert env.closed == 1
                 assert id(env) not in plugin._episodes
                 assert id(env) not in plugin._achieved
+                assert id(env) not in plugin._shapers
                 assert plugin._step_context is None
-    assert not plugin._episodes and not plugin._achieved
+    assert not plugin._episodes and not plugin._achieved and not plugin._shapers
     print("TORCH_PLUGIN_ENV_CLEANUP_OK")
 
 
@@ -344,6 +354,47 @@ def test_social_goal_opt_in():
     print("TORCH_PLUGIN_SOCIAL_GOAL_OPT_IN_OK")
 
 
+def test_learn_stores_shaping_targets():
+    # #1982: the plugin path must train the same objective as the farm.
+    class Env:
+        async def reset(self):
+            return {"gold_raw": 100.0, "inv_names": []}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return (
+                {"gold_raw": 95.0, "inv_names": ["Healing Herb"]},
+                1.0,
+                False,
+                {"quest": {"by_quest": {}}},
+            )
+
+        async def close(self):
+            pass
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(learn_every=100)
+            env = Env()
+            policy = plugin.make_policy()
+            asyncio.run(env.reset())
+            policy({"gold_raw": 100.0, "inv_names": []}, "a", None, env)
+            asyncio.run(env.step(0))
+            plugin.learn(
+                {"gold_raw": 100.0, "inv_names": []},
+                0,
+                1.0,
+                {"gold_raw": 95.0, "inv_names": ["Healing Herb"]},
+                False,
+            )
+    stored = plugin._agent.stored[0]
+    assert stored["gold_delta"] == -5.0, stored
+    assert stored["loot_delta"] > 0.0, stored
+    for name in ("market_pnl", "quest_reward", "quest_intrinsic", "rnd_bonus"):
+        assert name in stored, (name, stored)
+    print("TORCH_PLUGIN_SHAPING_TARGETS_OK")
+
+
 def main():
     test_independent_slot_cadences()
     test_checkpoint_refusal_fails_closed()
@@ -353,6 +404,7 @@ def main():
     test_wedged_worker_does_not_block_event_loop()
     test_act_waits_for_the_policy_lock()
     test_social_goal_opt_in()
+    test_learn_stores_shaping_targets()
 
 
 if __name__ == "__main__":
