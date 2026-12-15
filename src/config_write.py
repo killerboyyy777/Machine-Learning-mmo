@@ -67,7 +67,9 @@ def _read(path):
             return handle.read()
     except FileNotFoundError:
         return ""
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # A file that is not UTF-8 cannot be edited safely either; callers
+        # already treat None as unreadable (#2064).
         return None
 
 

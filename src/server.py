@@ -728,7 +728,7 @@ def _apply_config(required=False):
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         raise config_schema.ConfigError(
             f"{os.path.basename(CONFIG_FILE)}: could not load ({e})"
         ) from e
@@ -19422,6 +19422,10 @@ def _config_read(path):
             text = handle.read()
     except FileNotFoundError:
         return None, "file not found"
+    except UnicodeDecodeError:
+        # Not UTF-8: the editor can still show the file as unreadable instead
+        # of dropping the connection (#2064).
+        return None, "unreadable (not UTF-8)"
     except OSError as exc:
         return None, f"unreadable ({exc.strerror or exc})"
     if not text.strip():
@@ -19983,7 +19987,22 @@ def _has_transfer_encoding(headers):
     return any(name.lower() == "transfer-encoding" for name, _ in headers.items())
 
 
+def _bad_header_spacing(raw_headers):
+    """True when a header line has whitespace before its colon.
+
+    http.client.parse_headers silently drops such a line and every line after
+    it, so the handler never sees a Transfer-Encoding a front end would honour
+    (#2063).
+    """
+    for line in bytes(raw_headers).splitlines()[1:]:
+        name, colon, _ = line.partition(b":")
+        if colon and name != name.rstrip(b" \t"):
+            return True
+    return False
+
+
 def start_dashboard():
+    import socket
     import threading
 
     here = dirname(abspath(__file__))
@@ -20043,10 +20062,39 @@ def start_dashboard():
                 io.DEFAULT_BUFFER_SIZE if self.rbufsize < 0 else self.rbufsize,
             )
 
+            class HeaderRecorder:
+                """Keeps the request line and header lines the parser reads.
+
+                Recording at the socket would miss a pipelined request already
+                sitting in the buffered reader, and could scan body bytes as
+                headers (#2063).
+                """
+
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def readline(self, *args):
+                    line = self._inner.readline(*args)
+                    if not handler._raw_done:
+                        handler._raw_headers += line
+                        if line in (b"\r\n", b"\n"):
+                            handler._raw_done = True
+                    return line
+
+                def read(self, *args):
+                    return self._inner.read(*args)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            self.rfile = HeaderRecorder(self.rfile)
+
         def handle_one_request(self):
             # A keep-alive connection starts a fresh request here, so the
             # deadline resets per request rather than per connection.
             self._request_started = time.monotonic()
+            self._raw_headers = bytearray()
+            self._raw_done = False
             super().handle_one_request()
 
         def log_message(self, fmt, *args):
@@ -20095,7 +20143,13 @@ def start_dashboard():
             if not text.isascii() or not text.isdigit():
                 self.close_connection = True
                 return None, "bad Content-Length"
-            length = int(text)
+            try:
+                length = int(text)
+            except ValueError:
+                # A digit string past the interpreter's int conversion limit
+                # is not a length any body could have (#2011).
+                self.close_connection = True
+                return None, "bad Content-Length"
             if length <= 0:
                 # The request is refused, and a zero or negative length is
                 # exactly how a disagreeing intermediary hides a body (#1802).
@@ -20107,6 +20161,10 @@ def start_dashboard():
             return self.rfile.read(length), ""
 
         def do_GET(self):
+            if _bad_header_spacing(self._raw_headers):
+                self.close_connection = True
+                self.send_error(400, "whitespace before a header colon")
+                return
             if not _loopback_host(self.headers.get("Host"), HTTP_HOST):
                 self.close_connection = True
                 self.send_error(403)
@@ -20231,6 +20289,10 @@ def start_dashboard():
             # Config writes (#63) and training launches (#64). The first POST
             # routes in the repo: every other mutating path goes over the GM
             # WebSocket.
+            if _bad_header_spacing(self._raw_headers):
+                self.close_connection = True
+                self.send_error(400, "whitespace before a header colon")
+                return
             if not _loopback_host(self.headers.get("Host"), HTTP_HOST):
                 self.close_connection = True
                 self.send_error(403)
@@ -20485,9 +20547,40 @@ def start_dashboard():
                 finally:
                     self._slots.release()
 
-        httpd = BoundedThreadingHTTPServer((HTTP_HOST, HTTP_PORT), Handler)
+            def handle_error(self, request, client_address):
+                error = sys.exc_info()[1]
+                if isinstance(
+                    error,
+                    (ConnectionResetError, ConnectionAbortedError, BrokenPipeError),
+                ):
+                    # A client that hangs up mid-response is routine; the
+                    # socketserver traceback per request is not (#2065).
+                    return
+                super().handle_error(request, client_address)
+
+        host = str(HTTP_HOST).strip("[]")
+        try:
+            infos = socket.getaddrinfo(
+                host, HTTP_PORT, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        except OSError:
+            infos = []
+        # Prefer IPv4 when the host resolves to both, so "localhost" keeps its
+        # old bind; an IPv6-only host gets AF_INET6 (#2066).
+        family = next(
+            (info[0] for info in infos if info[0] == socket.AF_INET),
+            infos[0][0] if infos else socket.AF_INET,
+        )
+
+        class DashboardServer(BoundedThreadingHTTPServer):
+            # --http-host is a plain bind address, so the family follows what
+            # it resolves to instead of always being AF_INET (#2066).
+            address_family = family
+
+        httpd = DashboardServer((host, HTTP_PORT), Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        print(f"Live dashboard: http://localhost:{HTTP_PORT}/")
+        shown = f"[{host}]" if ":" in host else "localhost"
+        print(f"Live dashboard: http://{shown}:{HTTP_PORT}/")
         return httpd
     except OSError as e:
         print(f"Warning: dashboard could not start on port {HTTP_PORT}: {e}")

@@ -54,6 +54,7 @@ def dashboard_post_json_check():
         path = "/api/config"
         client_address = ("127.0.0.1", 12345)
         close_connection = False
+        _raw_headers = b""
         _read_body = ns["_read_body"]
         _content_lengths = ns["_content_lengths"]
 
