@@ -98,6 +98,59 @@ with tempfile.TemporaryDirectory() as tmp:
         assert srv.load_scores() == expected["scores"]
         print("NULL_TABLE_RETRIES_BACKUP_OK")
 
+        # A per-entry collection with the wrong type is torn the same way:
+        # coercing it to empty would persist the loss of a recovery claim and
+        # let a fill sidecar pay the delivered item again (#2019).
+        expected = json.loads(json.dumps(expected))
+        expected["scores"]["claimholder"] = {
+            "recovery_claims": ["claimX"],
+            "item_bank": ["rusty_sword"],
+        }
+        with open(db + ".1", "w") as f:
+            json.dump(expected, f)
+        for torn_entry in (
+            {"recovery_claims": None, "item_bank": ["rusty_sword"]},
+            {"recovery_claims": ["claimX"], "item_bank": 5},
+            {"recovery_claims": [7], "item_bank": ["rusty_sword"]},
+        ):
+            with open(db, "w") as f:
+                json.dump(
+                    {
+                        "version": srv.SCORES_VERSION,
+                        "scores": {"claimholder": torn_entry},
+                    },
+                    f,
+                )
+            assert srv.load_scores() == expected["scores"], torn_entry
+        print("TORN_ENTRY_COLLECTION_RETRIES_BACKUP_OK")
+
+        # Without a readable backup a torn field is dropped, never the whole
+        # table (#2019 review).
+        for name in os.listdir(os.path.dirname(db)):
+            if name.startswith(os.path.basename(db) + "."):
+                os.remove(os.path.join(os.path.dirname(db), name))
+        with open(db, "w") as f:
+            json.dump(
+                {
+                    "version": srv.SCORES_VERSION,
+                    "scores": {
+                        "keeper": {
+                            "gold_bank": 500,
+                            "item_bank": ["sword"],
+                            "recovery_claims": None,
+                        },
+                        "other": {"gold_bank": 7},
+                    },
+                },
+                f,
+            )
+        salvaged = srv.load_scores()
+        assert salvaged["keeper"]["gold_bank"] == 500, salvaged
+        assert salvaged["keeper"]["item_bank"] == ["sword"], salvaged
+        assert salvaged["keeper"].get("recovery_claims", []) == [], salvaged
+        assert salvaged["other"]["gold_bank"] == 7, salvaged
+        print("TORN_ENTRY_WITHOUT_BACKUP_SALVAGES_OK")
+
         # A failed final replace must not leave the live path absent (#810):
         # backups are copied, never moved, so the old live file survives.
         with open(db, "w") as f:

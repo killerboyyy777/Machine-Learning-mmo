@@ -1250,6 +1250,92 @@ def market_fill_pack_bank_not_replayed():
             srv._RECOVERY_APPLIED.update(saved_applied)
 
 
+def market_fill_consumed_not_replayed():
+    """A fill item consumed before disconnect is not delivered again (#2012)."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        scores_path = os.path.join(d, "scores.json")
+        saved = (
+            srv.MARKET_FILE,
+            srv.SCORES_FILE,
+            srv.market_orders,
+            srv.market_bids,
+            srv._id_counter,
+            srv._market_dirty,
+            srv._scores_dirty,
+            srv.tax_treasury,
+            srv.tax_collected_lifetime,
+            srv.tax_sunk_lifetime,
+        )
+        saved_scores = json.loads(json.dumps(srv.SCORES))
+        saved_applied = dict(srv._RECOVERY_APPLIED)
+        saved_players = dict(srv.players)
+        buyer = srv.Player(
+            ws=None, id=99006, name="EatBuyer", logged_in=True, room="market", gold=10
+        )
+        try:
+            srv.MARKET_FILE = path
+            srv.SCORES_FILE = scores_path
+            srv.market_orders = []
+            srv.market_bids = []
+            srv._id_counter = itertools.count(900)
+            srv.players[buyer.id] = buyer
+            item = _item()
+            srv.market_orders.append(
+                {
+                    "id": 906,
+                    "seller": "EatSeller",
+                    "item": item,
+                    "price": 10,
+                    "ts": 1000.0,
+                }
+            )
+            assert srv.save_market(path) is True
+            srv.get_score_entry("EatSeller")["gold_bank"] = 0
+            asyncio.run(srv.cmd_market_buy(buyer, {"id": 906}))
+            assert buyer.inventory == [item], buyer.inventory
+            # The buyer consumes the delivered item before disconnecting.
+            buyer.inventory.remove(item)
+            entry = srv.get_score_entry("EatBuyer")
+            entry["item_bank"] = []
+            srv._bank_carried(buyer)
+            assert entry.get("recovery_claims"), entry
+            real_clear = srv._recovery_clear
+            srv._recovery_clear = lambda path: False
+            try:
+                assert srv.save_scores() is True
+            finally:
+                srv._recovery_clear = real_clear
+            srv._RECOVERY_APPLIED.clear()
+            srv.players.clear()
+            sidecars = [name for name in os.listdir(d) if ".fill." in name]
+            assert sidecars, sidecars
+            srv._replay_market_fills()
+            assert [name for name in os.listdir(d) if ".fill." in name] == sidecars
+            banked = srv.get_score_entry("EatBuyer")["item_bank"]
+            assert banked == [], banked
+            print("MARKET_FILL_CONSUMED_OK")
+        finally:
+            srv.players.clear()
+            srv.players.update(saved_players)
+            (
+                srv.MARKET_FILE,
+                srv.SCORES_FILE,
+                srv.market_orders,
+                srv.market_bids,
+                srv._id_counter,
+                srv._market_dirty,
+                srv._scores_dirty,
+                srv.tax_treasury,
+                srv.tax_collected_lifetime,
+                srv.tax_sunk_lifetime,
+            ) = saved
+            srv.SCORES.clear()
+            srv.SCORES.update(saved_scores)
+            srv._RECOVERY_APPLIED.clear()
+            srv._RECOVERY_APPLIED.update(saved_applied)
+
+
 def market_fill_market_row_pair():
     """A journal holding an ask and a bid stays while either is saved (#1961)."""
     with tempfile.TemporaryDirectory() as d:
@@ -1714,6 +1800,7 @@ if __name__ == "__main__":
     market_fill_journal()
     market_fill_kept_until_market_save()
     market_fill_pack_bank_not_replayed()
+    market_fill_consumed_not_replayed()
     market_fill_market_row_pair()
     market_fill_seller_purse_not_replayed()
     market_round_trip()
