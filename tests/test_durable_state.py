@@ -1,5 +1,6 @@
 """The durable-state module interface: round trip, rotation, recovery,
-blocked files, dirty batching, explicit load order and the settlement step.
+blocked files, dirty batching, explicit load order, the settlement step and
+the fsync ordering of atomic writes.
 
 Run from the repo root:  python tests/test_durable_state.py
 """
@@ -345,6 +346,32 @@ def test_atomic_write_fsyncs_backups_and_directory():
     print("ATOMIC_WRITE_FSYNC_OK")
 
 
+def test_failed_backup_fsync_keeps_backup():
+    # A backup that cannot be flushed is skipped like a failed copy: the
+    # old generation stays readable and the save still succeeds.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.json")
+        keeper = {"version": 1, "rows": [{"id": 1}]}
+        _write(path, {"version": 1, "rows": [{"id": 2}]})
+        _write(path + ".1", keeper)
+        real = ds._fsync_file
+
+        def failing_fsync(target):
+            raise OSError(28, "No space left on device")
+
+        ds._fsync_file = failing_fsync
+        try:
+            assert (
+                ds.atomic_write(path, {"version": 1, "rows": []}, generations=1) is True
+            )
+        finally:
+            ds._fsync_file = real
+        assert _read(path + ".1") == keeper
+        assert not os.path.exists(path + ".1.tmp")
+        assert _read(path) == {"version": 1, "rows": []}
+    print("BACKUP_FSYNC_FAILURE_OK")
+
+
 def test_on_saved_hook():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -405,5 +432,6 @@ if __name__ == "__main__":
     test_atomic_write_failure()
     test_failed_rotation_copy_keeps_backup()
     test_atomic_write_fsyncs_backups_and_directory()
+    test_failed_backup_fsync_keeps_backup()
     test_on_saved_hook()
     print("ALL_DURABLE_STATE_OK")

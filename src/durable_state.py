@@ -187,7 +187,8 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
     """Write one payload through tmp+fsync, rotate copies, then replace.
 
     Backups are copied, never moved: the live path must stay present even if
-    the final replace or a backup copy fails.
+    the final replace or a backup copy fails. A False return after the final
+    rename means only that the directory entry could not be flushed.
     """
     tmp = path + ".tmp"
     try:
