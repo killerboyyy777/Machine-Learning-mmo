@@ -429,19 +429,31 @@ def test_busy_reset_retries_instead_of_reusing_state():
                         held.set()
                         release.wait(5.0)
 
+                attempts = {"count": 0}
+                probes = []
+                real_reset = plugin.reset_episode
+
+                def counting_reset(*args, **kwargs):
+                    # Release the holder once the probe has retried twice, so
+                    # the test ends on work done, not on a wall clock.
+                    attempts["count"] += 1
+                    probes.append(kwargs.get("timeout"))
+                    if attempts["count"] >= 3:
+                        release.set()
+                    return real_reset(*args, **kwargs)
+
+                plugin.reset_episode = counting_reset
                 thread = threading.Thread(target=holder)
                 thread.start()
                 assert held.wait(2.0), "holder never took the lock"
-                timer = threading.Timer(0.15, release.set)
-                timer.start()
 
                 async def scenario():
                     ticks = {"count": 0}
 
                     async def tick():
                         while True:
-                            await asyncio.sleep(0.01)
                             ticks["count"] += 1
+                            await asyncio.sleep(0.01)
 
                     ticker = asyncio.create_task(tick())
                     try:
@@ -452,15 +464,19 @@ def test_busy_reset_retries_instead_of_reusing_state():
                     return ticks["count"]
 
                 try:
-                    ticks = asyncio.run(scenario())
+                    # A loaded machine must not turn the holder's wake-up
+                    # delay into a failure; the wait stays bounded.
+                    with patch.object(torch_plugin, "_RESET_RETRY_S", 10.0):
+                        ticks = asyncio.run(scenario())
                 finally:
                     release.set()
                     thread.join(2.0)
-                    timer.join(2.0)
 
-                # A blocking acquire per attempt would starve this ticker;
-                # the probe must yield between attempts.
-                assert ticks >= 5, ticks
+                # Every retry is the non-blocking probe (timeout 0), and the
+                # loop yields between attempts: the ticker runs meanwhile.
+                assert attempts["count"] >= 3, attempts
+                assert probes and all(timeout == 0 for timeout in probes), probes
+                assert ticks >= 1, ticks
 
                 state = plugin._episodes[id(env)]
                 assert state["episode"] == episode + 1, state
