@@ -773,8 +773,9 @@ def training_launch_check(folder):
     # A resolved checkpoint is absolute, and build_argv must not re-root it.
     weights = argv[argv.index("--weights") + 1]
     assert os.path.isabs(weights) and weights.endswith("ml_farm_weights.pt"), weights
-    # The default names match torch_farm.py's own fallback (ml_farm_*), so a
-    # dashboard fleet and a CLI fleet resume each other instead of diverging.
+    # The dashboard default stays in its repo-confined allowlist; the CLI
+    # fallback is DATA_DIR-based (#1799), so the two fleets share a file
+    # only through an explicit --weights.
     assert values["weights"].endswith(
         os.path.join("torch_agents", "ml_farm_weights.pt")
     )

@@ -179,6 +179,10 @@ if HAVE_TORCH:
     tagent = TorchDQNAgent(replay_size=64, batch_size=8)
     assert 0 <= tagent.act([0.0] * OBS_SIZE, 0.0, None) < N_ACTIONS
     assert tagent.rnd_bonus([0.0] * OBS_SIZE) >= 0.0
+    # A negative running variance must not reach the square root (#1790).
+    _clamp = TorchDQNAgent(replay_size=64, batch_size=8)
+    _clamp._rnd_var = -1.0
+    assert _clamp.rnd_bonus([0.0] * OBS_SIZE) >= 0.0
     for _ in range(64):
         tagent.store(
             {

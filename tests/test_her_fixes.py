@@ -233,6 +233,32 @@ def test_replay_fill_counter_and_episode_index():
     print("HER_REPLAY_INDEX_OK")
 
 
+def test_episode_index_is_her_only():
+    """The HER rescan index costs nothing when HER is off (#1792)."""
+    agent = TorchDQNAgent(
+        her=False,
+        hidden=8,
+        replay_size=4,
+        batch_size=2,
+        rnd_hidden=8,
+        rnd_dim=4,
+        rnd_lambda=0.0,
+    )
+    row = {
+        "state": [0.0] * OBS_SIZE,
+        "action": 0,
+        "reward": 0.0,
+        "next_state": [0.0] * OBS_SIZE,
+        "done": False,
+        "episode": "e",
+        "step": 0,
+    }
+    for _ in range(10):
+        agent.store(dict(row))
+    assert agent._episode_index == {}
+    print("HER_INDEX_OFF_OK")
+
+
 def main():
     test_sampled_and_relabeled_goals_share_scale()
     test_goal_conditioned_learn_with_both_goal_kinds()
@@ -240,6 +266,7 @@ def main():
     test_done_noop_is_not_penalized()
     test_no_unreachable_post_relabel_guard()
     test_replay_fill_counter_and_episode_index()
+    test_episode_index_is_her_only()
     print("ALL_HER_FIXES_OK")
 
 

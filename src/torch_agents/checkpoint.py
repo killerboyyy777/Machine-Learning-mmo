@@ -33,6 +33,16 @@ def default_weights_path():
     return os.path.join(DATA_DIR, WEIGHTS_NAME)
 
 
+def default_farm_paths():
+    """Farm weights and best snapshot, under the same #1614 policy."""
+    from server import DATA_DIR
+
+    return (
+        os.path.join(DATA_DIR, FARM_WEIGHTS_NAME),
+        os.path.join(DATA_DIR, FARM_BEST_NAME),
+    )
+
+
 def sidecar_path(weights):
     """Farm counters live next to the weights they describe."""
     return str(weights) + SIDECAR_SUFFIX
@@ -209,8 +219,18 @@ def _load_rnd(agent, ckpt, path):
         except (RuntimeError, ValueError, KeyError):
             pass
     if rnd_pred_ok:
-        agent._rnd_mean = float(ckpt.get("rnd_mean", 0.0))
-        agent._rnd_var = float(ckpt.get("rnd_var", 1.0))
+        try:
+            mean = float(ckpt.get("rnd_mean", 0.0))
+            var = float(ckpt.get("rnd_var", 1.0))
+        except (TypeError, ValueError):
+            mean, var = 0.0, 1.0
+        # Checkpoints are untrusted input: a non-finite or negative running
+        # variance would poison every later bonus (#1790).
+        if not (math.isfinite(mean) and math.isfinite(var) and var >= 0.0):
+            print(f"RND stats {mean}/{var} unusable; using fresh defaults")
+            mean, var = 0.0, 1.0
+        agent._rnd_mean = mean
+        agent._rnd_var = var
     else:
         # The stats normalize this predictor's error, so a fresh predictor
         # starts from a fresh distribution too.
@@ -487,4 +507,6 @@ def reconcile_rnd(agent, average_pair):
     """Average RND running stats across ranks into every local agent."""
     mean, var = average_pair(agent._rnd_mean, agent._rnd_var)
     agent._rnd_mean = mean
-    agent._rnd_var = var
+    # E[x^2] - mean^2 can round below zero; a negative variance would be
+    # persisted and then rejected on the next load (#1790).
+    agent._rnd_var = max(0.0, var)
