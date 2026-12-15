@@ -1556,20 +1556,38 @@ def prune_commissions(now=None):
     if now - _last_commission_prune < 60:
         return 0
     _last_commission_prune = now
-    pruned = 0
+    due = []
     for cid, c in list(_commissions.items()):
         if c.get("status") not in ("completed", "cancelled", "expired"):
             continue
         latest = max(c.get("created_ts", now), c.get("filled_ts", 0) or 0)
         if now - latest > COMMISSION_TTL_SECONDS:
-            # A terminal row that still holds escrow lost its payout leg to
-            # a crash; deleting it would destroy the poster's gold (#1830).
-            _refund_commission_row(c)
-            del _commissions[cid]
-            pruned += 1
-    if pruned:
-        mark_commissions_dirty()
-    return pruned
+            due.append((cid, c))
+    if not due:
+        return 0
+    for cid, _c in due:
+        del _commissions[cid]
+    rows = [c for _cid, c in due]
+    # A terminal row that still holds escrow lost its payout leg to a crash.
+    # The journal and its claims keep the refund from repeating or vanishing
+    # when the two files save apart (#1830).
+    recovery = _journaled_recovery(
+        "commissions",
+        COMMISSIONS_FILE,
+        {"version": COMMISSIONS_VERSION, "commissions": list(_commissions.values())},
+        rows,
+        lambda claims: _settle_commission_rows(rows, claims),
+        write=lambda: _save_commission_rows(
+            COMMISSIONS_FILE, list(_commissions.values())
+        ),
+    )
+    if not recovery.write():
+        for cid, c in due:
+            _commissions[cid] = c
+        return 0
+    recovery.settle()
+    mark_commissions_dirty()
+    return len(due)
 
 
 _last_market_prune = 0.0
@@ -1626,26 +1644,31 @@ async def prune_market_orders(now=None):
         mark_scores_dirty()
         pruned += 1
     expired = [
-        b
-        for b in list(market_bids)
+        (index, b)
+        for index, b in enumerate(list(market_bids))
         if now - b.get("ts", now) > MARKET_ORDER_TTL_SECONDS
     ]
     if expired:
-        for b in expired:
+        bids = [b for _index, b in expired]
+        for b in bids:
             market_bids.remove(b)
-        _settle_bid_refunds(expired)
-        for b in expired:
-            buyer = _online_player(b.get("buyer", ""))
-            if buyer is not None:
-                await send(
-                    buyer,
-                    {
-                        "type": "message",
-                        "text": f"Your bid #{b['id']} expired after a day unfilled; {b['price']} gold escrow is refunded.",
-                    },
-                )
-                await send(buyer, stats_view(buyer))
-        pruned += len(expired)
+        if _settle_bid_refunds(bids):
+            for b in bids:
+                buyer = _online_player(b.get("buyer", ""))
+                if buyer is not None:
+                    await send(
+                        buyer,
+                        {
+                            "type": "message",
+                            "text": f"Your bid #{b['id']} expired after a day unfilled; {b['price']} gold escrow is refunded.",
+                        },
+                    )
+                    await send(buyer, stats_view(buyer))
+            pruned += len(bids)
+        else:
+            # Nothing was refunded, so the bids must not leave memory either.
+            for index, b in expired:
+                market_bids.insert(index, b)
     if pruned:
         mark_market_dirty()
     return pruned
@@ -6081,6 +6104,11 @@ def _refund_commission_row(row, claim=None):
     if not isinstance(poster, str) or not poster:
         return None
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
+        return None
+    if row.get("standing"):
+        # A standing bounty was funded by the treasury, not a player, so its
+        # escrow goes back there and there is no durable claim to keep.
+        _treasury_refund(escrow)
         return None
     entry = get_score_entry(poster)
     if claim is not None and _recovery_claimed(entry, claim):
@@ -15490,8 +15518,15 @@ async def cmd_market_cancel(player, msg):
                 )
                 return
             market_bids.remove(b)
-            await credit_gold(player.name, b["price"])
-            mark_scores_dirty()
+            # Same journal as an expiry: the bid leaves market.json while the
+            # refund lands in scores.json (#1829).
+            if not _settle_bid_refunds([b]):
+                market_bids.append(b)
+                await send(
+                    player,
+                    {"type": "error", "text": "The market is busy; try again."},
+                )
+                return
             mark_market_dirty()
             await send(
                 player,

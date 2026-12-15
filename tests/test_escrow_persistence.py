@@ -1071,9 +1071,10 @@ def market_fill_journal():
 
 
 def expired_bid_refunded_once():
-    """Expiry refunds a bid once even when the market save is lost (#1829)."""
+    """Expiry refunds a bid once across a lost save and a replay (#1829)."""
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "market.json")
+        scores_path = os.path.join(d, "scores.json")
         saved = (
             srv.MARKET_FILE,
             srv.market_bids,
@@ -1082,16 +1083,20 @@ def expired_bid_refunded_once():
             srv._market_dirty,
         )
         saved_scores = dict(srv.SCORES)
+        saved_scores_file = srv.SCORES_FILE
         saved_scores_dirty = srv._scores_dirty
         saved_applied = dict(srv._RECOVERY_APPLIED)
         try:
             srv.MARKET_FILE = path
+            srv.SCORES_FILE = scores_path
             srv.market_bids = []
             srv.market_orders = []
             srv._last_market_prune = 0.0
             srv._market_dirty = False
-            srv.SCORES.pop("expiredbidder", None)
+            srv.SCORES.clear()
             srv._RECOVERY_APPLIED.clear()
+            srv._scores_dirty = False
+            assert srv.save_scores() is True
             now = time.time()
             bid = {
                 "id": 501,
@@ -1111,8 +1116,16 @@ def expired_bid_refunded_once():
             assert len(entry.get(srv.RECOVERY_CLAIMS_KEY, [])) == 1, entry
             assert _read(path)["bids"] == [], _read(path)
 
+            # Crash before the scores flush: the sidecar is all that holds the
+            # refund, and its replay pays it once.
+            _crash_before_flush({})
+            assert srv._replay_recovery_path(path) == 1
+            assert srv.get_score_entry("ExpiredBidder")["gold_bank"] == 100
+            assert srv.save_scores() is True
+            assert srv._recovery_sidecars(path) == []
+
             # Crash before the market save: the bid is back on disk while the
-            # refund already sits in the scores.
+            # refund is in the saved scores, so the next expiry pays nothing.
             with open(path, "wb") as fh:
                 fh.write(with_bid)
             srv.market_orders, srv.market_bids = srv.load_market(path)
@@ -1131,6 +1144,7 @@ def expired_bid_refunded_once():
                 srv._last_market_prune,
                 srv._market_dirty,
             ) = saved
+            srv.SCORES_FILE = saved_scores_file
             srv.SCORES.clear()
             srv.SCORES.update(saved_scores)
             srv._scores_dirty = saved_scores_dirty
@@ -1148,6 +1162,7 @@ def terminal_commission_escrow_refunded():
             srv._commissions_dirty,
             srv._commission_counter,
             srv._last_commission_prune,
+            srv.tax_treasury,
         )
         saved_scores = dict(srv.SCORES)
         saved_applied = dict(srv._RECOVERY_APPLIED)
@@ -1171,11 +1186,25 @@ def terminal_commission_escrow_refunded():
             srv._RECOVERY_APPLIED.clear()
             assert srv.load_commissions(path) == {}
             assert srv.get_score_entry("EscrowPoster")["gold_bank"] == 10
-            # A terminal row that reaches the prune in memory pays out too.
+            # A terminal row that reaches the prune in memory pays out too,
+            # through the journal that cleans the file.
             srv._commissions = {72: dict(row, id=72, poster="PrunePoster")}
             srv._last_commission_prune = 0.0
             assert srv.prune_commissions(now + srv.COMMISSION_TTL_SECONDS + 120) == 1
             assert srv.get_score_entry("PrunePoster")["gold_bank"] == 10
+            assert _read(path)["commissions"] == [], _read(path)
+
+            # A standing bounty is treasury-funded: its leftover escrow goes
+            # back to the treasury, not to a guild score entry.
+            treasury = srv.tax_treasury
+            srv.SCORES.pop(srv.GUILD_POSTER.lower(), None)
+            srv._commissions = {
+                73: dict(row, id=73, poster=srv.GUILD_POSTER, standing="wolf")
+            }
+            srv._last_commission_prune = 0.0
+            assert srv.prune_commissions(now + srv.COMMISSION_TTL_SECONDS + 120) == 1
+            assert srv.tax_treasury >= treasury, srv.tax_treasury
+            assert srv.GUILD_POSTER.lower() not in srv.SCORES
             print("TERMINAL_COMMISSION_ESCROW_OK")
         finally:
             (
@@ -1184,6 +1213,7 @@ def terminal_commission_escrow_refunded():
                 srv._commissions_dirty,
                 srv._commission_counter,
                 srv._last_commission_prune,
+                srv.tax_treasury,
             ) = saved
             srv.SCORES.clear()
             srv.SCORES.update(saved_scores)
