@@ -1616,19 +1616,25 @@ async def prune_market_orders(now=None):
             market_orders.remove(o)
         # A failed journal write stays pending in the store and returns the
         # items on the next save, so the rows do not come back either way.
-        if _settle_ask_returns(expired_asks):
+        banked = []
+        if _settle_ask_returns(expired_asks, banked):
             for o in expired_asks:
                 seller = _online_player(o.get("seller", ""))
                 if seller is None:
                     continue
                 name = ITEM_DEFS.get(o["item"], {}).get("name", o["item"])
+                where = (
+                    "waiting in your item bank (pack full)"
+                    if o["item"] in banked
+                    else "back in your pack"
+                )
                 await send(
                     seller,
                     {
                         "type": "message",
                         "text": (
                             f"Your market order #{o['id']} ({name}) expired "
-                            "after a day unfilled; the item is returned to you."
+                            f"after a day unfilled; the item is {where}."
                         ),
                     },
                 )
@@ -5852,7 +5858,7 @@ def _valid_market_row(row, owner_key, seen):
     return True
 
 
-def _refund_market_row(row, owner_key, claim=None):
+def _refund_market_row(row, owner_key, claim=None, banked=None):
     """Return escrow from a row that cannot be restored, banking it offline."""
     if not isinstance(row, dict):
         return None
@@ -5868,7 +5874,8 @@ def _refund_market_row(row, owner_key, claim=None):
         if isinstance(iid, str) and iid:
             seller = _online_player(owner)
             if seller is not None:
-                _deliver_item_or_bank(seller, iid)
+                if not _deliver_item_or_bank(seller, iid) and banked is not None:
+                    banked.append(iid)
             else:
                 entry.setdefault("item_bank", []).append(iid)
             if row.get("gathered"):
@@ -5896,11 +5903,11 @@ def _save_market_rows(path, orders, bids):
     )
 
 
-def _settle_market_rows(recovery_rows, claims=None):
+def _settle_market_rows(recovery_rows, claims=None, banked=None):
     satisfied = set()
     for index, (row, owner_key) in enumerate(recovery_rows):
         claim = claims[index] if claims is not None else None
-        done = _refund_market_row(row, owner_key, claim)
+        done = _refund_market_row(row, owner_key, claim, banked)
         if done is not None:
             satisfied.add(done)
     mark_market_dirty()
@@ -5955,7 +5962,7 @@ def _settle_bid_refunds(bids):
     return _MARKET_STORE.settle_recovery(recovery)
 
 
-def _settle_ask_returns(asks):
+def _settle_ask_returns(asks, banked=None):
     """Return ask items through the market recovery journal (#1873).
 
     An ask leaves market.json while its item lands in the seller's pack or
@@ -5970,7 +5977,9 @@ def _settle_ask_returns(asks):
         MARKET_FILE,
         {"version": MARKET_VERSION, "orders": market_orders, "bids": market_bids},
         rows,
-        lambda claims: _settle_market_rows([(ask, "seller") for ask in asks], claims),
+        lambda claims: _settle_market_rows(
+            [(ask, "seller") for ask in asks], claims, banked
+        ),
         write=lambda: _save_market_rows(MARKET_FILE, market_orders, market_bids),
     )
     return _MARKET_STORE.settle_recovery(recovery)
@@ -15548,15 +15557,21 @@ async def cmd_market_cancel(player, msg):
             # Same journal as an expiry: the ask leaves market.json while the
             # item lands in scores.json (#1873). A failed clean write stays
             # pending and returns the item on the next market save.
-            returned = _settle_ask_returns([o])
+            banked = []
+            returned = _settle_ask_returns([o], banked)
             mark_market_dirty()
-            if returned:
-                text = f"Cancelled order #{oid}."
-            else:
+            if not returned:
                 text = (
                     f"Cancelled order #{oid}; "
                     f"{_iname(o['item'])} returns on the next save."
                 )
+            elif banked:
+                text = (
+                    f"Cancelled order #{oid}; pack full, "
+                    f"{_iname(o['item'])} deposited in your item bank."
+                )
+            else:
+                text = f"Cancelled order #{oid}."
             await send(player, {"type": "message", "text": text})
             await send(player, stats_view(player))
             return
