@@ -1511,6 +1511,11 @@ class TextMMOEnv:
             self._state["party_size"] = event.get(
                 "party_size", self._state["party_size"]
             )
+            if self._state["party_size"] <= 1:
+                # cmd_party_leave sends a stats event, not a party event; a
+                # stale roster would keep counting old members as in-room
+                # friendlies (#1906 review).
+                self._state["party_info"] = None
             self._state["inv_names"] = event.get("inv", [])
             if "ammo" not in event:
                 self._state["ammo_counts"] = None
@@ -1609,8 +1614,19 @@ class TextMMOEnv:
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
-            # Fresh truth: an id cancelled earlier may be back (or gone).
-            self._cancelled_order_ids.clear()
+            # A list reply can predate a cancel sent after it was requested:
+            # keep only ids this snapshot still lists. An id that is gone was
+            # cancelled and can be forgotten; one still listed is in flight
+            # and must stay skipped (#1903 review).
+            live = set()
+            for key in ("orders", "bids"):
+                rows = event.get(key)
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if isinstance(row, dict) and row.get("id") is not None:
+                        live.add(row["id"])
+            self._cancelled_order_ids &= live
         elif t == "party":
             self._state["party_info"] = event
             members = event.get("members")
@@ -3346,9 +3362,8 @@ class TextMMOEnv:
             if hp < max_hp * threshold:
                 return {"cmd": "flee"}
             companion = s.get("companion") or {}
-            # The server counts only party members in this room plus summoned
-            # companions (cmd_flee). Counting the whole party would keep an
-            # outnumbered agent in the fight (#1906).
+            party_size = max(1, int(s.get("party_size", 1) or 1))
+            in_room = {str(n).lower() for n in (s.get("player_names") or []) if n}
             friendly = 1
             info = s.get("party_info") or {}
             members = info.get("members") if isinstance(info, dict) else None
@@ -3358,9 +3373,16 @@ class TextMMOEnv:
                     for m in members
                     if isinstance(m, dict) and m.get("name")
                 }
-                in_room = {str(n).lower() for n in (s.get("player_names") or []) if n}
+                # The server counts only party members in this room plus
+                # summoned companions (cmd_flee). Counting the whole party
+                # would keep an outnumbered agent in the fight (#1906).
                 friendly += len((roster - {self.name.lower()}) & in_room)
+            else:
+                # No roster yet: cap the party by the players actually here.
+                friendly += min(party_size - 1, max(0, len(in_room) - 1))
             if companion.get("summoned"):
+                # Only our own companion sheet is known; companions of other
+                # party members stay uncounted.
                 friendly += 1
             if hostile_count > friendly:
                 return {"cmd": "flee"}

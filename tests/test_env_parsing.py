@@ -529,11 +529,23 @@ def test_market_cancel_picks_cheapest():
     # must take the next cheapest own order instead of repeating id 3.
     assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 5}
     assert e._action_to_cmd("market_cancel") is None
-    # A fresh market event is new truth and re-enables the ids.
+    # A reply requested before those cancels still lists both ids: they are
+    # in flight, so the stale snapshot must not re-enable them.
     e._apply_event(
         {"type": "market", "orders": e._state["market_state"]["orders"], "bids": []}
     )
-    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 3}
+    assert e._action_to_cmd("market_cancel") is None
+    # A reply that reflects the cancels drops them and lists a new order.
+    e._apply_event(
+        {
+            "type": "market",
+            "orders": [
+                {"id": 11, "seller": "CancelPick", "item": "Gem", "price": 9},
+            ],
+            "bids": [],
+        }
+    )
+    assert e._action_to_cmd("market_cancel") == {"cmd": "market_cancel", "id": 11}
     print("MARKET_CANCEL_CHEAPEST_OK")
 
 
@@ -546,7 +558,11 @@ def test_party_roster_updates_size():
         {"type": "party", "members": [{"name": "PartyRoster"}, {"name": "B"}]}
     )
     assert e._state["party_size"] == 2, e._state["party_size"]
-    assert len(e._state["party_info"]["members"]) == 2
+    # A stats event still wins, and an empty roster means solo.
+    e._apply_event({"type": "stats", "party_size": 3})
+    assert e._state["party_size"] == 3
+    e._apply_event({"type": "party", "members": []})
+    assert e._state["party_size"] == 1
     print("PARTY_ROSTER_OK")
 
 
@@ -579,6 +595,11 @@ def test_flee_counts_only_in_room_party():
         }
     )
     assert e._action_cmd("flee") is None
+    # Leaving the party arrives as a stats event: the stale roster must go,
+    # and a solo agent in a room of three hostiles flees again (#1906).
+    e._apply_event({"type": "stats", "party_size": 1})
+    assert e._state["party_info"] is None
+    assert e._action_cmd("flee") == {"cmd": "flee"}
     print("FLEE_IN_ROOM_PARTY_OK")
 
 

@@ -126,9 +126,9 @@ def play(steps, realtime=True, sleep=time.sleep, on_step=None):
 
     Playback order is trajectory order, so the waits come from the sorted
     timestamps rather than consecutive values (#1907): the total wait is the
-    trace span even when two timelines overlap. Non-positive gaps are
-    skipped, and ``realtime=False`` skips every wait. ``sleep`` is injectable
-    for tests.
+    trace span even when two timelines overlap. ``steps`` is materialized
+    once to compute that timeline. Non-positive gaps are skipped, and
+    ``realtime=False`` skips every wait. ``sleep`` is injectable for tests.
 
     ``on_step`` sees each step after its wait. It cannot change the step or
     the world, which keeps playback informational.
