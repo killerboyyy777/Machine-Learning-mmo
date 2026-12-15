@@ -169,10 +169,11 @@ def check_dashboard():
         if status != 200 or "error" in payload:
             raise RuntimeError(f"{path} is broken in the bundle: {payload}")
     status, body = http_get(HTTP_PORT, "/api/plugins")
-    # The inventory child cannot run in a frozen bundle, so this only proves
-    # plugin_inventory itself loaded: its keys are absent when it did not.
-    if status != 200 or "plugin_dir" not in json.loads(body):
-        raise RuntimeError(f"/api/plugins is broken in the bundle: {body!r}")
+    # The inventory child runs inside the bundle too (#1999), so this needs
+    # the whole reply, not only the key plugin_inventory itself adds.
+    payload = json.loads(body)
+    if status != 200 or "error" in payload or not payload.get("plugins"):
+        raise RuntimeError(f"/api/plugins is broken in the bundle: {payload}")
 
 
 def wait_until_ready(proc):
