@@ -17749,12 +17749,16 @@ def _arena_ticks_buffs(msg):
 
 
 def _freight_ticks_buffs(msg):
-    action = str(msg.get("action") or msg.get("sub") or "list").lower()
+    # Same resolution as cmd_freight, so policy and handler cannot disagree.
+    action = str(msg.get("action", msg.get("sub", "list")) or "list").lower()
     return action not in ("list", "quote", "status")
 
 
 def _companion_ticks_buffs(msg):
-    return str(msg.get("action") or "status").strip().lower() != "status"
+    action = str(msg.get("action") or "status").strip().lower()
+    if action == "script":
+        return str(msg.get("sub") or "").strip().lower() != "show"
+    return action != "status"
 
 
 COMMANDS = {
