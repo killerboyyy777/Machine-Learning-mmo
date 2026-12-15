@@ -655,6 +655,14 @@ def test_bid_sweep_at_inventory_cap_books_a_buy():
     assert sale._detect_fill(
         "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
     ) == {"side": "buy", "cost": 10 + ml_env.broker_fee(100)}
+    # An inflow that fully hides the spend still leaves the reply to book it.
+    sale._state["gold"] = 1000
+    sale._apply_event(
+        {"type": "message", "text": "Your bid #7 fills immediately at 10 gold."}
+    )
+    assert sale._detect_fill(
+        "market_buy_order", 1000.0, list(sale._state["inv_names"]), bid
+    ) == {"side": "buy", "cost": 10 + ml_env.broker_fee(100)}
     print("MARKET_BID_SWEEP_OK")
 
 

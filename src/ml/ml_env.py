@@ -2558,31 +2558,30 @@ class TextMMOEnv:
         fills include the sunk broker fee). A gain can be a new name or one
         more copy of an existing one, and the inventory list is capped at
         INV_NAMES_CAP display names, so at the cap a bought item can be
-        invisible: a visible gain is evidence, its absence is not (#1608)."""
+        invisible: a visible gain is evidence, its absence is not (#1608).
+        A standing bid's fill reply wins over gold: an unrelated inflow can
+        hide the spend entirely (#2049)."""
         if action != "market_buy" and action != "market_buy_order":
             return None
         after = self._state["inv_names"] or []
         spent = max(0.0, gold_before - self._state["gold"])
-        if spent <= 0:
-            return None
         gained = len(after) > len(inv_before) or set(after) - set(inv_before)
         # At the display cap a bought item can be invisible (#1608), but a
         # bid only escrows gold: no item is acquired, so leaving the purse
         # is not a fill and must not book a negative market P&L (#1904).
         if action == "market_buy_order":
-            # A resting bid escrows exactly its price plus fee. When a bid
-            # sweeps an ask, the server refunds price - ask, so less gold
-            # left than the escrow -- but an unrelated sale in the same step
-            # looks the same in gold (#1904, #1970, #2049). The server's own
-            # fill reply is the sound evidence; the ask book is a stale
-            # snapshot and cannot tell them apart.
-            price = (cmd or {}).get("price")
+            # The server's reply is the only sound evidence: a sweep refunds
+            # price - ask, but an unrelated sale in the same step looks the
+            # same in gold, and can even hide the spend (#1904, #1970, #2049).
             if self._bid_fill_price is not None:
+                price = (cmd or {}).get("price")
                 fee = broker_fee(float(price)) if price is not None else 0.0
                 return {"side": "buy", "cost": self._bid_fill_price + fee}
             # Without the reply a visible item gain is still evidence; at
             # the display cap its absence is not (#1608).
-            return {"side": "buy", "cost": spent} if gained else None
+            return {"side": "buy", "cost": spent} if gained and spent > 0 else None
+        if spent <= 0:
+            return None
         if gained or len(inv_before) >= INV_NAMES_CAP:
             return {"side": "buy", "cost": spent}
         return None
