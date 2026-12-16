@@ -206,6 +206,21 @@ def test_test_branch_triggers():
     print("BRANCH_TRIGGERS_OK")
 
 
+def test_contributing_branch_prefixes_are_watched():
+    """#2135: every branch prefix the guide recommends has push CI."""
+    guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    prefixes = set(re.findall(r"`([a-z][a-z-]*/)\.\.\.`", guide))
+    assert prefixes, "CONTRIBUTING names no branch prefixes; the probe is stale"
+    for name in ("tests.yml", "docker.yml", "security.yml", "docs.yml"):
+        text = _workflow(name)
+        for prefix in prefixes:
+            assert re.search(rf"branches:.*{re.escape(prefix)}\*\*", text), (
+                name,
+                prefix,
+            )
+    print("CONTRIBUTING_BRANCHES_OK")
+
+
 def test_dependabot_ecosystems():
     text = DEPENDABOT.read_text(encoding="utf-8")
     for eco in ("pip", "github-actions", "docker"):
@@ -682,7 +697,7 @@ def test_docs_guard_rejects_disabled_checks(root=None):
     with tempfile.TemporaryDirectory() as tmp:
         for sub in (".github", "tests", "scripts"):
             shutil.copytree(base / sub, Path(tmp) / sub)
-        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md"):
             shutil.copy2(base / name, Path(tmp) / name)
         proc = subprocess.run(
             [sys.executable, "tests/test_ci_config.py"],
@@ -696,7 +711,7 @@ def test_docs_guard_rejects_disabled_checks(root=None):
         with tempfile.TemporaryDirectory() as tmp:
             for sub in (".github", "tests", "scripts"):
                 shutil.copytree(base / sub, Path(tmp) / sub)
-            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md"):
                 shutil.copy2(base / name, Path(tmp) / name)
             workflow = Path(tmp) / ".github" / "workflows" / "docs.yml"
             text = workflow.read_text(encoding="utf-8")
@@ -1060,6 +1075,7 @@ def test_automerge_uses_a_public_repo_trigger():
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
+    test_contributing_branch_prefixes_are_watched()
     test_dependabot_ecosystems()
     test_dependabot_groups_codeql()
     test_labeler_area_ci()

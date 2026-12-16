@@ -2,7 +2,7 @@ name: Docs Check
 
 on:
   push:
-    branches: [master, "review/**", "agent/**", "fix/**", "test/**"]
+    branches: [master, "review/**", "agent/**", "fix/**", "test/**", "feature/**"]
   pull_request:
     branches: [master]
     paths:

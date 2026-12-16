@@ -1,12 +1,12 @@
 name: Release
 
-# Cutting a release is one step: `git tag vX.Y && git push origin vX.Y`.
+# Cutting a release is one step: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 # The tag runs the full test suite, builds and smoke tests one standalone
 # server bundle per platform, then creates the release with generated notes
 # and the bundles, and publishes the versioned image. Rewrite that body from
 # the pull requests since the previous tag, and set the title, which nothing
 # here does: the release step passes no `name:`, so the title defaults to the tag.
-#   gh release edit vX.Y --title "vX.Y - <theme>" --notes-file <body.md>
+#   gh release edit vX.Y.Z --title "vX.Y.Z - <theme>" --notes-file <body.md>
 on:
   push:
     tags: ["v*"]

@@ -173,8 +173,8 @@ class AgentPlugin:
         """
         return
 
-    goal_dim = None  # goal-vector width this policy consumes (None =
-    # ignores-goals; slice 6/6 wires goal-conditioned policies in).
+    goal_dim = None  # reserved goal-vector width (None = ignores goals);
+    # no code reads it yet, slice 6/6 wires goal-conditioned policies in.
 
     def learn(self, prev_obs, action, reward, next_obs, done, next_mask=None):
         """Per-step learning hook (#292, slice 5/6). Called by the
