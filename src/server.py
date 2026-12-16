@@ -47,6 +47,15 @@ from ml.modes import (
     select as select_mode,
 )
 from ml.modes import tournament as arena_tournament
+from ml.tick_trace import (
+    LogicalClock,
+    TraceError,
+    TraceWriter,
+    events_by_tick,
+    last_tick,
+    load_trace,
+)
+from ml.world_digest import fingerprint, simulation_tables
 
 # Mutable state must not land in site-packages for a wheel install.
 DATA_DIR = abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd())
@@ -85,6 +94,19 @@ MARKET_VERSION = 1
 COMMISSIONS_VERSION = 1
 
 NPC_TICK_SECONDS = 3
+# Deterministic replay (#1561): opt-in record and play paths. The default
+# server reads neither, so the live game path is unchanged. A replay drives
+# the same world_tick one tick at a time under a logical clock, injecting
+# each recorded command at the tick it was dispatched on.
+REPLAY_RECORD_PATH = os.environ.get("TEXTMMO_REPLAY_RECORD") or None
+REPLAY_PLAY_PATH = os.environ.get("TEXTMMO_REPLAY_PLAY") or None
+REPLAY_OUT_PATH = os.environ.get("TEXTMMO_REPLAY_OUT") or None
+# Index of the world tick currently running; only replay and recording read
+# it, so a live server computes the same value it always did.
+WORLD_TICK = 0
+_replay_writer = None
+_replay_clock = None
+_replay_real_time = time.time
 # Mob spawn cap (#337 headroom): extra concurrent instances per HOSTILE
 # template. Old behavior = 0 (one live instance per template, cap near
 # floor); 1 doubles the hostile population. Friendlies (guard, merchant,
@@ -17093,7 +17115,7 @@ class GMStream:
         self.outbound_event = asyncio.Event()
 
 
-async def cmd_gm_tables(player, msg):
+def tables_payload():
     """Snapshot of server table sizes + treasury for soak correctness gates
     (loopback GM stream only; game clients never see this)."""
     open_c = sum(1 for c in _commissions.values() if c.get("status") == "open")
@@ -17105,26 +17127,27 @@ async def cmd_gm_tables(player, msg):
     dungeon_gold = sum(
         1 for rid in room_gold if isinstance(rid, str) and rid.startswith("d_")
     )
-    await send(
-        player,
-        {
-            "type": "tables",
-            "commissions_open": open_c,
-            "commissions_terminal": term_c,
-            "market_orders": len(market_orders),
-            "pending_invites": len(_pending_party_invites),
-            "dungeon_gold_keys": dungeon_gold,
-            "treasury": round(tax_treasury, 2),
-            "treasury_lifetime": round(tax_collected_lifetime, 2),
-            "players_online": len(players),
-            "bank": _bank_snapshot(),
-            "craft": _craft_ledger_snapshot(),
-            "guilds": guild_telemetry(),
-            "acquisition": _acquisition_snapshot(),
-            "npc_ai": _npc_ai_snapshot(),
-            "intel": _intel_snapshot(),
-        },
-    )
+    return {
+        "type": "tables",
+        "commissions_open": open_c,
+        "commissions_terminal": term_c,
+        "market_orders": len(market_orders),
+        "pending_invites": len(_pending_party_invites),
+        "dungeon_gold_keys": dungeon_gold,
+        "treasury": round(tax_treasury, 2),
+        "treasury_lifetime": round(tax_collected_lifetime, 2),
+        "players_online": len(players),
+        "bank": _bank_snapshot(),
+        "craft": _craft_ledger_snapshot(),
+        "guilds": guild_telemetry(),
+        "acquisition": _acquisition_snapshot(),
+        "npc_ai": _npc_ai_snapshot(),
+        "intel": _intel_snapshot(),
+    }
+
+
+async def cmd_gm_tables(player, msg):
+    await send(player, tables_payload())
 
 
 async def cmd_gm_companion_grant(player, msg):
@@ -18704,6 +18727,7 @@ class GamePort(CommandPort):
         if bad_arg is not None:
             await self.error(f"'{bad_arg}' must be a string")
             return
+        _replay_note_command(player, cmd, msg)
         try:
             log_command(player.name, cmd, msg)
             if player.logged_in and spec.score_arg:
@@ -21371,7 +21395,340 @@ async def regen_players(now):
                         )
 
 
+# --- deterministic replay (#1561) ----------------------------------------
+# Record mode appends every dispatched game command with its world tick.
+# Play mode replaces the wall-clock loop: a logical clock steps one tick at a
+# time and each recorded command runs at its recorded tick, so two replays of
+# one trace execute the identical command/tick sequence.
+
+
+def _replay_note_command(player, cmd, msg):
+    """Record one dispatched command; a no-op outside record mode."""
+    if _replay_writer is None:
+        return
+    name = player.name or (str(msg.get("name") or "") if cmd == "login" else "")
+    _replay_writer.append(
+        {
+            "tick": WORLD_TICK,
+            "kind": "command",
+            "session": player.id,
+            "player": name,
+            "msg": msg,
+        }
+    )
+
+
+def _replay_note_connect(session):
+    """Record a connection opening; replay re-creates the session."""
+    if _replay_writer is not None:
+        _replay_writer.append(
+            {"tick": WORLD_TICK, "kind": "connect", "session": session}
+        )
+
+
+def _replay_note_disconnect(session):
+    """Record a connection closing; replay applies the same cleanup."""
+    if _replay_writer is not None:
+        _replay_writer.append(
+            {"tick": WORLD_TICK, "kind": "disconnect", "session": session}
+        )
+
+
+def _start_replay_recording(path):
+    """Open the record trace; the header carries the seed and tick clock."""
+    global _replay_writer
+    _replay_writer = TraceWriter(
+        path,
+        seed=int(float(WORLD_SEED)),
+        tick_seconds=NPC_TICK_SECONDS,
+        start_time=START_TIME,
+    )
+
+
+def _stop_replay_recording():
+    global _replay_writer
+    if _replay_writer is not None:
+        _replay_writer.close()
+        _replay_writer = None
+
+
+def _install_logical_clock(clock):
+    """Point time.time() at the replay clock.
+
+    World code that reads wall time (respawns, buffs, interest, market
+    expiry) then sees the same value in every replay of a trace. asyncio
+    schedules on time.monotonic, which is left alone.
+    """
+    global _replay_clock
+    _replay_clock = clock
+    time.time = clock.now
+
+
+def _restore_logical_clock():
+    global _replay_clock
+    if _replay_clock is not None:
+        time.time = _replay_real_time
+        _replay_clock = None
+
+
+class ReplaySocket:
+    """Websocket stand-in for replay sessions: keeps what the server sends."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, raw):
+        self.sent.append(raw)
+
+    async def close(self):
+        pass
+
+
+def _replay_player(session):
+    """A real Player on a recording socket, with no outbound writer."""
+    player = Player(ws=ReplaySocket(), id=session)
+    player.outbound = None
+    players[player.id] = player
+    return player
+
+
+async def _replay_event(sessions, event):
+    """Apply one recorded event through the real server paths."""
+    kind = event.get("kind")
+    session = event.get("session")
+    if kind == "connect":
+        sessions[session] = _replay_player(session)
+        return
+    if kind == "disconnect":
+        player = sessions.pop(session, None)
+        if player is not None:
+            await disconnect_player(player)
+        return
+    if kind != "command":
+        return
+    player = sessions.get(session)
+    if player is None:
+        raise TraceError(f"recorded command for an unknown session: {event!r}")
+    msg = event.get("msg")
+    if not isinstance(msg, dict) or not isinstance(msg.get("cmd"), str):
+        raise TraceError(f"recorded command is malformed: {event!r}")
+    await GamePort(player).dispatch(msg["cmd"], msg)
+
+
+# Secrets a login mints (and the welcome message carries) are not world
+# state: dropping them keeps a replay comparison about the simulation.
+REPLAY_UNSTABLE_SCORE_KEYS = ("auth_token", "auth_token_unconfirmed")
+
+
+def _replay_scores():
+    """SCORES with minted secrets removed."""
+    return {
+        name: (
+            {
+                key: value
+                for key, value in entry.items()
+                if key not in REPLAY_UNSTABLE_SCORE_KEYS
+            }
+            if isinstance(entry, dict)
+            else entry
+        )
+        for name, entry in SCORES.items()
+    }
+
+
+def replay_snapshot():
+    """Simulation state the replay digest covers.
+
+    Wall-clock gauges stay in: under the logical clock they are functions of
+    the tick, so two replays of one trace must agree on them too. Player
+    rows are explicit because a live Player carries sets and a socket.
+    """
+    rows = []
+    for player in sorted(players.values(), key=lambda p: (p.name, p.id)):
+        entry = SCORES.get(player.name.lower()) if player.name else None
+        entry = entry if isinstance(entry, dict) else {}
+        rows.append(
+            {
+                "name": player.name,
+                "room": player.room,
+                "hp": player.hp,
+                "max_hp": player.max_hp,
+                "gold": player.gold,
+                "level": entry.get("level"),
+                "score": entry.get("score"),
+                "inventory": list(player.inventory),
+                "equipped": player.equipped,
+                "armor": player.armor,
+                "offhand": player.offhand,
+                "party_id": player.party_id,
+                "buffs": dict(player.active_buffs),
+                "mode_state": dict(player.mode_store),
+            }
+        )
+    return {
+        "tick": WORLD_TICK,
+        "tables": tables_payload(),
+        "npcs": dict(npcs),
+        "players": rows,
+        "scores": _replay_scores(),
+        "room_items": room_items,
+        "room_gold": room_gold,
+        "dungeons": dungeons,
+        "companions": COMPANIONS,
+        "arena_ratings": ARENA_RATINGS,
+        "rng": random.getstate(),
+        "dronelang_tick": DRONELANG_TICK,
+    }
+
+
+def replay_digest():
+    """Fingerprint of the whole simulation snapshot at the current tick.
+
+    The tables go through the same wall-clock stripping as the gate's
+    fingerprint, so import-time gauges cannot leak real time into a replay.
+    """
+    snapshot = replay_snapshot()
+    snapshot["tables"] = simulation_tables(snapshot["tables"])
+    return fingerprint(snapshot, [])
+
+
+async def replay_loop(stop=None, trace=None):
+    """Drive one trace tick by tick; returns the replay result.
+
+    Commands recorded for a tick run in recorded order before that tick's
+    world work, so the interleaving is fixed by the trace instead of by
+    asyncio scheduling. The result carries the per-tick digests and the final
+    fingerprint; ``stop`` is set afterwards so a replay server exits cleanly.
+    """
+    global WORLD_TICK, _id_counter
+    if trace is None:
+        trace = load_trace(REPLAY_PLAY_PATH)
+    clock = LogicalClock(
+        start_time=trace.get("start_time", 0.0),
+        tick_seconds=trace.get("tick_seconds", NPC_TICK_SECONDS),
+    )
+    _install_logical_clock(clock)
+    # Recorded session ids are reused verbatim; move the live counter past
+    # them so a later object cannot collide with a replayed session.
+    highest = max(
+        (
+            int(event.get("session") or 0)
+            for event in trace.get("events", ())
+            if event.get("kind") == "connect"
+        ),
+        default=0,
+    )
+    _id_counter = itertools.count(highest + 1)
+    grouped = events_by_tick(trace)
+    sessions = {}
+    rows = []
+    try:
+        for tick in range(0, last_tick(trace) + 1):
+            WORLD_TICK = tick
+            now = clock.at(tick)
+            for event in grouped.get(tick, ()):
+                await _replay_event(sessions, event)
+            await world_tick(now)
+            rows.append({"tick": tick, "digest": replay_digest()})
+        result = {
+            "schema": 1,
+            "seed": trace.get("seed"),
+            "ticks": len(rows),
+            "fingerprint": rows[-1]["digest"] if rows else None,
+            "digests": [row["digest"] for row in rows],
+            "trace": os.path.abspath(REPLAY_PLAY_PATH),
+            "tables": tables_payload(),
+        }
+    finally:
+        _restore_logical_clock()
+    out = REPLAY_OUT_PATH or (REPLAY_PLAY_PATH + ".replay.json")
+    _write_replay_result(result, out)
+    print(f"[replay] {out} fingerprint={result['fingerprint']}", flush=True)
+    if stop is not None:
+        stop.set()
+    return result
+
+
+def _write_replay_result(result, path):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(result, handle, indent=1, sort_keys=True, default=str)
+        handle.write("\n")
+
+
+async def _replay_task(stop, trace):
+    """Run a replay as a background task and stop the server when it ends.
+
+    A failure prints before it propagates: the shutdown path retrieves task
+    exceptions and would otherwise swallow the reason.
+    """
+    try:
+        await replay_loop(stop, trace=trace)
+    except Exception as exc:
+        print(f"[replay] failed: {type(exc).__name__}: {exc}", flush=True)
+        stop.set()
+        raise
+
+
+async def world_tick(now):
+    """One world heartbeat at ``now``; the caller owns pacing.
+
+    npc_ai_loop sleeps between ticks and replay injects commands between
+    them, but both run exactly this body, so the two paths cannot drift.
+    """
+    prune_commissions(now)
+    prune_freight(now)
+    tick_standing_bounties(now)
+    await prune_market_orders(now)
+    prune_invites(now)
+    prune_ground_items(now)
+    await tick_bank_interest(now)
+    await tick_craft_jobs(now)
+    await tick_companions(now)
+    await regen_players(now)
+    # Mode tick rides the same heartbeat as the world: every logged-in
+    # session, every NPC_TICK_SECONDS, whether or not it is in combat.
+    for player in list(players.values()):
+        if player.logged_in:
+            mode_tick(player)
+    for node in list(gather_nodes.values()):
+        if not node["available"] and node["respawn_at"] and now >= node["respawn_at"]:
+            node["available"] = True
+            node["respawn_at"] = None
+            await sync_room(node["room"])
+    for npc in list(all_npcs()):
+        if not npc.get("alive", False):
+            if npc["respawn_at"] and now >= npc["respawn_at"]:
+                respawn_npc(npc)
+                await broadcast_room(
+                    npc["room"],
+                    {"type": "message", "text": f"{npc['name']} respawns."},
+                )
+                await sync_room(npc["room"])
+            continue
+        _tick_npc_burn(npc)
+        ctx = _npc_tick_context(npc)
+        intent = npc_think(npc, ctx, now)
+        await npc_apply(npc, intent, ctx, now)
+        room_id = npc["room"]
+        if (
+            not npc["hostile"]
+            and npc.get("behavior") == "wander"
+            and random.random() < 0.1
+        ):
+            exits = ROOMS.get(room_id, {}).get("exits", {})
+            if exits:
+                dest = random.choice(list(exits.values()))
+                if dest in ROOMS:
+                    npc["room"] = dest
+                    await sync_room(room_id)
+                    await sync_room(dest)
+    await _emit_npc_ambient(now)
+
+
 async def npc_ai_loop():
+    global WORLD_TICK
     prev_ai_tick = None
     while True:
         await asyncio.sleep(NPC_TICK_SECONDS)
@@ -21379,58 +21736,8 @@ async def npc_ai_loop():
         if prev_ai_tick is not None:
             _npc_ai_engaged_time(list(all_npcs()), now - prev_ai_tick)
         prev_ai_tick = now
-        prune_commissions(now)
-        prune_freight(now)
-        tick_standing_bounties(now)
-        await prune_market_orders(now)
-        prune_invites(now)
-        prune_ground_items(now)
-        await tick_bank_interest(now)
-        await tick_craft_jobs(now)
-        await tick_companions(now)
-        await regen_players(now)
-        # Mode tick rides the same heartbeat as the world: every logged-in
-        # session, every NPC_TICK_SECONDS, whether or not it is in combat.
-        for player in list(players.values()):
-            if player.logged_in:
-                mode_tick(player)
-        for node in list(gather_nodes.values()):
-            if (
-                not node["available"]
-                and node["respawn_at"]
-                and now >= node["respawn_at"]
-            ):
-                node["available"] = True
-                node["respawn_at"] = None
-                await sync_room(node["room"])
-        for npc in list(all_npcs()):
-            if not npc.get("alive", False):
-                if npc["respawn_at"] and now >= npc["respawn_at"]:
-                    respawn_npc(npc)
-                    await broadcast_room(
-                        npc["room"],
-                        {"type": "message", "text": f"{npc['name']} respawns."},
-                    )
-                    await sync_room(npc["room"])
-                continue
-            _tick_npc_burn(npc)
-            ctx = _npc_tick_context(npc)
-            intent = npc_think(npc, ctx, now)
-            await npc_apply(npc, intent, ctx, now)
-            room_id = npc["room"]
-            if (
-                not npc["hostile"]
-                and npc.get("behavior") == "wander"
-                and random.random() < 0.1
-            ):
-                exits = ROOMS.get(room_id, {}).get("exits", {})
-                if exits:
-                    dest = random.choice(list(exits.values()))
-                    if dest in ROOMS:
-                        npc["room"] = dest
-                        await sync_room(room_id)
-                        await sync_room(dest)
-        await _emit_npc_ambient(now)
+        WORLD_TICK += 1
+        await world_tick(now)
 
 
 async def _leave_party_on_disconnect(player):
@@ -21461,6 +21768,47 @@ async def _leave_party_on_disconnect(player):
         party.leader_id = next(iter(party.member_ids))
 
 
+async def disconnect_player(player):
+    """Release everything a session holds when its connection closes.
+
+    Extracted from handle_connection so a replay applies the exact same
+    cleanup at the recorded point (#1561). The caller owns the socket and
+    the connection-task bookkeeping.
+    """
+    # Mark logged-out FIRST so a half-finished cleanup below can never
+    # leave a ghost behind that still counts as online. The entry is
+    # removed at the end; pop() (not del) tolerates double cleanup.
+    was_logged_in = player.logged_in
+    player.logged_in = False
+    try:
+        if was_logged_in:
+            await broadcast_room(
+                player.room,
+                {"type": "message", "text": f"{player.name} disappears."},
+            )
+            remove_member(player)
+            await arena_on_disconnect(player)
+            if dungeon_for_room(player.room):
+                player.room = DUNGEON_ENTRANCE_ROOM
+            if name_owners.get(player.name.lower()) == player.id:
+                del name_owners[player.name.lower()]
+            COMPANION_SUMMONED.discard(player.name.lower())
+            COMPANION_TARGETS.pop(player.name.lower(), None)
+            await _leave_party_on_disconnect(player)
+            # Carried gold and items are session-scoped, so a disconnect
+            # would otherwise destroy them. Park them in the bank, where
+            # offline refunds and GM grants already land; login drains the
+            # item bank back into the pack.
+            _bank_carried(player)
+            lvl = get_score_entry(player.name)["level"]
+            vlog(f"player {player.name} (lv{lvl}) disconnected")
+        else:
+            vlog(f"connection {player.id} closed before login")
+    finally:
+        LAST_HIT.pop(player.id, None)
+        players.pop(player.id, None)
+
+
 async def handle_connection(ws):
     if len(players) >= MAX_TOTAL_CONNECTIONS:
         try:
@@ -21479,6 +21827,7 @@ async def handle_connection(ws):
     player = Player(ws=ws, id=pid)
     player.outbound_event = asyncio.Event()
     players[pid] = player
+    _replay_note_connect(pid)
     task = asyncio.current_task()
     if task is not None:
         _connection_tasks.add(task)
@@ -21489,11 +21838,9 @@ async def handle_connection(ws):
     except websockets.ConnectionClosed:
         pass
     finally:
-        # Mark logged-out FIRST so a half-finished cleanup below can never
-        # leave a ghost behind that still counts as online. The entry is
-        # removed at the end; pop() (not del) tolerates double cleanup.
-        was_logged_in = player.logged_in
-        player.logged_in = False
+        # The recorded disconnect comes before the cleanup awaits, so a
+        # replay applies it at the same point in the event order.
+        _replay_note_disconnect(pid)
         writer_task.cancel()
         try:
             await writer_task
@@ -21505,32 +21852,8 @@ async def handle_connection(ws):
             # (relogin then fails with "already in use" forever).
             pass
         try:
-            if was_logged_in:
-                await broadcast_room(
-                    player.room,
-                    {"type": "message", "text": f"{player.name} disappears."},
-                )
-                remove_member(player)
-                await arena_on_disconnect(player)
-                if dungeon_for_room(player.room):
-                    player.room = DUNGEON_ENTRANCE_ROOM
-                if name_owners.get(player.name.lower()) == pid:
-                    del name_owners[player.name.lower()]
-                COMPANION_SUMMONED.discard(player.name.lower())
-                COMPANION_TARGETS.pop(player.name.lower(), None)
-                await _leave_party_on_disconnect(player)
-                # Carried gold and items are session-scoped, so a disconnect
-                # would otherwise destroy them. Park them in the bank, where
-                # offline refunds and GM grants already land; login drains the
-                # item bank back into the pack.
-                _bank_carried(player)
-                lvl = get_score_entry(player.name)["level"]
-                vlog(f"player {player.name} (lv{lvl}) disconnected")
-            else:
-                vlog(f"connection {pid} closed before login")
+            await disconnect_player(player)
         finally:
-            LAST_HIT.pop(pid, None)
-            players.pop(pid, None)
             _connection_tasks.discard(asyncio.current_task())
 
 
@@ -21613,6 +21936,19 @@ def _install_stop_handlers(loop, stop):
 async def main():
     # Reproducible world RNG for the balance gate (#754).
     random.seed(int(float(WORLD_SEED)))
+    replay_trace = None
+    if REPLAY_PLAY_PATH:
+        # Install the trace clock before startup so state created at boot
+        # (season, market, scores) reads the same time in every replay.
+        replay_trace = load_trace(REPLAY_PLAY_PATH)
+        _install_logical_clock(
+            LogicalClock(
+                start_time=replay_trace.get("start_time", 0.0),
+                tick_seconds=replay_trace.get("tick_seconds", NPC_TICK_SECONDS),
+            )
+        )
+    if REPLAY_RECORD_PATH:
+        _start_replay_recording(REPLAY_RECORD_PATH)
     # Atomic writes do not create parents, and an override dir may be new.
     os.makedirs(DATA_DIR, exist_ok=True)
     start_season()
@@ -21663,28 +21999,41 @@ async def main():
             await game_server.wait_closed()
             raise
         served = True
-        bg_tasks.extend(
-            [
-                asyncio.create_task(_run_resilient("npc_ai", npc_ai_loop)),
-                asyncio.create_task(_run_resilient("scores_save", scores_save_loop)),
-                asyncio.create_task(_run_resilient("bank_save", bank_save_loop)),
-                asyncio.create_task(
-                    _run_resilient("companions_save", companions_save_loop)
-                ),
-                asyncio.create_task(_run_resilient("guilds_save", guilds_save_loop)),
-                asyncio.create_task(_run_resilient("market_save", market_save_loop)),
-                asyncio.create_task(
-                    _run_resilient("commissions_save", commissions_save_loop)
-                ),
-                asyncio.create_task(_run_resilient("intel_save", intel_save_loop)),
-                asyncio.create_task(
-                    _run_resilient("dashboard_snapshot", dashboard_refresh_loop)
-                ),
-                asyncio.create_task(_run_resilient("arena", arena_loop)),
-                asyncio.create_task(_run_resilient("arena_save", arena_save_loop)),
-                asyncio.create_task(_run_resilient("freight_save", freight_save_loop)),
-            ]
-        )
+        if REPLAY_PLAY_PATH:
+            # A replay owns the world clock: no wall-clock loop may mutate
+            # state between its ticks, and it stops the server when done.
+            bg_tasks.append(asyncio.create_task(_replay_task(stop, replay_trace)))
+        else:
+            bg_tasks.extend(
+                [
+                    asyncio.create_task(_run_resilient("npc_ai", npc_ai_loop)),
+                    asyncio.create_task(
+                        _run_resilient("scores_save", scores_save_loop)
+                    ),
+                    asyncio.create_task(_run_resilient("bank_save", bank_save_loop)),
+                    asyncio.create_task(
+                        _run_resilient("companions_save", companions_save_loop)
+                    ),
+                    asyncio.create_task(
+                        _run_resilient("guilds_save", guilds_save_loop)
+                    ),
+                    asyncio.create_task(
+                        _run_resilient("market_save", market_save_loop)
+                    ),
+                    asyncio.create_task(
+                        _run_resilient("commissions_save", commissions_save_loop)
+                    ),
+                    asyncio.create_task(_run_resilient("intel_save", intel_save_loop)),
+                    asyncio.create_task(
+                        _run_resilient("dashboard_snapshot", dashboard_refresh_loop)
+                    ),
+                    asyncio.create_task(_run_resilient("arena", arena_loop)),
+                    asyncio.create_task(_run_resilient("arena_save", arena_save_loop)),
+                    asyncio.create_task(
+                        _run_resilient("freight_save", freight_save_loop)
+                    ),
+                ]
+            )
         try:
             await stop.wait()
         finally:
@@ -21710,6 +22059,8 @@ async def main():
                 except (asyncio.CancelledError, Exception):
                     pass
     finally:
+        _stop_replay_recording()
+        _restore_logical_clock()
         if served:
             save_scores()
             save_bank()

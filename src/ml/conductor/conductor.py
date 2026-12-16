@@ -137,6 +137,9 @@ class Conductor:
         reload=None,
         structured_log=None,
         registry_backend=None,
+        replay=None,
+        seed=None,
+        trace=None,
     ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -196,7 +199,12 @@ class Conductor:
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
         self.metrics = MetricsLogger(str(self.base_dir / "metrics.jsonl"))
         self.churn = ChurnManager(
-            self.registry, arrivals_per_minute, mean_lifetime_episodes
+            self.registry,
+            arrivals_per_minute,
+            mean_lifetime_episodes,
+            replay=replay,
+            seed=seed,
+            trace=trace,
         )
         self.supervisor = Supervisor(
             self.registry,
@@ -884,9 +892,13 @@ class Conductor:
         # healthy spawn is refused and then marked dead (#2055).
         await self.supervisor.reap()
         self._drop_finished_agents()
-        needed = 0 if track_only else max(0, target - len(self.registry.alive_agents()))
+        needed = (
+            0
+            if track_only or self.churn.replaying
+            else max(0, target - len(self.registry.alive_agents()))
+        )
         wave_count = 0
-        for delay in wave_startup(needed, wave_size, wave_delay):
+        for delay in wave_startup(needed, wave_size, wave_delay, self.churn.rng):
             await self._wait_while_paused()
             if self.lifecycle.stopping:
                 break
