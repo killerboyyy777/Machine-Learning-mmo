@@ -191,6 +191,42 @@ with tempfile.TemporaryDirectory() as tmp:
         assert loaded["bob"]["recovery_claims"] == ["claim1"], loaded
         print("TORN_BACKUP_GENERATION_RETRIES_OK")
 
+        # A torn generation must not retry into one open() aborts on (a
+        # non-object or an unreadable version): the whole table would come
+        # back empty and blocked (#2146 review).
+        for name in os.listdir(os.path.dirname(db)):
+            if name.startswith(os.path.basename(db) + "."):
+                os.remove(os.path.join(os.path.dirname(db), name))
+        with open(db, "w") as f:
+            json.dump(
+                {
+                    "version": srv.SCORES_VERSION,
+                    "scores": {"payer": {"gold_bank": 42, "item_bank": None}},
+                },
+                f,
+            )
+        with open(db + ".1", "w") as f:
+            json.dump(
+                {
+                    "version": srv.SCORES_VERSION,
+                    "scores": {"keeper": {"gold_bank": 500, "recovery_claims": None}},
+                },
+                f,
+            )
+        with open(db + ".3", "w") as f:
+            json.dump({"version": srv.SCORES_VERSION, "scores": {"later": {}}}, f)
+        for unreadable in (
+            {"version": srv.SCORES_VERSION + 1, "scores": {}},
+            ["not", "an", "object"],
+        ):
+            with open(db + ".2", "w") as f:
+                json.dump(unreadable, f)
+            recovered = srv.load_scores()
+            assert recovered["payer"]["gold_bank"] == 42, recovered
+            assert "later" not in recovered, recovered
+            assert srv.SCORES_FILE_BLOCKED is False, unreadable
+        print("TORN_GENERATION_STOPS_AT_AN_UNREADABLE_ONE_OK")
+
         # A failed final replace must not leave the live path absent (#810):
         # backups are copied, never moved, so the old live file survives.
         with open(db, "w") as f:

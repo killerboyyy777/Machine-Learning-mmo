@@ -2528,7 +2528,14 @@ def _torn_collection(data, key, kind, source):
 
 
 def _score_backup_ready(path, after=0):
-    """True when a scores generation newer than `after` exists and parses."""
+    """True when open() would load a generation after `after`.
+
+    The scan follows open()'s order: a candidate it would abort on (not an
+    object, or a version this build does not read) hides every later
+    generation, while one it would retry on (a torn table or entry) does
+    not. Promising past an abort would turn one torn field into an empty,
+    blocked table (#2146).
+    """
     for index in range(after + 1, SCORES_BACKUP_GENERATIONS + 1):
         try:
             with open(f"{path}.{index}", encoding="utf-8") as handle:
@@ -2536,14 +2543,20 @@ def _score_backup_ready(path, after=0):
         except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(data, dict):
-            continue
-        if "version" in data and data["version"] != SCORES_VERSION:
-            continue
+            return False
+        if data.get("version", SCORES_VERSION) != SCORES_VERSION:
+            return False
         entries = data.get("scores")
         if entries is None and "version" not in data:
             entries = {k: v for k, v in data.items() if k != "version"}
-        if isinstance(entries, dict):
-            return True
+        if not isinstance(entries, dict):
+            continue
+        if any(
+            isinstance(entry, dict) and _torn_score_fields(entry)
+            for entry in entries.values()
+        ):
+            continue
+        return True
     return False
 
 
@@ -2559,15 +2572,8 @@ def _score_generation(source, path):
     return int(suffix) if suffix.isdigit() else None
 
 
-def _torn_score_entry(entry, source, path):
-    """True when an entry carries a property field with the wrong type.
-
-    Decoding it as empty would let the next save persist the loss: a dropped
-    recovery claim lets a fill sidecar pay the delivered item again (#2019).
-    Only a readable newer generation makes a retry worth it, whichever
-    generation is torn (#2146). Without one the field is dropped and the rest
-    of the entry survives, so a torn entry never costs the whole table.
-    """
+def _torn_score_fields(entry):
+    """The entry's property fields whose persisted type is wrong."""
     torn = []
     for key in ("item_bank", RECOVERY_CLAIMS_KEY, "craft_jobs", "craft_pending"):
         if key not in entry:
@@ -2578,6 +2584,20 @@ def _torn_score_entry(entry, source, path):
             bad = any(not isinstance(item, str) for item in value)
         if bad:
             torn.append(key)
+    return torn
+
+
+def _torn_score_entry(entry, source, path):
+    """True when an entry carries a property field with the wrong type.
+
+    Decoding it as empty would let the next save persist the loss: a dropped
+    recovery claim lets a fill sidecar pay the delivered item again (#2019).
+    A retry is worth it only when open() would load a later generation, and a
+    later generation on disk is an older snapshot, whichever generation is
+    torn (#2146). Without one the field is dropped and the rest of the entry
+    survives, so a torn entry never costs the whole table.
+    """
+    torn = _torn_score_fields(entry)
     if not torn:
         return False
     generation = _score_generation(source, path)
