@@ -499,6 +499,90 @@ def test_craft_completions_baseline_existing_feed():
     print("CRAFT_FEED_BASELINE_OK")
 
 
+def test_craft_completions_rebase_on_restart():
+    # #2120: a server restart resets the process-global sequence. The counter
+    # must rebase instead of ignoring the new segment until it passes the old
+    # maximum.
+    samples = make_samples()
+    samples[0]["state"]["craft_history"] = [{"seq": 20}]
+    samples[1]["state"]["craft_history"] = [{"seq": 25}]
+    samples[2]["state"]["craft_history"] = [{"seq": 2}]
+    extra = copy.deepcopy(samples[2])
+    extra["t"] = samples[2]["t"] + 60.0
+    extra["state"]["craft_history"] = [{"seq": 4}]
+    samples.append(extra)
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    # 20 -> 25 is 5. The restarted process counts from zero, so the seq 2
+    # sample is 2 completions, then 2 -> 4 adds 2 more.
+    assert derived["craft"]["completions"] == 9, derived["craft"]
+    print("CRAFT_FEED_RESTART_OK")
+
+
+def test_population_ratio_counts_collapse_to_zero():
+    # #2118: /api/state lists only logged-in players, so 0 is a normal sample.
+    # Dropping zeros made a run that lost every player report ratio 1.0.
+    samples = make_samples()
+    for sample, online in zip(samples, (4, 4, 0), strict=True):
+        sample["state"]["players"] = [_player(f"p{i}", 0) for i in range(online)]
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert derived["stability"]["population_ratio"] == 0.0, derived["stability"]
+
+    # Leading zeros are the pre-spawn window, not a collapse: skip only those.
+    for sample, online in zip(samples, (0, 4, 4), strict=True):
+        sample["state"]["players"] = [_player(f"p{i}", 0) for i in range(online)]
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert derived["stability"]["population_ratio"] == 1.0, derived["stability"]
+
+    # The post-run closing sample has no logged-in players because the
+    # conductor already tore the agents down; it is not a collapse.
+    for sample, online in zip(samples, (4, 4, 0), strict=True):
+        sample["state"]["players"] = [_player(f"p{i}", 0) for i in range(online)]
+    samples[-1]["closing"] = True
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert derived["stability"]["population_ratio"] == 1.0, derived["stability"]
+
+    # No player in any sample is not a pass either.
+    for sample in samples:
+        sample["state"]["players"] = []
+    derived = bal.derive(samples, LEDGER, TELEMETRY)
+    assert derived["stability"]["population_ratio"] == 0.0, derived["stability"]
+    print("POPULATION_RATIO_ZERO_OK")
+
+
+def test_trimmed_history_keeps_wash_trade_fields():
+    # #2112: derive() keys a wash trade on ts, tax and payout; trimming them
+    # collapsed distinct self-trades into one.
+    samples = make_samples()
+    state = samples[-1]["state"]
+    state["market"]["history"] = [
+        {
+            "ts": 1001,
+            "buyer": "alpha",
+            "seller": "alpha",
+            "item": "Wolf Pelt",
+            "price": 5,
+            "tax": 0,
+            "payout": 5,
+        },
+        {
+            "ts": 1002,
+            "buyer": "alpha",
+            "seller": "alpha",
+            "item": "Wolf Pelt",
+            "price": 5,
+            "tax": 0,
+            "payout": 5,
+        },
+    ]
+    trimmed = bal._trim_state(state)
+    row = trimmed["market"]["history"][0]
+    for field in ("ts", "tax", "payout"):
+        assert row.get(field) is not None, (field, row)
+    derived = bal.derive([{"t": 0.0, "state": trimmed}])
+    assert derived["market"]["wash_trades"] == 2, derived["market"]
+    print("TRIMMED_HISTORY_WASH_OK")
+
+
 # --- evaluation / report schema -------------------------------------------
 
 
@@ -2973,6 +3057,9 @@ def main():
     test_wash_trades_accumulate_across_rolling_window()
     test_derive_empty_samples_does_not_crash()
     test_craft_completions_baseline_existing_feed()
+    test_craft_completions_rebase_on_restart()
+    test_population_ratio_counts_collapse_to_zero()
+    test_trimmed_history_keeps_wash_trade_fields()
     test_zero_craft_and_unexercised_sink()
     test_evaluate_pass_and_schema()
     test_evaluate_fail_paths()

@@ -1551,9 +1551,10 @@ def derive(samples, ledger=None, telemetry=None):
     """Fold raw samples into the metric contract the checks consume.
 
     ``samples`` are ``{"t", "state", "tables", "alive", "episodes"}`` rows
-    produced by :func:`collect` (or a stored measurement file). ``ledger``
-    and ``telemetry`` are optional blocks from a future server probe; when
-    absent, the checks that need them are skipped, never passed.
+    produced by :func:`collect` (or a stored measurement file); a row sampled
+    after the run was torn down may also carry ``"closing": True``.
+    ``ledger`` and ``telemetry`` are optional blocks from a future server
+    probe; when absent, the checks that need them are skipped, never passed.
     """
     samples = sorted(
         (s for s in samples if _num(s.get("t")) is not None), key=lambda s: s["t"]
@@ -1693,7 +1694,11 @@ def derive(samples, ledger=None, telemetry=None):
         if players:
             last_players = players
         online = len(players)
-        stability_agents.append((t, online))
+        # Closing samples are taken after the conductor tears the agents
+        # down; their zero online count is not a population collapse. The
+        # registry can still report them alive, so only the marker tells.
+        if not sample.get("closing"):
+            stability_agents.append((t, online))
         alive = _num(sample.get("alive"))
         if alive is not None:
             alive_samples.append((t, alive))
@@ -1747,6 +1752,13 @@ def derive(samples, ledger=None, telemetry=None):
             if craft_max_seq is None:
                 # The feed is process-global, so the first sample is the
                 # baseline, not a run completion.
+                craft_max_seq = sample_max
+            elif sample_max < craft_max_seq:
+                # The sequence restarted with the server process. It counts
+                # from zero, so sample_max is exactly the completions already
+                # made in the new process; count them and keep counting
+                # growth (#2120).
+                craft_completions += int(sample_max)
                 craft_max_seq = sample_max
             elif sample_max > craft_max_seq:
                 craft_completions += int(sample_max - craft_max_seq)
@@ -1837,9 +1849,17 @@ def derive(samples, ledger=None, telemetry=None):
 
     population_ratio = 1.0
     if stability_agents:
-        agent_counts = [a for _, a in stability_agents if a > 0]
+        # /api/state lists only logged-in players, so zero online is a normal
+        # sample. Keep zeros after the first populated one, or a run that loses
+        # every player reports ratio 1.0 and passes the gate (#2118).
+        agent_counts = [a for _, a in stability_agents]
+        while agent_counts and agent_counts[0] == 0:
+            agent_counts.pop(0)
         if agent_counts:
             population_ratio = min(agent_counts) / max(agent_counts)
+        else:
+            # Sampled, but no player ever showed up: not a pass.
+            population_ratio = 0.0
 
     npc_ai_stats = telemetry.get("npc_ai") or {}
     npc_ai_since = _num(npc_ai_stats.get("since"))
@@ -3486,10 +3506,15 @@ def _trim_state(state, seen_death_ids=None):
             ],
             "history": [
                 {
+                    "ts": h.get("ts"),
                     "buyer": h.get("buyer"),
                     "seller": h.get("seller"),
                     "item": h.get("item"),
                     "price": h.get("price"),
+                    # derive() keys wash trades on these too; without them
+                    # distinct self-trades collapse into one (#2112).
+                    "tax": h.get("tax"),
+                    "payout": h.get("payout"),
                 }
                 for h in (market.get("history") or [])[-50:]
             ],
@@ -3608,13 +3633,17 @@ async def _sample_loop(
     samples = []
     while not stop.is_set():
         try:
-            samples.append(
-                await _sample(
-                    cond, http_url, gm_url, started, seen_death_ids=seen_death_ids
-                )
+            sample = await _sample(
+                cond, http_url, gm_url, started, seen_death_ids=seen_death_ids
             )
         except (urllib.error.URLError, OSError, ValueError) as exc:
             print(f"[balance] sample failed: {type(exc).__name__}: {exc}", flush=True)
+        else:
+            if stop.is_set():
+                # Teardown started while this sample was in flight, so its
+                # empty player list is not a collapse.
+                sample["closing"] = True
+            samples.append(sample)
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except TimeoutError:
@@ -3795,16 +3824,23 @@ async def collect(args, profile, seed):
     finally:
         stop.set()
     samples = await sampler
+    # Everything below is sampled after cond.run() tore the agents down. The
+    # rows still carry the final counters, but their empty player list must
+    # not read as a population collapse (#2118).
     if "guilds" in spec["scenarios"]:
-        samples.append(await _guild_sample(args, cond, seed, started, seen_death_ids))
+        sample = await _guild_sample(args, cond, seed, started, seen_death_ids)
+        sample["closing"] = True
+        samples.append(sample)
     if "arena" in spec["scenarios"]:
-        samples.append(await _arena_sample(args, cond, seed, started, seen_death_ids))
+        sample = await _arena_sample(args, cond, seed, started, seen_death_ids)
+        sample["closing"] = True
+        samples.append(sample)
     try:
-        samples.append(
-            await _sample(
-                cond, args.http_url, args.gm_url, started, seen_death_ids=seen_death_ids
-            )
+        sample = await _sample(
+            cond, args.http_url, args.gm_url, started, seen_death_ids=seen_death_ids
         )
+        sample["closing"] = True
+        samples.append(sample)
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"[balance] final sample failed: {exc}", flush=True)
 
