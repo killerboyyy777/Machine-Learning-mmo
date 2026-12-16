@@ -29,7 +29,7 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from root_paths import asset_root, data_dir, repo_root  # noqa: E402
+from root_paths import asset_root, data_dir, plugin_dir  # noqa: E402
 
 sys.path.insert(0, asset_root())
 
@@ -38,8 +38,7 @@ from ml.runlog import new_session_id, seed_everything, start_run
 from ml.structured_log import StructuredLog
 from ml.telemetry import Telemetry
 
-REPO_ROOT = repo_root()
-PLUGIN_DIR = os.path.join(REPO_ROOT, "plugins")
+PLUGIN_DIR = plugin_dir()
 
 
 class _Tee:
@@ -213,7 +212,8 @@ def parse_args():
     p.add_argument(
         "--plugin-dir",
         default=PLUGIN_DIR,
-        help="directory of drop-in AgentPlugin *.py files (default: <repo>/plugins)",
+        help="directory of drop-in AgentPlugin *.py files "
+        "(default: the checkout's plugins/, or <data dir>/plugins when installed)",
     )
     p.add_argument(
         "--status-every",

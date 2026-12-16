@@ -569,7 +569,12 @@ def _provenance(ckpt, load_error, version_fn, root):
         ok = (
             isinstance(saved, dict)
             and saved.get("config_hash") == current.get("config_hash")
-            and saved.get("world_hash") == current.get("world_hash")
+            # A checkpoint saved before world_hash existed carries no field
+            # and is assumed compatible (versioning.version_notes, #2121).
+            and (
+                not saved.get("world_hash")
+                or saved.get("world_hash") == current.get("world_hash")
+            )
         )
         if load_error:
             detail = f"checkpoint load failed: {load_error}"

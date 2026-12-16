@@ -351,6 +351,15 @@ def test_provenance_matches_mismatch_and_linear_health():
     row = _rows(ac.evaluate(missing))["policy_health.provenance"]
     assert row["status"] == "fail" and "no version dict" in row["detail"]
 
+    # #2121: a checkpoint saved before world_hash existed carries no field
+    # and is assumed compatible (versioning.version_notes).
+    legacy = _measurement()
+    old = {**ckpt, "version": {"config_hash": version["config_hash"]}}
+    ac.add_policy_health(
+        legacy, "champ.pt", checkpoint_loader=lambda path: old, version_fn=version_fn
+    )
+    assert _rows(ac.evaluate(legacy))["policy_health.provenance"]["status"] == "pass"
+
     linear = _measurement()
     linear["meta"]["policy"] = "linear"
     ac.add_policy_health(

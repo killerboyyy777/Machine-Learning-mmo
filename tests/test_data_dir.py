@@ -119,12 +119,14 @@ WHEEL_PROBE = r"""
 import json
 import os
 import server as srv
+from ml.root_paths import plugin_dir
 
 print("PROBE " + json.dumps({
     "config": srv.CONFIG_FILE,
     "ml_config": srv._ML_CONFIG_FILE,
     "data": srv.DATA_DIR,
     "package": os.path.dirname(os.path.abspath(srv.__file__)),
+    "plugin_dir": plugin_dir(),
 }))
 """
 
@@ -230,8 +232,39 @@ def test_wheel_config_lives_in_data_dir():
         assert info["package"] == site, info
         assert info["config"] == os.path.join(data, "server_config.json"), info
         assert info["ml_config"] == os.path.join(data, "ml", "ml_config.json"), info
+        # #2106: a wheel's plugins/ lives inside site-packages and vanishes on
+        # upgrade, so the default drop-in directory is under the data dir.
+        assert info["plugin_dir"] == os.path.join(data, "plugins"), info
         assert os.path.isfile(info["config"]) and os.path.isfile(info["ml_config"])
     print("WHEEL_CONFIG_DIR_OK")
+
+
+def test_plugin_dir_ignores_an_enclosing_checkout():
+    # #2106: a venv or TMPDIR inside a checkout has a pyproject above it, but
+    # the installed package is not that checkout, so plugins stay in data_dir.
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as cwd:
+        site = os.path.join(tmp, "site-packages")
+        shutil.copytree(ROOT, site)
+        with open(os.path.join(tmp, "pyproject.toml"), "w", encoding="utf-8") as fh:
+            fh.write("[project]\nname = 'nested'\n")
+        data = os.path.join(tmp, "data")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = site + os.pathsep + env.get("PYTHONPATH", "")
+        env["TEXTMMO_DATA_DIR"] = data
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from ml.root_paths import plugin_dir; print(plugin_dir())",
+            ],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout.strip() == os.path.join(data, "plugins"), proc.stdout
+    print("NESTED_WHEEL_PLUGIN_DIR_OK")
 
 
 def test_frozen_config_lives_in_data_dir():
@@ -525,6 +558,7 @@ if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
     test_wheel_config_lives_in_data_dir()
+    test_plugin_dir_ignores_an_enclosing_checkout()
     test_frozen_config_lives_in_data_dir()
     test_wait_healthy_probes_the_bound_host()
     test_console_launcher_uses_caller_cwd()

@@ -148,7 +148,10 @@ def _torn_league(data):
     version = data.get("version", 1)
     if isinstance(version, bool) or not isinstance(version, int) or version < 2:
         return False
-    return not isinstance(data.get("league"), dict)
+    league = data.get("league")
+    # save_state never writes an empty league, so {} is corruption, not a
+    # fresh season, and accepting it rotates the good backup away (#2172).
+    return not isinstance(league, dict) or not league
 
 
 def _usable_backup(path):

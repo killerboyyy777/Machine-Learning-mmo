@@ -21,9 +21,9 @@ import os
 import subprocess
 
 try:
-    from .root_paths import asset_root, repo_root
+    from .root_paths import asset_root, plugin_dir, repo_root
 except ImportError:  # flat import in the inventory child
-    from root_paths import asset_root, repo_root
+    from root_paths import asset_root, plugin_dir, repo_root
 
 try:
     from .child_proc import code_argv
@@ -31,7 +31,7 @@ except ImportError:  # flat import in the inventory child
     from child_proc import code_argv
 
 REPO_ROOT = repo_root()
-PLUGIN_DIR = os.path.join(REPO_ROOT, "plugins")
+PLUGIN_DIR = plugin_dir()
 
 # load_plugins probes every file in its own child before importing it here,
 # so one folder can take several probe budgets. This is a read route, not a
