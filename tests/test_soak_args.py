@@ -445,8 +445,9 @@ def test_attribution_keeps_a_retired_row():
     assert (episodes, round(reward, 6)) == (3, 2.1), (episodes, reward)
     assert by_type["linear"]["episodes"] == 3, by_type
     gone = {"registry": {"agents": []}}
-    episodes, reward, _ = attribution.fold(gone)
+    episodes, reward, by_type = attribution.fold(gone)
     assert (episodes, round(reward, 6)) == (3, 2.1), (episodes, reward)
+    assert by_type["linear"]["alive"] == 0, by_type
     print("SOAK_RETIRED_ROW_ATTRIBUTION_OK")
 
 

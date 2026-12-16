@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -55,32 +54,47 @@ async def main():
     await run
     print("CHILD_DONE", flush=True)
 
+_t0 = time.monotonic()
 asyncio.run(main())
+print("CHILD_RUN_S", round(time.monotonic() - _t0, 3), flush=True)
 """
+
+# The ml.conductor import dominates startup, so the bound measures the
+# child's run and shutdown only, never the import (#2156). The outer timeout
+# still catches a process the wedged policy holds open.
+CHILD_TIMEOUT = 30
+RUN_BOUND_S = 5
 
 
 def _run_child(policy_body):
     script = CHILD.format(root=ROOT, policy=policy_body)
-    started = time.monotonic()
     proc = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=12
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=CHILD_TIMEOUT,
     )
-    return proc, time.monotonic() - started
+    run_s = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("CHILD_RUN_S "):
+            run_s = float(line.split()[1])
+    assert run_s is not None, proc.stdout
+    return proc, run_s
 
 
 def test_wedged_policy_does_not_hold_the_interpreter_open():
-    proc, elapsed = _run_child("    while True:\n        time.sleep(0.05)")
+    proc, run_s = _run_child("    while True:\n        time.sleep(0.05)")
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     assert "CHILD_DONE" in proc.stdout, proc.stdout
-    assert elapsed < 10, elapsed
+    assert run_s < RUN_BOUND_S, run_s
     print("POLICY_EXIT_WEDGED_OK")
 
 
 def test_healthy_policy_child_still_completes():
-    proc, elapsed = _run_child("    return 0")
+    proc, run_s = _run_child("    return 0")
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     assert "CHILD_DONE" in proc.stdout, proc.stdout
-    assert elapsed < 10, elapsed
+    assert run_s < RUN_BOUND_S, run_s
     print("POLICY_EXIT_HEALTHY_OK")
 
 
@@ -119,10 +133,10 @@ def test_system_exit_policy_does_not_end_the_conductor():
     # and the conductor still reaches its own stop. Code 0 and a string
     # message share the handler with a nonzero code.
     for code in ("3", "0", '"boom"'):
-        proc, elapsed = _run_child(f"    sys.exit({code})")
+        proc, run_s = _run_child(f"    sys.exit({code})")
         assert proc.returncode == 0, (code, proc.stdout, proc.stderr)
         assert "CHILD_DONE" in proc.stdout, (code, proc.stdout)
-        assert elapsed < 10, elapsed
+        assert run_s < RUN_BOUND_S, run_s
     print("POLICY_EXIT_SYSTEM_EXIT_OK")
 
 

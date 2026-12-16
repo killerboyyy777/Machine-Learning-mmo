@@ -4,6 +4,8 @@ Run from the repo root:  python tests/test_market_commission_loader_defects.py
 """
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -466,11 +468,17 @@ def test_commission_refund_bound(tmp):
         escrow=10**400,
     )
     _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [standing]})
-    before = srv.tax_treasury
+    before = srv.tax_treasury + srv.tax_sunk_lifetime
     assert srv.load_commissions(path) == {}
-    assert srv.tax_treasury >= before
-    # The treasury helper itself never raises on a past-double amount.
-    srv._treasury_refund(10**400)
+    after = srv.tax_treasury + srv.tax_sunk_lifetime
+    # The escrow is past the cap, so exactly the cap lands in the treasury or
+    # the reserve sink. A no-op refund leaves the total unchanged (#2176).
+    assert round(after - before, 2) == srv.COMMISSION_MAX_GOLD, after - before
+    # The treasury helper itself warns and returns on a past-double amount.
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        srv._treasury_refund(10**400)
+    assert "not a usable number" in out.getvalue(), out.getvalue()
     print("COMMISSION_REFUND_BOUND_OK")
 
 
