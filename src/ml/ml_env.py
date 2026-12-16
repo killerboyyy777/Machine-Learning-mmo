@@ -1644,11 +1644,14 @@ class TextMMOEnv:
             self._state["score"] = event.get("total", self._state["score"])
         elif t == "market":
             # Rows come off the wire: a malformed one must not reach the
-            # observation build, which calls .get on every row (#2173).
+            # observation build, which calls .get on every row (#2173). A
+            # non-list container is just as malformed (#2217).
             for key in ("orders", "bids", "history"):
                 rows = event.get(key)
-                if isinstance(rows, list):
-                    event[key] = [row for row in rows if isinstance(row, dict)]
+                if not isinstance(rows, list):
+                    event[key] = []
+                    continue
+                event[key] = [row for row in rows if isinstance(row, dict)]
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])

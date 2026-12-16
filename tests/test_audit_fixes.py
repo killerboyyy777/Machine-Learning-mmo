@@ -487,11 +487,83 @@ def test_supervisor_drops_non_finite_reward():
     print("SUPERVISOR_NON_FINITE_REWARD_OK")
 
 
+class _NanVectorEnv(_StepEnv):
+    async def step(self, action):
+        await asyncio.sleep(0)
+        return (
+            {"obs": 1},
+            float("nan"),
+            True,
+            {"reward_vector": {"score": float("nan"), "gold": 2.0}},
+        )
+
+
+def test_supervisor_sanitizes_reward_consumers():
+    # #2218: the raw NaN reward also reached the learn hook, the transcript
+    # and the episode vector, not just the totals.
+    class Writer:
+        def __init__(self):
+            self.rows = []
+
+        def record(self, **kwargs):
+            self.rows.append(kwargs)
+
+    seen = []
+    writer = Writer()
+    task = AgentTask(
+        "nan2",
+        _NanVectorEnv(),
+        lambda o, a: 0,
+        max_steps=1,
+        learn_hook=lambda p, a, r, n, d: seen.append(r),
+        transcript_writer=writer,
+    )
+
+    async def scenario():
+        events = []
+        async for event in task.run():
+            events.append(event)
+            break
+        return events
+
+    events = asyncio.run(scenario())
+    assert seen == [0.0], seen
+    assert writer.rows and writer.rows[0]["reward"] == 0.0, writer.rows
+    assert events and events[0]["reward"] == 0.0, events
+    # The non-finite axis is skipped; the finite one still accumulates.
+    assert events[0]["vector"] == {"gold": 2.0}, events
+    print("SUPERVISOR_REWARD_CONSUMERS_OK")
+
+
+class _HugeRewardEnv(_StepEnv):
+    async def step(self, action):
+        await asyncio.sleep(0)
+        return ({"obs": 1}, 10**400, True, {})
+
+
+def test_supervisor_keeps_a_huge_reward_from_crashing():
+    # #2218 review: an int beyond the float range is not a non-finite float,
+    # and converting it must not end the task.
+    task = AgentTask("huge", _HugeRewardEnv(), lambda o, a: 0, max_steps=1)
+    seen = []
+
+    async def scenario():
+        async for event in task.run():
+            seen.append(event)
+            break
+
+    asyncio.run(scenario())
+    assert seen and seen[0]["reward"] == 0.0, seen
+    print("SUPERVISOR_HUGE_REWARD_OK")
+
+
 if __name__ == "__main__":
     test_floor_keys_match_supervisor()
     test_rebalance_sign_and_mixed_control()
     test_rebalance_survives_non_finite_reward()
     test_supervisor_drops_non_finite_reward()
+    test_supervisor_sanitizes_reward_consumers()
+    test_supervisor_keeps_a_huge_reward_from_crashing()
     test_checkpoint_sidecar_step()
     test_learn_hooks_receive_next_mask()
     test_torch_mask_batch_compat()
