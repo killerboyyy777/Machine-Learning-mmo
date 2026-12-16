@@ -212,8 +212,10 @@ async def main():
         before = len(rec.calls)
         srv.mode_tick(killer)
         assert rec.calls[before:] == [("on_tick", "SeamKiller")]
+        tick_src = inspect.getsource(srv.world_tick)
+        assert "mode_tick(player)" in tick_src, "world_tick dropped the mode tick"
         loop_src = inspect.getsource(srv.npc_ai_loop)
-        assert "mode_tick(player)" in loop_src, "npc_ai_loop dropped the mode tick"
+        assert "world_tick(" in loop_src, "npc_ai_loop stopped running the heartbeat"
         print("TICK_HOOK_OK")
 
         # --- initial_state() seeds the ledger, exactly once ---------------

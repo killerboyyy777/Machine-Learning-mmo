@@ -62,13 +62,14 @@ prints each band's minimum.
 import argparse
 import asyncio
 import calendar
-import copy
 import hashlib
 import json
 import math
 import os
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -2003,64 +2004,16 @@ def derive(samples, ledger=None, telemetry=None):
     }
 
 
-# gm_tables carries gauges read from time.time() in the server. Two identical
-# runs in separate processes disagree on those gauges, so the reproducibility
-# fingerprint hashes the simulation view only. The gauges stay in the stored
-# measurements as evidence; they are never fed to the hash.
-WALL_CLOCK_TABLE_PATHS = (
-    ("bank", "last_tick"),
-    ("bank", "interest_ticks"),
-    ("bank", "interest_paid"),
-    ("bank", "interest_paid_treasury"),
-    ("bank", "interest_paid_mint"),
-    ("npc_ai", "since"),
-    ("npc_ai", "time_in_combat_s"),
-    ("intel", "since"),
-    ("intel", "ages"),
+# The reproducibility fingerprint lives in ml.world_digest so the replay
+# driver hashes the exact same simulation view as the gate (#1561).
+from ml.world_digest import (  # noqa: E402
+    ACQUISITION_WALL_CLOCK_KEYS as ACQUISITION_WALL_CLOCK_KEYS,
+    WALL_CLOCK_TABLE_PATHS as WALL_CLOCK_TABLE_PATHS,
+    _split_wall_clock as _split_wall_clock,
+    fingerprint,
+    simulation_tables as simulation_tables,
+    wall_clock_tables,
 )
-ACQUISITION_WALL_CLOCK_KEYS = ("first_earn_at", "first_earn_s")
-
-
-def _split_wall_clock(tables):
-    """Return (simulation view, wall-clock gauges) for one gm_tables snapshot."""
-    state = copy.deepcopy(tables or {})
-    gauges = {}
-    for path in WALL_CLOCK_TABLE_PATHS:
-        parent = state
-        for key in path[:-1]:
-            parent = parent.get(key) if isinstance(parent, dict) else None
-        if isinstance(parent, dict) and path[-1] in parent:
-            gauges[".".join(path)] = parent.pop(path[-1])
-    sources = state.get("acquisition")
-    if isinstance(sources, dict):
-        for key in ACQUISITION_WALL_CLOCK_KEYS:
-            values = {}
-            for name, row in (sources.get("sources") or {}).items():
-                if isinstance(row, dict) and key in row:
-                    values[name] = row.pop(key)
-            if values:
-                gauges[f"acquisition.sources.{key}"] = values
-    return state, gauges
-
-
-def simulation_tables(tables):
-    """Copy of a gm_tables snapshot with wall-clock gauges removed."""
-    return _split_wall_clock(tables)[0]
-
-
-def wall_clock_tables(tables):
-    """Wall-clock gauges separated out of a gm_tables snapshot."""
-    return _split_wall_clock(tables)[1]
-
-
-def fingerprint(tables, episodes):
-    """Hash simulation state only; wall-clock gauges cannot change the digest."""
-    payload = json.dumps(
-        {"tables": simulation_tables(tables), "episodes": episodes or []},
-        sort_keys=True,
-        default=str,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 # Evidence layer for the distributed scale gate. It records comparisons
@@ -3076,6 +3029,10 @@ def _determinism_checks(measurements_by_run, runs, out_of_scope=None):
         real = [fp.get("fingerprint") for fp in fingerprints if fp.get("fingerprint")]
         unique = set(real)
         missing = len(fingerprints) - len(real)
+        # A replay controls the command/tick interleaving, so equality there
+        # is promised even when the profile keeps live equality as an
+        # observation (#1561).
+        replay = any(fp.get("replay_mode") for fp in fingerprints)
         if len(fingerprints) < 2:
             status = "skip"
             detail = (
@@ -3106,12 +3063,15 @@ def _determinism_checks(measurements_by_run, runs, out_of_scope=None):
             "limit": True,
             # A single run cannot prove determinism: without a repeat the
             # check is an explicit skip, not a blocking verdict (#1492).
-            "blocking": len(fingerprints) >= 2 and not out_of_scope,
+            "blocking": len(fingerprints) >= 2 and (replay or not out_of_scope),
             "provisional": True,
             "status": status,
             "detail": detail,
         }
-        if out_of_scope:
+        if replay:
+            row["replay"] = True
+            row["detail"] = detail + " in replay mode"
+        if out_of_scope and not replay:
             row["out_of_scope"] = out_of_scope
         if len(fingerprints) < 2:
             row.update(
@@ -3121,6 +3081,178 @@ def _determinism_checks(measurements_by_run, runs, out_of_scope=None):
             )
         checks.append(row)
     return checks
+
+
+# --- replay determinism (#1561) ------------------------------------------
+# A replay drives a fresh server from a recorded command/tick trace one tick
+# at a time, so the comparison is exact: same trace in, same fingerprint out.
+
+
+def replay_runs(trace_path, repeats=2, timeout=300.0, verbose=False):
+    """Run one trace in fresh server processes; return (trace, results).
+
+    Each repeat gets its own data directory, so no saved state can leak
+    between them, and the server's replay driver feeds the recorded
+    commands at their recorded ticks under a logical clock. Each result is
+    the replay driver's JSON: final fingerprint, per-tick digests and tables.
+    """
+    from ml.tick_trace import load_trace
+
+    trace = load_trace(trace_path)
+    seed = int(float(trace.get("seed") or 0))
+    results = []
+    for index in range(max(1, repeats)):
+        with tempfile.TemporaryDirectory(prefix="replay-") as tmp:
+            out = os.path.join(tmp, "replay.json")
+            data_dir = os.path.join(tmp, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            child_env = dict(os.environ)
+            # A record path inherited from the parent would make the child
+            # play and record at once, truncating the trace it is reading.
+            child_env.pop("TEXTMMO_REPLAY_RECORD", None)
+            child_env.update(
+                TEXTMMO_DATA_DIR=data_dir,
+                TEXTMMO_GM_SEED=str(seed),
+                TEXTMMO_REPLAY_PLAY=os.path.abspath(trace_path),
+                TEXTMMO_REPLAY_OUT=out,
+                TEXTMMO_LOG_FILE=os.path.join(tmp, "server.log"),
+            )
+            cmd = [
+                sys.executable,
+                os.path.join(_ROOT, "server.py"),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--http-host",
+                "127.0.0.1",
+                "--http-port",
+                "0",
+                "--gm-port",
+                "0",
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                cwd=_ROOT,
+                env=child_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                deadline = time.monotonic() + timeout
+                result = None
+                while time.monotonic() < deadline:
+                    if os.path.exists(out):
+                        try:
+                            with open(out, encoding="utf-8") as handle:
+                                result = json.load(handle)
+                            break
+                        except ValueError:
+                            pass  # still being written
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if result is None:
+                    log = os.path.join(tmp, "server.log")
+                    tail = ""
+                    if os.path.exists(log):
+                        with open(log, encoding="utf-8", errors="replace") as handle:
+                            tail = handle.read()[-2000:]
+                    raise HarnessError(
+                        f"replay {index} produced no result (exit {proc.poll()}): "
+                        f"{tail}"
+                    )
+                results.append(result)
+                if verbose:
+                    print(
+                        f"[balance] replay {index} fingerprint="
+                        f"{result.get('fingerprint')} ticks={result.get('ticks')}",
+                        flush=True,
+                    )
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=10)
+    return trace, results
+
+
+def _replay_value(result):
+    """Compared value: the whole per-tick digest list, not just the last one.
+
+    A mid-run divergence that reconverges would leave the final digest equal,
+    so the check has to cover every tick. None when the replay produced no
+    ticks, so the check reports a missing fingerprint instead of a pass.
+    """
+    if not result.get("digests"):
+        return None
+    payload = json.dumps(
+        {
+            "digests": result.get("digests"),
+            "fingerprint": result.get("fingerprint"),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def replay_check(trace_path, repeats=2, timeout=300.0, profile="determinism-1h"):
+    """Score a trace with the same determinism check the balance gate uses."""
+    trace, results = replay_runs(trace_path, repeats, timeout)
+    fingerprints = [result.get("fingerprint") for result in results]
+    values = [_replay_value(result) for result in results]
+    seed = trace.get("seed", 0)
+    entries = [
+        {
+            "seed": seed,
+            "measurements": {
+                "derived": {
+                    "determinism": {
+                        "fingerprint": value,
+                        "replay_mode": True,
+                    }
+                }
+            },
+        }
+        for value in values
+    ]
+    runs = [{"seed": seed} for _ in fingerprints]
+    out_of_scope = (PROFILES.get(profile, {}).get("out_of_scope") or {}).get(
+        "determinism"
+    )
+    checks = _determinism_checks(entries, runs, out_of_scope)
+    return trace, fingerprints, checks[0] if checks else None
+
+
+def cmd_replay(args):
+    """CLI: replay one trace and print the determinism check row."""
+    from ml.tick_trace import TraceError
+
+    try:
+        trace, fingerprints, check = replay_check(
+            args.trace, args.repeats, args.timeout, args.profile
+        )
+    except (HarnessError, TraceError) as exc:
+        print(f"[balance] replay failed: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"[balance] replay seed={trace.get('seed')} repeats={len(fingerprints)} "
+        f"fingerprints={','.join(str(v) for v in fingerprints)}",
+        flush=True,
+    )
+    if check is None:
+        print("[balance] replay recorded no fingerprint", file=sys.stderr)
+        return 1
+    print(
+        f"[balance] {check['id']}: {check['status'].upper()} "
+        f"blocking={check['blocking']} {check['detail']}",
+        flush=True,
+    )
+    return 0 if check["status"] == "pass" else 1
 
 
 def evaluate_profile(measurements_by_run, thresholds, profile, baseline=None):
@@ -4215,6 +4347,23 @@ def parse_args(argv=None):
     )
     scale.add_argument("--out", default="balance/distributed-scale-evidence.json")
 
+    replay = sub.add_parser(
+        "replay",
+        help="replay a recorded tick trace in fresh servers and check "
+        "same-seed equality",
+    )
+    replay.add_argument("--trace", required=True, help="recorded trace JSONL file")
+    replay.add_argument("--repeats", type=int, default=2, help="fresh runs to compare")
+    replay.add_argument(
+        "--timeout", type=float, default=300.0, help="seconds per replay run"
+    )
+    replay.add_argument(
+        "--profile",
+        default="determinism-1h",
+        choices=tuple(name for name in PROFILES if name != "baseline"),
+        help="profile whose determinism scope applies",
+    )
+
     return parser.parse_args(argv)
 
 
@@ -4226,6 +4375,8 @@ def main(argv=None):
         return cmd_evaluate(args)
     if args.command == "scale-evidence":
         return cmd_scale_evidence(args)
+    if args.command == "replay":
+        return cmd_replay(args)
     if args.command == "run":
         return cmd_run(args)
     if args.command == "campaign":

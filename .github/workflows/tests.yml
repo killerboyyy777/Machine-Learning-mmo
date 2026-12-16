@@ -139,6 +139,7 @@ jobs:
       - run: python tests/test_claim_trust.py
       - run: python tests/test_npc_archetypes.py
       - run: python tests/test_npc_tick_parity.py
+      - run: python tests/test_world_tick_parity.py
       - run: python tests/test_npc_ai_state.py
       - run: python tests/test_npc_ai_telemetry.py
       - run: python tests/test_npc_ambient.py
@@ -168,6 +169,7 @@ jobs:
       - run: python tests/test_plugin_inventory.py
       - run: python tests/test_repro.py
       - run: python tests/test_replay.py
+      - run: python tests/test_tick_replay.py
       - run: python tests/test_equal_cost.py
       - run: python tests/test_claim_regret.py
       - run: python tests/test_transcript.py
