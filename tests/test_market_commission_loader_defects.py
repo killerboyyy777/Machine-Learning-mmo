@@ -482,6 +482,23 @@ def test_commission_refund_bound(tmp):
     print("COMMISSION_REFUND_BOUND_OK")
 
 
+def test_commission_refund_survives_a_lowered_cap(tmp):
+    """#2148: lowering the knob must not erase escrow posted under the old one."""
+    saved = srv.COMMISSION_MAX_GOLD
+    path = os.path.join(tmp, "commissions.json")
+    row = _commission(806, poster="CapPoster", reward_gold=100, escrow=100)
+    try:
+        for cap in (0, 50):
+            srv.COMMISSION_MAX_GOLD = cap
+            _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [row]})
+            srv.SCORES.pop("capposter", None)
+            assert srv.load_commissions(path) == {}
+            assert srv.get_score_entry("CapPoster")["gold_bank"] == 100, cap
+    finally:
+        srv.COMMISSION_MAX_GOLD = saved
+    print("COMMISSION_LOWERED_CAP_REFUND_OK")
+
+
 def test_commission_post_gold_cap(tmp):
     """#2060: the post path refuses a gold reward past the cap."""
     poster = srv.Player(
@@ -626,6 +643,7 @@ def main():
             test_identical_duplicates_not_refunded(tmp)
             test_market_refund_bound(tmp)
             test_commission_refund_bound(tmp)
+            test_commission_refund_survives_a_lowered_cap(tmp)
             test_commission_post_gold_cap(tmp)
             test_commission_progress_shape(tmp)
             test_commission_sibling_sync(tmp)

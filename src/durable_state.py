@@ -250,7 +250,7 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                         pass
         os.replace(tmp, path)
         fsync_dir(os.path.dirname(path) or ".")
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, RecursionError):
         try:
             os.remove(tmp)
         except OSError:
