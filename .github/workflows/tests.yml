@@ -96,6 +96,7 @@ jobs:
       - run: python tests/test_economy_rules.py
       - run: python tests/test_farm_resume.py
       - run: python tests/test_botfarm_checkpoint_defects.py
+      - run: python tests/test_botfarm_shutdown.py
       - run: python tests/test_distributed.py
       - run: python tests/test_training_health.py
       - run: python tests/test_ml_cli_guards.py
