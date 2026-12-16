@@ -6116,8 +6116,29 @@ async def main():
     srv.send = _patched_send
     logged = buf.getvalue()
     assert "Traceback" not in logged, logged
+    # The login spec declares its string arg, so this is a validation reply,
+    # not a handler crash (#2108).
+    assert "handler error" not in logged, logged
+    assert any(
+        m.get("text") == "'name' must be a string" for m in spam_ws.sent
+    ), spam_ws.sent
+    # The safety net itself still logs one line, never a traceback.
+    original_login = srv.COMMANDS["login"]
+
+    async def _boom(player, msg):
+        raise AttributeError("boom")
+
+    srv.COMMANDS["login"] = srv.Command("login", game=_boom, ticks_buffs=False)
+    try:
+        boom_ws = ScriptWS([json.dumps({"cmd": "login", "name": "x"})])
+        buf = _io.StringIO()
+        with _redirect_stdout(buf):
+            await srv.handle_connection(boom_ws)
+        logged = buf.getvalue()
+    finally:
+        srv.COMMANDS["login"] = original_login
+    assert "Traceback" not in logged, logged
     assert "handler error on login: AttributeError" in logged, logged
-    assert any(m.get("type") == "error" for m in spam_ws.sent)
     print("LOG_SPAM_OK")
 
     # --- Starting purse (#258): granted once at first login, never topped up ---
@@ -8548,6 +8569,136 @@ async def _test_commands(srv):
     assert death_sent[-1]["type"] == "score", death_sent[-1]
     assert death_sent[-1]["gained"] == -1.0, death_sent[-1]
     print("DEATH_PENALTY_APPLIED_OK")
+
+    # --- audit wave: ids, invites, collab_seen, progress, traffic (#2107,
+    # #2108, #2165, #2166, #2167, #2169) ---
+    sent = []
+    saved_send = srv.send
+
+    async def capture(player, payload):
+        sent.append(payload)
+
+    srv.send = capture
+    saved_commissions = dict(srv._commissions)
+    saved_invites = dict(srv._pending_party_invites)
+    saved_parties = dict(srv.parties)
+    saved_scores_dirty = srv._scores_dirty
+    saved_intel_dirty = srv._INTEL_STORE.is_dirty()
+    try:
+        # A malformed commission id is refused, not treated as "no args".
+        srv._commissions = {
+            101: {
+                "id": 101,
+                "poster": "FillPoster",
+                "target": "rat",
+                "required_kills": 1,
+                "reward_gold": 10,
+                "reward_xp": 0,
+                "escrow": 10,
+                "status": "open",
+                "created_ts": time.time(),
+            },
+            102: {
+                "id": 102,
+                "poster": "FillPoster",
+                "target": "rat",
+                "required_kills": 1,
+                "reward_gold": 10,
+                "reward_xp": 0,
+                "escrow": 10,
+                "status": "open",
+                "created_ts": time.time(),
+            },
+        }
+        filler = srv.Player(
+            ws=None, id=70201, name="FillHunter", logged_in=True, room=srv.GUILD_ROOM
+        )
+        await srv.cmd_commission_fill(filler, {"commission_id": "not-an-id"})
+        assert sent[-1]["text"] == "commission id must be an integer", sent[-1]
+        assert srv._commissions[101]["status"] == "open"
+        assert srv._commissions[102]["status"] == "open"
+
+        # Login declares its string argument, so an int is a validation error.
+        assert srv.bad_string_arg("login", {"name": 123}) == "name"
+        assert srv.bad_string_arg("login", {"name": "ok"}) is None
+
+        # A full party refuses without consuming the invitation.
+        guest = srv.Player(ws=None, id=70203, name="PartyGuest", logged_in=True)
+        party = srv.Party(707, 70204)
+        party.member_ids = {70204, 70205, 70206, 70207}
+        srv.parties[707] = party
+        srv._pending_party_invites[guest.id] = {"party": party, "ts": time.time()}
+        await srv.cmd_party_accept(guest, {})
+        assert guest.id in srv._pending_party_invites
+        party.member_ids.discard(70207)
+        await srv.cmd_party_accept(guest, {})
+        assert guest.party_id == 707
+        assert guest.id not in srv._pending_party_invites
+
+        # A persisted non-dict collab_seen loads as a clean mapping, and a
+        # valid timestamp map keeps its entries.
+        srv.get_score_entry("CollabPoster")["collab_seen"] = []
+        assert (
+            srv._normalize_score_entry(srv.SCORES["collabposter"])["collab_seen"] == {}
+        )
+        assert srv._normalize_score_entry(
+            {"collab_seen": {"Hunter": 123.5, "bad": "x"}}
+        )["collab_seen"] == {"Hunter": 123.5}
+
+        # Kill attribution marks the store dirty so progress survives restart.
+        srv._commissions = {
+            707: {
+                "id": 707,
+                "poster": "ProgressPoster",
+                "target": "rat",
+                "required_kills": 3,
+                "reward_gold": 30,
+                "reward_xp": 0,
+                "escrow": 30,
+                "progress": {},
+                "status": "open",
+                "created_ts": time.time(),
+            }
+        }
+        srv.DURABLE.store("commissions").clear_dirty()
+        srv.record_npc_kill("ProgressHunter", "Giant Rat")
+        assert srv._commissions[707]["progress"] == {"progresshunter": 1}
+        assert srv.DURABLE.store("commissions").is_dirty()
+
+        # The traffic bucket has to cover rooms past 12 players, and the
+        # value must still be recordable.
+        saved_players_in_room = srv.players_in_room
+        saved_rows = list(srv.INTEL_ROWS)
+        saved_seq, saved_stats = srv.INTEL_SEQ, dict(srv.INTEL_STATS)
+        srv.players_in_room = lambda room: [None] * 13
+        try:
+            assert srv._intel_traffic_bucket("town_square") == "13+"
+            row = srv._intel_append(1, "Obs", "town_square", "traffic", None, "13+")
+            assert row is not None, "13+ bucket is not recordable"
+            srv.players_in_room = lambda room: [None] * 12
+            assert srv._intel_traffic_bucket("town_square") == "9-12"
+        finally:
+            srv.players_in_room = saved_players_in_room
+            srv.INTEL_ROWS[:] = saved_rows
+            srv.INTEL_SEQ = saved_seq
+            srv.INTEL_STATS.clear()
+            srv.INTEL_STATS.update(saved_stats)
+    finally:
+        srv.send = saved_send
+        srv._commissions = saved_commissions
+        srv._pending_party_invites = saved_invites
+        srv.parties = saved_parties
+        srv.SCORES.pop("collabposter", None)
+        srv.SCORES.pop("progresshunter", None)
+        srv.SCORES.pop("fillhunter", None)
+        srv.SCORES.pop("partyguest", None)
+        srv._scores_dirty = saved_scores_dirty
+        srv.DURABLE.store("commissions").clear_dirty()
+        if saved_intel_dirty:
+            srv.mark_intel_dirty()
+        else:
+            srv._INTEL_STORE.clear_dirty()
+    print("SERVER_AUDIT_WAVE_OK")
 
 
 asyncio.run(main())

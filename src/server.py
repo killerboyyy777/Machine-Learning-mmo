@@ -2454,6 +2454,19 @@ def _normalize_score_entry(entry):
             if isinstance(profit, dict)
             else {}
         )
+    if "collab_seen" in norm:
+        # A commission fill indexes this by filler name; a persisted list or
+        # string crashed it after the row was already marked complete (#2166).
+        seen = norm["collab_seen"]
+        norm["collab_seen"] = (
+            {
+                str(name): number
+                for name, raw in seen.items()
+                if (number := _finite_number(raw)) is not None
+            }
+            if isinstance(seen, dict)
+            else {}
+        )
     if "kills_by_npc" in norm:
         kills = norm["kills_by_npc"]
         if isinstance(kills, dict):
@@ -4470,7 +4483,7 @@ INTEL_VALUES = {
     "npc_death": (None,),
     "player_death": (None,),
     "node": ("ready",),
-    "traffic": ("0", "1-3", "4-8", "9-12"),
+    "traffic": ("0", "1-3", "4-8", "9-12", "13+"),
 }
 INTEL_SUBJECT_KINDS = frozenset({"hostile", "npc_death", "node"})
 # Death notes come from the death paths only: a member reporting a kill would
@@ -4940,6 +4953,7 @@ def _attribute_commission_progress(name, npc_key):
     hunter = (name or "").lower()
     if not hunter or not npc_key:
         return
+    changed = False
     for c in _commissions.values():
         if c.get("status") != "open":
             continue
@@ -4954,6 +4968,9 @@ def _attribute_commission_progress(name, npc_key):
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             count = 0
         prog[hunter] = count + 1
+        changed = True
+    if changed:
+        mark_commissions_dirty()
 
 
 def verified_npc_kills(name, target, since_ts):
@@ -10922,6 +10939,11 @@ async def cmd_commission_fill(player, msg):
     try:
         cid = int(str(cid_raw).strip())
     except (TypeError, ValueError):
+        if cid_raw not in ("", None):
+            await send(
+                player, {"type": "error", "text": "commission id must be an integer"}
+            )
+            return
         # ML env fills with no args: take the first open commission.
         open_cmds = [c for c in _commissions.values() if c["status"] == "open"]
         if not open_cmds:
@@ -13064,7 +13086,10 @@ def _intel_traffic_bucket(room):
         return "1-3"
     if count <= 8:
         return "4-8"
-    return "9-12"
+    if count <= 12:
+        return "9-12"
+    # MAX_PLAYERS_PER_ROOM is configurable far past 12 (#2169).
+    return "13+"
 
 
 def _intel_scan(player):
@@ -15611,12 +15636,14 @@ async def cmd_party_invite(player, msg):
 
 
 async def cmd_party_accept(player, msg):
-    inv = _pending_party_invites.pop(player.id, None)
+    inv = _pending_party_invites.get(player.id)
     party = (inv or {}).get("party")
     if not party or party.id not in parties:
+        _pending_party_invites.pop(player.id, None)
         await send(player, {"type": "error", "text": "No pending party invitation."})
         return
     if time.time() - (inv or {}).get("ts", 0) > PARTY_INVITE_TTL_SECONDS:
+        _pending_party_invites.pop(player.id, None)
         await send(
             player,
             {
@@ -15626,8 +15653,10 @@ async def cmd_party_accept(player, msg):
         )
         return
     if len(party.member_ids) >= PARTY_MAX_MEMBERS:
+        # Keep the invitation: a seat can free and the guest can retry (#2165).
         await send(player, {"type": "error", "text": "That party is full."})
         return
+    _pending_party_invites.pop(player.id, None)
     if player.party_id and player.party_id in parties and player.party_id != party.id:
         old = parties[player.party_id]
         _stamp_dungeon_leave(player, old)
@@ -18425,7 +18454,7 @@ def _companion_ticks_buffs(msg):
 COMMANDS = {
     spec.name: spec
     for spec in (
-        Command("login", game=cmd_login, ticks_buffs=False),
+        Command("login", game=cmd_login, ticks_buffs=False, string_args=("name",)),
         Command("look", game=cmd_look, ticks_buffs=False),
         Command(
             "move",
