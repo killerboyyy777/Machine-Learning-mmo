@@ -14,10 +14,11 @@ cycle.
 
 import hashlib
 import json
+import math
 import os
 
 SCHEMA_VERSION = 1
-EVENT_KINDS = ("connect", "command", "disconnect", "spawn", "episode")
+EVENT_KINDS = ("connect", "command", "disconnect", "spawn", "episode", "auth")
 
 
 class TraceError(ValueError):
@@ -94,6 +95,22 @@ def _header(trace):
     }
 
 
+def _header_number(header, key, default, path, positive=False):
+    """One numeric header field, finite (and positive when required)."""
+    value = header.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TraceError(f"trace {path} has a non-numeric {key}: {value!r}")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise TraceError(f"trace {path} has a bad {key}: {value!r}") from exc
+    if not math.isfinite(number):
+        raise TraceError(f"trace {path} has a non-finite {key}: {value!r}")
+    if positive and number <= 0:
+        raise TraceError(f"trace {path} needs a positive {key}: {value!r}")
+    return value
+
+
 def load_trace(path):
     """Read and structurally validate a JSONL trace file."""
     header = None
@@ -114,19 +131,25 @@ def load_trace(path):
                     header = row
                     continue
                 events.append(_check_event(row))
+    except UnicodeDecodeError as exc:
+        raise TraceError(f"trace {path} is not valid UTF-8: {exc}") from exc
     except OSError as exc:
         raise TraceError(f"cannot read trace {path}: {exc}") from exc
     if header is None:
         raise TraceError(f"trace {path} is empty")
     schema = header.get("schema", header.get("schema_version"))
-    if schema != SCHEMA_VERSION:
+    if (
+        isinstance(schema, bool)
+        or not isinstance(schema, int)
+        or schema != SCHEMA_VERSION
+    ):
         raise TraceError(
             f"trace {path} has schema {schema!r}, expected {SCHEMA_VERSION}"
         )
     trace = new_trace(
-        seed=header.get("seed", 0),
-        tick_seconds=header.get("tick_seconds", 3.0),
-        start_time=header.get("start_time", 0.0),
+        seed=_header_number(header, "seed", 0, path),
+        tick_seconds=_header_number(header, "tick_seconds", 3.0, path, positive=True),
+        start_time=_header_number(header, "start_time", 0.0, path),
     )
     trace["events"] = events
     return trace

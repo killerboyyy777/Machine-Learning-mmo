@@ -83,6 +83,14 @@ def test_trace_rejects_junk():
             "{}\n" + json.dumps({"tick": -1, "kind": "command"}) + "\n",
             json.dumps({"schema": 1}) + "\nnot-json\n",
             json.dumps({"schema": 99}) + "\n",
+            json.dumps({"schema": True}) + "\n",
+            json.dumps({"schema": 1.0}) + "\n",
+            json.dumps({"schema": 1, "seed": "abc"}) + "\n",
+            json.dumps({"schema": 1, "seed": float("inf")}) + "\n",
+            json.dumps({"schema": 1, "tick_seconds": "oops"}) + "\n",
+            json.dumps({"schema": 1, "tick_seconds": 0}) + "\n",
+            json.dumps({"schema": 1, "tick_seconds": -1.0}) + "\n",
+            json.dumps({"schema": 1, "start_time": "soon"}) + "\n",
         ]
         for text in cases:
             with open(path, "w", encoding="utf-8") as handle:
@@ -93,6 +101,14 @@ def test_trace_rejects_junk():
                 pass
             else:
                 raise AssertionError(f"trace accepted: {text!r}")
+        with open(path, "wb") as handle:
+            handle.write(json.dumps({"schema": 1}).encode("utf-8") + b"\n\xff\n")
+        try:
+            load_trace(path)
+        except TraceError as exc:
+            assert "UTF-8" in str(exc), exc
+        else:
+            raise AssertionError("invalid UTF-8 must raise TraceError")
         try:
             load_trace(os.path.join(tmp, "absent.jsonl"))
         except TraceError:
@@ -100,6 +116,56 @@ def test_trace_rejects_junk():
         else:
             raise AssertionError("missing trace must raise")
     print("TRACE_REJECTS_JUNK_OK")
+
+
+def test_replay_cli_reports_bad_traces_cleanly():
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = {
+            "bad_seed.jsonl": json.dumps({"schema": 1, "seed": "abc"}) + "\n",
+            "bad_tick.jsonl": json.dumps({"schema": 1, "tick_seconds": "oops"}) + "\n",
+        }
+        for name, text in cases.items():
+            path = os.path.join(tmp, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(SRC, "ml", "balance.py"),
+                    "replay",
+                    "--trace",
+                    path,
+                    "--repeats",
+                    "1",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 2, (name, proc.returncode, proc.stderr)
+            assert "Traceback" not in proc.stderr, proc.stderr
+            assert "[balance] replay failed:" in proc.stderr, proc.stderr
+        path = os.path.join(tmp, "bad_utf8.jsonl")
+        with open(path, "wb") as handle:
+            handle.write(json.dumps({"schema": 1}).encode("utf-8") + b"\n\xff\n")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(SRC, "ml", "balance.py"),
+                "replay",
+                "--trace",
+                path,
+                "--repeats",
+                "1",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 2, (proc.returncode, proc.stderr)
+        assert "Traceback" not in proc.stderr, proc.stderr
+        assert "UTF-8" in proc.stderr, proc.stderr
+    print("REPLAY_CLI_INPUT_OK")
 
 
 def test_logical_clock_is_a_function_of_the_tick():
@@ -317,7 +383,7 @@ def _start_server(env_extra):
     raise AssertionError("server never became healthy")
 
 
-async def _record_session(port):
+async def _record_session(port, token=None):
     async def drive(name, direction):
         async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
 
@@ -325,7 +391,10 @@ async def _record_session(port):
                 await ws.send(json.dumps(msg))
                 await asyncio.sleep(0.05)
 
-            await send({"cmd": "login", "name": name})
+            login = {"cmd": "login", "name": name}
+            if token is not None:
+                login["token"] = token
+            await send(login)
             await send({"cmd": "stats"})
             await send({"cmd": "market_list"})
             await send({"cmd": "look"})
@@ -339,6 +408,19 @@ async def _record_session(port):
     await asyncio.gather(drive("Recorder", "north"), drive("Second", "east"))
 
 
+async def _record_relogin(port, name="Repeat", token="live-secret"):
+    """Two connections with the same name: the second meets the first token."""
+    for _ in range(2):
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+            await ws.send(json.dumps({"cmd": "login", "name": name, "token": token}))
+            await asyncio.sleep(0.2)
+            await ws.send(json.dumps({"cmd": "look"}))
+            await asyncio.sleep(0.1)
+            await ws.send(json.dumps({"cmd": "move", "dir": "north"}))
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(0.3)
+
+
 def _stop(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -347,6 +429,208 @@ def _stop(proc):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=10)
+
+
+def _replay_env(tmp, trace_path, out_path=None):
+    """Child environment for a standalone replay, with no seed override."""
+    env = dict(os.environ)
+    env.pop("TEXTMMO_GM_SEED", None)
+    env.pop("TEXTMMO_REPLAY_RECORD", None)
+    env.update(
+        TEXTMMO_DATA_DIR=os.path.join(tmp, "data"),
+        TEXTMMO_REPLAY_PLAY=trace_path,
+        TEXTMMO_REPLAY_OUT=out_path or os.path.join(tmp, "replay.json"),
+        TEXTMMO_LOG_FILE=os.path.join(tmp, "server.log"),
+    )
+    return env
+
+
+def _run_replay_server(env, timeout=180):
+    return subprocess.run(
+        [
+            sys.executable,
+            os.path.join(SRC, "server.py"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--http-host",
+            "127.0.0.1",
+            "--http-port",
+            "0",
+            "--gm-port",
+            "0",
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _replay_runs_with_gate(trace_path):
+    """replay_runs with TEXTMMO_REQUIRE_TOKEN=1 in the child, restored after."""
+    previous = os.environ.get("TEXTMMO_REQUIRE_TOKEN")
+    os.environ["TEXTMMO_REQUIRE_TOKEN"] = "1"
+    try:
+        _, results = balance.replay_runs(trace_path, repeats=1)
+    finally:
+        if previous is None:
+            os.environ.pop("TEXTMMO_REQUIRE_TOKEN", None)
+        else:
+            os.environ["TEXTMMO_REQUIRE_TOKEN"] = previous
+    return results
+
+
+def test_standalone_replay_uses_the_trace_seed():
+    # README's standalone play (no TEXTMMO_GM_SEED) must match the harness,
+    # which seeds the child from the trace: treasury, claim stream and world
+    # RNG all derive from the header seed.
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_path = os.path.join(tmp, "seed.trace.jsonl")
+        # Fractional on purpose: the harness passes int(float(seed)) to the
+        # child, so the standalone path must truncate the same way.
+        trace = new_trace(seed=700.5, tick_seconds=1.0)
+        trace["events"] = [
+            {"tick": 0, "kind": "connect", "session": 1},
+            {
+                "tick": 0,
+                "kind": "command",
+                "session": 1,
+                "msg": {"cmd": "login", "name": "SeedUser"},
+            },
+            {"tick": 0, "kind": "command", "session": 1, "msg": {"cmd": "look"}},
+        ]
+        save_trace(trace, trace_path)
+        _, results = balance.replay_runs(trace_path, repeats=1)
+        expected = results[0]
+        assert expected["tables"]["treasury"] == 700.0, expected["tables"]
+        out = os.path.join(tmp, "standalone.json")
+        proc = _run_replay_server(_replay_env(tmp, trace_path, out))
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        with open(out, encoding="utf-8") as handle:
+            standalone = json.load(handle)
+        assert standalone["tables"]["treasury"] == 700.0, standalone["tables"]
+        assert standalone["fingerprint"] == expected["fingerprint"], (
+            standalone["fingerprint"],
+            expected["fingerprint"],
+        )
+        assert standalone["digests"] == expected["digests"]
+    print("STANDALONE_SEED_OK")
+
+
+def test_failed_replay_exits_nonzero():
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_path = os.path.join(tmp, "bad.trace.jsonl")
+        trace = new_trace(seed=700, tick_seconds=1.0)
+        trace["events"] = [
+            {"tick": 0, "kind": "command", "session": 999, "msg": {"cmd": "look"}}
+        ]
+        save_trace(trace, trace_path)
+        out = os.path.join(tmp, "replay.json")
+        proc = _run_replay_server(_replay_env(tmp, trace_path, out))
+        assert proc.returncode != 0, proc.returncode
+        assert not os.path.exists(out), "a failed replay must not write a result"
+        with open(
+            os.path.join(tmp, "server.log"), encoding="utf-8", errors="replace"
+        ) as handle:
+            log = handle.read()
+        assert "[replay] failed" in log, log[-2000:]
+    print("FAILED_REPLAY_EXIT_OK")
+
+
+def test_token_gated_trace_replays_under_the_gate():
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_path = os.path.join(tmp, "gated.trace.jsonl")
+        data_dir = os.path.join(tmp, "data")
+        os.makedirs(data_dir)
+        proc, ports = _start_server(
+            {
+                "TEXTMMO_DATA_DIR": data_dir,
+                "TEXTMMO_GM_SEED": "700",
+                "TEXTMMO_REQUIRE_TOKEN": "1",
+                "TEXTMMO_REPLAY_RECORD": trace_path,
+                "TEXTMMO_LOG_FILE": os.path.join(tmp, "server.log"),
+            }
+        )
+        try:
+            asyncio.run(_record_session(ports["port"], token="live-secret"))
+            time.sleep(0.5)
+        finally:
+            _stop(proc)
+        trace = load_trace(trace_path)
+        logins = [
+            row
+            for row in events_of_kind(trace, "command")
+            if row["msg"].get("cmd") == "login"
+        ]
+        assert logins, "no login recorded"
+        assert all("token" not in row["msg"] for row in logins), logins
+        assert events_of_kind(trace, "auth"), "no authenticated login recorded"
+
+        gated = _replay_runs_with_gate(trace_path)
+        _, plain = balance.replay_runs(trace_path, repeats=1)
+        assert gated[0]["fingerprint"] == plain[0]["fingerprint"], (
+            gated[0]["fingerprint"],
+            plain[0]["fingerprint"],
+        )
+    print("TOKEN_GATED_REPLAY_OK")
+
+
+def test_repeated_login_replays_under_the_gate():
+    # A second login of the same name meets the unconfirmed token the first
+    # one minted. Under the gate only the recorded auth marker lets it through,
+    # so stripping the marker must make the gated replay diverge.
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_path = os.path.join(tmp, "relogin.trace.jsonl")
+        data_dir = os.path.join(tmp, "data")
+        os.makedirs(data_dir)
+        proc, ports = _start_server(
+            {
+                "TEXTMMO_DATA_DIR": data_dir,
+                "TEXTMMO_GM_SEED": "700",
+                "TEXTMMO_REQUIRE_TOKEN": "1",
+                "TEXTMMO_REPLAY_RECORD": trace_path,
+                "TEXTMMO_LOG_FILE": os.path.join(tmp, "server.log"),
+            }
+        )
+        try:
+            asyncio.run(_record_relogin(ports["port"]))
+            time.sleep(0.5)
+        finally:
+            _stop(proc)
+        trace = load_trace(trace_path)
+        logins = [
+            row
+            for row in events_of_kind(trace, "command")
+            if row["msg"].get("cmd") == "login"
+        ]
+        assert len(logins) == 2, logins
+        assert len(events_of_kind(trace, "auth")) == 2, events_of_kind(trace, "auth")
+        assert all("token" not in row["msg"] for row in logins), logins
+
+        gated = _replay_runs_with_gate(trace_path)
+        _, plain = balance.replay_runs(trace_path, repeats=1)
+        assert gated[0]["fingerprint"] == plain[0]["fingerprint"], (
+            gated[0]["fingerprint"],
+            plain[0]["fingerprint"],
+        )
+        print("RELOGIN_GATED_OK")
+
+        stripped = load_trace(trace_path)
+        stripped["events"] = [
+            event for event in stripped["events"] if event.get("kind") != "auth"
+        ]
+        stripped_path = os.path.join(tmp, "relogin-stripped.trace.jsonl")
+        save_trace(stripped, stripped_path)
+        gated = _replay_runs_with_gate(stripped_path)
+        _, plain = balance.replay_runs(stripped_path, repeats=1)
+        assert gated[0]["fingerprint"] != plain[0]["fingerprint"], (
+            "the gate must reject logins without the auth marker",
+            gated[0]["fingerprint"],
+        )
+    print("AUTH_MARKER_REQUIRED_OK")
 
 
 def test_record_then_replay_is_exact():
@@ -407,12 +691,17 @@ def test_record_then_replay_is_exact():
 def main():
     test_trace_round_trip()
     test_trace_rejects_junk()
+    test_replay_cli_reports_bad_traces_cleanly()
     test_logical_clock_is_a_function_of_the_tick()
     test_default_churn_path_is_unchanged()
     test_churn_replay_uses_recorded_ids_and_private_streams()
     test_replay_retries_refused_expiry()
     test_replay_advances_arena_matches()
     test_record_then_replay_is_exact()
+    test_standalone_replay_uses_the_trace_seed()
+    test_failed_replay_exits_nonzero()
+    test_token_gated_trace_replays_under_the_gate()
+    test_repeated_login_replays_under_the_gate()
     print("ALL_TICK_REPLAY_OK")
 
 

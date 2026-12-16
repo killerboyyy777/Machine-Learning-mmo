@@ -50,7 +50,7 @@ PBT is opt-in: `soak.py --pbt` enrolls agents and reports one fitness per episod
 
 A live run does not control the command/tick interleaving, so two same-seed runs cannot be compared exactly. Replay mode fixes the interleaving: it records every command with the world tick it was dispatched on, then drives a fresh server one tick at a time under a logical clock, running each command at its recorded tick.
 
-- Record: start the server with `TEXTMMO_REPLAY_RECORD=path`. Each dispatched game command, connection and disconnect becomes one JSONL trace row.
+- Record: start the server with `TEXTMMO_REPLAY_RECORD=path`. Each dispatched game command, connection and disconnect becomes one JSONL trace row. A successful login also records a non-secret auth row, so a token-gated trace replays under the same gate without keeping the token.
 - Play: start a fresh server (fresh `TEXTMMO_DATA_DIR`) with `TEXTMMO_REPLAY_PLAY=path`. `TEXTMMO_REPLAY_OUT` names the result JSON, which carries the per-tick digests and the final fingerprint.
 - Score: `python src/ml/balance.py replay --trace path --repeats 2` runs the trace in two fresh servers and prints the same `determinism.same_seed.<seed>` check the balance gate uses. It exits nonzero when the fingerprints differ. In replay mode that check stays blocking even where the live profile records equality as an observation.
 
