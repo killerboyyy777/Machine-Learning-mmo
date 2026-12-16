@@ -417,7 +417,7 @@ class RedisRegistry(RegistryBackend):
         with self._lock():
             rows = self._rows()
             if agent_id in rows:
-                return _safe_entry(rows[agent_id])
+                return self._contained_entry(_safe_entry(rows[agent_id]))
             variant = case_variant_of(agent_id, rows)
             if variant is not None:
                 raise ValueError(
@@ -544,7 +544,7 @@ class RedisRegistry(RegistryBackend):
             entry = _safe_entry(row)
             if entry is not None:
                 entry._apply(alive=False)
-            return entry
+            return self._contained_entry(entry)
 
     def mark_dead(self, agent_id):
         with self._lock():
@@ -554,7 +554,7 @@ class RedisRegistry(RegistryBackend):
             row["alive"] = False
             self._put(agent_id, row)
             self._retire_history()
-            return _safe_entry(row)
+            return self._contained_entry(_safe_entry(row))
 
     def snapshot(self):
         rows = self._rows()
