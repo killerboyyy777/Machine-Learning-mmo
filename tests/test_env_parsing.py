@@ -1566,4 +1566,42 @@ test_flee_counts_only_in_room_party()
 test_bid_at_inventory_cap_is_not_a_buy_fill()
 test_own_identity_folds_case()
 test_dead_socket_ends_masked_step()
+
+
+def test_market_buy_reply_sets_fill_cost():
+    # #2171: an unrelated inflow in the same step can hide the buy's gold
+    # spend, so the server's reply is the exact cost.
+    e = TextMMOEnv("ProbeBuy", step_delay=0)
+    e._apply_event({"type": "message", "text": "You buy Healing Herb for 10 gold."})
+    e._state["gold"] = 200
+    assert e._detect_fill("market_buy", 100.0, [], None) == {
+        "side": "buy",
+        "cost": 10.0,
+    }
+    # The reply is per step, not sticky.
+    e._buy_fill_price = None
+    assert e._detect_fill("market_buy", 100.0, [], None) is None
+    print("MARKET_BUY_REPLY_FILL_OK")
+
+
+def test_market_event_drops_non_dict_rows():
+    # #2173: a malformed market row used to crash the next observation build.
+    e = TextMMOEnv("ProbeRow", step_delay=0)
+    e._apply_event(
+        {
+            "type": "market",
+            "orders": ["junk", {"item": "x", "price": 5, "seller": "someone"}],
+            "bids": [None],
+            "history": [7],
+        }
+    )
+    market = e._state["market_state"]
+    assert market["orders"] == [{"item": "x", "price": 5, "seller": "someone"}]
+    assert market["bids"] == [] and market["history"] == []
+    e._build_obs()  # must not raise
+    print("MARKET_EVENT_ROW_TYPES_OK")
+
+
+test_market_buy_reply_sets_fill_cost()
+test_market_event_drops_non_dict_rows()
 print("ALL_ENV_PARSE_OK")

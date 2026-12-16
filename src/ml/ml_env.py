@@ -1461,6 +1461,9 @@ class TextMMOEnv:
         # (None while the bid rests). Gold alone cannot tell a sweep refund
         # from an unrelated inflow in the same step (#2049).
         self._bid_fill_price = None
+        # Exact price the server reported for this step's buy fill. A
+        # simultaneous sale can hide the spend in the gold delta (#2171).
+        self._buy_fill_price = None
         # Per-step death economics (#68). The server already sends the whole
         # accounting on the death event; the env read only the counter, so a
         # formula had no way to ask what a death cost.
@@ -1640,6 +1643,12 @@ class TextMMOEnv:
             self._pending_reward += event.get("gained", 0.0) or 0.0
             self._state["score"] = event.get("total", self._state["score"])
         elif t == "market":
+            # Rows come off the wire: a malformed one must not reach the
+            # observation build, which calls .get on every row (#2173).
+            for key in ("orders", "bids", "history"):
+                rows = event.get(key)
+                if isinstance(rows, list):
+                    event[key] = [row for row in rows if isinstance(row, dict)]
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
@@ -1749,6 +1758,13 @@ class TextMMOEnv:
                 try:
                     rest = text.split(" The vault holds ", 1)[1]
                     self._state["guild_vault_gold"] = int(rest.split(" gold")[0])
+                except (IndexError, ValueError):
+                    pass
+            elif text.startswith("You buy ") and " for " in text:
+                try:
+                    self._buy_fill_price = float(
+                        text.rsplit(" for ", 1)[1].split(" gold")[0]
+                    )
                 except (IndexError, ValueError):
                     pass
             elif text.startswith(("Your bid #", "Bid #")):
@@ -1985,6 +2001,7 @@ class TextMMOEnv:
         }
         party_before = self._state.get("party_size", 1)
         self._bid_fill_price = None
+        self._buy_fill_price = None
         if cmd:
             try:
                 await self._send(**cmd)
@@ -2592,6 +2609,11 @@ class TextMMOEnv:
             # Without the reply a visible item gain is still evidence; at
             # the display cap its absence is not (#1608).
             return {"side": "buy", "cost": spent} if gained and spent > 0 else None
+        if self._buy_fill_price is not None:
+            # The server's reply states the exact price; the gold delta cannot
+            # recover it when an unrelated inflow lands in the same step
+            # (#2171).
+            return {"side": "buy", "cost": self._buy_fill_price}
         if spent <= 0:
             return None
         if gained or len(inv_before) >= INV_NAMES_CAP:
