@@ -188,6 +188,9 @@ class ChurnManager:
             entry = self.registry.get(aid)
             if entry is None or not entry.alive:
                 self._lifetimes.pop(aid, None)
+            elif self._lifetimes[aid] <= 0:
+                # An expiry a peer's lock refused waits here; retry it.
+                self._expire(aid)
         return arrived
 
     @property

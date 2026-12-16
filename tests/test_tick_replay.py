@@ -171,6 +171,101 @@ def test_churn_replay_uses_recorded_ids_and_private_streams():
     print("CHURN_REPLAY_OK")
 
 
+def test_replay_retries_refused_expiry():
+    """#2219: a replay tick retries an expiry the registry lock refused."""
+    from ml.conductor.registry_backend import RegistryBusy
+
+    class BusyOnceRegistry(Registry):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.refused = 0
+
+        def mark_dead(self, agent_id):
+            if self.refused == 0:
+                self.refused += 1
+                raise RegistryBusy("registry lock is held by a peer")
+            return super().mark_dead(agent_id)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = BusyOnceRegistry(os.path.join(tmp, "reg"), max_agents=2)
+        churn = ChurnManager(
+            registry,
+            replay=[{"tick": 0, "agent_id": "b", "agent_type": "linear"}],
+            seed=11,
+        )
+        registry.register("a", "linear")
+        churn._lifetimes["a"] = 1
+        assert churn.report_episode("a") is False
+        assert registry.get("a").alive is True, "the refused expiry marked it dead"
+        assert churn._lifetimes.get("a") == 0
+        churn.tick(1.0)
+        assert registry.get("a").alive is False, "replay left the expired agent alive"
+        assert "a" not in churn._lifetimes
+    print("CHURN_REPLAY_EXPIRY_RETRY_OK")
+
+
+def test_replay_advances_arena_matches():
+    """#2215: the arena clock runs on the replay logical clock."""
+    import server as srv
+
+    trace = new_trace(seed=700, tick_seconds=3.0, start_time=1000.0)
+    for session, name in ((1, "ReplayClockA"), (2, "ReplayClockB")):
+        trace["events"].append({"tick": 0, "kind": "connect", "session": session})
+        trace["events"].append(
+            {
+                "tick": 0,
+                "kind": "command",
+                "session": session,
+                "msg": {"cmd": "login", "name": name},
+            }
+        )
+        trace["events"].append(
+            {
+                "tick": 0,
+                "kind": "command",
+                "session": session,
+                "msg": {"cmd": "arena", "action": "enter", "mode": "1v1"},
+            }
+        )
+    for tick in range(1, 6):
+        trace["events"].append(
+            {
+                "tick": tick,
+                "kind": "command",
+                "session": 1,
+                "msg": {"cmd": "arena", "action": "status"},
+            }
+        )
+    saved = {
+        "matches": dict(srv.ARENA_MATCHES),
+        "queues": {size: list(rows) for size, rows in srv.ARENA_QUEUES.items()},
+        "ratings": dict(srv.ARENA_RATINGS),
+        "history": list(srv.ARENA_HISTORY),
+        "scores": dict(srv.SCORES),
+    }
+    try:
+        # A local ladder may already hold these names behind a login token.
+        for name in ("ReplayClockA", "ReplayClockB"):
+            srv.SCORES.pop(name.lower(), None)
+        asyncio.run(srv.replay_loop(trace=trace))
+        match = next(iter(srv.ARENA_MATCHES.values()))
+        assert match.round >= 1, (match.state, match.round)
+        digest = srv.replay_digest()
+        match.round += 1
+        assert srv.replay_digest() != digest, "arena state is not in the snapshot"
+    finally:
+        srv.ARENA_MATCHES.clear()
+        srv.ARENA_MATCHES.update(saved["matches"])
+        for size, rows in saved["queues"].items():
+            srv.ARENA_QUEUES[size][:] = rows
+        srv.ARENA_RATINGS.clear()
+        srv.ARENA_RATINGS.update(saved["ratings"])
+        srv.ARENA_HISTORY[:] = saved["history"]
+        srv.SCORES.clear()
+        srv.SCORES.update(saved["scores"])
+    print("REPLAY_ARENA_OK")
+
+
 def _start_server(env_extra):
     ports = {"port": free_port(), "http": free_port(), "gm": free_port()}
     env = dict(os.environ)
@@ -315,6 +410,8 @@ def main():
     test_logical_clock_is_a_function_of_the_tick()
     test_default_churn_path_is_unchanged()
     test_churn_replay_uses_recorded_ids_and_private_streams()
+    test_replay_retries_refused_expiry()
+    test_replay_advances_arena_matches()
     test_record_then_replay_is_exact()
     print("ALL_TICK_REPLAY_OK")
 
