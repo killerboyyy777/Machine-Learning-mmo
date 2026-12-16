@@ -546,6 +546,13 @@ COMMISSION_MAX_XP = 500
 # Same order as MARKET_PRICE_MAX, the other player-escrowed purse.
 COMMISSION_DEFAULT_MAX_GOLD = 10**12
 COMMISSION_MAX_GOLD = COMMISSION_DEFAULT_MAX_GOLD
+# A persisted escrow can be larger than the current cap: an operator may
+# raise the knob, post a bounty, then lower it. The schema maximum is the
+# largest escrow a post could ever hold, so the loader refunds up to that
+# instead of the shipped default (#2148, #2208).
+COMMISSION_REFUND_MAX_GOLD = config_schema.field_spec(
+    "server", "commissions", "COMMISSION_MAX_GOLD"
+)["max"]
 # Open bounties hold real escrow and are never pruned, so an unfillable
 # bounty (required_kills:999999 against a 2000-entry kill log) locks its
 # escrow forever and pollutes the list. 100 kills ~= a long grinding
@@ -6514,8 +6521,9 @@ def _refund_commission_row(row, claim=None):
     if not isinstance(escrow, int) or isinstance(escrow, bool) or escrow <= 0:
         return None
     # A lowered knob must not erase escrow that was valid when the bounty was
-    # posted: the refund trusts at least the shipped default (#2148).
-    refund_bound = max(COMMISSION_MAX_GOLD, COMMISSION_DEFAULT_MAX_GOLD)
+    # posted: refund up to the largest escrow a post could ever hold (#2148,
+    # #2208).
+    refund_bound = COMMISSION_REFUND_MAX_GOLD
     if escrow > refund_bound:
         # A corrupted row can leave escrow past the bound. The excess was
         # never real escrow the command path could hold, so say what is
