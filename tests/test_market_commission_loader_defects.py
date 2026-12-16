@@ -447,18 +447,20 @@ def test_market_refund_bound(tmp):
 
 
 def test_commission_refund_bound(tmp):
-    """#2060: an over-bound bounty refunds at most COMMISSION_MAX_GOLD."""
+    """#2060: a bounty past the refund ceiling refunds at most the ceiling."""
     path = os.path.join(tmp, "commissions.json")
     over = _commission(
         802,
         poster="GoldPoster",
-        reward_gold=srv.COMMISSION_MAX_GOLD + 1,
-        escrow=srv.COMMISSION_MAX_GOLD + 1,
+        reward_gold=srv.COMMISSION_REFUND_MAX_GOLD + 1,
+        escrow=srv.COMMISSION_REFUND_MAX_GOLD + 1,
     )
     _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [over]})
     srv.SCORES.pop("goldposter", None)
     assert srv.load_commissions(path) == {}
-    assert srv.get_score_entry("GoldPoster")["gold_bank"] == srv.COMMISSION_MAX_GOLD
+    assert (
+        srv.get_score_entry("GoldPoster")["gold_bank"] == srv.COMMISSION_REFUND_MAX_GOLD
+    )
     # A standing row refunds the treasury, which rounds the amount.
     standing = _commission(
         805,
@@ -473,13 +475,32 @@ def test_commission_refund_bound(tmp):
     after = srv.tax_treasury + srv.tax_sunk_lifetime
     # The escrow is past the cap, so exactly the cap lands in the treasury or
     # the reserve sink. A no-op refund leaves the total unchanged (#2176).
-    assert round(after - before, 2) == srv.COMMISSION_MAX_GOLD, after - before
+    assert round(after - before, 2) == srv.COMMISSION_REFUND_MAX_GOLD, after - before
     # The treasury helper itself warns and returns on a past-double amount.
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         srv._treasury_refund(10**400)
     assert "not a usable number" in out.getvalue(), out.getvalue()
     print("COMMISSION_REFUND_BOUND_OK")
+
+
+def test_commission_refund_after_a_raised_cap(tmp):
+    """#2208: a cap raised for a post then lowered must refund the full escrow."""
+    saved = srv.COMMISSION_MAX_GOLD
+    path = os.path.join(tmp, "commissions.json")
+    posted = 2 * 10**12
+    row = _commission(807, poster="RaisedPoster", reward_gold=posted, escrow=posted)
+    try:
+        srv.COMMISSION_MAX_GOLD = 5 * 10**12
+        assert srv._valid_commission_row(row, 807)
+        srv.COMMISSION_MAX_GOLD = srv.COMMISSION_DEFAULT_MAX_GOLD
+        _write(path, {"version": srv.COMMISSIONS_VERSION, "commissions": [row]})
+        srv.SCORES.pop("raisedposter", None)
+        assert srv.load_commissions(path) == {}
+        assert srv.get_score_entry("RaisedPoster")["gold_bank"] == posted
+    finally:
+        srv.COMMISSION_MAX_GOLD = saved
+    print("COMMISSION_RAISED_CAP_REFUND_OK")
 
 
 def test_commission_refund_survives_a_lowered_cap(tmp):
@@ -644,6 +665,7 @@ def main():
             test_market_refund_bound(tmp)
             test_commission_refund_bound(tmp)
             test_commission_refund_survives_a_lowered_cap(tmp)
+            test_commission_refund_after_a_raised_cap(tmp)
             test_commission_post_gold_cap(tmp)
             test_commission_progress_shape(tmp)
             test_commission_sibling_sync(tmp)
