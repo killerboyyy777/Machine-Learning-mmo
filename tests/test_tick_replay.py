@@ -199,14 +199,24 @@ def _start_server(env_extra):
     while time.time() < deadline:
         if proc.poll() is not None:
             raise AssertionError(f"server exited early with {proc.returncode}")
+        healthy = False
         try:
             with urllib.request.urlopen(
                 f"http://127.0.0.1:{ports['http']}/health", timeout=1
             ) as response:
-                if response.status == 200:
-                    return proc, ports
+                healthy = response.status == 200
         except OSError:
             pass
+        if healthy:
+            # The dashboard binds before the game socket, so a healthy HTTP
+            # port does not mean the game port accepts a connection yet.
+            try:
+                socket.create_connection(
+                    ("127.0.0.1", ports["port"]), timeout=1
+                ).close()
+                return proc, ports
+            except OSError:
+                pass
         time.sleep(0.1)
     proc.kill()
     raise AssertionError("server never became healthy")
