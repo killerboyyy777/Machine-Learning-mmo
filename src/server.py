@@ -18105,6 +18105,23 @@ async def _arena_tick_match(match, now):
             await _arena_begin_round(match)
 
 
+async def _arena_step(now):
+    """One arena clock step at ``now``: match timers, teardown and pairing."""
+    for match in list(ARENA_MATCHES.values()):
+        try:
+            await _arena_tick_match(match, now)
+        except Exception as e:  # noqa: BLE001 - one match, not the clock
+            print(
+                f"[arena] match {match.id} tick failed: {type(e).__name__}: {e}",
+                flush=True,
+            )
+    try:
+        for team_size in ARENA_TEAM_SIZES:
+            await _arena_try_pair(team_size)
+    except Exception as e:  # noqa: BLE001 - pairing must not end the clock
+        print(f"[arena] pairing failed: {type(e).__name__}: {e}", flush=True)
+
+
 async def arena_loop():
     """Match clock: round timers, teardown and pairing, once per second.
 
@@ -18112,20 +18129,7 @@ async def arena_loop():
     heartbeat, and isolated per match so one bad match cannot stall the rest.
     """
     while True:
-        now = time.time()
-        for match in list(ARENA_MATCHES.values()):
-            try:
-                await _arena_tick_match(match, now)
-            except Exception as e:  # noqa: BLE001 - one match, not the clock
-                print(
-                    f"[arena] match {match.id} tick failed: {type(e).__name__}: {e}",
-                    flush=True,
-                )
-        try:
-            for team_size in ARENA_TEAM_SIZES:
-                await _arena_try_pair(team_size)
-        except Exception as e:  # noqa: BLE001 - pairing must not end the clock
-            print(f"[arena] pairing failed: {type(e).__name__}: {e}", flush=True)
+        await _arena_step(time.time())
         await asyncio.sleep(ARENA_TICK_SECONDS)
 
 
@@ -21652,6 +21656,8 @@ def replay_snapshot():
         "dungeons": dungeons,
         "companions": COMPANIONS,
         "arena_ratings": ARENA_RATINGS,
+        "arena_matches": ARENA_MATCHES,
+        "arena_queues": ARENA_QUEUES,
         "rng": random.getstate(),
         "dronelang_tick": DRONELANG_TICK,
     }
@@ -21722,12 +21728,18 @@ async def replay_loop(stop=None, trace=None):
         grouped = events_by_tick(trace)
         sessions = {}
         rows = []
+        arena_next = clock.at(0)
         for tick in range(0, last_tick(trace) + 1):
             WORLD_TICK = tick
             now = clock.at(tick)
             for event in grouped.get(tick, ()):
                 await _replay_event(sessions, event)
             await world_tick(now)
+            # The arena clock keeps its own 1s cadence on the logical clock;
+            # replay never starts the wall-clock arena_loop.
+            while arena_next <= now:
+                await _arena_step(arena_next)
+                arena_next += ARENA_TICK_SECONDS
             rows.append({"tick": tick, "digest": replay_digest()})
         result = {
             "schema": 1,
