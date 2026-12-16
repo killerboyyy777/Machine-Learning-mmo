@@ -145,11 +145,24 @@ def check_comments(failures):
                     failures.append(f"commented-out code: {path}: {body}")
 
 
+# A conflict marker left inside a string survives ruff, black and the tests,
+# so the diff it marks ships silently (#2223).
+MERGE_MARKER_RE = re.compile(r"^\s*(?:<<<<<<<|>>>>>>>)(?: |$)", re.MULTILINE)
+
+
+def check_merge_markers(failures):
+    for path in code_files():
+        match = MERGE_MARKER_RE.search(read_text(path))
+        if match:
+            failures.append(f"merge conflict marker: {path}: {match.group(0).strip()}")
+
+
 def main():
     failures = []
     check_ascii(failures)
     check_buy_side(failures)
     check_comments(failures)
+    check_merge_markers(failures)
     if failures:
         for failure in failures:
             print("FAIL " + failure)

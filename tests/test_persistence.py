@@ -374,6 +374,12 @@ def runlog_check(folder):
     with open(os.path.join(root, rid, "metrics.jsonl"), "a", encoding="utf-8") as fh:
         fh.write('{"_ts": 1, "score"')
     assert len(runlog.read_samples(root, rid)) == 2
+    # An invalid UTF-8 byte costs its line, not a UnicodeDecodeError (#2221).
+    utf8_id = "20260101-000001"
+    os.makedirs(os.path.join(root, utf8_id), exist_ok=True)
+    with open(os.path.join(root, utf8_id, "metrics.jsonl"), "wb") as fh:
+        fh.write(b'{"_ts": 1, "score": 2}\n\xff\n')
+    assert runlog.read_samples(root, utf8_id) == [{"_ts": 1, "score": 2}]
 
     # Ids reach the reader from a dashboard query string, so only the minted
     # shape may be joined onto the runs root.

@@ -498,6 +498,27 @@ def test_deeply_nested_line_is_skipped():
     print("TELEMETRY_DEEP_LINE_OK")
 
 
+def test_invalid_utf8_byte_is_skipped():
+    # #2222: one invalid byte raised out of the reader and broke the report.
+    from ml.telemetry import Telemetry, _read_samples
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "telemetry.jsonl")
+        collector = Telemetry(True, path)
+        collector.record("agent_step_ms", 1.0)
+        collector.flush()
+        with open(path, "ab") as fh:
+            fh.write(b'{"event": "agent_step_ms", "value_ms": 2.0}\n\xff\n')
+        rows = list(_read_samples(path))
+        assert [row["value_ms"] for row in rows] == [1.0, 2.0], rows
+        out = os.path.join(d, "report.json")
+        collector.write_report(out)
+        with open(out, encoding="utf-8") as fh:
+            report = json.load(fh)
+        assert report["metrics"]["agent_step_ms"]["count"] == 2, report
+    print("TELEMETRY_INVALID_UTF8_OK")
+
+
 if __name__ == "__main__":
     test_default_off()
     test_on_records_json_safe()
@@ -512,4 +533,5 @@ if __name__ == "__main__":
     test_report_keeps_rows_after_a_transient_append_failure()
     test_flush_then_report_does_not_duplicate()
     test_deeply_nested_line_is_skipped()
+    test_invalid_utf8_byte_is_skipped()
     print("ALL_TELEMETRY_OK")

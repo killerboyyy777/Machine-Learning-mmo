@@ -431,7 +431,11 @@ def read_samples(root, run_id):
     if not valid_run_id(run_id):
         return out
     try:
-        with open(os.path.join(root, run_id, SAMPLES_NAME), encoding="utf-8") as fh:
+        with open(
+            os.path.join(root, run_id, SAMPLES_NAME),
+            encoding="utf-8",
+            errors="replace",
+        ) as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
