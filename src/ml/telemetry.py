@@ -10,6 +10,7 @@ import json
 import math
 import os
 import time
+from itertools import chain
 from datetime import datetime, timezone
 
 SCHEMA_VERSION = 1
@@ -102,7 +103,8 @@ def _read_samples(path):
                     continue
                 try:
                     row = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
+                    # A torn line or one nested too deeply to decode (#2125).
                     continue
                 if isinstance(row, dict):
                     yield row
@@ -122,6 +124,10 @@ class Telemetry:
         self.enabled = bool(enabled)
         self.path = path
         self.samples = []
+        # Buffered rows whose append did not reach the file. The report sums
+        # the file and exactly these, so a transient failure between two
+        # successful appends is neither dropped nor counted twice (#2123).
+        self._unwritten = []
         if self.enabled and path is not None:
             # The JSONL is this run's record. Start it fresh so a directory
             # shared with an earlier run cannot leak old rows into the report.
@@ -156,8 +162,12 @@ class Telemetry:
             if len(self.samples) < SAMPLE_BUFFER:
                 self.samples.append(row)
             if self.path is not None:
-                with open(self.path, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(row, sort_keys=True) + "\n")
+                try:
+                    with open(self.path, "a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(row, sort_keys=True) + "\n")
+                except OSError:
+                    if len(self._unwritten) < SAMPLE_BUFFER:
+                        self._unwritten.append(row)
         except Exception:
             pass
 
@@ -178,6 +188,8 @@ class Telemetry:
                 with open(self.path, "w", encoding="utf-8") as handle:
                     for row in self.samples:
                         handle.write(json.dumps(row, sort_keys=True) + "\n")
+                # The buffer is on disk now; the report must not add it again.
+                self._unwritten.clear()
         except OSError:
             pass
         return os.path.abspath(self.path)
@@ -186,8 +198,14 @@ class Telemetry:
         return self.write_jsonl()
 
     def write_report(self, path):
-        samples = _read_samples(self.path) if self.path is not None else self.samples
-        return _write_json(path, summarize(samples, enabled=self.enabled))
+        if self.path is None:
+            rows = self.samples
+        else:
+            # Stream the file, then the rows it never received, so nothing is
+            # lost, nothing is counted twice and the file is never loaded
+            # whole (#2123).
+            rows = chain(_read_samples(self.path), iter(self._unwritten))
+        return _write_json(path, summarize(rows, enabled=self.enabled))
 
 
 async def record_ws_rtt(telemetry, ws, agent_id=None):
