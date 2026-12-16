@@ -390,6 +390,114 @@ def test_long_run_memory_is_bounded():
     print("BOUNDED_MEMORY_OK")
 
 
+def test_report_falls_back_to_buffer():
+    # #2123: a failed JSONL open or append must not blank the report.
+    with tempfile.TemporaryDirectory() as d:
+        collector = Telemetry(True, d)  # a directory: open() fails
+        collector.record("agent_step_ms", 5.0)
+        out = os.path.join(d, "report.json")
+        collector.write_report(out)
+        with open(out, encoding="utf-8") as fh:
+            report = json.load(fh)
+        assert report["metrics"]["agent_step_ms"]["count"] == 1, report
+    print("TELEMETRY_BUFFER_FALLBACK_OK")
+
+
+def test_report_merges_rows_that_failed_to_persist():
+    # #2123: a later append can fail after some rows reached the file; the
+    # report must keep both the file rows and the buffered tail.
+    import stat
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "telemetry.jsonl")
+        collector = Telemetry(True, path)
+        collector.record("agent_step_ms", 1.0)
+        collector.record("agent_step_ms", 2.0)
+        os.chmod(path, stat.S_IREAD)
+        try:
+            collector.record("agent_step_ms", 3.0)  # append fails
+            collector.record("agent_step_ms", 4.0)
+            out = os.path.join(d, "report.json")
+            collector.write_report(out)
+            with open(out, encoding="utf-8") as fh:
+                report = json.load(fh)
+        finally:
+            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        assert report["metrics"]["agent_step_ms"]["count"] == 4, report
+    print("TELEMETRY_PARTIAL_PERSIST_OK")
+
+
+def test_report_keeps_rows_after_a_transient_append_failure():
+    # #2123: one failed append between two successful ones must not drop that
+    # row or count its successor twice.
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "telemetry.jsonl")
+        collector = Telemetry(True, path)
+        real_open = open
+        calls = {"n": 0}
+
+        def flaky_open(name, mode="r", *args, **kwargs):
+            if mode == "a" and os.path.abspath(name) == os.path.abspath(path):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise PermissionError("transient")
+            return real_open(name, mode, *args, **kwargs)
+
+        with patch("builtins.open", flaky_open):
+            collector.record("agent_step_ms", 1.0)
+            collector.record("agent_step_ms", 2.0)  # append fails
+            collector.record("agent_step_ms", 3.0)
+        out = os.path.join(d, "report.json")
+        collector.write_report(out)
+        with open(out, encoding="utf-8") as fh:
+            report = json.load(fh)
+        stats = report["metrics"]["agent_step_ms"]
+        assert stats["count"] == 3, report
+        assert stats["mean_ms"] == 2.0, report
+    print("TELEMETRY_TRANSIENT_APPEND_OK")
+
+
+def test_flush_then_report_does_not_duplicate():
+    # #2123: soak flushes before reporting; rows the flush wrote must not be
+    # summarized a second time from the buffer.
+    import stat
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "telemetry.jsonl")
+        collector = Telemetry(True, path)
+        os.chmod(path, stat.S_IREAD)
+        try:
+            collector.record("agent_step_ms", 1.0)
+            collector.record("agent_step_ms", 2.0)
+        finally:
+            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        collector.flush()
+        out = os.path.join(d, "report.json")
+        collector.write_report(out)
+        with open(out, encoding="utf-8") as fh:
+            report = json.load(fh)
+        assert report["metrics"]["agent_step_ms"]["count"] == 2, report
+    print("TELEMETRY_FLUSH_REPORT_OK")
+
+
+def test_deeply_nested_line_is_skipped():
+    # #2125: json.loads raises RecursionError on deep nesting, which escaped
+    # the reader and broke the report.
+    from ml.telemetry import _read_samples
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "telemetry.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("[" * 100000 + "]" * 100000 + "\n")
+            fh.write(json.dumps({"event": "agent_step_ms", "value_ms": 1.0}) + "\n")
+        assert list(_read_samples(path)) == [
+            {"event": "agent_step_ms", "value_ms": 1.0}
+        ]
+    print("TELEMETRY_DEEP_LINE_OK")
+
+
 if __name__ == "__main__":
     test_default_off()
     test_on_records_json_safe()
@@ -399,4 +507,9 @@ if __name__ == "__main__":
     test_source_guard()
     test_survives_restart()
     test_long_run_memory_is_bounded()
+    test_report_falls_back_to_buffer()
+    test_report_merges_rows_that_failed_to_persist()
+    test_report_keeps_rows_after_a_transient_append_failure()
+    test_flush_then_report_does_not_duplicate()
+    test_deeply_nested_line_is_skipped()
     print("ALL_TELEMETRY_OK")
