@@ -21638,8 +21638,9 @@ async def replay_loop(stop=None, trace=None):
     world work, so the interleaving is fixed by the trace instead of by
     asyncio scheduling. The result carries the per-tick digests and the final
     fingerprint; ``stop`` is set afterwards so a replay server exits cleanly.
-    Process state is put back afterwards, so a second in-process replay
-    starts from the same place as the first.
+    The clock, tick, id counter, RNG and player registries are put back
+    afterwards, but a replay still mutates shared world objects: run one per
+    process (as balance.replay_runs does) when isolation matters.
     """
     global WORLD_TICK, _id_counter, _last_bank_interest_ts
     trace_path = REPLAY_PLAY_PATH
@@ -21653,7 +21654,7 @@ async def replay_loop(stop=None, trace=None):
     )
     saved = {
         "tick": WORLD_TICK,
-        "ids": _id_counter,
+        "ids": next(_id_counter),
         "rng": random.getstate(),
         "players": dict(players),
         "name_owners": dict(name_owners),
@@ -21662,26 +21663,28 @@ async def replay_loop(stop=None, trace=None):
         "bank_ts": _last_bank_interest_ts,
     }
     _install_logical_clock(clock)
-    # The trace is the whole input: its seed drives the world RNG and the
-    # bank clock starts at its logical time, not at this process's import.
-    random.seed(int(float(trace.get("seed") or WORLD_SEED)))
-    _last_bank_interest_ts = clock.now()
-    # Recorded session ids are reused verbatim; move the live counter past
-    # them (and never below where startup recovery put it) so a later object
-    # cannot collide with a replayed session.
-    highest = max(
-        (
-            int(event.get("session") or 0)
-            for event in trace.get("events", ())
-            if event.get("kind") == "connect"
-        ),
-        default=0,
-    )
-    _id_counter = itertools.count(max(highest + 1, next(_id_counter)))
-    grouped = events_by_tick(trace)
-    sessions = {}
-    rows = []
     try:
+        # The trace is the whole input: its seed drives the world RNG and
+        # the bank clock starts at its logical time, not at this process's
+        # import.
+        seed = trace.get("seed")
+        random.seed(int(float(seed if seed is not None else WORLD_SEED)))
+        _last_bank_interest_ts = clock.now()
+        # Recorded session ids are reused verbatim; move the live counter
+        # past them (and never below where startup recovery put it) so a
+        # later object cannot collide with a replayed session.
+        highest = max(
+            (
+                int(event.get("session") or 0)
+                for event in trace.get("events", ())
+                if event.get("kind") == "connect"
+            ),
+            default=0,
+        )
+        _id_counter = itertools.count(max(highest + 1, saved["ids"]))
+        grouped = events_by_tick(trace)
+        sessions = {}
+        rows = []
         for tick in range(0, last_tick(trace) + 1):
             WORLD_TICK = tick
             now = clock.at(tick)
@@ -21700,7 +21703,7 @@ async def replay_loop(stop=None, trace=None):
         }
     finally:
         WORLD_TICK = saved["tick"]
-        _id_counter = saved["ids"]
+        _id_counter = itertools.count(saved["ids"])
         random.setstate(saved["rng"])
         players.clear()
         players.update(saved["players"])
@@ -22022,6 +22025,9 @@ async def main():
                 tick_seconds=replay_trace.get("tick_seconds", NPC_TICK_SECONDS),
             )
         )
+        # Startup state must come from the trace's seed, not this shell's.
+        seed = replay_trace.get("seed")
+        random.seed(int(float(seed if seed is not None else WORLD_SEED)))
     if REPLAY_RECORD_PATH:
         _start_replay_recording(REPLAY_RECORD_PATH)
     # Atomic writes do not create parents, and an override dir may be new.

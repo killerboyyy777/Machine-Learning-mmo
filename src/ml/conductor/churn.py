@@ -168,15 +168,15 @@ class ChurnManager:
     def _replay_tick(self):
         """One churn tick of the recorded sequence (#1563).
 
-        A row recorded at tick N was produced by the N-th live ``tick()``
-        call, and ``_tick`` is already N+1 here, so rows are consumed while
-        their tick is strictly smaller. A row that cannot be replayed raises:
-        a diverging trace must not silently drop spawns.
+        ``tick()`` counts calls and rows are stamped with the tick that just
+        ran, so rows are consumed while their tick is at most ``_tick``. A
+        row that cannot be replayed raises: a diverging trace must not
+        silently drop spawns.
         """
         arrived = []
         while self._replay_cursor < len(self._replay):
             record = self._replay[self._replay_cursor]
-            if int(record.get("tick", 0)) >= self._tick:
+            if int(record.get("tick", 0)) > self._tick:
                 break
             self._replay_cursor += 1
             arrived.append(self._spawn_recorded(record))
@@ -296,12 +296,17 @@ class ChurnManager:
         return agent_id
 
     def _record_spawn(self, agent_id, agent_type, goal, parent_id, character):
-        """Append one spawn row to the record trace, if one is attached."""
+        """Append one spawn row to the record trace, if one is attached.
+
+        ``tick()`` counts calls, so during call N the tick that just ran is
+        N-1: the row is stamped with that tick, which is the tick replay
+        consumes it on.
+        """
         if self._trace is None:
             return
         self._trace.append(
             {
-                "tick": self._tick,
+                "tick": max(0, self._tick - 1),
                 "kind": "spawn",
                 "agent_id": agent_id,
                 "agent_type": agent_type,

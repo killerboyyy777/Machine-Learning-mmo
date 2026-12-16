@@ -3184,8 +3184,11 @@ def _replay_value(result):
     """Compared value: the whole per-tick digest list, not just the last one.
 
     A mid-run divergence that reconverges would leave the final digest equal,
-    so the check has to cover every tick.
+    so the check has to cover every tick. None when the replay produced no
+    ticks, so the check reports a missing fingerprint instead of a pass.
     """
+    if not result.get("digests"):
+        return None
     payload = json.dumps(
         {
             "digests": result.get("digests"),
