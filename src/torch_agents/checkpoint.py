@@ -11,6 +11,7 @@ distributed.py imports this module on machines without torch.
 """
 
 import copy
+import errno
 import json
 import math
 import os
@@ -35,6 +36,26 @@ MAX_COUNTER = 2**53
 FARM_WEIGHTS_NAME = "ml_farm_weights.pt"
 FARM_BEST_NAME = "ml_farm_best.pt"
 SIDECAR_SUFFIX = ".farm.json"
+
+# OSErrors that mean a local file failed, not that the server is down. The
+# CLI wrappers print a friendly connection message for everything else.
+_LOCAL_IO_ERRNOS = frozenset({errno.ENOSPC, errno.EROFS, errno.EDQUOT, errno.EFBIG})
+
+
+def is_local_io_error(exc):
+    """True when an OSError is a local file failure rather than a connection."""
+    if isinstance(
+        exc,
+        (
+            FileNotFoundError,
+            PermissionError,
+            IsADirectoryError,
+            NotADirectoryError,
+            FileExistsError,
+        ),
+    ):
+        return True
+    return exc.errno in _LOCAL_IO_ERRNOS
 
 
 def default_weights_path():
@@ -267,6 +288,48 @@ def _usable_saved_value(saved, live):
     return True
 
 
+def _usable_param_state(entry, param):
+    """Whether a saved per-parameter optimizer entry can serve the live param.
+
+    A None or wrong-shaped moment crashes the first update, and a NaN one
+    silently makes every weight non-finite, while ``load`` reports success
+    (#2179). The entry is kept only when every tensor matches the parameter
+    and is finite, and the step is a usable scalar.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if not {"step", "exp_avg", "exp_avg_sq"} <= entry.keys():
+        return False
+    import torch
+
+    for key, value in entry.items():
+        if key == "step":
+            if torch.is_tensor(value):
+                if (
+                    value.numel() != 1
+                    or not bool(torch.isfinite(value).all())
+                    or bool((value < 0).any())
+                ):
+                    return False
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                if not math.isfinite(value) or value < 0:
+                    return False
+            else:
+                return False
+        elif torch.is_tensor(value):
+            if value.shape != param.shape:
+                return False
+            if not bool(torch.isfinite(value).all()):
+                return False
+            # A squared-gradient accumulator is never negative; a negative
+            # one turns the weights non-finite on the first update.
+            if key in ("exp_avg_sq", "max_exp_avg_sq") and not bool((value >= 0).all()):
+                return False
+        else:
+            return False
+    return True
+
+
 def _reconcile_optimizer_state(optimizer, state):
     """Fill keys a saved param group omits or leaves unusable.
 
@@ -294,6 +357,27 @@ def _reconcile_optimizer_state(optimizer, state):
                 continue
             if not _usable_saved_value(group.get(key), value):
                 group[key] = value
+    # load_state_dict re-points params positionally, so the saved ids map to
+    # the live params in group order. A per-parameter entry that cannot serve
+    # its param is dropped whole: a partial entry (exp_avg without step, say)
+    # crashes the first update instead of being re-initialized.
+    saved_params = state.get("state")
+    if isinstance(saved_params, dict):
+        live_by_saved_id = {}
+        for saved_group, live_group in zip(groups, live, strict=False):
+            if not isinstance(saved_group, dict):
+                continue
+            ids = saved_group.get("params")
+            if not isinstance(ids, (list, tuple)):
+                continue
+            for saved_id, param in zip(
+                ids, live_group.get("params") or (), strict=False
+            ):
+                live_by_saved_id[saved_id] = param
+        for key in list(saved_params):
+            param = live_by_saved_id.get(key)
+            if param is None or not _usable_param_state(saved_params[key], param):
+                del saved_params[key]
     return state
 
 

@@ -27,6 +27,7 @@ class _FakeDQNAgent:
         self.goal_sets = []
         self.stored = []
         self.learn_calls = 0
+        self.t_step = 0
         self.load_paths = []
 
     def set_goal(self, goal=None):
@@ -84,6 +85,19 @@ def test_independent_slot_cadences():
     assert first._agent.learn_calls == 1, first._agent.learn_calls
     assert second._agent.learn_calls == 1, second._agent.learn_calls
     print("TORCH_PLUGIN_SLOT_CADENCE_OK")
+
+
+def test_learn_advances_t_step():
+    # #1821: the plugin path never advanced the lifetime counter, so the
+    # epsilon/RND schedules froze and a checkpoint recorded training_steps 0.
+    torch_plugin.TorchPlugin._shared_learn_steps = 0
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            plugin = torch_plugin.TorchPlugin(learn_every=1)
+            for _ in range(3):
+                plugin.learn({}, 0, 0.0, {}, False)
+    assert plugin._agent.t_step == 3, plugin._agent.t_step
+    print("TORCH_PLUGIN_T_STEP_OK")
 
 
 def test_checkpoint_refusal_fails_closed():
@@ -488,6 +502,7 @@ def test_busy_reset_retries_instead_of_reusing_state():
 
 def main():
     test_independent_slot_cadences()
+    test_learn_advances_t_step()
     test_checkpoint_refusal_fails_closed()
     test_each_episode_gets_a_fresh_goal()
     test_closing_envs_releases_per_env_state()

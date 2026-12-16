@@ -422,6 +422,37 @@ def test_evaluate_pairs_identical_goal_per_seed():
     print("EVAL_GOAL_PAIR_OK")
 
 
+def test_cli_exits_nonzero_when_unreachable():
+    """#2132: an unreachable server used to exit 0."""
+    saved = ev.main
+
+    def refuse():
+        raise ConnectionRefusedError("refused")
+
+    def missing():
+        raise FileNotFoundError("missing.pt")
+
+    try:
+        ev.main = refuse
+        try:
+            ev.cli()
+        except SystemExit as exc:
+            assert exc.code == 2, exc.code
+        else:
+            raise AssertionError("unreachable server must exit nonzero")
+        # A local file failure is not a connection problem: keep its traceback.
+        ev.main = missing
+        try:
+            ev.cli()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("local file error must propagate")
+    finally:
+        ev.main = saved
+    print("EVAL_CLI_EXIT_OK")
+
+
 if __name__ == "__main__":
     test_eval_seed_reports_reward_distinct_from_score()
     test_main_rejects_non_positive_seed_count()
@@ -434,4 +465,5 @@ if __name__ == "__main__":
     test_main_threads_her_to_evaluate()
     test_main_gives_champion_and_baseline_distinct_tags()
     test_evaluate_pairs_identical_goal_per_seed()
+    test_cli_exits_nonzero_when_unreachable()
     print("ALL_EVAL_REWARDS_OK")

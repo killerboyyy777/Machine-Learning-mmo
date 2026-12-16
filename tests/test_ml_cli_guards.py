@@ -694,6 +694,25 @@ if HAVE_TORCH:
     assert _FakeDQNAgent.seen_kwargs["her_social"] is True
     print("DQN_CLI_GUARDS_OK")
 
+    # #2132: an unreachable server used to exit 0, and a local file error
+    # was labeled a connection problem.
+    with patch.object(dqn_agent, "main", side_effect=ConnectionRefusedError("refused")):
+        try:
+            dqn_agent.cli()
+        except SystemExit as _exit:
+            assert _exit.code == 2, _exit.code
+        else:
+            raise AssertionError("unreachable server must exit nonzero")
+
+    with patch.object(dqn_agent, "main", side_effect=FileNotFoundError("missing.pt")):
+        try:
+            dqn_agent.cli()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("local file error must propagate")
+    print("DQN_CLI_EXIT_OK")
+
     for _argv, _option in (
         (["--td-clip", "nan"], "--td-clip"),
         (["--td-clip", "inf"], "--td-clip"),

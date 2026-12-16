@@ -850,6 +850,75 @@ if HAVE_TORCH:
         fresh.update_rnd(torch.zeros(4, OBS_SIZE))
         print("OPTIMIZER_GROUP_MALFORMED_OK")
 
+    def test_optimizer_param_state_unusable_is_dropped(tmp):
+        # #2179: per-parameter Adam state was never validated, so a None or
+        # wrong-shaped moment crashed the first update after a load that
+        # returned True, and a NaN one made every weight non-finite.
+        transition = {
+            "state": [0.1] * OBS_SIZE,
+            "action": 0,
+            "reward": 1.0,
+            "next_state": [0.1] * OBS_SIZE,
+            "next_mask": [1] * N_ACTIONS,
+            "done": False,
+        }
+        source = TorchDQNAgent(rnd_lambda=0.1, batch_size=4)
+        for _ in range(4):
+            source.store(transition)
+        source.learn()
+        source.learn()
+        base = checkpoint._payload(source)
+
+        def no_exp_avg(entry):
+            entry["exp_avg"] = None
+
+        def short_exp_avg(entry):
+            entry["exp_avg"] = entry["exp_avg"].reshape(-1)[:1]
+
+        def string_step(entry):
+            entry["step"] = "5"
+
+        def nan_exp_avg(entry):
+            entry["exp_avg"] = torch.full_like(entry["exp_avg"], float("nan"))
+
+        for mode, corrupt in (
+            ("exp_avg-none", no_exp_avg),
+            ("exp_avg-wrong-shape", short_exp_avg),
+            ("step-str", string_step),
+            ("exp_avg-nan", nan_exp_avg),
+        ):
+            payload = dict(base)
+            for key in ("optimizer_state_dict", "rnd_opt_state_dict"):
+                saved = base[key]
+                state = {
+                    param: dict(value) if isinstance(value, dict) else value
+                    for param, value in saved["state"].items()
+                }
+                corrupt(state[next(iter(state))])
+                payload[key] = {
+                    "state": state,
+                    "param_groups": saved["param_groups"],
+                }
+            path = os.path.join(tmp, f"bad-state-{mode}.pt")
+            torch.save(payload, path)
+            fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=4)
+            for _ in range(4):
+                fresh.store(transition)
+            assert checkpoint.load(fresh, path), mode
+            # Only the corrupted entry is dropped; the rest must survive.
+            assert fresh.optimizer.state, mode
+            assert fresh.rnd_opt.state, mode
+            fresh.learn()
+            assert all(
+                bool(torch.isfinite(value).all())
+                for value in fresh.q.state_dict().values()
+            ), mode
+            assert all(
+                bool(torch.isfinite(value).all())
+                for value in fresh.rnd_pred.state_dict().values()
+            ), mode
+        print("OPTIMIZER_PARAM_STATE_OK")
+
     def test_train_survives_a_locked_best_save(tmp):
         # #2137: a reader holding the best checkpoint open raised out of
         # train() and ended the run; the farm already guards this (#2017).
@@ -1015,6 +1084,7 @@ with tempfile.TemporaryDirectory() as folder:
         test_optimizer_group_missing_key_is_filled(folder)
         test_optimizer_group_unusable_value_is_replaced(folder)
         test_optimizer_group_malformed_value_is_replaced(folder)
+        test_optimizer_param_state_unusable_is_dropped(folder)
         test_train_survives_a_locked_best_save(folder)
         test_implausible_counters_are_refused(folder)
         test_optional_metadata_does_not_discard_checkpoint(folder)

@@ -37,6 +37,11 @@ import torch
 
 from ml.ml_env import TextMMOEnv, flatten_obs
 
+try:
+    import checkpoint
+except ImportError:  # imported as torch_agents.eval
+    from . import checkpoint
+
 
 def _paired_goal(seed):
     """Goal dict and vector derived only from the seed."""
@@ -518,9 +523,19 @@ def main():
         print(f"[eval] run record -> {args.out}")
 
 
-if __name__ == "__main__":
+def cli():
+    """Entry point: an unreachable server is a named exit, not a success."""
     try:
         main()
-    except (OSError, ConnectionError) as e:
-        print(f"Could not reach the server: {e}")
+    except OSError as exc:
+        # A local file failure keeps its traceback and its own exit code;
+        # only an unreachable server gets the friendly message (#2132).
+        if checkpoint.is_local_io_error(exc):
+            raise
+        print(f"Could not reach the server: {exc}")
         print("Start the engine first: python src/server.py")
+        raise SystemExit(2) from None
+
+
+if __name__ == "__main__":
+    cli()
