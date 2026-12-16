@@ -391,11 +391,22 @@ PRESETS = [
                 "scoring.DISCOVERY_POINTS": None,
                 "scoring.DISCOVERY_XP": None,
                 "scoring.DEATH_PENALTY": None,
+                # Every key another preset touches is reset here too, or the
+                # other preset's value survives a switch to Balanced (#2116).
+                "scoring.DEATH_GOLD_LOST_PCT": None,
+                "leveling.XP_LOSS_PCT": None,
+                "economy.BROKER_FEE_PCT": None,
+                "economy.INVENTORY_CAP": None,
+                "economy.MARKET_ORDER_SLOTS_BASE": None,
+                "economy.MARKET_SLOT_PRICE_BASE": None,
+                "economy.RELIST_FEE_PCT": None,
             },
             "ml": {
                 "reward_shaping.SOCIAL_PER_ALLY": None,
                 "reward_shaping.FORMATION_BONUS": None,
+                "reward_shaping.FORMATION_COOLDOWN_STEPS": None,
                 "reward_shaping.XP_LEVEL_BONUS": None,
+                "reward_shaping.ECON_INV_LAMBDA": None,
                 "curriculum.CURRICULUM_THRESHOLDS": None,
             },
         },
