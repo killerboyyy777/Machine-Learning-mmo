@@ -19839,7 +19839,12 @@ def _config_apply(file_id, edits):
 
     path = _config_path(file_id)
     with _CONFIG_WRITE_LOCK:
-        ok, message, changed = config_write.write_edits(path, file_id, resolved)
+        try:
+            ok, message, changed = config_write.write_edits(path, file_id, resolved)
+        except Exception as exc:  # noqa: BLE001 - answer the editor, never drop it
+            # An unexpected writer bug used to close the connection with no
+            # response; the editor gets a JSON 500 instead (#2211).
+            return 500, {"ok": False, "error": f"config write failed ({exc})"}
     if not ok:
         return 500, {"ok": False, "error": message}
     # No live apply, deliberately: both files say "restart after changes",

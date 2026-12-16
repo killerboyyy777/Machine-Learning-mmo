@@ -374,6 +374,57 @@ def config_editor_check(folder):
         '  "limits": {\n    "MAX_PLAYERS_PER_ROOM": 5\n  }\n}\n'
     ), read_text(path)
 
+    # --- resets and inserts around shared lines and blank lines (#2210) ----
+    # A key sharing its line with another entry has no span of its own: the
+    # reset must fail loudly instead of reporting success.
+    path = os.path.join(folder, "shared-line.json")
+    write_text(
+        path,
+        '{\n  "scoring": {\n'
+        '    "ACTION_WINDOW": 25, "MIN_VARIETY": 0.1,\n'
+        '    "DIFFICULTY_K": 1.0\n  }\n}\n',
+    )
+    digest = read_bytes(path)
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"scoring": {"MIN_VARIETY": None}}
+    )
+    assert not ok and "MIN_VARIETY" in note, (ok, note, changed)
+    assert read_bytes(path) == digest
+
+    # A blank line is not an entry: the new key goes before it and no comma
+    # is appended to it.
+    path = os.path.join(folder, "blank-section.json")
+    write_text(path, '{\n  "limits": {\n\n  }\n}\n')
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 15}}
+    )
+    assert ok and changed == ["limits.MAX_PLAYERS_PER_ROOM"], (ok, note, changed)
+    assert json.loads(read_text(path))["limits"]["MAX_PLAYERS_PER_ROOM"] == 15
+
+    # Resetting the last entry repairs the comma above a blank line too.
+    path = os.path.join(folder, "blank-tail.json")
+    write_text(
+        path,
+        '{\n  "scoring": {\n    "ACTION_WINDOW": 25,\n    "MIN_VARIETY": 0.1\n\n  }\n}\n',
+    )
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"scoring": {"MIN_VARIETY": None}}
+    )
+    assert ok and changed == ["scoring.MIN_VARIETY"], (ok, note, changed)
+    assert json.loads(read_text(path))["scoring"] == {"ACTION_WINDOW": 25}
+
+    # --- a huge valid integer must not overflow the comparison (#2211) ----
+    path = os.path.join(folder, "huge-int.json")
+    write_text(
+        path,
+        '{\n  "scoring": {\n    "ACTION_WINDOW": %d\n  }\n}\n' % (10**400),
+    )
+    ok, note, changed = config_write.write_edits(
+        path, "server", {"scoring": {"ACTION_WINDOW": 25}}
+    )
+    assert ok and changed == ["scoring.ACTION_WINDOW"], (ok, note, changed)
+    assert json.loads(read_text(path))["scoring"]["ACTION_WINDOW"] == 25
+
     for edits, fragment in (({"scoring": {"NOPE": 1}}, "unknown key"),):
         path = sandbox("server_config.json", "server_config.json")
         digest = read_bytes(path)
@@ -458,6 +509,23 @@ def config_editor_check(folder):
     saved = json.loads(read_text(path))
     assert saved["scoring"]["ACTION_WINDOW"] == 25, "first edit lost"
     assert saved["economy"]["TAX_RATE"] == 0.123456789, "second edit lost"
+
+    # A writer bug answers the editor with a JSON 500 instead of dropping the
+    # connection (#2211).
+    srv._config_path = lambda _file_id: path
+    real_write = config_write.write_edits
+
+    def raising_write(*_args, **_kwargs):
+        raise OverflowError("int too large to convert to float")
+
+    config_write.write_edits = raising_write
+    try:
+        status, body = srv._config_apply("server", {"scoring.ACTION_WINDOW": 25})
+    finally:
+        config_write.write_edits = real_write
+        srv._config_path = saved_path
+    assert status == 500 and not body["ok"], (status, body)
+    assert "config write failed" in body["error"], body["error"]
 
     # --- the loopback gates, one per direction -----------------------------
     for peer, want in (

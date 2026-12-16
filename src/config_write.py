@@ -47,8 +47,15 @@ def _json_equal(a, b):
     """Compare as the loader would see them, so 2 and 2.0 are one value."""
     if isinstance(a, bool) != isinstance(b, bool):
         return False
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return float(a) == float(b)
+        try:
+            return float(a) == float(b)
+        except (OverflowError, ValueError):
+            # A huge int has no float, but int == float is exact in Python,
+            # so the loader's answer is still available (#2211).
+            return a == b
     return a == b
 
 
@@ -218,6 +225,7 @@ def _apply_section(lines, file_id, section, edits):
     for key, value in list(pending.items()):
         if value is not None:
             continue
+        found = False
         for index in range(body_start, close):
             match = _ENTRY_RE.match(lines[index])
             if not match or match.group(2) != key:
@@ -227,14 +235,15 @@ def _apply_section(lines, file_id, section, edits):
                 return False, f"could not read {section}.{key} in file"
             end = span[0]
             del lines[index : end + 1]
-            # Deleting a middle or first entry leaves the surrounding commas
-            # correct. Deleting what was the LAST entry does not: the entry
-            # that now ends the section still carries the comma that
-            # separated it from the removed one.
-            if end == close - 1 and index > body_start:
-                lines[index - 1] = _strip_comma(lines[index - 1])
             close -= end - index + 1
+            _trim_trailing_comma(lines, body_start, close)
+            found = True
             break
+        if not found:
+            # A key sharing its line with another entry has no span of its
+            # own. Reporting success while leaving it in the file was the
+            # silent failure (#2210).
+            return False, f"could not find {section}.{key} on its own line"
         del pending[key]
 
     if pending:
@@ -267,24 +276,35 @@ def _apply_section(lines, file_id, section, edits):
             close -= end - index
         added = [k for k in pending if k not in updates]
         if added:
-            # New entries go last in the section. The entry that currently ends
-            # the section carries no trailing comma (a valid file has none
-            # before a closing brace), so it needs one ADDED, not stripped:
-            # stripping it left the old last entry and the new first entry
-            # unseparated, which made every reset-then-set round trip die on a
-            # re-parse instead of writing.
-            if close - 1 >= body_start:
-                lines[close - 1] = _ensure_comma(lines[close - 1])
+            # New entries go after the last real line, before any blank lines
+            # above the closing brace. A blank line is not an entry: appending
+            # a comma to it wrote invalid JSON (#2210).
+            anchor = close - 1
+            while anchor >= body_start and not lines[anchor].strip():
+                anchor -= 1
+            insert_at = anchor + 1
+            if anchor >= body_start:
+                lines[anchor] = _ensure_comma(lines[anchor])
             for offset, key in enumerate(added):
                 last = offset == len(added) - 1
                 lines.insert(
-                    close + offset,
+                    insert_at + offset,
                     indent
                     + _rendered(
                         key, knob(file_id, section, key).spec, pending[key], not last
                     ),
                 )
     return True, ""
+
+
+def _trim_trailing_comma(lines, body_start, close):
+    """Drop a comma that now ends the section after an entry is removed."""
+    for index in range(close - 1, body_start - 1, -1):
+        if not lines[index].strip():
+            continue
+        if lines[index].rstrip().endswith(","):
+            lines[index] = _strip_comma(lines[index])
+        return
 
 
 def _strip_comma(line):
@@ -333,12 +353,14 @@ def write_edits(path, file_id, edits):
     changed = []
     for section, keys in edits.items():
         current = before.get(section) if isinstance(before.get(section), dict) else {}
+        effective = {}
         for key, value in keys.items():
             have = current.get(key, _ABSENT)
             if _json_equal(have, value) or (value is None and have is _ABSENT):
                 continue
             changed.append(f"{section}.{key}")
-        ok, note = _apply_section(lines, file_id, section, keys)
+            effective[key] = value
+        ok, note = _apply_section(lines, file_id, section, effective)
         if not ok:
             return False, note, []
 
@@ -350,14 +372,14 @@ def write_edits(path, file_id, edits):
     updated = newline.join(lines)
     if original.endswith(("\n", "\r")):
         updated += newline
-    if updated == original:
-        return True, "no changes", []
 
     try:
         parsed = json.loads(updated)
     except (ValueError, RecursionError) as exc:
         return False, f"refusing to write invalid JSON ({exc})", []
-    # The rewritten text must mean what was asked for, not merely parse.
+    # The rewritten text must mean what was asked for, not merely parse. This
+    # also covers a no-op rewrite: a requested value still in the file is a
+    # failed edit, not "no changes" (#2210).
     for (section, key), value in wanted.items():
         got = (
             parsed.get(section, {}).get(key)
@@ -369,6 +391,8 @@ def write_edits(path, file_id, edits):
                 return False, f"{section}.{key} survived removal", []
         elif not _json_equal(got, value):
             return False, f"{section}.{key} did not round-trip", []
+    if updated == original:
+        return True, "no changes", []
 
     directory = os.path.dirname(os.path.abspath(path)) or "."
     try:
