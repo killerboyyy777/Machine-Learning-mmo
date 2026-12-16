@@ -408,6 +408,19 @@ async def _record_session(port, token=None):
     await asyncio.gather(drive("Recorder", "north"), drive("Second", "east"))
 
 
+async def _record_relogin(port, name="Repeat", token="live-secret"):
+    """Two connections with the same name: the second meets the first token."""
+    for _ in range(2):
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+            await ws.send(json.dumps({"cmd": "login", "name": name, "token": token}))
+            await asyncio.sleep(0.2)
+            await ws.send(json.dumps({"cmd": "look"}))
+            await asyncio.sleep(0.1)
+            await ws.send(json.dumps({"cmd": "move", "dir": "north"}))
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(0.3)
+
+
 def _stop(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -456,13 +469,29 @@ def _run_replay_server(env, timeout=180):
     )
 
 
+def _replay_runs_with_gate(trace_path):
+    """replay_runs with TEXTMMO_REQUIRE_TOKEN=1 in the child, restored after."""
+    previous = os.environ.get("TEXTMMO_REQUIRE_TOKEN")
+    os.environ["TEXTMMO_REQUIRE_TOKEN"] = "1"
+    try:
+        _, results = balance.replay_runs(trace_path, repeats=1)
+    finally:
+        if previous is None:
+            os.environ.pop("TEXTMMO_REQUIRE_TOKEN", None)
+        else:
+            os.environ["TEXTMMO_REQUIRE_TOKEN"] = previous
+    return results
+
+
 def test_standalone_replay_uses_the_trace_seed():
     # README's standalone play (no TEXTMMO_GM_SEED) must match the harness,
     # which seeds the child from the trace: treasury, claim stream and world
     # RNG all derive from the header seed.
     with tempfile.TemporaryDirectory() as tmp:
         trace_path = os.path.join(tmp, "seed.trace.jsonl")
-        trace = new_trace(seed=700, tick_seconds=1.0)
+        # Fractional on purpose: the harness passes int(float(seed)) to the
+        # child, so the standalone path must truncate the same way.
+        trace = new_trace(seed=700.5, tick_seconds=1.0)
         trace["events"] = [
             {"tick": 0, "kind": "connect", "session": 1},
             {
@@ -540,21 +569,68 @@ def test_token_gated_trace_replays_under_the_gate():
         assert all("token" not in row["msg"] for row in logins), logins
         assert events_of_kind(trace, "auth"), "no authenticated login recorded"
 
-        previous = os.environ.get("TEXTMMO_REQUIRE_TOKEN")
-        os.environ["TEXTMMO_REQUIRE_TOKEN"] = "1"
-        try:
-            _, gated = balance.replay_runs(trace_path, repeats=1)
-        finally:
-            if previous is None:
-                os.environ.pop("TEXTMMO_REQUIRE_TOKEN", None)
-            else:
-                os.environ["TEXTMMO_REQUIRE_TOKEN"] = previous
+        gated = _replay_runs_with_gate(trace_path)
         _, plain = balance.replay_runs(trace_path, repeats=1)
         assert gated[0]["fingerprint"] == plain[0]["fingerprint"], (
             gated[0]["fingerprint"],
             plain[0]["fingerprint"],
         )
     print("TOKEN_GATED_REPLAY_OK")
+
+
+def test_repeated_login_replays_under_the_gate():
+    # A second login of the same name meets the unconfirmed token the first
+    # one minted. Under the gate only the recorded auth marker lets it through,
+    # so stripping the marker must make the gated replay diverge.
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_path = os.path.join(tmp, "relogin.trace.jsonl")
+        data_dir = os.path.join(tmp, "data")
+        os.makedirs(data_dir)
+        proc, ports = _start_server(
+            {
+                "TEXTMMO_DATA_DIR": data_dir,
+                "TEXTMMO_GM_SEED": "700",
+                "TEXTMMO_REQUIRE_TOKEN": "1",
+                "TEXTMMO_REPLAY_RECORD": trace_path,
+                "TEXTMMO_LOG_FILE": os.path.join(tmp, "server.log"),
+            }
+        )
+        try:
+            asyncio.run(_record_relogin(ports["port"]))
+            time.sleep(0.5)
+        finally:
+            _stop(proc)
+        trace = load_trace(trace_path)
+        logins = [
+            row
+            for row in events_of_kind(trace, "command")
+            if row["msg"].get("cmd") == "login"
+        ]
+        assert len(logins) == 2, logins
+        assert len(events_of_kind(trace, "auth")) == 2, events_of_kind(trace, "auth")
+        assert all("token" not in row["msg"] for row in logins), logins
+
+        gated = _replay_runs_with_gate(trace_path)
+        _, plain = balance.replay_runs(trace_path, repeats=1)
+        assert gated[0]["fingerprint"] == plain[0]["fingerprint"], (
+            gated[0]["fingerprint"],
+            plain[0]["fingerprint"],
+        )
+        print("RELOGIN_GATED_OK")
+
+        stripped = load_trace(trace_path)
+        stripped["events"] = [
+            event for event in stripped["events"] if event.get("kind") != "auth"
+        ]
+        stripped_path = os.path.join(tmp, "relogin-stripped.trace.jsonl")
+        save_trace(stripped, stripped_path)
+        gated = _replay_runs_with_gate(stripped_path)
+        _, plain = balance.replay_runs(stripped_path, repeats=1)
+        assert gated[0]["fingerprint"] != plain[0]["fingerprint"], (
+            "the gate must reject logins without the auth marker",
+            gated[0]["fingerprint"],
+        )
+    print("AUTH_MARKER_REQUIRED_OK")
 
 
 def test_record_then_replay_is_exact():
@@ -625,6 +701,7 @@ def main():
     test_standalone_replay_uses_the_trace_seed()
     test_failed_replay_exits_nonzero()
     test_token_gated_trace_replays_under_the_gate()
+    test_repeated_login_replays_under_the_gate()
     print("ALL_TICK_REPLAY_OK")
 
 

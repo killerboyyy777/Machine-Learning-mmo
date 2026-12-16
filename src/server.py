@@ -9062,6 +9062,10 @@ async def cmd_login(player, msg):
     entry = SCORES.get(name.lower(), {})
     stored = entry.get("auth_token")
     has_progress = bool(entry.get("starting_purse_claimed"))
+    # A replay session carries this non-secret marker when the recorded
+    # login was accepted live. The credential itself never reaches the
+    # trace, so the marker is what lets a gated replay authenticate at all.
+    replay_authenticated = getattr(player, "replay_authenticated", False)
     token_ok = False
     reclaim = False
     if stored:
@@ -9077,7 +9081,7 @@ async def cmd_login(player, msg):
             and bool(entry.get("auth_token_unconfirmed"))
             and not AUTH_TOKEN_REQUIRED
         )
-        if not token_ok and not reclaim:
+        if not token_ok and not reclaim and not replay_authenticated:
             await send(
                 player,
                 {
@@ -9087,11 +9091,7 @@ async def cmd_login(player, msg):
             )
             return
     else:
-        if (
-            AUTH_TOKEN_REQUIRED
-            and not token
-            and not getattr(player, "replay_authenticated", False)
-        ):
+        if AUTH_TOKEN_REQUIRED and not token and not replay_authenticated:
             await send(
                 player, {"type": "error", "text": "This server requires a login token."}
             )
@@ -21544,7 +21544,7 @@ def _apply_replay_seed(seed):
     """
     global WORLD_SEED, tax_treasury, CLAIM_RNG
     if seed is not None:
-        WORLD_SEED = float(seed)
+        WORLD_SEED = int(float(seed))
     tax_treasury = float(WORLD_SEED)
     CLAIM_RNG = random.Random(int(float(WORLD_SEED)) + CLAIM_SEED_SALT)
 

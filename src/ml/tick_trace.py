@@ -18,7 +18,7 @@ import math
 import os
 
 SCHEMA_VERSION = 1
-EVENT_KINDS = ("connect", "command", "disconnect", "spawn", "episode")
+EVENT_KINDS = ("connect", "command", "disconnect", "spawn", "episode", "auth")
 
 
 class TraceError(ValueError):
