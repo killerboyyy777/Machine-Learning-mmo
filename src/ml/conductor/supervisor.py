@@ -70,6 +70,21 @@ def _accumulate_reward(total, value):
     return candidate if math.isfinite(candidate) else total
 
 
+def _finite_reward(value):
+    """Replace a non-finite step reward with 0.0 (#2218).
+
+    _accumulate_reward keeps the totals finite, but the raw value also
+    reaches the learn hook, the transcript and the episode vector.
+    """
+    try:
+        finite = math.isfinite(value)
+    except (TypeError, ValueError, OverflowError):
+        # Non-numeric, or an int beyond the float range: leave it to
+        # _accumulate_reward, which already drops what it cannot keep.
+        return value
+    return value if finite else 0.0
+
+
 class PolicyTimeout(Exception):
     """A policy call outlived its wall-clock budget (#176).
 
@@ -383,6 +398,7 @@ class AgentTask:
                             f"(episode {self.episodes + 1})"
                         )
                         break
+                    reward = _finite_reward(reward)
                     episode_reward = _accumulate_reward(episode_reward, reward)
                     # Per-step axes ride in info from the env; summing them
                     # here lets selection rank by goal-weighted fitness.
@@ -392,11 +408,14 @@ class AgentTask:
                     if isinstance(vector, dict):
                         for axis, value in vector.items():
                             try:
-                                episode_vector[axis] = episode_vector.get(
-                                    axis, 0.0
-                                ) + float(value)
-                            except (TypeError, ValueError):
-                                pass
+                                number = float(value)
+                            except (TypeError, ValueError, OverflowError):
+                                continue
+                            if not math.isfinite(number):
+                                continue
+                            episode_vector[axis] = (
+                                episode_vector.get(axis, 0.0) + number
+                            )
                     if self.telemetry is not None:
                         self.telemetry.record(
                             "agent_step_ms",

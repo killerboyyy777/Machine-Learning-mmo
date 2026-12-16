@@ -1599,6 +1599,14 @@ def test_market_event_drops_non_dict_rows():
     assert market["orders"] == [{"item": "x", "price": 5, "seller": "someone"}]
     assert market["bids"] == [] and market["history"] == []
     e._build_obs()  # must not raise
+    # #2217: a non-list container is stored as an empty list, not passed on.
+    e._apply_event(
+        {"type": "market", "orders": {"bad": 1}, "bids": "junk", "history": None}
+    )
+    market = e._state["market_state"]
+    assert market["orders"] == [] and market["bids"] == [] and market["history"] == []
+    assert e._own_orders() == []
+    e._build_obs()  # must not raise
     print("MARKET_EVENT_ROW_TYPES_OK")
 
 
