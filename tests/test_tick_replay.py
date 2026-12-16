@@ -159,14 +159,14 @@ def test_churn_replay_uses_recorded_ids_and_private_streams():
                 seed=11,
             )
             arrived = []
-            for _ in range(5):
+            for _ in range(churn.replay_ticks):
                 arrived.extend(churn.tick(1.0))
             return arrived, dict(churn._lifetimes)
 
         first = replay(1)
         second = replay(2)
         assert first == second, (first, second)
-        assert first[0] == [row["agent_id"] for row in spawns][: len(first[0])]
+        assert first[0] == [row["agent_id"] for row in spawns]
         assert all(value >= 1 for value in first[1].values()), first[1]
     print("CHURN_REPLAY_OK")
 
@@ -213,21 +213,25 @@ def _start_server(env_extra):
 
 
 async def _record_session(port):
-    async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
+    async def drive(name, direction):
+        async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
 
-        async def send(msg):
-            await ws.send(json.dumps(msg))
-            await asyncio.sleep(0.05)
+            async def send(msg):
+                await ws.send(json.dumps(msg))
+                await asyncio.sleep(0.05)
 
-        await send({"cmd": "login", "name": "Recorder"})
-        await send({"cmd": "stats"})
-        await send({"cmd": "market_list"})
-        await send({"cmd": "look"})
-        await asyncio.sleep(3.3)
-        await send({"cmd": "move", "dir": "north"})
-        await asyncio.sleep(3.3)
-        await send({"cmd": "inventory"})
-        await asyncio.sleep(0.3)
+            await send({"cmd": "login", "name": name})
+            await send({"cmd": "stats"})
+            await send({"cmd": "market_list"})
+            await send({"cmd": "look"})
+            await asyncio.sleep(3.3)
+            await send({"cmd": "move", "dir": direction})
+            await asyncio.sleep(3.3)
+            await send({"cmd": "inventory"})
+            await asyncio.sleep(0.3)
+
+    # Two sessions at once: the trace must replay a real interleaving.
+    await asyncio.gather(drive("Recorder", "north"), drive("Second", "east"))
 
 
 def _stop(proc):
@@ -263,6 +267,7 @@ def test_record_then_replay_is_exact():
         commands = events_of_kind(trace, "command")
         assert events_of_kind(trace, "connect"), "no connection recorded"
         assert any(row["msg"].get("cmd") == "move" for row in commands), commands
+        assert all("token" not in row["msg"] for row in commands), "token leaked"
         assert len({row["tick"] for row in commands}) >= 2, "one tick only"
         assert last_tick(trace) >= 2
 

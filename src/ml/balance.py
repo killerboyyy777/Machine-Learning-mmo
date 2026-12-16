@@ -62,6 +62,7 @@ prints each band's minimum.
 import argparse
 import asyncio
 import calendar
+import hashlib
 import json
 import math
 import os
@@ -3106,6 +3107,9 @@ def replay_runs(trace_path, repeats=2, timeout=300.0, verbose=False):
             data_dir = os.path.join(tmp, "data")
             os.makedirs(data_dir, exist_ok=True)
             child_env = dict(os.environ)
+            # A record path inherited from the parent would make the child
+            # play and record at once, truncating the trace it is reading.
+            child_env.pop("TEXTMMO_REPLAY_RECORD", None)
             child_env.update(
                 TEXTMMO_DATA_DIR=data_dir,
                 TEXTMMO_GM_SEED=str(seed),
@@ -3176,10 +3180,28 @@ def replay_runs(trace_path, repeats=2, timeout=300.0, verbose=False):
     return trace, results
 
 
+def _replay_value(result):
+    """Compared value: the whole per-tick digest list, not just the last one.
+
+    A mid-run divergence that reconverges would leave the final digest equal,
+    so the check has to cover every tick.
+    """
+    payload = json.dumps(
+        {
+            "digests": result.get("digests"),
+            "fingerprint": result.get("fingerprint"),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def replay_check(trace_path, repeats=2, timeout=300.0, profile="determinism-1h"):
     """Score a trace with the same determinism check the balance gate uses."""
     trace, results = replay_runs(trace_path, repeats, timeout)
     fingerprints = [result.get("fingerprint") for result in results]
+    values = [_replay_value(result) for result in results]
     seed = trace.get("seed", 0)
     entries = [
         {
@@ -3193,7 +3215,7 @@ def replay_check(trace_path, repeats=2, timeout=300.0, profile="determinism-1h")
                 }
             },
         }
-        for value in fingerprints
+        for value in values
     ]
     runs = [{"seed": seed} for _ in fingerprints]
     out_of_scope = (PROFILES.get(profile, {}).get("out_of_scope") or {}).get(

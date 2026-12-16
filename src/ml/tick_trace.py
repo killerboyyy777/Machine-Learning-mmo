@@ -17,7 +17,7 @@ import json
 import os
 
 SCHEMA_VERSION = 1
-EVENT_KINDS = ("command", "spawn", "episode")
+EVENT_KINDS = ("connect", "command", "disconnect", "spawn", "episode")
 
 
 class TraceError(ValueError):

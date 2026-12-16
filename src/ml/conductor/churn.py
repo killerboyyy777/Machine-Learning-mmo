@@ -166,17 +166,20 @@ class ChurnManager:
         return arrived
 
     def _replay_tick(self):
-        """One churn tick of the recorded sequence (#1563)."""
+        """One churn tick of the recorded sequence (#1563).
+
+        A row recorded at tick N was produced by the N-th live ``tick()``
+        call, and ``_tick`` is already N+1 here, so rows are consumed while
+        their tick is strictly smaller. A row that cannot be replayed raises:
+        a diverging trace must not silently drop spawns.
+        """
         arrived = []
         while self._replay_cursor < len(self._replay):
             record = self._replay[self._replay_cursor]
-            if int(record.get("tick", 0)) > self._tick:
+            if int(record.get("tick", 0)) >= self._tick:
                 break
             self._replay_cursor += 1
-            try:
-                arrived.append(self._spawn_recorded(record))
-            except RuntimeError:
-                pass
+            arrived.append(self._spawn_recorded(record))
         for aid in list(self._lifetimes):
             entry = self.registry.get(aid)
             if entry is None or not entry.alive:
@@ -193,7 +196,7 @@ class ChurnManager:
         """How many churn ticks a recorded sequence covers (0 when live)."""
         if not self._replay:
             return 0
-        return max(int(row.get("tick", 0)) for row in self._replay)
+        return max(int(row.get("tick", 0)) for row in self._replay) + 1
 
     @property
     def replaying(self):

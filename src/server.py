@@ -21403,17 +21403,23 @@ async def regen_players(now):
 
 
 def _replay_note_command(player, cmd, msg):
-    """Record one dispatched command; a no-op outside record mode."""
+    """Record one dispatched command; a no-op outside record mode.
+
+    A login token is a live credential, so it never reaches the trace: a
+    fresh replay server has no stored token and accepts the login without
+    it.
+    """
     if _replay_writer is None:
         return
     name = player.name or (str(msg.get("name") or "") if cmd == "login" else "")
+    recorded = {key: value for key, value in msg.items() if key != "token"}
     _replay_writer.append(
         {
             "tick": WORLD_TICK,
             "kind": "command",
             "session": player.id,
             "player": name,
-            "msg": msg,
+            "msg": recorded,
         }
     )
 
@@ -21536,6 +21542,39 @@ def _replay_scores():
     }
 
 
+def _canonical(value, depth=0):
+    """JSON-safe, process-independent form of a live object graph.
+
+    Dungeon objects have no __repr__, and sets iterate by hash: hashing them
+    raw would put memory addresses and hash order into the digest.
+    """
+    if depth > 8:
+        return f"<depth {type(value).__name__}>"
+    if isinstance(value, dict):
+        return {
+            str(key): _canonical(item, depth + 1)
+            for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item, depth + 1) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(
+            (_canonical(item, depth + 1) for item in value), key=lambda v: repr(v)
+        )
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    fields = getattr(value, "__dict__", None)
+    if isinstance(fields, dict):
+        return {
+            "__type__": type(value).__name__,
+            **{
+                str(key): _canonical(item, depth + 1)
+                for key, item in sorted(fields.items(), key=lambda kv: str(kv[0]))
+            },
+        }
+    return f"<{type(value).__name__}>"
+
+
 def replay_snapshot():
     """Simulation state the replay digest covers.
 
@@ -21589,7 +21628,7 @@ def replay_digest():
     """
     snapshot = replay_snapshot()
     snapshot["tables"] = simulation_tables(snapshot["tables"])
-    return fingerprint(snapshot, [])
+    return fingerprint(_canonical(snapshot), [])
 
 
 async def replay_loop(stop=None, trace=None):
@@ -21599,17 +21638,37 @@ async def replay_loop(stop=None, trace=None):
     world work, so the interleaving is fixed by the trace instead of by
     asyncio scheduling. The result carries the per-tick digests and the final
     fingerprint; ``stop`` is set afterwards so a replay server exits cleanly.
+    Process state is put back afterwards, so a second in-process replay
+    starts from the same place as the first.
     """
-    global WORLD_TICK, _id_counter
+    global WORLD_TICK, _id_counter, _last_bank_interest_ts
+    trace_path = REPLAY_PLAY_PATH
     if trace is None:
-        trace = load_trace(REPLAY_PLAY_PATH)
+        if trace_path is None:
+            raise TraceError("no replay trace given")
+        trace = load_trace(trace_path)
     clock = LogicalClock(
         start_time=trace.get("start_time", 0.0),
         tick_seconds=trace.get("tick_seconds", NPC_TICK_SECONDS),
     )
+    saved = {
+        "tick": WORLD_TICK,
+        "ids": _id_counter,
+        "rng": random.getstate(),
+        "players": dict(players),
+        "name_owners": dict(name_owners),
+        "room_members": {key: set(val) for key, val in room_members.items()},
+        "players_by_name": {key: list(val) for key, val in players_by_name.items()},
+        "bank_ts": _last_bank_interest_ts,
+    }
     _install_logical_clock(clock)
+    # The trace is the whole input: its seed drives the world RNG and the
+    # bank clock starts at its logical time, not at this process's import.
+    random.seed(int(float(trace.get("seed") or WORLD_SEED)))
+    _last_bank_interest_ts = clock.now()
     # Recorded session ids are reused verbatim; move the live counter past
-    # them so a later object cannot collide with a replayed session.
+    # them (and never below where startup recovery put it) so a later object
+    # cannot collide with a replayed session.
     highest = max(
         (
             int(event.get("session") or 0)
@@ -21618,7 +21677,7 @@ async def replay_loop(stop=None, trace=None):
         ),
         default=0,
     )
-    _id_counter = itertools.count(highest + 1)
+    _id_counter = itertools.count(max(highest + 1, next(_id_counter)))
     grouped = events_by_tick(trace)
     sessions = {}
     rows = []
@@ -21636,14 +21695,27 @@ async def replay_loop(stop=None, trace=None):
             "ticks": len(rows),
             "fingerprint": rows[-1]["digest"] if rows else None,
             "digests": [row["digest"] for row in rows],
-            "trace": os.path.abspath(REPLAY_PLAY_PATH),
+            "trace": os.path.abspath(trace_path) if trace_path else None,
             "tables": tables_payload(),
         }
     finally:
+        WORLD_TICK = saved["tick"]
+        _id_counter = saved["ids"]
+        random.setstate(saved["rng"])
+        players.clear()
+        players.update(saved["players"])
+        name_owners.clear()
+        name_owners.update(saved["name_owners"])
+        room_members.clear()
+        room_members.update(saved["room_members"])
+        players_by_name.clear()
+        players_by_name.update(saved["players_by_name"])
+        _last_bank_interest_ts = saved["bank_ts"]
         _restore_logical_clock()
-    out = REPLAY_OUT_PATH or (REPLAY_PLAY_PATH + ".replay.json")
-    _write_replay_result(result, out)
-    print(f"[replay] {out} fingerprint={result['fingerprint']}", flush=True)
+    out = REPLAY_OUT_PATH or (trace_path + ".replay.json" if trace_path else None)
+    if out:
+        _write_replay_result(result, out)
+        print(f"[replay] {out} fingerprint={result['fingerprint']}", flush=True)
     if stop is not None:
         stop.set()
     return result
@@ -21736,8 +21808,11 @@ async def npc_ai_loop():
         if prev_ai_tick is not None:
             _npc_ai_engaged_time(list(all_npcs()), now - prev_ai_tick)
         prev_ai_tick = now
-        WORLD_TICK += 1
         await world_tick(now)
+        # Counted after the body, like a completed tick: a command recorded
+        # at tick N ran during the (N+1)-th heartbeat, and replay runs it
+        # before that same heartbeat.
+        WORLD_TICK += 1
 
 
 async def _leave_party_on_disconnect(player):

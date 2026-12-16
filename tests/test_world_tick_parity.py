@@ -30,38 +30,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import server as srv  # noqa: E402
+from ml.world_digest import simulation_tables  # noqa: E402
 
 NOW = 1000.0
 TICKS = 20
 SEED = 700
 GOLDEN = "92144fd7429c2f40"
-
-WALL_CLOCK_TABLE_PATHS = (
-    ("bank", "last_tick"),
-    ("bank", "interest_ticks"),
-    ("bank", "interest_paid"),
-    ("bank", "interest_paid_treasury"),
-    ("bank", "interest_paid_mint"),
-    ("npc_ai", "since"),
-    ("npc_ai", "time_in_combat_s"),
-    ("intel", "since"),
-    ("intel", "ages"),
-)
-ACQUISITION_WALL_CLOCK_KEYS = ("first_earn_at", "first_earn_s")
-
-
-def simulation_tables(tables):
-    state = json.loads(json.dumps(tables, default=str))
-    for path in WALL_CLOCK_TABLE_PATHS:
-        parent = state
-        for key in path[:-1]:
-            parent = parent.get(key) if isinstance(parent, dict) else None
-        if isinstance(parent, dict):
-            parent.pop(path[-1], None)
-    for key in ACQUISITION_WALL_CLOCK_KEYS:
-        for row in (state.get("acquisition") or {}).get("sources", {}).values():
-            row.pop(key, None)
-    return state
 
 
 def digest(payload):
