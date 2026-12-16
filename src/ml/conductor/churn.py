@@ -19,6 +19,7 @@ import random
 import time
 from collections import deque
 
+from ml.conductor.registry_backend import RegistryBusy
 from ml.ml_env import OFFSPRING_FRACTION, mutate_goal, sample_goal
 
 
@@ -162,6 +163,9 @@ class ChurnManager:
             entry = self.registry.get(aid)
             if entry is None or not entry.alive:
                 self._lifetimes.pop(aid, None)
+            elif self._lifetimes[aid] <= 0:
+                # An expiry a peer's lock refused waits here; retry it.
+                self._expire(aid)
 
         return arrived
 
@@ -213,10 +217,25 @@ class ChurnManager:
         self._lifetimes[agent_id] -= 1
         if self._lifetimes[agent_id] > 0:
             return False
-        self._lifetimes.pop(agent_id, None)
+        return self._expire(agent_id)
+
+    def _expire(self, agent_id):
+        """Mark an expired row dead, keeping it queued while a peer holds the lock.
+
+        The supervisor swallows an exception from the episode hook, so a
+        refused mark_dead used to leave the task running forever with its
+        lifetime row already gone (#2141). The row stays at zero and tick()
+        retries it.
+        """
         entry = self.registry.get(agent_id)
-        if entry:
+        if entry is None:
+            self._lifetimes.pop(agent_id, None)
+            return True
+        try:
             self.registry.mark_dead(agent_id)
+        except RegistryBusy:
+            return False
+        self._lifetimes.pop(agent_id, None)
         return True
 
     def forget(self, agent_id):

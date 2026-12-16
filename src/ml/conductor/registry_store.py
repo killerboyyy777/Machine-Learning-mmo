@@ -17,6 +17,9 @@ from durable_state import fsync_dir, fsync_file
 
 _WINDOWS_DEVICE_NAMES = frozenset(
     ["con", "prn", "aux", "nul"]
+    # The console handles are devices too, and a directory named after one
+    # cannot be created (#2144).
+    + ["conin$", "conout$"]
     + [f"com{index}" for index in range(1, 10)]
     + [f"lpt{index}" for index in range(1, 10)]
     # Windows reserves the superscript 1-3 forms (COM\u00b9, LPT\u00b3, ...)

@@ -158,44 +158,16 @@ class Conductor:
         self._unclaimed = []
         # Rows this conductor claimed but could not start because a peer held
         # the registry lock. The lease keeps them out of the retry scan, so
-        # the retry pass reads them from here (#2014).
-        self._deferred_starts = set()
+        # the retry pass reads them from here (#2014). Each value is the
+        # episode offset the row resumes at (#2142).
+        self._deferred_starts = {}
         self._resume_taken = False
-        if resume:
-            # Resume-by-default (#293, slice 4/6): pick up the previous
-            # run's population (entries, goals, parents) instead of
-            # starting empty. Missing registry.json (first run) is a
-            # no-op; pass resume=False for a guaranteed-fresh population.
-            self.registry.load()
-        if reset != "none":
-            # Reset ladder (#290, slice 6/6): wipe persisted state after
-            # load, so "cell" can see (and delete) the loaded checkpoint
-            # files; reset_state("all") clears memory too. On the Redis
-            # backend the rows exist regardless, and this keeps both
-            # backends behaving the same.
-            self.registry.reset_state(reset)
-        if not resume:
-            # A fresh population must not inherit rows the shared backend
-            # keeps across processes: they hold cap slots and the retry
-            # scan would adopt them anyway (#1874). Rows under a live peer
-            # lease stay, since a peer runs them.
-            self.registry.retire_orphans()
-        if resume:
-            # Live entries have no task yet. run() restarts them before its
-            # startup wave so they do not silently count against the cap
-            # (#995). Read after the reset: a wiped population has none.
-            self._pending_resume = [a.agent_id for a in self.registry.alive_agents()]
-        # Counters the rows already carried before this run: a resumed
-        # population keeps its lifetime totals, and a caller reporting this
-        # run's own episodes subtracts them (#1879).
-        self._resume_baseline = {
-            a["agent_id"]: (
-                a.get("created_at"),
-                a["episodes"],
-                a.get("total_reward", a["mean_reward"] * a["episodes"]),
-            )
-            for a in self.registry.snapshot()["agents"]
-        }
+        self._resume_requested = resume
+        self._reset_requested = reset
+        self._startup_registry_pending = False
+        self._startup_done = 0
+        self._resume_baseline = {}
+        self._run_registry_startup()
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
         self.metrics = MetricsLogger(str(self.base_dir / "metrics.jsonl"))
         self.churn = ChurnManager(
@@ -253,6 +225,66 @@ class Conductor:
         )
 
         self._start_time = None
+
+    def _registry_startup_steps(self):
+        """The init-time registry work, in order, as replayable calls."""
+        steps = []
+        if self._resume_requested:
+            # Resume-by-default (#293, slice 4/6): pick up the previous
+            # run's population (entries, goals, parents) instead of
+            # starting empty. Missing registry.json (first run) is a
+            # no-op; pass resume=False for a guaranteed-fresh population.
+            steps.append(self.registry.load)
+        if self._reset_requested != "none":
+            # Reset ladder (#290, slice 6/6): wipe persisted state after
+            # load, so "cell" can see (and delete) the loaded checkpoint
+            # files; reset_state("all") clears memory too. On the Redis
+            # backend the rows exist regardless, and this keeps both
+            # backends behaving the same.
+            steps.append(lambda: self.registry.reset_state(self._reset_requested))
+        if not self._resume_requested:
+            # A fresh population must not inherit rows the shared backend
+            # keeps across processes: they hold cap slots and the retry
+            # scan would adopt them anyway (#1874). Rows under a live peer
+            # lease stay, since a peer runs them.
+            steps.append(self.registry.retire_orphans)
+        return steps
+
+    def _run_registry_startup(self):
+        """Load, reset and retire rows before the first run; False while busy.
+
+        Lock contention is transient here as it is in the run loop: a peer's
+        save can hold the registry lock during construction, and raising
+        would end startup before it could retry (#2143). A replay resumes at
+        the step that was refused, so a completed reset never runs twice.
+        """
+        steps = self._registry_startup_steps()
+        try:
+            while self._startup_done < len(steps):
+                steps[self._startup_done]()
+                self._startup_done += 1
+        except RegistryBusy as error:
+            print(f"[conductor] registry startup deferred: {error}")
+            self._startup_registry_pending = True
+            return False
+        self._startup_registry_pending = False
+        if self._resume_requested:
+            # Live entries have no task yet. run() restarts them before its
+            # startup wave so they do not silently count against the cap
+            # (#995). Read after the reset: a wiped population has none.
+            self._pending_resume = [a.agent_id for a in self.registry.alive_agents()]
+        # Counters the rows already carried before this run: a resumed
+        # population keeps its lifetime totals, and a caller reporting this
+        # run's own episodes subtracts them (#1879).
+        self._resume_baseline = {
+            a["agent_id"]: (
+                a.get("created_at"),
+                a["episodes"],
+                a.get("total_reward", a["mean_reward"] * a["episodes"]),
+            )
+            for a in self.registry.snapshot()["agents"]
+        }
+        return True
 
     @property
     def _running(self):
@@ -360,19 +392,37 @@ class Conductor:
         return None
 
     def _retire_agent(self, agent_id):
-        """Mark a row dead, tolerating a peer's registry lock.
+        """Mark a row dead; False while a peer's save holds the lock.
 
-        The lock can still be held by a peer's save after a start failed.
-        Leaving the row alive is recoverable: the retry pass adopts rows with
-        no live owner, while raising here would end the run (#2014).
+        A caller that holds the claim must then defer the row: the owner
+        lease keeps it out of the retry scan, so alive and taskless would be
+        forever (#2014, #2139).
         """
         try:
             self.registry.mark_dead(agent_id)
         except RegistryBusy:
-            pass
+            return False
+        return True
 
-    async def _maybe_start(self, agent_id, episode_offset=0):
+    def _defer_start(self, agent_id, episode_offset=0):
+        """Queue a claimed row for the retry pass with its resume offset.
+
+        The owner lease keeps a claimed row out of claimable_agents, so this
+        queue is its only way back to a start (#2014, #2139). The offset is
+        what a resumed row needs to keep its episode count (#2142).
+        """
+        self._deferred_starts[agent_id] = episode_offset
+
+    def _retire_or_defer(self, agent_id, episode_offset=0):
+        """Retire a claimed row, or queue it while a peer holds the lock."""
+        if not self._retire_agent(agent_id):
+            self._defer_start(agent_id, episode_offset)
+
+    async def _maybe_start(self, agent_id, episode_offset=0, claimed=False):
         """Start a supervised task for an agent.
+
+        `claimed` says the caller already holds this row's claim, so the
+        start does not take the lock a second time (#2139).
 
         Returns True when a task is running afterwards. Never raises: a
         bad spawn is logged as spawn_error and skipped, so one raising
@@ -380,19 +430,18 @@ class Conductor:
         (#230): without a task their episode-based lifetime never ages,
         so alive-without-task ghosts would inflate `alive` forever.
         """
-        claimed = False
         try:
             if not self._cycle:
                 # Track-only mode has no task to start, and a refused start
                 # must not retire the row (#1950).
                 return False
-            if not self.registry.claim_agent(agent_id, self._owner_id):
+            if not claimed and not self.registry.claim_agent(agent_id, self._owner_id):
                 # A peer conductor runs this row; it is not ours to start.
                 return False
             claimed = True
             slot = self._next_slot()
             if slot is None:
-                self._retire_agent(agent_id)
+                self._retire_or_defer(agent_id, episode_offset)
                 return False
             entry = self.registry.set_agent_type(agent_id, slot["agent_type"])
             # Log in as the stable character name (#291, slice 2/6), not
@@ -451,7 +500,7 @@ class Conductor:
             )
             if not started:
                 self._agent_saves.pop(agent_id, None)
-                self._retire_agent(agent_id)
+                self._retire_or_defer(agent_id, episode_offset)
                 return False
             self._agent_slots[agent_id] = env_factory
         except RegistryBusy:
@@ -460,14 +509,14 @@ class Conductor:
             # claim already taken keeps the row out of that scan, so hold
             # it here instead.
             if claimed:
-                self._deferred_starts.add(agent_id)
+                self._defer_start(agent_id, episode_offset)
             return False
         except Exception as e:
             try:
                 self.metrics.log("spawn_error", agent_id=agent_id, error=str(e)[-300:])
             except Exception:
                 pass
-            self._retire_agent(agent_id)
+            self._retire_or_defer(agent_id, episode_offset)
             return False
         # Bound crash loss: a kill that skips unwinding still leaves a
         # resumable row table on disk (#1826). Outside the try, so a failed
@@ -596,22 +645,33 @@ class Conductor:
             # Running it here would charge the same agent twice (#1807).
             return False
         self.churn.seed_lifetime(agent_id)
-        if not await self._maybe_start(agent_id, episode_offset=entry.episodes):
+        if not await self._maybe_start(
+            agent_id, episode_offset=entry.episodes, claimed=True
+        ):
+            # The claim is held, so a failed start deferred or retired it.
             return True
+        await self._resume_started(agent_id, entry)
+        return True
+
+    async def _resume_started(self, agent_id, entry):
+        """Report a resumed row that just got a task, then reload its weights."""
         self._log_metric(
             self.metrics.log_agent_spawn, agent_id, entry.agent_type, entry.branch
         )
         self.mixer.assign_one(agent_id)
         if not entry.checkpoint_path or not Path(entry.checkpoint_path).is_file():
-            return True
+            return
         # The slot's plugin loads its own checkpoint; the agent's saved
         # weights live at entry.checkpoint_path and need a rebuild.
         hparams = self.pbt.hparams_for(agent_id) if self.pbt is not None else None
         if not await self.supervisor.restart_agent(agent_id, hparams=hparams):
-            self._retire_agent(agent_id)
+            self._retire_or_defer(agent_id, entry.episodes)
             await self.supervisor.stop_agent(agent_id)
             self.mixer.remove_agent(agent_id)
-        return True
+            # The task is gone, so its slot must not hide the deferred row
+            # from the retry pass (#2139).
+            self._agent_slots.pop(agent_id, None)
+            self._agent_saves.pop(agent_id, None)
 
     async def _retry_unclaimed(self):
         """Retry peer-owned rows; a lapsed or released lease frees them.
@@ -627,25 +687,21 @@ class Conductor:
         for agent_id in retry:
             if not await self._resume_one(agent_id):
                 self._unclaimed.append(agent_id)
-        for agent_id in list(self._deferred_starts):
+        for agent_id, episode_offset in list(self._deferred_starts.items()):
             if agent_id in self._agent_slots:
-                self._deferred_starts.discard(agent_id)
-                continue
-            if await self._maybe_start(agent_id):
-                self._deferred_starts.discard(agent_id)
-                entry = self.registry.get(agent_id)
-                if entry is not None:
-                    self._log_metric(
-                        self.metrics.log_agent_spawn,
-                        agent_id,
-                        entry.agent_type,
-                        entry.branch,
-                    )
-                    self.mixer.assign_one(agent_id)
+                del self._deferred_starts[agent_id]
                 continue
             entry = self.registry.get(agent_id)
             if entry is None or not entry.alive:
-                self._deferred_starts.discard(agent_id)
+                del self._deferred_starts[agent_id]
+                continue
+            if not await self._maybe_start(agent_id, episode_offset=episode_offset):
+                entry = self.registry.get(agent_id)
+                if entry is None or not entry.alive:
+                    del self._deferred_starts[agent_id]
+                continue
+            del self._deferred_starts[agent_id]
+            await self._resume_started(agent_id, entry)
 
     async def _owner_heartbeat(self, interval):
         """Keep this conductor's registry lease alive for the whole run.
@@ -886,6 +942,22 @@ class Conductor:
         print(f"[conductor] Starting up to {target} agents in waves of {wave_size}...")
         if self.structured_log is not None:
             self.structured_log.log("startup", target=target, wave_size=wave_size)
+        if self._startup_registry_pending:
+            # A peer held the lock at construction (#2143). Nothing has
+            # started yet, so replaying the remaining steps here is safe,
+            # and this is the last point where a reset cannot wipe live
+            # rows. Like the run loop, keep retrying while the lock is
+            # transiently held.
+            waited = 0.0
+            while not self._run_registry_startup():
+                if self.lifecycle.stopping:
+                    break
+                await asyncio.sleep(1.0)
+                waited += 1.0
+                if int(waited) % 30 == 0:
+                    print(
+                        f"[conductor] registry startup still locked " f"({waited:.0f}s)"
+                    )
         await self._resume_live_entries()
         # A resumed task may already be finished (a short lifetime, a
         # one-step episode): reap before the wave counts capacity, or a

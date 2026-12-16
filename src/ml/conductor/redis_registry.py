@@ -626,6 +626,12 @@ class RedisRegistry(RegistryBackend):
                         continue
                     # A torn row must not mask the snapshot's good copy (#1813).
                     data = _row(entry)
+                    raw = rows.get(agent_id)
+                    if isinstance(raw, dict) and isinstance(raw.get("owner"), str):
+                        # The snapshot row carries no owner, but this row's
+                        # owner lease may still be live: dropping it lets a
+                        # peer claim and run the same agent twice (#2140).
+                        data["owner"] = raw["owner"]
                     self._put(agent_id, data)
                     rows[agent_id] = data
                 if agent_id not in order:

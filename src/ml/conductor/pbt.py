@@ -246,12 +246,15 @@ class PBTManager:
     def _same_checkpoint_format(self, winner_id, loser_id):
         """False when both checkpoints are readable and their formats differ.
 
-        A PBT copy replaces the loser's file, so a winner saved under
-        another contract (HER on, another obs width) would leave the loser
-        unable to rebuild from what is now its own checkpoint (#2052). An
-        unreadable file is no evidence of a mismatch and keeps the copy.
-        A metadata value with no single truth value, such as a multi-element
-        tensor, is a mismatch: the copy cannot be verified (#2174).
+                A PBT copy replaces the loser's file, so a winner saved under
+                another contract (HER on, another obs width) would leave the loser
+                unable to rebuild from what is now its own checkpoint (#2052). An
+                unreadable file is no evidence of a mismatch and keeps the copy.
+        <<<<<<< HEAD
+                A metadata value with no single truth value, such as a multi-element
+                tensor, is a mismatch: the copy cannot be verified (#2174). A field a
+                legacy file lacks is unknown, not incompatible: the loser's loader
+                accepts it, so the pair still copies (#2138).
         """
         winner = self.registry.get(winner_id)
         loser = self.registry.get(loser_id)
@@ -266,9 +269,24 @@ class PBTManager:
             return True
         if set(src_meta) != set(dst_meta):
             return False
-        for key, value in src_meta.items():
+        for key, src_value in src_meta.items():
+            dst_value = dst_meta[key]
+            if key == "format_version":
+                # A payload without one is format 1 (_refusal).
+                src_value = 1 if src_value is None else src_value
+                dst_value = 1 if dst_value is None else dst_value
+            elif src_value is None:
+                # The winner is legacy: an absent optional field is what the
+                # loser's loader already accepts (#2138).
+                continue
+            elif dst_value is None:
+                # The loser's contract is unknown. Only a value a legacy file
+                # would also carry is safe to impose on it (#2052).
+                if key == "her" and src_value:
+                    return False
+                continue
             try:
-                same = bool(value == dst_meta[key])
+                same = bool(src_value == dst_value)
             except (RuntimeError, ValueError):
                 # "==" answered with a tensor or array, not a bool.
                 return False

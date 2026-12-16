@@ -261,6 +261,36 @@ def _pbt_checkpoint_format_guard():
     pbt_fmt.report("torch_her", 10.0)
     write(wf.checkpoint_path, torch.tensor([1.0, 2.0]), 100)
     assert pbt_fmt.step() == []
+    pbt_fmt.exploit_done("torch_plain")
+    pbt_fmt.report("torch_plain", 1.0)
+    # A legacy winner (no metadata) is format 1, and a missing field is
+    # unknown, not incompatible: a format-1 loser still copies (#2138).
+    torch.save({"weights": 1}, wf.checkpoint_path)
+    torch.save(
+        {
+            "format_version": 1,
+            "obs_size": 100,
+            "n_actions": 7,
+            "policy_input_size": 100,
+            "her": False,
+        },
+        lf.checkpoint_path,
+    )
+    ops = pbt_fmt.step()
+    assert len(ops) == 1 and ops[0]["weights_copied"] is True, ops
+    pbt_fmt.exploit_done("torch_plain")
+    pbt_fmt.report("torch_plain", 1.0)
+    # The unknown format still counts as 1: a format-2 loser would refuse it.
+    torch.save({"weights": 1}, wf.checkpoint_path)
+    write(lf.checkpoint_path, False, 100)
+    assert pbt_fmt.step() == []
+    pbt_fmt.exploit_done("torch_plain")
+    pbt_fmt.report("torch_plain", 1.0)
+    # The reverse direction stays conservative: a current winner with HER on
+    # is not imposed on a legacy loser whose contract is unknown (#2052).
+    torch.save({"format_version": 1, "her": True}, wf.checkpoint_path)
+    torch.save({"weights": 1}, lf.checkpoint_path)
+    assert pbt_fmt.step() == []
     print("PBT_CHECKPOINT_FORMAT_OK")
 
 
