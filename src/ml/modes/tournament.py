@@ -151,6 +151,34 @@ def _torn_league(data):
     return not isinstance(data.get("league"), dict)
 
 
+def _usable_backup(path):
+    """The .1 copy when it is a record this build can migrate, else None.
+
+    A backup from a newer build is refused like a newer primary: adopting it
+    would migrate a half-understood record, and the next save would write
+    this build's version over it (#2153).
+    """
+    backup, _ = _read_state_file(path + ".1")
+    if not isinstance(backup, dict):
+        return None
+    version = backup.get("version", 1)
+    if isinstance(version, bool) or not isinstance(version, int):
+        print(
+            f"Warning: tournament state {path}.1 version {version!r} is not an "
+            "integer; ignoring it"
+        )
+        return None
+    if version > STATE_VERSION:
+        print(
+            f"Warning: tournament state {path}.1 version {version} is newer; "
+            "ignoring it"
+        )
+        return None
+    if _torn_league(backup):
+        return None
+    return backup
+
+
 def load_state(path=None):
     """Load a state file, or return an empty one.
 
@@ -168,8 +196,8 @@ def load_state(path=None):
         error = f"not an object ({type(data).__name__})"
     if error is not None:
         print(f"Warning: could not load tournament state {path}: {error}")
-        backup, _ = _read_state_file(path + ".1")
-        if isinstance(backup, dict):
+        backup = _usable_backup(path)
+        if backup is not None:
             # A torn primary keeps the standings only in the previous copy;
             # starting a new season would discard them (#1968).
             print(f"Warning: tournament state {path} recovered from {path}.1")
@@ -196,8 +224,8 @@ def load_state(path=None):
         # _migrate would hand the torn record to LeagueBook, which starts a
         # fresh season and loses every standing (#2021).
         print(f"Warning: tournament state {path} league has the wrong type")
-        backup, _ = _read_state_file(path + ".1")
-        if isinstance(backup, dict) and not _torn_league(backup):
+        backup = _usable_backup(path)
+        if backup is not None:
             print(f"Warning: tournament state {path} recovered from {path}.1")
             data = backup
         else:

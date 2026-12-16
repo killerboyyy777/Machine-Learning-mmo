@@ -649,6 +649,25 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
             assert (
                 json.load(handle) == backup_payload
             ), f"the empty primary ({junk}) overwrote .1"
+    # #2153: a backup from a newer build is refused like a newer primary,
+    # on both recovery paths: adopting it would migrate a half-understood
+    # record and the next save would write this build's version over it.
+    future_path = os.path.join(tmp, "future.json")
+    newer = {
+        "version": t.STATE_VERSION + 100,
+        "league": t.new_state()["league"],
+        "tournaments": [{"id": 42}],
+    }
+    with open(future_path + ".1", "w", encoding="utf-8") as handle:
+        json.dump(newer, handle)
+    with open(future_path, "w", encoding="utf-8") as handle:
+        handle.write("{not json")
+    refused = t.SeasonRecord(path=future_path, matches_per_season=8)
+    assert refused.state["tournaments"] == [], refused.state["tournaments"]
+    with open(future_path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 2, "league": None, "tournaments": []}, handle)
+    refused = t.SeasonRecord(path=future_path, matches_per_season=8)
+    assert refused.state["tournaments"] == [], refused.state["tournaments"]
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")
