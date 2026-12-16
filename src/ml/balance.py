@@ -3116,10 +3116,13 @@ def replay_runs(trace_path, repeats=2, timeout=300.0, verbose=False):
     commands at their recorded ticks under a logical clock. Each result is
     the replay driver's JSON: final fingerprint, per-tick digests and tables.
     """
-    from ml.tick_trace import load_trace
+    from ml.tick_trace import TraceError, load_trace
 
     trace = load_trace(trace_path)
-    seed = int(float(trace.get("seed") or 0))
+    try:
+        seed = int(float(trace.get("seed") or 0))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TraceError(f"trace has a bad seed: {trace.get('seed')!r}") from exc
     results = []
     for index in range(max(1, repeats)):
         with tempfile.TemporaryDirectory(prefix="replay-") as tmp:
@@ -3256,7 +3259,7 @@ def cmd_replay(args):
         trace, fingerprints, check = replay_check(
             args.trace, args.repeats, args.timeout, args.profile
         )
-    except (HarnessError, TraceError) as exc:
+    except (HarnessError, TraceError, ValueError, OverflowError) as exc:
         print(f"[balance] replay failed: {exc}", file=sys.stderr)
         return 2
     print(

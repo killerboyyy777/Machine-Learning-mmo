@@ -9087,7 +9087,11 @@ async def cmd_login(player, msg):
             )
             return
     else:
-        if AUTH_TOKEN_REQUIRED and not token:
+        if (
+            AUTH_TOKEN_REQUIRED
+            and not token
+            and not getattr(player, "replay_authenticated", False)
+        ):
             await send(
                 player, {"type": "error", "text": "This server requires a login token."}
             )
@@ -9162,6 +9166,7 @@ async def cmd_login(player, msg):
         )
     player.name = name
     player.logged_in = True
+    _replay_note_auth(player.id)
     # A mode claims the session here; base mode claims nothing, so room
     # placement stays exactly the lobbyless world behaviour it had (#66).
     player.mode = DEFAULT_MODE
@@ -21473,6 +21478,17 @@ def _replay_note_connect(session):
         )
 
 
+def _replay_note_auth(session):
+    """Record that a login authenticated, never the credential itself.
+
+    A trace from a token-gated server has no token in its login row, so a
+    replay under the same gate needs this non-secret marker to know the
+    login was accepted live.
+    """
+    if _replay_writer is not None:
+        _replay_writer.append({"tick": WORLD_TICK, "kind": "auth", "session": session})
+
+
 def _replay_note_disconnect(session):
     """Record a connection closing; replay applies the same cleanup."""
     if _replay_writer is not None:
@@ -21518,6 +21534,21 @@ def _restore_logical_clock():
         _replay_clock = None
 
 
+def _apply_replay_seed(seed):
+    """Point every seed-derived startup value at the trace's seed.
+
+    WORLD_SEED, the treasury and the claim stream are derived at import from
+    TEXTMMO_GM_SEED. A standalone replay has no such variable, so it must
+    derive them from the trace exactly like balance.replay_runs does by
+    setting that variable in the child.
+    """
+    global WORLD_SEED, tax_treasury, CLAIM_RNG
+    if seed is not None:
+        WORLD_SEED = float(seed)
+    tax_treasury = float(WORLD_SEED)
+    CLAIM_RNG = random.Random(int(float(WORLD_SEED)) + CLAIM_SEED_SALT)
+
+
 class ReplaySocket:
     """Websocket stand-in for replay sessions: keeps what the server sends."""
 
@@ -21531,20 +21562,21 @@ class ReplaySocket:
         pass
 
 
-def _replay_player(session):
+def _replay_player(session, authenticated=False):
     """A real Player on a recording socket, with no outbound writer."""
     player = Player(ws=ReplaySocket(), id=session)
     player.outbound = None
+    player.replay_authenticated = authenticated
     players[player.id] = player
     return player
 
 
-async def _replay_event(sessions, event):
+async def _replay_event(sessions, event, authenticated=()):
     """Apply one recorded event through the real server paths."""
     kind = event.get("kind")
     session = event.get("session")
     if kind == "connect":
-        sessions[session] = _replay_player(session)
+        sessions[session] = _replay_player(session, session in authenticated)
         return
     if kind == "disconnect":
         player = sessions.pop(session, None)
@@ -21726,6 +21758,11 @@ async def replay_loop(stop=None, trace=None):
         )
         _id_counter = itertools.count(max(highest + 1, saved["ids"]))
         grouped = events_by_tick(trace)
+        authenticated = {
+            event.get("session")
+            for event in trace.get("events", ())
+            if event.get("kind") == "auth"
+        }
         sessions = {}
         rows = []
         arena_next = clock.at(0)
@@ -21733,7 +21770,7 @@ async def replay_loop(stop=None, trace=None):
             WORLD_TICK = tick
             now = clock.at(tick)
             for event in grouped.get(tick, ()):
-                await _replay_event(sessions, event)
+                await _replay_event(sessions, event, authenticated)
             await world_tick(now)
             # The arena clock keeps its own 1s cadence on the logical clock;
             # replay never starts the wall-clock arena_loop.
@@ -22061,8 +22098,6 @@ def _install_stop_handlers(loop, stop):
 
 
 async def main():
-    # Reproducible world RNG for the balance gate (#754).
-    random.seed(int(float(WORLD_SEED)))
     replay_trace = None
     if REPLAY_PLAY_PATH:
         # Install the trace clock before startup so state created at boot
@@ -22074,9 +22109,11 @@ async def main():
                 tick_seconds=replay_trace.get("tick_seconds", NPC_TICK_SECONDS),
             )
         )
-        # Startup state must come from the trace's seed, not this shell's.
-        seed = replay_trace.get("seed")
-        random.seed(int(float(seed if seed is not None else WORLD_SEED)))
+        # Startup state must come from the trace's seed, not this shell's:
+        # the treasury, claim stream and world RNG are all derived from it.
+        _apply_replay_seed(replay_trace.get("seed"))
+    # Reproducible world RNG for the balance gate (#754).
+    random.seed(int(float(WORLD_SEED)))
     if REPLAY_RECORD_PATH:
         _start_replay_recording(REPLAY_RECORD_PATH)
     # Atomic writes do not create parents, and an override dir may be new.
@@ -22106,6 +22143,8 @@ async def main():
     # snapshot it loaded can be older than the running server's, and the
     # first save also rotates the backup generations (#1527).
     served = False
+    replay_task = None
+    replay_failed = False
     try:
         if VERBOSE:
             print(
@@ -22132,7 +22171,8 @@ async def main():
         if REPLAY_PLAY_PATH:
             # A replay owns the world clock: no wall-clock loop may mutate
             # state between its ticks, and it stops the server when done.
-            bg_tasks.append(asyncio.create_task(_replay_task(stop, replay_trace)))
+            replay_task = asyncio.create_task(_replay_task(stop, replay_trace))
+            bg_tasks.append(replay_task)
         else:
             bg_tasks.extend(
                 [
@@ -22186,8 +22226,11 @@ async def main():
             for t in bg_tasks:
                 try:
                     await t
-                except (asyncio.CancelledError, Exception):
+                except asyncio.CancelledError:
                     pass
+                except Exception:
+                    if t is replay_task:
+                        replay_failed = True
     finally:
         _stop_replay_recording()
         _restore_logical_clock()
@@ -22205,6 +22248,9 @@ async def main():
             print("Scores saved. Bye.", flush=True)
         else:
             print("Never bound a listener; state not saved.", flush=True)
+    if replay_failed:
+        print("[replay] exiting with failure status", flush=True)
+        raise SystemExit(1)
 
 
 def parse_args(argv=None):
