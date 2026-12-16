@@ -38,6 +38,7 @@ from ml_env import (
     TextMMOEnv,
     _parse_commissions,
     best_market_ask,
+    best_market_bid,
     flatten_obs,
     flip_margin,
     goal_reward,
@@ -773,6 +774,23 @@ def test_own_identity_folds_case():
     ]
     assert own._own_orders() == []
     assert own._action_to_cmd("market_cancel") is None
+    # The book helpers fold the excluded name too, so an own order under a
+    # different case is not a foreign one (#2154).
+    iid = srv.find_item_by_name(list(srv.ITEM_DEFS), "Healing Herb")
+    own._state["market_state"] = {
+        "orders": [{"id": 5, "seller": "MLBot1", "item": "Healing Herb", "price": 10}],
+        "bids": [{"id": 7, "buyer": "MLBOT1", "item": "Healing Herb", "price": 4}],
+    }
+    assert (
+        best_market_ask(
+            own._state["market_state"]["orders"], iid, exclude_seller=own.name
+        )
+        is None
+    )
+    assert (
+        best_market_bid(own._state["market_state"]["bids"], iid, exclude_buyer=own.name)
+        is None
+    )
     print("OWN_NAMES_OK")
 
 

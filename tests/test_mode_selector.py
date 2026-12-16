@@ -206,6 +206,31 @@ with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("{bad json")
     assert load_config(path) == {}
+    # A read that overflows the stack is an error, not a crash (#2119).
+    # Forced, because the real depth limit differs per build.
+    real_load = modes.json.load
+    modes.json.load = lambda *a, **k: (_ for _ in ()).throw(RecursionError("deep"))
+    try:
+        assert load_config(path) == {}
+    finally:
+        modes.json.load = real_load
+    real_loads = modes.json.loads
+    modes.json.loads = lambda *a, **k: (_ for _ in ()).throw(RecursionError("deep"))
+    try:
+        state, message = modes.migrate_config(path)
+    finally:
+        modes.json.loads = real_loads
+    assert state == "error" and "not valid JSON" in message, (state, message)
+    # A config that parses but overflows the encoder is an error tuple too.
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"arena": {"kill_points": 5}}, handle)
+    real_dumps = modes.json.dumps
+    modes.json.dumps = lambda *a, **k: (_ for _ in ()).throw(RecursionError("deep"))
+    try:
+        state, message = modes.migrate_config(path)
+    finally:
+        modes.json.dumps = real_dumps
+    assert state == "error" and "could not write" in message, (state, message)
     assert load_config(os.path.join(tmp, "missing.json")) == {}
     assert load_config(None) == {}
 print("MODE_CONFIG_FILE_OK")
