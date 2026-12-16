@@ -2453,7 +2453,7 @@ def test_startup_wave_stops_at_a_full_shared_registry(tmp):
 
 
 def test_redis_contained_checkpoint_on_every_read(tmp):
-    """A tampered row must not leak an out-of-tree checkpoint (#2128)."""
+    """A tampered row must not leak an out-of-tree checkpoint (#2128, #2192)."""
     from ml.conductor.redis_registry import RedisRegistry
 
     client = FakeRedis()
@@ -2465,6 +2465,9 @@ def test_redis_contained_checkpoint_on_every_read(tmp):
     assert backend.get("a0").checkpoint_path is None
     assert backend.set_agent_type("a0", "linear").checkpoint_path is None
     assert backend.snapshot()["agents"][0]["checkpoint"] is None
+    assert backend.register("a0", "linear").checkpoint_path is None
+    assert backend.mark_dead("a0").checkpoint_path is None
+    assert backend.remove("a0").checkpoint_path is None
     print("REDIS_CONTAINED_READS_OK")
 
 
