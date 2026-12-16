@@ -6,6 +6,8 @@ Each probe imports server in a fresh interpreter so import-time path
 resolution is exercised with the real environment, not a reloaded module.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -403,6 +405,61 @@ def test_console_launcher_uses_caller_cwd():
     print("LAUNCHER_CWD_OK")
 
 
+def test_serve_banner_names_the_bound_host():
+    # #2209: the banner must name the dashboard address that answers, not
+    # localhost when TEXTMMO_HTTP_HOST binds somewhere else.
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    class FakeProc:
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    old_popen = start.subprocess.Popen
+    old_check = start.check_ports
+    old_wait = start.wait_healthy
+    start.subprocess.Popen = lambda *args, **kwargs: FakeProc()
+    start.check_ports = lambda *args: True
+    start.wait_healthy = lambda *args: True
+    old = os.environ.get("TEXTMMO_HTTP_HOST")
+    out = io.StringIO()
+    try:
+        args = SimpleNamespace(
+            port=18765, http_port=18766, gm_port=18767, roles=None, bots=None
+        )
+        for host, want in (
+            ("127.0.0.2", "http://127.0.0.2:18766/"),
+            ("::1", "http://[::1]:18766/"),
+            ("0.0.0.0", "http://127.0.0.1:18766/"),
+        ):
+            os.environ["TEXTMMO_HTTP_HOST"] = host
+            out.seek(0)
+            out.truncate()
+            with contextlib.redirect_stdout(out):
+                assert start.cmd_serve(args) == 0
+            assert want in out.getvalue(), (host, out.getvalue())
+    finally:
+        if old is None:
+            os.environ.pop("TEXTMMO_HTTP_HOST", None)
+        else:
+            os.environ["TEXTMMO_HTTP_HOST"] = old
+        start.subprocess.Popen = old_popen
+        start.check_ports = old_check
+        start.wait_healthy = old_wait
+    print("SERVE_BANNER_HOST_OK")
+
+
 def test_tui_child_runs_from_src():
     # tui is a package beside start.py, not an installed one, so that child
     # alone keeps src/ as its working directory.
@@ -562,6 +619,7 @@ if __name__ == "__main__":
     test_frozen_config_lives_in_data_dir()
     test_wait_healthy_probes_the_bound_host()
     test_console_launcher_uses_caller_cwd()
+    test_serve_banner_names_the_bound_host()
     test_repo_root_checkpoints_are_ignored()
     test_trainer_defaults_live_in_data_dir()
     test_run_child_uses_caller_cwd()

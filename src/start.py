@@ -83,8 +83,8 @@ def port_number(value):
     return port
 
 
-def health_url(http_port, host=None):
-    """The /health URL for the address the dashboard actually binds (#2157).
+def _url_host(host=None):
+    """The dashboard host to print and probe (#2157).
 
     The child server reads TEXTMMO_HTTP_HOST, which may name ::1 or a LAN
     address where 127.0.0.1 answers nothing. A wildcard bind still answers on
@@ -101,7 +101,17 @@ def health_url(http_port, host=None):
     if ":" in host:
         # A zone id is not a legal URL character before the escape.
         host = f"[{host.replace('%', '%25')}]"
-    return f"http://{host}:{http_port}/health"
+    return host
+
+
+def health_url(http_port, host=None):
+    """The /health URL for the address the dashboard actually binds."""
+    return f"http://{_url_host(host)}:{http_port}/health"
+
+
+def dashboard_url(http_port, host=None):
+    """The dashboard URL for that same address, shown in the banner (#2209)."""
+    return f"http://{_url_host(host)}:{http_port}/"
 
 
 def wait_healthy(http_port, proc, timeout=15.0, host=None):
@@ -161,7 +171,7 @@ def cmd_serve(args):
     print("=" * 60)
     print()
     print(f"  Game server:    ws://localhost:{args.port}")
-    print(f"  Live dashboard: http://localhost:{args.http_port}/")
+    print(f"  Live dashboard: {dashboard_url(args.http_port)}")
     print(
         f"  GM stream:      ws://127.0.0.1:{args.gm_port}"
         " (dashboard GM tab, loopback-only)"
