@@ -96,7 +96,9 @@ def _read_samples(path):
     A generator: the report keeps the values it summarizes, not the dicts.
     """
     try:
-        with open(path, encoding="utf-8") as handle:
+        # A torn write can leave a byte that is not UTF-8; the per-line JSON
+        # handler then skips that line instead of the reader dying (#2222).
+        with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
