@@ -663,6 +663,20 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
             assert (
                 json.load(handle) == backup_payload
             ), f"the empty primary ({junk}) overwrote .1"
+    # #2220: a primary whose version is not an integer is corruption too:
+    # load recovers from .1 and save does not rotate it over the backup.
+    with open(path + ".1", encoding="utf-8") as handle:
+        backup_payload = json.load(handle)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": "2", "league": backup_payload["league"]}, handle)
+    recovered = t.SeasonRecord(path=path, matches_per_season=8)
+    assert (
+        recovered.state["league"]["season_matches"]
+        == backup_payload["league"]["season_matches"]
+    )
+    assert recovered.record(["A"], ["E"], 1)["saved"] is True
+    with open(path + ".1", encoding="utf-8") as handle:
+        assert json.load(handle) == backup_payload, "the string version overwrote .1"
     # #2153: a backup from a newer build is refused like a newer primary,
     # on both recovery paths: adopting it would migrate a half-understood
     # record and the next save would write this build's version over it.
