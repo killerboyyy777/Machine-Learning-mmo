@@ -1295,6 +1295,7 @@ class _StubDQN:
     def __init__(self):
         self.stored = 0
         self.learned = 0
+        self.t_step = 0
 
     def store(self, t):
         self.stored += 1

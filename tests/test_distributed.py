@@ -854,6 +854,62 @@ if HAVE_TORCH:
         assert not torch.equal(agents[0].q.q_head.weight.detach(), before)
         print("ZERO_GRADIENT_UPDATE_OK")
 
+    def test_skipped_learn_does_not_step_optimizer():
+        # #2129: the warmup path ran Adam with explicit zero gradients, so
+        # every weight moved on its momentum and the step counter advanced.
+        import torch
+        from dqn_agent import TorchDQNAgent
+        from ml_env import N_ACTIONS, OBS_SIZE
+
+        class _ZeroPG(FakeProcessGroup):
+            def all_reduce_grads(self, parameters, best=None):
+                params = list(parameters)
+                super().all_reduce_grads(params, best)
+                for param in params:
+                    if param.grad is None:
+                        param.grad = torch.zeros_like(param)
+                return best
+
+        agent = TorchDQNAgent(name="Skip", rnd_lambda=0.0)
+        agent.batch_size = 2
+        transition = {
+            "state": [0.0] * OBS_SIZE,
+            "action": 0,
+            "reward": 1.0,
+            "next_state": [0.0] * OBS_SIZE,
+            "next_mask": [1] * N_ACTIONS,
+            "done": False,
+            "gold_delta": 0.0,
+            "loot_delta": 0.0,
+            "market_pnl": 0.0,
+            "quest_reward": 0.0,
+            "quest_intrinsic": 0.0,
+            "rnd_bonus": 0.0,
+        }
+        for _ in range(2):
+            agent.store(transition)
+        agent.learn()  # builds Adam momentum
+        context = DistributedContext(DistributedConfig(True, 0, 2), _ZeroPG(0, 2))
+        sync = StepSync(context)
+        agent.gradient_sync = sync.sync
+        sync.reserve()
+        before = [param.detach().clone() for param in agent.q.parameters()]
+        steps_before = [
+            float(value["step"])
+            for value in agent.optimizer.state.values()
+            if "step" in value
+        ]
+        agent.sync_gradients()
+        for param, saved in zip(agent.q.parameters(), before, strict=True):
+            assert torch.equal(param.detach(), saved)
+        steps_after = [
+            float(value["step"])
+            for value in agent.optimizer.state.values()
+            if "step" in value
+        ]
+        assert steps_after == steps_before, (steps_before, steps_after)
+        print("SKIPPED_LEARN_NO_OPTIMIZER_STEP_OK")
+
     class _BroadcastPG(FakeProcessGroup):
         def __init__(self, rank, world, tmp):
             super().__init__(rank, world)
@@ -1663,6 +1719,7 @@ def main():
         test_lost_connection_applies_update()
         test_duck_typed_farm_without_dist_updates_best()
         test_two_rank_zero_gradient_applies_same_update()
+        test_skipped_learn_does_not_step_optimizer()
         test_initial_model_broadcast_from_rank_zero()
         test_broadcast_carries_resume_counters()
         test_skipped_learn_keeps_refresh_cadence_aligned()

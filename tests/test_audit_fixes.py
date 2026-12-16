@@ -268,6 +268,7 @@ def test_learn_hooks_receive_next_mask():
         def __init__(self):
             self.stored = []
             self.learns = 0
+            self.t_step = 0
 
         def store(self, transition):
             self.stored.append(transition)

@@ -504,9 +504,17 @@ class TorchDQNAgent:
 
     def sync_gradients(self) -> None:
         """Apply the reduced update for a step with no local learn."""
-        if self.gradient_sync is not None:
-            self.gradient_sync(self.q, zero=True)
-            self.optimizer.step()
+        if self.gradient_sync is None:
+            return
+        self.gradient_sync(self.q, zero=True)
+        # A peer's learn still arrives here as the averaged gradient, and
+        # dropping it would leave the ranks with different weights. When no
+        # rank contributed, the buffer is all zeros: stepping Adam then moved
+        # every weight on stale momentum and advanced its counter (#2129).
+        params = [p for p in self.q.parameters() if p.grad is not None]
+        if not any(param.grad.count_nonzero() for param in params):
+            return
+        self.optimizer.step()
 
     def refresh_target(self) -> None:
         """Copy the online network into the target."""
@@ -1179,9 +1187,19 @@ def main():
     asyncio.run(agent.train(total_steps=args.steps, save_every=args.save_every))
 
 
-if __name__ == "__main__":
+def cli():
+    """Entry point: an unreachable server is a named exit, not a success."""
     try:
         main()
-    except (OSError, ConnectionError) as e:
-        print(f"Could not reach the server: {e}")
+    except OSError as exc:
+        # A local file failure keeps its traceback and its own exit code;
+        # only an unreachable server gets the friendly message (#2132).
+        if checkpoint.is_local_io_error(exc):
+            raise
+        print(f"Could not reach the server: {exc}")
         print("Start the engine first: python src/start.py (or python src/server.py)")
+        raise SystemExit(2) from None
+
+
+if __name__ == "__main__":
+    cli()

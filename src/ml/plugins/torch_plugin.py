@@ -307,6 +307,10 @@ class TorchPlugin(AgentPlugin):
             self._shared_learn_steps += 1
             if self._shared_learn_steps % max(1, self.learn_every) == 0:
                 self._agent.learn()
+            # Drives the epsilon and RND schedules and the saved step count,
+            # so a plugin run must advance it like the farm and standalone
+            # loops do (#1821). Best-effort for duck-typed backends.
+            self._agent.t_step = getattr(self._agent, "t_step", 0) + 1
 
     def save(self, path):
         with self._held("save"):
