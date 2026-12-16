@@ -270,7 +270,9 @@ def _usable_saved_value(saved, live):
 
     A scalar where Adam unpacks a pair (``betas=0.9``) raises on the first
     update, and a string where it divides (``lr="0.001"``) is no better. The
-    live group's own value says which shape is usable (#2036, #2136).
+    live group's own value says which shape is usable (#2036, #2136). A
+    non-finite number or a value of another type poisons the first update
+    even when the shape matches (#2224).
     """
     if saved is None:
         return False
@@ -283,8 +285,21 @@ def _usable_saved_value(saved, live):
                 for value, default in zip(saved, live, strict=True)
             )
         )
-    if isinstance(live, (int, float)) and not isinstance(live, bool):
-        return isinstance(saved, (int, float)) and not isinstance(saved, bool)
+    if isinstance(live, bool):
+        return isinstance(saved, bool)
+    if isinstance(live, (int, float)):
+        if not isinstance(saved, (int, float)) or isinstance(saved, bool):
+            return False
+        try:
+            return math.isfinite(saved)
+        except OverflowError:
+            # An int too large for a float is not usable optimizer math.
+            return False
+    if isinstance(live, str):
+        return isinstance(saved, str)
+    if live is None:
+        # An option the live optimizer leaves unset takes nothing else.
+        return False
     return True
 
 

@@ -919,6 +919,61 @@ if HAVE_TORCH:
             ), mode
         print("OPTIMIZER_PARAM_STATE_OK")
 
+    def test_optimizer_group_non_finite_value_is_replaced(tmp):
+        # #2224: a NaN lr or beta, or a string boolean option, loaded as
+        # usable and poisoned the first update.
+        import math
+
+        agent = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        payload = checkpoint._payload(agent)
+        main_state = payload["optimizer_state_dict"]
+        main_group = dict(main_state["param_groups"][0])
+        main_group["lr"] = float("nan")
+        main_group["betas"] = (0.9, float("nan"))
+        main_group["capturable"] = "yes"
+        # A huge int must be rejected, not raise out of the comparison.
+        main_group["weight_decay"] = 10**400
+        payload["optimizer_state_dict"] = {
+            "state": main_state["state"],
+            "param_groups": [main_group],
+        }
+        rnd_state = payload["rnd_opt_state_dict"]
+        rnd_group = dict(rnd_state["param_groups"][0])
+        rnd_group["eps"] = float("inf")
+        payload["rnd_opt_state_dict"] = {
+            "state": rnd_state["state"],
+            "param_groups": [rnd_group],
+        }
+        path = os.path.join(tmp, "non-finite.pt")
+        torch.save(payload, path)
+        fresh = TorchDQNAgent(rnd_lambda=0.1, batch_size=16)
+        assert checkpoint.load(fresh, path)
+        for key in ("lr", "betas", "capturable", "weight_decay"):
+            assert fresh.optimizer.param_groups[0].get(key) == (
+                agent.optimizer.param_groups[0].get(key)
+            ), key
+        assert (
+            fresh.rnd_opt.param_groups[0]["eps"] == agent.rnd_opt.param_groups[0]["eps"]
+        )
+        for _ in range(16):
+            fresh.store(
+                {
+                    "state": [0.1] * OBS_SIZE,
+                    "action": 0,
+                    "reward": 1.0,
+                    "next_state": [0.1] * OBS_SIZE,
+                    "next_mask": [1] * N_ACTIONS,
+                    "done": False,
+                }
+            )
+        td = fresh.learn()["td"]
+        assert td is not None and math.isfinite(td), td
+        assert all(
+            bool(torch.isfinite(value).all()) for value in fresh.q.state_dict().values()
+        ), "non-finite Q weights after learn"
+        fresh.update_rnd(torch.zeros(4, OBS_SIZE))
+        print("OPTIMIZER_GROUP_FINITE_OK")
+
     def test_train_survives_a_locked_best_save(tmp):
         # #2137: a reader holding the best checkpoint open raised out of
         # train() and ended the run; the farm already guards this (#2017).
@@ -1084,6 +1139,7 @@ with tempfile.TemporaryDirectory() as folder:
         test_optimizer_group_missing_key_is_filled(folder)
         test_optimizer_group_unusable_value_is_replaced(folder)
         test_optimizer_group_malformed_value_is_replaced(folder)
+        test_optimizer_group_non_finite_value_is_replaced(folder)
         test_optimizer_param_state_unusable_is_dropped(folder)
         test_train_survives_a_locked_best_save(folder)
         test_implausible_counters_are_refused(folder)

@@ -137,6 +137,18 @@ def _future_version(data):
     return None
 
 
+def _bad_version(data):
+    """True when a record carries a version that is not a usable integer.
+
+    A missing version is a legacy v1 record. A present non-integer one is
+    corruption: it must neither be loaded nor rotated over the backup (#2220).
+    """
+    if not isinstance(data, dict) or "version" not in data:
+        return False
+    version = data["version"]
+    return isinstance(version, bool) or not isinstance(version, int)
+
+
 def _torn_league(data):
     """True when a version 2 record carries no usable league object.
 
@@ -211,13 +223,18 @@ def load_state(path=None):
         return new_state()
     if "version" in data:
         version = data["version"]
-        if isinstance(version, bool) or not isinstance(version, int):
+        if _bad_version(data):
             print(
                 f"Warning: tournament state {path} version {version!r} is not an "
-                "integer; starting fresh"
+                "integer"
             )
-            return new_state()
-        if version > STATE_VERSION:
+            backup = _usable_backup(path)
+            if backup is not None:
+                print(f"Warning: tournament state {path} recovered from {path}.1")
+                data = backup
+            else:
+                return new_state()
+        elif version > STATE_VERSION:
             print(
                 f"Warning: tournament state {path} version {version} is newer; "
                 "starting fresh"
@@ -272,6 +289,7 @@ def save_state(state, path=None):
             isinstance(existing, dict)
             and existing
             and not _torn_league(existing)
+            and not _bad_version(existing)
             and _future_version(backup) is None
         ):
             # Rotate only a readable, non-empty primary: after a backup
