@@ -183,8 +183,19 @@ def test_dronelang_rules_cached():
             )
         finally:
             srv.send = saved_send
-            srv.COMPANION_PLAYERS.pop(key, None)
         assert rec["script"] not in srv._DRONELANG_RULES, srv._DRONELANG_RULES
+        # Clearing a script drops its cached parse too.
+        cleared = rec["script"]
+        srv._dronelang_rules(cleared)
+        assert cleared in srv._DRONELANG_RULES
+        srv.send = capture
+        try:
+            asyncio.run(srv.cmd_companion(owner, {"action": "script", "sub": "clear"}))
+        finally:
+            srv.send = saved_send
+            srv.COMPANION_PLAYERS.pop(key, None)
+        assert rec["script"] == ""
+        assert cleared not in srv._DRONELANG_RULES, srv._DRONELANG_RULES
     finally:
         srv.dronelang_parse = saved_parse
         srv._DRONELANG_RULES.clear()
@@ -231,6 +242,23 @@ class _LoginThenIdleWS(_IdleWS):
         raise StopAsyncIteration
 
 
+class _LateCommandWS(_IdleWS):
+    """Sends one well-formed command after a delay, then stays silent."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay = delay
+        self.sent = False
+
+    async def __anext__(self):
+        if not self.sent:
+            self.sent = True
+            await asyncio.sleep(self.delay)
+            return json.dumps({"cmd": "look"})
+        await self.release.wait()
+        raise StopAsyncIteration
+
+
 def test_login_deadline():
     saved = srv.LOGIN_TIMEOUT
     srv.LOGIN_TIMEOUT = 0.1
@@ -252,6 +280,21 @@ def test_login_deadline():
             assert not srv.players, srv.players
 
         asyncio.run(drive())
+
+        # A late first command restarts the login window once.
+        srv.LOGIN_TIMEOUT = 1.0
+        late = _LateCommandWS(0.7)
+
+        async def extension():
+            task = asyncio.ensure_future(srv.handle_connection(late))
+            await asyncio.sleep(1.1)
+            assert not late.closed, "first command did not restart the login window"
+            late.release.set()
+            await asyncio.wait_for(task, timeout=5)
+            assert not srv.players, srv.players
+
+        asyncio.run(extension())
+        srv.LOGIN_TIMEOUT = 0.1
 
         saved_peer = srv.MAX_PEER_CONNECTIONS
         srv.MAX_PEER_CONNECTIONS = 1
@@ -286,26 +329,54 @@ def test_craft_pending_cap():
     pending = entry["craft_pending"]
     assert len(pending) == srv.CRAFT_PENDING_MAX, len(pending)
     assert len(entry["item_bank"]) == 8, entry["item_bank"]
-    # A repeat result folds into its row instead of growing the list.
+    # A repeat result folds into its row instead of growing the list, and the
+    # fold keeps harvest credit that no single unit could hold alone.
     repeat = pending[0]["result"]
     before = pending[0]["qty"]
-    srv._queue_craft_pending(entry, 99, "recipe", repeat, 1, 0, "output", True)
+    srv._queue_craft_pending(
+        entry, 99, "recipe", repeat, 1, 0, "output", True, gathered=3
+    )
     assert len(pending) == srv.CRAFT_PENDING_MAX, len(pending)
     assert pending[0]["qty"] == before + 1, pending[0]
+    assert pending[0]["gathered"] == 3, pending[0]
     assert len(entry["item_bank"]) == 8, entry["item_bank"]
 
+    # The loader keeps quest-hook results pending and banks the rest with
+    # their harvest credit.
     rows = [
-        {"id": index, "result": "banked_item", "qty": 2, "kind": "output"}
+        {
+            "id": index,
+            "result": "banked_item",
+            "qty": 2,
+            "kind": "output",
+            "gathered": 2,
+        }
         for index in range(srv.CRAFT_PENDING_MAX + 5)
     ]
+    rows.insert(0, {"id": 500, "result": srv.QUEST_CHARM_RESULT, "qty": 1})
     norm = srv._normalize_score_entry(
         {"display_name": "LoadProbe", "craft_pending": rows}
     )
-    assert len(norm["craft_pending"]) == srv.CRAFT_PENDING_MAX, len(
-        norm["craft_pending"]
+    kept = norm["craft_pending"]
+    assert len(kept) == srv.CRAFT_PENDING_MAX, len(kept)
+    assert any(row.get("id") == 500 for row in kept), "quest charm was banked"
+    assert len(norm["item_bank"]) == 12, norm["item_bank"]
+    assert norm["gathered_units"].get("banked_item") == 12, norm["gathered_units"]
+
+    # The writer makes room for a quest-hook result by banking an ordinary row.
+    full = {"display_name": "WriteProbe", "craft_pending": [], "item_bank": []}
+    for index in range(srv.CRAFT_PENDING_MAX):
+        srv._queue_craft_pending(
+            full, index, "recipe", f"ordinary_{index}", 1, 0, "output", False
+        )
+    srv._queue_craft_pending(
+        full, 900, "recipe", srv.QUEST_CHARM_RESULT, 1, 0, "output", True
     )
-    assert len(norm["item_bank"]) == 10, norm["item_bank"]
-    assert norm["craft_pending"][-1]["id"] == rows[-1]["id"]
+    assert len(full["craft_pending"]) == srv.CRAFT_PENDING_MAX
+    assert any(
+        row.get("result") == srv.QUEST_CHARM_RESULT for row in full["craft_pending"]
+    ), "quest charm did not stay pending"
+    assert full["item_bank"], "no ordinary row was banked to make room"
     print("CRAFT_PENDING_CAP_OK")
 
 

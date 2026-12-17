@@ -2268,6 +2268,10 @@ CRAFT_SAVE_MAX_UNITS = 24
 # to CRAFT_SAVE_MAX_UNITS units. The writer merges a matching row or banks the
 # overflow past this many rows, so one entry cannot grow without bound.
 CRAFT_PENDING_MAX = 16
+QUEST_CHARM_RESULT = "ancient_guardian_charm"
+# Delivering one of these runs a quest hook that bank delivery cannot (#938),
+# so the cap keeps their rows pending and banks ordinary rows instead.
+CRAFT_PENDING_KEEP_RESULTS = frozenset({QUEST_CHARM_RESULT})
 CRAFT_SAVE_MAX_TICKS = 100
 CRAFT_SAVE_DEFAULT_TICKS = 5
 SCORE_INT_FIELDS = {
@@ -2413,23 +2417,42 @@ def _normalize_score_pending(item):
 def _cap_craft_pending(entry):
     """Bound the pending rows on load the way the writer does.
 
-    The newest rows stay pending (they are the ones the player just earned);
-    older overflow goes to the item bank, which delivers at login, so the cap
-    never destroys output.
+    Quest-hook results stay pending, then the newest rows fill the rest. The
+    overflow goes to the item bank with its harvest credit, because bank
+    delivery cannot run the hook a pending delivery does (#938).
     """
     pending = entry.get("craft_pending")
     if not isinstance(pending, list) or len(pending) <= CRAFT_PENDING_MAX:
         return
-    overflow = pending[:-CRAFT_PENDING_MAX]
-    entry["craft_pending"] = pending[-CRAFT_PENDING_MAX:]
+    kept = {
+        index
+        for index, row in enumerate(pending)
+        if isinstance(row, dict) and row.get("result") in CRAFT_PENDING_KEEP_RESULTS
+    }
+    for index in range(len(pending) - 1, -1, -1):
+        if len(kept) >= CRAFT_PENDING_MAX:
+            break
+        kept.add(index)
+    entry["craft_pending"] = [row for index, row in enumerate(pending) if index in kept]
     bank = entry.get("item_bank")
     if not isinstance(bank, list):
         bank = entry["item_bank"] = []
-    for row in overflow:
-        if not isinstance(row, dict) or not isinstance(row.get("result"), str):
+    credits = entry.get("gathered_units")
+    if not isinstance(credits, dict):
+        credits = entry["gathered_units"] = {}
+    for index, row in enumerate(pending):
+        if index in kept or not isinstance(row, dict):
+            continue
+        result = row.get("result")
+        if not isinstance(result, str):
             continue
         qty = _finite_int(row.get("qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS) or 1
-        bank.extend([row["result"]] * qty)
+        bank.extend([result] * qty)
+        gathered = _finite_int(row.get("gathered"), minimum=0) or 0
+        credit = gathered if row.get("kind") == "output" else min(gathered, qty)
+        if credit:
+            have = _finite_int(credits.get(result), minimum=0) or 0
+            credits[result] = have + credit
 
 
 def _normalize_score_signature(sig):
@@ -8152,6 +8175,13 @@ async def _outbound_writer(player):
             await asyncio.sleep(0.1)
 
 
+async def _drain_outbound(player, timeout=0.5):
+    """Let the outbound writer flush a final notice before the socket closes."""
+    deadline = time.monotonic() + timeout
+    while player.outbound and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+
+
 async def _fan_out(targets, payload, exclude=None):
     """Send one payload to many sessions, serializing it once.
 
@@ -10427,6 +10457,18 @@ def _craft_output_text(result, output_qty):
     return f"{output_qty}x {result_name}" if output_qty > 1 else result_name
 
 
+def _bank_craft_row(entry, result, qty, gathered):
+    """Put pending output in the item bank, keeping its harvest credit."""
+    bank = entry.get("item_bank")
+    if not isinstance(bank, list):
+        bank = entry["item_bank"] = []
+    bank.extend([result] * qty)
+    owner_name = entry.get("display_name") or ""
+    if gathered and owner_name:
+        _credit_gathered(owner_name, result, gathered)
+    mark_scores_dirty()
+
+
 def _queue_craft_pending(
     entry, job_id, recipe, result, qty, now, kind, notified, gathered=0
 ):
@@ -10436,6 +10478,25 @@ def _queue_craft_pending(
         entry["craft_pending"] = pending
     qty = max(1, int(qty))
     gathered = max(0, int(gathered))
+    if len(pending) >= CRAFT_PENDING_MAX and result in CRAFT_PENDING_KEEP_RESULTS:
+        # Make room by banking an ordinary row: delivery of a kept row runs a
+        # quest hook that bank delivery cannot (#938).
+        for index, row in enumerate(pending):
+            if not isinstance(row, dict):
+                continue
+            if row.get("result") in CRAFT_PENDING_KEEP_RESULTS:
+                continue
+            if not isinstance(row.get("result"), str):
+                continue
+            banked = pending.pop(index)
+            _bank_craft_row(
+                entry,
+                banked["result"],
+                _finite_int(banked.get("qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS)
+                or 1,
+                _finite_int(banked.get("gathered"), minimum=0) or 0,
+            )
+            break
     if len(pending) >= CRAFT_PENDING_MAX:
         # Fold into a row the player collects the same way before growing the
         # list; one row holds at most CRAFT_SAVE_MAX_UNITS units.
@@ -10451,7 +10512,9 @@ def _queue_craft_pending(
             moved = min(qty, CRAFT_SAVE_MAX_UNITS - have)
             if moved <= 0:
                 continue
-            credit = min(gathered, moved)
+            # Absorbing every unit takes all its harvest credit, even when one
+            # unit carries credit from several inputs.
+            credit = gathered if moved >= qty else min(gathered, moved)
             row["qty"] = have + moved
             row["gathered"] = int(row.get("gathered", 0) or 0) + credit
             row["notified"] = bool(row.get("notified") or notified)
@@ -10472,16 +10535,9 @@ def _queue_craft_pending(
             }
         )
     elif qty > 0:
-        # The cap bounds rows, not what the player owns: bank the overflow and
-        # keep harvest credit with it, since bank delivery does not replay it.
-        bank = entry.get("item_bank")
-        if not isinstance(bank, list):
-            bank = entry["item_bank"] = []
-        bank.extend([result] * qty)
-        owner_name = entry.get("display_name") or ""
-        if gathered and owner_name:
-            _credit_gathered(owner_name, result, gathered)
-        mark_scores_dirty()
+        # The cap bounds rows, not what the player owns: bank the overflow
+        # instead of dropping it.
+        _bank_craft_row(entry, result, qty, gathered)
 
 
 def _craft_job_view(job, now):
@@ -13340,15 +13396,14 @@ async def cmd_guild(player, msg):
     if handler is not None:
         await handler(player, msg)
         return
+    actions = [action_name for action_name, _ in GUILD_ACTIONS]
     await send(
         player,
         {
             "type": "error",
             "text": (
                 f"Unknown guild action '{action}'. "
-                "Use create, info, invite, join, leave, kick, promote, demote, "
-                "disband, vault, audit, permissions, transfer, accept, decline, "
-                "or cancel."
+                f"Use {', '.join(actions[:-1])}, or {actions[-1]}."
             ),
         },
     )
@@ -15232,7 +15287,6 @@ async def cmd_help(player, msg):
 # ---------------------------------------------------------------------------
 
 QUEST_GUARD_NPC = "guard"
-QUEST_CHARM_RESULT = "ancient_guardian_charm"
 QUEST_CHARM_INPUTS = {"treant_bark": 1, "troll_hide": 1, "ectoplasm": 1}
 QUEST_GUARD_XP = 50
 QUEST_GUARD_GOLD = 25
@@ -18982,6 +19036,11 @@ class CommandPort:
 class GamePort(CommandPort):
     """The player-facing port: login, arena and input guards, then the handler."""
 
+    async def _expire_login(self, ws):
+        await self.error(LOGIN_TIMEOUT_TEXT)
+        await _drain_outbound(self.player)
+        await ws.close()
+
     async def serve(self, ws):
         """Serve the socket with a deadline until the session logs in.
 
@@ -18996,16 +19055,14 @@ class GamePort(CommandPort):
             if not self.player.logged_in:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
-                    await self.error(LOGIN_TIMEOUT_TEXT)
-                    await ws.close()
+                    await self._expire_login(ws)
                     return
             try:
                 raw = await asyncio.wait_for(frames.__anext__(), timeout=timeout)
             except StopAsyncIteration:
                 return
             except asyncio.TimeoutError:
-                await self.error(LOGIN_TIMEOUT_TEXT)
-                await ws.close()
+                await self._expire_login(ws)
                 return
             if await self.receive(raw) and not extended and not self.player.logged_in:
                 extended = True
