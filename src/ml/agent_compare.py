@@ -548,7 +548,7 @@ def _load_checkpoint(path, loader=None):
         return loader(path)
     import torch
 
-    return torch.load(path, weights_only=True)
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def _load_linear_checkpoint(path, loader=None):

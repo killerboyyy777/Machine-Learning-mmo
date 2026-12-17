@@ -1357,6 +1357,30 @@ def test_archetype_dominance_pass_fail_and_skip():
     print("ARCHETYPE_DOMINANCE_OK")
 
 
+def test_default_checkpoint_loader_maps_to_cpu():
+    # #1422: a CUDA-saved checkpoint must load on a CPU-only host, so the
+    # default loader maps every storage onto the CPU.
+    try:
+        import torch
+    except ImportError:
+        print("CHECKPOINT_MAP_LOCATION_SKIP")
+        return
+    seen = {}
+    real_load = torch.load
+
+    def _spy(path, *args, **kwargs):
+        seen.update(kwargs)
+        return {"path": path}
+
+    torch.load = _spy
+    try:
+        assert ac._load_checkpoint("champ.pt") == {"path": "champ.pt"}
+    finally:
+        torch.load = real_load
+    assert seen.get("map_location") == "cpu", seen
+    print("CHECKPOINT_MAP_LOCATION_OK")
+
+
 def test_ladder_file_loading():
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "ladder.json")
@@ -1406,5 +1430,6 @@ if __name__ == "__main__":
     test_non_finite_reward_fails_closed()
     test_finite_rejects_oversized_int()
     test_finite_rejects_scalar_nonfinite_tensor()
+    test_default_checkpoint_loader_maps_to_cpu()
     test_ladder_file_loading()
     print("ALL_AGENT_COMPARE_OK")
