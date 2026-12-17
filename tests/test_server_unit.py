@@ -617,6 +617,31 @@ def config_editor_check(folder):
         srv.CONFIG_FILE = overlay
         over = {f["id"]: f for f in srv._config_payload()["files"]}
         assert over["server"]["path"] == "overlay.json", over["server"]["path"]
+        # A --config overlay layers on the default file, so a key it omits runs
+        # with the base file's value. The editor must show that value, not the
+        # code default, or the operator edits what the server is not using.
+        base = sandbox("base_values.json", "server_config.json")
+        base_data = json.loads(read_text(base))
+        base_data["economy"]["TAX_RATE"] = 0.3
+        write_text(base, json.dumps(base_data, indent=2))
+        overlay_data = json.loads(read_text(overlay))
+        del overlay_data["economy"]["TAX_RATE"]
+        write_text(overlay, json.dumps(overlay_data, indent=2))
+        real_base = srv._config_base_path
+        try:
+            srv._config_base_path = lambda fid: base if fid == "server" else None
+            over = {f["id"]: f for f in srv._config_payload()["files"]}
+            sections = {s["name"]: s for s in over["server"]["sections"]}
+            rate = {f["key"]: f for f in sections["economy"]["fields"]}["TAX_RATE"]
+            assert rate["present"] is False, rate
+            assert rate["value"] == 0.3 and rate["text"] == "0.3", rate
+            assert rate["source"] == "base", rate
+            window = {f["key"]: f for f in sections["scoring"]["fields"]}[
+                "ACTION_WINDOW"
+            ]
+            assert window["source"] == "file", window
+        finally:
+            srv._config_base_path = real_base
     finally:
         srv.CONFIG_FILE, srv._ML_CONFIG_FILE = real_srv, real_ml
 
