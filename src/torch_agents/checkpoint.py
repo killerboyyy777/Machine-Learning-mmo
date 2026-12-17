@@ -210,7 +210,10 @@ def save(agent, path=None):
         path = default_weights_path()
     import torch
 
-    tmp = str(path) + ".tmp"
+    # One temp name per writer: overlapping saves (the batch loop's four
+    # workers, the farm's checkpoint thread) would otherwise interleave their
+    # bytes in one file and leave a corrupt checkpoint behind the rename.
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         torch.save(_payload(agent), tmp)
         # A crash can make the rename durable while the file data is not, so

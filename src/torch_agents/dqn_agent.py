@@ -110,10 +110,8 @@ def load_startup_weights(agent):
     while train() adopted the best peak, and a later worse score never
     replaced the file (#2016).
     """
-    best = checkpoint.resolve_read_path(BEST_WEIGHTS)
-    loaded, from_best = checkpoint.resume(
-        agent, checkpoint.default_weights_path(), best
-    )
+    best = checkpoint.resolve_read_path(agent.best_weights)
+    loaded, from_best = checkpoint.resume(agent, agent.weights, best)
     if from_best:
         print(f"No primary checkpoint; resumed the best policy from {best}")
     return loaded
@@ -280,10 +278,17 @@ class TorchDQNAgent:
         her_social: bool = False,  # add social goals; needs a real party
         goal=None,  # explicit goal dict; paired eval shares one per seed
         device: str | None = None,  # override the cuda-if-available default
+        # Per-worker checkpoint pair. The batch loop runs four trainers in
+        # one data directory, so a shared pair made them overwrite each
+        # other's weights and best snapshot.
+        weights: str | None = None,
+        best_weights: str | None = None,
     ):
         self.name = name
         self.url = url
         self.device = torch.device(checkpoint.resolve_device(device))
+        self._weights = weights
+        self._best_weights = best_weights
 
         self.her = bool(her)
         self.her_axes = GROUP_AXES if her_social else None
@@ -394,6 +399,16 @@ class TorchDQNAgent:
 
         # Auxiliary targets and their per-episode context, shared with the farm.
         self.shaper = TransitionShaper()
+
+    @property
+    def weights(self) -> str:
+        """The checkpoint this agent resumes and saves."""
+        return self._weights or checkpoint.default_weights_path()
+
+    @property
+    def best_weights(self) -> str:
+        """The peak snapshot, beside the weights unless the caller names one."""
+        return self._best_weights or BEST_WEIGHTS
 
     def _epsilon(self) -> float:
         progress = min(1.0, self.t_step / max(1, self.epsilon_decay_steps))
@@ -836,7 +851,7 @@ class TorchDQNAgent:
         }
 
     def save_weights(self, path: str | None = None) -> None:
-        checkpoint.save(self, path)
+        checkpoint.save(self, path or self.weights)
 
     def _save_or_skip(self, path=None, label="checkpoint") -> bool:
         """Save unless a reader holds the file open, as the farm does (#2017, #2137)."""
@@ -883,7 +898,7 @@ class TorchDQNAgent:
         # peak is ahead of the primary's best_score, so seed from both or a
         # later worse score overwrites it (#1512).
         self.best_score = max(
-            self.best_score, checkpoint.read_best_score(BEST_WEIGHTS, self)
+            self.best_score, checkpoint.read_best_score(self.best_weights, self)
         )
 
         env = TextMMOEnv(self.name, url=self.url, spawn_room=self.spawn_room)
@@ -1019,9 +1034,9 @@ class TorchDQNAgent:
                     # a best between boundaries was lost, and the boundary's
                     # own (possibly worse) score could replace it (#1733).
                     self.best_score = obs["score_raw"]
-                    if self._save_or_skip(BEST_WEIGHTS, "best checkpoint"):
+                    if self._save_or_skip(self.best_weights, "best checkpoint"):
                         print(
-                            f"\nNew best score {self.best_score:.2f} -> saved {BEST_WEIGHTS}"
+                            f"\nNew best score {self.best_score:.2f} -> saved {self.best_weights}"
                         )
 
                 if self.t_step % save_every == 0:
@@ -1049,7 +1064,7 @@ class TorchDQNAgent:
                 {_ACTIONS[i]: c for i, c in enumerate(action_counts) if c},
             )
             print(
-                f"Weights saved to {checkpoint.default_weights_path()} "
+                f"Weights saved to {self.weights} "
                 "(separate from the linear trainers' ml_weights.json)"
             )
             if self.run is not None:
@@ -1160,6 +1175,16 @@ def main():
         "use safe_spread_rooms() in ml_env to pick from the safe pool",
     )
     parser.add_argument(
+        "--weights",
+        default=None,
+        help="checkpoint file to resume and save (default beside the server's data)",
+    )
+    parser.add_argument(
+        "--best-weights",
+        default=None,
+        help="peak snapshot file, written beside --weights by default",
+    )
+    parser.add_argument(
         "--her",
         action="store_true",
         default=False,
@@ -1215,6 +1240,8 @@ def main():
         spawn_room=args.spawn_room,
         her=getattr(args, "her", False),
         her_social=getattr(args, "her_social", False),
+        weights=args.weights,
+        best_weights=args.best_weights,
     )
     load_startup_weights(agent)
     if args.run_record:
@@ -1224,7 +1251,7 @@ def main():
             label=args.name,
             seed=args.seed,
             hparams=vars(args),
-            checkpoint=checkpoint.default_weights_path(),
+            checkpoint=agent.weights,
         )
         agent.run = run
         print(f"[dqn] run record: {run.run_id} ({run.path})")
