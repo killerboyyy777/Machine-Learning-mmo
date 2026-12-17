@@ -158,6 +158,39 @@ def test_linear_agent_passes_root():
     print("LINEAR_ROOT_OK")
 
 
+def test_live_config_paths_are_hashed():
+    # The server exports the config files it loaded (a --config overlay or a
+    # wheel's data-dir copies); checkpoint provenance must hash those, not the
+    # shipped template.
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = _fixture(tmp)
+        template = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+        live_server = os.path.join(tmp, "live_server_config.json")
+        with open(live_server, "w") as fh:
+            json.dump({"XP_BASE": 2}, fh)
+        live_ml = os.path.join(tmp, "live_ml_config.json")
+        with open(live_ml, "w") as fh:
+            json.dump({"gamma": 0.5}, fh)
+        saved = {
+            name: os.environ.get(name)
+            for name in ("TEXTMMO_SERVER_CONFIG", "TEXTMMO_ML_CONFIG")
+        }
+        try:
+            os.environ["TEXTMMO_SERVER_CONFIG"] = live_server
+            server_only = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            assert server_only != template
+            os.environ["TEXTMMO_ML_CONFIG"] = live_ml
+            both = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            assert both != server_only, "the ml config path was ignored"
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+    print("LIVE_CONFIG_HASH_OK")
+
+
 def test_non_dict_version_has_no_notes():
     # #1397: a foreign or hand-edited version field must not crash the notes.
     for saved in ({}, "v1", ["v1"], 7):
@@ -171,5 +204,6 @@ if __name__ == "__main__":
     test_missing_world_and_legacy_checkpoint()
     test_git_sha_uses_root_not_cwd()
     test_linear_agent_passes_root()
+    test_live_config_paths_are_hashed()
     test_non_dict_version_has_no_notes()
     print("ALL_VERSIONING_OK")

@@ -2319,12 +2319,20 @@ function cfgFieldRow(field) {
     ` value="${esc(cfgDraftValue(field))}"` +
     ` title="${esc(field.help)}"` +
     (editable ? "" : " disabled");
+  // An overlay inherits values from the file it layers on: showing them as
+  // code defaults would invite the operator to "fix" a value that is not
+  // theirs to see.
+  const sourceTag = field.present ? "" : field.source === "base"
+    ? ` <span class="tag">inherited</span>`
+    : ` <span class="tag">default ${esc(String(field.default))}</span>`;
+  const sourceText = field.present ? "overridden"
+    : field.source === "base" ? "inherited from base" : "code default";
   return `<div class="cfgrow" data-field="${esc(field.section + "." + field.key)}">` +
     `<label for="${id}" title="${esc(field.help)}">${esc(field.key)}` +
-    (field.present ? "" : ` <span class="tag">default ${esc(String(field.default))}</span>`) +
+    sourceTag +
     `</label>` +
     `<input ${attrs}>` +
-    `<span class="cfgvals">${field.present ? "overridden" : "code default"}</span>` +
+    `<span class="cfgvals">${sourceText}</span>` +
     cfgResetButton(field) +
     `</div>`;
 }

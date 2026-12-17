@@ -1,7 +1,8 @@
 """Checkpoint provenance helper, shared by all agents (#53).
 
 Reproducibility metadata embedded on every save: git SHA, config hash
-(src/server_config.json + src/ml/ml_config.json), canonical world.json hash,
+(live server_config.json + ml_config.json when the server exported them,
+else the shipped templates), canonical world.json hash,
 obs/action dims, timestamp. The world hash is a separate field so old
 checkpoints keep their config hash and are treated as world-compatible.
 Stdlib only and torch-free on purpose -- both ml_client (linear) and
@@ -27,10 +28,18 @@ except ImportError:  # flat import from trainers
 
 
 def _data_paths(root=None):
+    """The config files this process actually loaded, base first.
+
+    The running server exports its own paths (a --config overlay and a
+    wheel's data-dir copies are invisible from the package tree), and its
+    children inherit them. Without them, fall back to the shipped files.
+    """
     root = root or asset_root()
     return (
-        os.path.join(root, "server_config.json"),
-        os.path.join(root, "ml", "ml_config.json"),
+        os.environ.get("TEXTMMO_SERVER_CONFIG")
+        or os.path.join(root, "server_config.json"),
+        os.environ.get("TEXTMMO_ML_CONFIG")
+        or os.path.join(root, "ml", "ml_config.json"),
         os.path.join(root, "world.json"),
     )
 

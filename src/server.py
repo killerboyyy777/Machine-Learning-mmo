@@ -20346,6 +20346,24 @@ def _config_read(path):
     return data, ""
 
 
+def _config_base_path(file_id):
+    """The file a --config overlay layers on, or None without an overlay.
+
+    CONFIG_FILE is reassigned by --config after the default file was already
+    applied, so this process runs with both files' values. The editor has to
+    show that same layering; writes still go to the overlay alone.
+    """
+    if file_id != "server":
+        return None
+    base = _config_file("server_config.json")
+    current = _config_path(file_id)
+    if os.path.normcase(os.path.abspath(base)) == os.path.normcase(
+        os.path.abspath(current)
+    ):
+        return None
+    return base
+
+
 def _config_payload():
     """Editor schema + current values for every field of both config files.
 
@@ -20366,16 +20384,29 @@ def _config_payload():
     for file_id in ("server", "ml"):
         meta = config_schema.FILES[file_id]
         data, error = _config_read(_config_path(file_id))
+        base_path = _config_base_path(file_id)
+        inherited = {}
+        if base_path is not None:
+            base_data, _base_error = _config_read(base_path)
+            if isinstance(base_data, dict):
+                inherited = base_data
         sections = []
         for section, keys in config_schema.sections(file_id):
             body = data.get(section) if isinstance(data, dict) else None
             body = body if isinstance(body, dict) else {}
+            base_body = inherited.get(section)
+            base_body = base_body if isinstance(base_body, dict) else {}
             fields = []
             for key in keys:
                 spec = config_schema.field_spec(file_id, section, key)
                 default = _config_default(file_id, key)
                 present = key in body
-                value = body.get(key, default)
+                if present:
+                    value, source = body[key], "file"
+                elif key in base_body:
+                    value, source = base_body[key], "base"
+                else:
+                    value, source = default, "default"
                 try:
                     text = (
                         config_schema.format_value(spec, value)
@@ -20398,6 +20429,9 @@ def _config_payload():
                         "value": value,
                         "text": text,
                         "present": present,
+                        # Where the shown value comes from: this file, the
+                        # base --config layers on, or the code default.
+                        "source": source,
                     }
                 )
             sections.append({"name": section, "fields": fields})
@@ -23055,6 +23089,10 @@ if __name__ == "__main__":
         except ValueError as e:
             print(f"Could not start server: {e}")
             raise SystemExit(2) from None
+    # Children inherit these, so their checkpoint provenance hashes the
+    # files this process actually loaded, including a --config overlay.
+    os.environ["TEXTMMO_SERVER_CONFIG"] = abspath(CONFIG_FILE)
+    os.environ["TEXTMMO_ML_CONFIG"] = abspath(_ML_CONFIG_FILE)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
