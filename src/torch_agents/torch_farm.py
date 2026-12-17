@@ -98,6 +98,7 @@ class TorchFarm:
             )
         )
         self.step_limit = self.dist.step_budget(args.steps)
+        self._agree_launch()
         self.stop = asyncio.Event()
         self.steps = 0
         self.last_save_step = -1
@@ -178,6 +179,28 @@ class TorchFarm:
         if limit is None:
             return None if self.args.steps <= 0 else self.args.steps
         return limit
+
+    def _agree_launch(self):
+        """Adopt rank 0's launch digest, or refuse to run misconfigured ranks.
+
+        --steps is divided locally, so ranks launched with different values
+        stop reserving at different points and one blocks in the next
+        collective forever. her widens the policy and the backend decides
+        where scalar collectives live, so both travel in the same digest.
+        """
+        local = (
+            self.step_limit,
+            bool(getattr(self.args, "her", False)),
+            self.dist.config.backend,
+        )
+        agreed = self.dist.broadcast_launch(local)
+        if agreed != local:
+            raise RuntimeError(
+                f"torchrun ranks disagree on the launch: rank 0 has {agreed}, "
+                f"this rank has {local}. Relaunch every rank with the same "
+                f"--steps, --her and --dist-backend."
+            )
+        self.step_limit = agreed[0]
 
     def _apply_best(self, reduced):
         if reduced is not None and reduced > self.last_best_score:
@@ -401,121 +424,134 @@ class Runner:
             if not await self._reset_or_stop():
                 return
             while self.farm.reserve_step():
-                epsilon = self.farm.agent._epsilon()
-                if getattr(self.farm.args, "her", False):
-                    self.farm.agent.set_goal(self.goal)
-                action_index = self.farm.agent.act(
-                    self.features, epsilon, self.env.valid_action_mask()
-                )
                 try:
-                    next_obs, reward, done, info = await self.env.step(action_index)
-                except CONNECTION_ERRORS as e:
-                    # Reached when the socket dies between actions in a way
-                    # step() did not absorb: a refused write, a connect that
-                    # timed out, or a send on the None socket a failed
-                    # reconnect left behind. A clean server restart or kick
-                    # arrives as ConnectionClosed, which step() turns into
-                    # done=True, so the reset below handles that case.
-                    # Store nothing either way: a dead connection has no
-                    # honest next_state.
-                    self.last_error = f"step lost the connection: {e}"
-                    print(
-                        f"[torch-farm] {self.name}: {self.last_error}; "
-                        f"reconnecting",
-                        flush=True,
+                    epsilon = self.farm.agent._epsilon()
+                    if getattr(self.farm.args, "her", False):
+                        self.farm.agent.set_goal(self.goal)
+                    action_index = self.farm.agent.act(
+                        self.features, epsilon, self.env.valid_action_mask()
                     )
-                    # A lost step still owes one collective. Skipping it would
-                    # pair this rank's next gradient with a peer's current one.
-                    self.farm.agent.sync_gradients()
-                    if not await self._reset_or_stop():
-                        return
-                    continue
-                next_features = flatten_obs(next_obs)
-                next_mask = self.env.valid_action_mask()
-                targets = self.shaper.shape(
-                    self.farm.agent, next_obs, next_features, info
-                )
-
-                next_achieved = self.achieved
-                train_reward = reward
-                if getattr(self.farm.args, "her", False):
-                    next_achieved = add_vectors(
-                        self.achieved, flows_vector(info.get("reward_vector"))
-                    )
-                    train_reward = sparse_reward(next_achieved, self.goal_vec)
-                transition = {
-                    "state": self.features,
-                    "action": action_index,
-                    "reward": train_reward,
-                    "next_state": next_features,
-                    "next_mask": next_mask,
-                    "done": done,
-                    "gold_delta": targets.gold_delta,
-                    "loot_delta": targets.loot_delta,
-                    "market_pnl": targets.market_pnl,
-                    "quest_reward": targets.quest_reward,
-                    "quest_intrinsic": targets.quest_intrinsic,
-                    "rnd_bonus": targets.rnd_bonus,
-                }
-                if getattr(self.farm.args, "her", False):
-                    transition.update(
-                        goal=list(self.goal_vec),
-                        achieved=list(self.achieved),
-                        next_achieved=list(next_achieved),
-                        score_reward=reward,
-                        episode=self.episode,
-                        step=self.step_in_episode,
-                    )
-                self.farm.agent.store(transition)
-                self.achieved = next_achieved
-                self.step_in_episode += 1
-                self.farm.agent.t_step += 1
-                # learn() self-gates on minibatch fill (#222).
-                self.farm.agent.learn()
-
-                self.features = next_features
-                self.obs = next_obs
-                self.score = next_obs["score_raw"]
-                self.steps += 1
-                if self.score > self.farm.last_best_score:
-                    if _dist(self.farm).config.is_distributed:
-                        self.farm.pending_best = max(self.farm.pending_best, self.score)
-                    else:
-                        # Snapshot immediately so the saved best never lags
-                        # the achieving step (#327): the boundary checkpoint
-                        # would otherwise write (possibly degraded) later
-                        # weights under this peak's score metadata.
-                        self.farm.last_best_score = self.score
-                        self.farm.agent.best_score = self.score
-                        if _dist(self.farm).should_write_checkpoints:
-                            try:
-                                self.farm.agent.save_weights(
-                                    self.farm.args.best_weights
-                                )
-                            except PermissionError as e:
-                                # A reader holds the file open on Windows. The
-                                # primary checkpoint still carries this state
-                                # at the next boundary, so keep training
-                                # (#2017).
-                                print(
-                                    f"[torch-farm] {self.name}: best checkpoint "
-                                    f"skipped: {e}",
-                                    flush=True,
-                                )
-                try:
-                    await self.farm.checkpoint()
-                except PermissionError as e:
-                    # Same open-reader race for the boundary save. The weights
-                    # on disk are the last good ones, so skip this boundary
-                    # and keep the runners alive (#2017).
-                    print(
-                        f"[torch-farm] {self.name}: checkpoint skipped: {e}",
-                        flush=True,
+                    try:
+                        next_obs, reward, done, info = await self.env.step(action_index)
+                    except CONNECTION_ERRORS as e:
+                        # Reached when the socket dies between actions in a way
+                        # step() did not absorb: a refused write, a connect that
+                        # timed out, or a send on the None socket a failed
+                        # reconnect left behind. A clean server restart or kick
+                        # arrives as ConnectionClosed, which step() turns into
+                        # done=True, so the reset below handles that case.
+                        # Store nothing either way: a dead connection has no
+                        # honest next_state.
+                        self.last_error = f"step lost the connection: {e}"
+                        print(
+                            f"[torch-farm] {self.name}: {self.last_error}; "
+                            f"reconnecting",
+                            flush=True,
+                        )
+                        # A lost step still owes one collective. Skipping it would
+                        # pair this rank's next gradient with a peer's current one.
+                        self.farm.agent.sync_gradients()
+                        if not await self._reset_or_stop():
+                            return
+                        continue
+                    next_features = flatten_obs(next_obs)
+                    next_mask = self.env.valid_action_mask()
+                    targets = self.shaper.shape(
+                        self.farm.agent, next_obs, next_features, info
                     )
 
-                if done:
-                    if not await self._reset_or_stop():
-                        return
+                    next_achieved = self.achieved
+                    train_reward = reward
+                    if getattr(self.farm.args, "her", False):
+                        next_achieved = add_vectors(
+                            self.achieved, flows_vector(info.get("reward_vector"))
+                        )
+                        train_reward = sparse_reward(next_achieved, self.goal_vec)
+                    transition = {
+                        "state": self.features,
+                        "action": action_index,
+                        "reward": train_reward,
+                        "next_state": next_features,
+                        "next_mask": next_mask,
+                        "done": done,
+                        "gold_delta": targets.gold_delta,
+                        "loot_delta": targets.loot_delta,
+                        "market_pnl": targets.market_pnl,
+                        "quest_reward": targets.quest_reward,
+                        "quest_intrinsic": targets.quest_intrinsic,
+                        "rnd_bonus": targets.rnd_bonus,
+                    }
+                    if getattr(self.farm.args, "her", False):
+                        transition.update(
+                            goal=list(self.goal_vec),
+                            achieved=list(self.achieved),
+                            next_achieved=list(next_achieved),
+                            score_reward=reward,
+                            episode=self.episode,
+                            step=self.step_in_episode,
+                        )
+                    self.farm.agent.store(transition)
+                    self.achieved = next_achieved
+                    self.step_in_episode += 1
+                    self.farm.agent.t_step += 1
+                    # learn() self-gates on minibatch fill (#222).
+                    self.farm.agent.learn()
+
+                    self.features = next_features
+                    self.obs = next_obs
+                    self.score = next_obs["score_raw"]
+                    self.steps += 1
+                    if self.score > self.farm.last_best_score:
+                        if _dist(self.farm).config.is_distributed:
+                            self.farm.pending_best = max(
+                                self.farm.pending_best, self.score
+                            )
+                        else:
+                            # Snapshot immediately so the saved best never lags
+                            # the achieving step (#327): the boundary checkpoint
+                            # would otherwise write (possibly degraded) later
+                            # weights under this peak's score metadata.
+                            self.farm.last_best_score = self.score
+                            self.farm.agent.best_score = self.score
+                            if _dist(self.farm).should_write_checkpoints:
+                                try:
+                                    self.farm.agent.save_weights(
+                                        self.farm.args.best_weights
+                                    )
+                                except PermissionError as e:
+                                    # A reader holds the file open on Windows. The
+                                    # primary checkpoint still carries this state
+                                    # at the next boundary, so keep training
+                                    # (#2017).
+                                    print(
+                                        f"[torch-farm] {self.name}: best checkpoint "
+                                        f"skipped: {e}",
+                                        flush=True,
+                                    )
+                    try:
+                        await self.farm.checkpoint()
+                    except PermissionError as e:
+                        # Same open-reader race for the boundary save. The weights
+                        # on disk are the last good ones, so skip this boundary
+                        # and keep the runners alive (#2017).
+                        print(
+                            f"[torch-farm] {self.name}: checkpoint skipped: {e}",
+                            flush=True,
+                        )
+
+                    if done:
+                        if not await self._reset_or_stop():
+                            return
+                finally:
+                    # A reserved step that never synced (an exception or a
+                    # cancel before learn) still owes its collective, or the
+                    # ranks drift and the final collectives deadlock.
+                    step_sync = getattr(self.farm, "sync", None)
+                    if (
+                        step_sync is not None
+                        and step_sync.collectives < step_sync.steps
+                    ):
+                        self.farm.agent.sync_gradients()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -619,7 +655,8 @@ async def main_async(args):
             # Write the local checkpoint before any final collective: if a
             # peer already left the group the flush can block, but the
             # weights are on disk (#1419). The best/RND reduces run only
-            # after a clean, aligned exit.
+            # after one go/no-go all-reduce: a rank that decides from its
+            # local alignment alone can enter them while a peer skips.
             step_sync = getattr(farm, "sync", None)
             if step_sync is None:
                 farm.flush_pending_best()
@@ -627,7 +664,7 @@ async def main_async(args):
             else:
                 await farm.checkpoint(force=True, collective=False)
                 clean = not any(isinstance(result, BaseException) for result in results)
-                if clean and step_sync.aligned():
+                if step_sync.agreed(clean and step_sync.aligned()):
                     farm.flush_pending_best()
                     await farm.checkpoint(force=True)
         except Exception as e:
