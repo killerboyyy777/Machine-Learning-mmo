@@ -62,6 +62,7 @@ jobs:
       - run: python tests/test_server_unit.py
       - run: python tests/test_command_descriptor.py
       - run: python tests/test_craft_economy.py
+      - run: python tests/test_conservation_ledger.py
       - run: python tests/test_tannery_fighter_material.py
       - run: python tests/test_bank_purse.py
       - run: python tests/test_bank_live.py

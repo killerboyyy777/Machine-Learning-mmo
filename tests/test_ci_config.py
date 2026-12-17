@@ -49,6 +49,7 @@ WORKFLOWS = (
     "label.yml",
     "automerge.yml",
     "docs.yml",
+    "windows.yml",
 )
 
 LYCHEE_PIN = "lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8"
@@ -822,7 +823,8 @@ def test_release_version_guard():
     text = _workflow("release.yml")
     guard = 'python scripts/check_release_version.py --tag "$GITHUB_REF_NAME"'
     assert text.count(guard) == 2, text.count(guard)
-    assert text.rindex(guard) < text.index("python -m build")
+    build_dist = text.split("  build-dist:", 1)[1].split("  publish-pypi:", 1)[0]
+    assert build_dist.index(guard) < build_dist.index("python -m build")
     assert "id-token: write" in text
     assert "uses: " + PYPI_PIN + " # release/v1" in text
     assert "pypa/gh-action-pypi-publish@release/v1" not in text
@@ -904,12 +906,19 @@ def test_release_preflight_gates_publications(root=None):
         "tests",
         "bundle",
         "release",
+        "build-dist",
         "publish-versioned",
         "publish-pypi",
     }
     assert set(graph) == expected, (sorted(graph), sorted(expected))
 
-    publications = ("bundle", "release", "publish-versioned", "publish-pypi")
+    publications = (
+        "bundle",
+        "release",
+        "build-dist",
+        "publish-versioned",
+        "publish-pypi",
+    )
     for job in publications:
         assert "preflight" in graph[job], (job, sorted(graph[job]))
 
@@ -939,28 +948,37 @@ def test_release_preflight_gates_publications(root=None):
     assert "timeout-minutes: 5" in preflight["body"], preflight["body"]
     assert 'tags: ["v*"]' in text and "branches:" not in text
 
-    pypi_steps = [line for step in jobs["publish-pypi"]["steps"] for line in step]
-    assert guard in pypi_steps, "publish-pypi lost its defensive check"
+    build_steps = [line for step in jobs["build-dist"]["steps"] for line in step]
+    assert guard in build_steps, "build-dist lost its defensive check"
     build_at = next(
         index
-        for index, line in enumerate(pypi_steps)
+        for index, line in enumerate(build_steps)
         if line.startswith("python -m build")
     )
-    assert pypi_steps.index(guard) < build_at
+    assert build_steps.index(guard) < build_at
+
+    pypi_steps = [line for step in jobs["publish-pypi"]["steps"] for line in step]
+    assert guard not in pypi_steps, "the publishing job still runs repository code"
+    assert not any(line.startswith("uses: actions/checkout@") for line in pypi_steps)
+    assert not any(line.startswith("python -m build") for line in pypi_steps)
+    assert any(
+        line.startswith("uses: actions/download-artifact@") for line in pypi_steps
+    ), "publish-pypi does not consume the built artifact"
 
     # #1697: PyPI files are immutable, so a failed bundle must not consume
     # the version. Publishing waits for the release job, which waits for the
     # bundle matrix.
     assert "release" in graph["publish-pypi"], graph["publish-pypi"]
+    assert "build-dist" in graph["publish-pypi"], graph["publish-pypi"]
     assert "bundle" in graph["release"], graph["release"]
 
-    # #1698: the publishing job builds with the same pinned toolchain the
-    # offline wheel smoke uses, not a fresh resolution.
-    pypi = text.split("  publish-pypi:", 1)[1]
-    install = re.search(r"pip install ([^\n]*)", pypi).group(1)
+    # #1698: the build uses the same pinned toolchain the offline wheel smoke
+    # uses, not a fresh resolution.
+    build_dist = text.split("  build-dist:", 1)[1].split("  publish-pypi:", 1)[0]
+    install = re.search(r"pip install ([^\n]*)", build_dist).group(1)
     for pin in ("build==1.6.1", "setuptools==78.1.0", "twine=="):
         assert pin in install, (pin, install)
-    assert "python -m build --no-isolation" in pypi, "backend still resolved fresh"
+    assert "python -m build --no-isolation" in build_dist, "backend resolved fresh"
     print("RELEASE_PREFLIGHT_GRAPH_OK")
 
 
@@ -1231,6 +1249,21 @@ def test_automerge_uses_a_public_repo_trigger():
     print("AUTOMERGE_TRIGGER_OK")
 
 
+def test_windows_subset_runs_the_platform_suites():
+    """Windows bundles ship, so the platform gets at least an advisory run."""
+    text = _workflow("windows.yml")
+    assert "runs-on: windows-latest" in text
+    for script in (
+        "test_server_unit.py",
+        "test_data_dir.py",
+        "test_durable_state.py",
+        "test_durable_matrix.py",
+        "test_escrow_persistence.py",
+    ):
+        assert f"python tests/{script}" in text, script
+    print("WINDOWS_SUBSET_OK")
+
+
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
@@ -1265,4 +1298,5 @@ if __name__ == "__main__":
     test_bundle_ships_license()
     test_required_checks_match_job_names()
     test_protection_script_resolves_ruleset()
+    test_windows_subset_runs_the_platform_suites()
     print("CI_CONFIG_OK")

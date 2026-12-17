@@ -1369,22 +1369,75 @@ def _telemetry(samples):
     }
 
 
-def _ledger(samples):
-    """Craft input ledger deltas from the gm_tables craft block.
+def _ledger_window(rows, kind):
+    """Conservation drift of one kind over the sampled window.
 
-    Counters are process-lifetime and reset on restart, so the base is the
-    last sample after a reset, the way the bank measurement segments. The
-    in-flight gauge comes from durable jobs, so its delta accounts for escrow
-    that outlives a restart. Returns {} when no pair of samples carries the
-    block: an absent ledger stays a skip, never a pass.
+    Each row is a gm_tables ledger block: created, consumed and destroyed are
+    process-lifetime counters, held is a gauge read from the live stores. A
+    counter drop means a restart or rebase, so only the segment after the
+    last one is scored. None when fewer than two usable samples exist.
+    """
+    series = []
+    for row in rows:
+        block = row.get(kind)
+        if not isinstance(block, dict):
+            continue
+        values = {}
+        for key in ("created", "consumed", "destroyed", "held"):
+            value = _num(block.get(key))
+            if value is None:
+                break
+            values[key] = value
+        if len(values) == 4:
+            values["rebases"] = int(_num(row.get("rebases")) or 0)
+            series.append(values)
+    if len(series) < 2:
+        return None
+    base = series[0]
+    for previous, current in pairwise(series):
+        # A rebase (restart or reload) resets the counters, so only the
+        # segment after it is scored. The counter drop is the fallback for a
+        # server that predates the rebase count.
+        if current["rebases"] > previous["rebases"] or any(
+            current[key] < previous[key] for key in ("created", "consumed", "destroyed")
+        ):
+            base = current
+    end = series[-1]
+    return round(
+        (end["created"] - base["created"])
+        - (end["consumed"] - base["consumed"])
+        - (end["destroyed"] - base["destroyed"])
+        - (end["held"] - base["held"]),
+        6,
+    )
+
+
+def _ledger(samples):
+    """Ledger deltas from the gm_tables blocks.
+
+    The craft block feeds the craft identity; the item/gold block feeds the
+    two conservation bands. Counters are process-lifetime and reset on
+    restart, so each measurement segments at the last reset, the way the bank
+    measurement does. Returns {} when no pair of samples carries the block:
+    an absent ledger stays a skip, never a pass.
     """
     rows = []
+    full_rows = []
     for sample in samples:
-        block = (sample.get("tables") or {}).get("craft")
+        tables = sample.get("tables") or {}
+        block = tables.get("craft")
         if isinstance(block, dict) and block:
             rows.append(block)
+        ledger = tables.get("ledger")
+        if isinstance(ledger, dict) and ledger:
+            full_rows.append(ledger)
+    result = {}
+    for kind in ("items", "gold"):
+        drift = _ledger_window(full_rows, kind)
+        if drift is not None:
+            result[f"{kind}_drift"] = drift
     if len(rows) < 2:
-        return {}
+        return result
     counters = ("taken", "completed", "burned", "refunded", "negative_inventory")
     base = rows[0]
     for previous, current in pairwise(rows):
@@ -1414,17 +1467,20 @@ def _ledger(samples):
         return {}
     in_flight_start = int(base["in_flight"])
     in_flight = int(end["in_flight"]) - in_flight_start
-    return {
-        "craft_input_loss": taken - completed - burned - refunded - in_flight,
-        # Escrow carried into the window may legitimately come back, so the
-        # excess is measured against what this window could refund. That can
-        # mask an over-refund of the same size while carried escrow is in
-        # flight; the input-loss term still catches the mismatch.
-        "craft_refund_excess": max(0, refunded - taken - in_flight_start),
-        "negative_inventory": overdraw,
-        "craft_refunded_total": refunded,
-        "craft_escrowed_total": taken,
-    }
+    result.update(
+        {
+            "craft_input_loss": taken - completed - burned - refunded - in_flight,
+            # Escrow carried into the window may legitimately come back, so the
+            # excess is measured against what this window could refund. That can
+            # mask an over-refund of the same size while carried escrow is in
+            # flight; the input-loss term still catches the mismatch.
+            "craft_refund_excess": max(0, refunded - taken - in_flight_start),
+            "negative_inventory": overdraw,
+            "craft_refunded_total": refunded,
+            "craft_escrowed_total": taken,
+        }
+    )
+    return result
 
 
 def _bank_measurement(rows):
@@ -1553,8 +1609,8 @@ def derive(samples, ledger=None, telemetry=None):
     ``samples`` are ``{"t", "state", "tables", "alive", "episodes"}`` rows
     produced by :func:`collect` (or a stored measurement file); a row sampled
     after the run was torn down may also carry ``"closing": True``.
-    ``ledger`` and ``telemetry`` are optional blocks from a future server
-    probe; when absent, the checks that need them are skipped, never passed.
+    ``ledger`` and ``telemetry`` come from the server probe's gm_tables blocks;
+    when absent, the checks that need them are skipped, never passed.
     """
     samples = sorted(
         (s for s in samples if _num(s.get("t")) is not None), key=lambda s: s["t"]

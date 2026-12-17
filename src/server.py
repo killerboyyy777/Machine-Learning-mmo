@@ -1859,7 +1859,9 @@ def _ground_value_to_floor(room_id, iid):
         value = max(0, int(ITEM_DEFS.get(iid, {}).get("value", 0) or 0))
     except (TypeError, ValueError, OverflowError):
         value = 0
+    _item_destroyed(1, "ground_expired")
     if value:
+        _gold_created(value, "ground_value")
         _add_floor_gold(room_id, value)
 
 
@@ -7913,6 +7915,7 @@ async def _dronelang_exec_action(owner, rec, action, now):
                 )
                 qty = min(qty, _inventory_cap(owner) - _inventory_units(owner))
                 owner.inventory.extend([node["item"]] * qty)
+                _item_created(qty, "gather")
                 _credit_gathered(owner.name, node["item"], qty)
                 await send(
                     owner,
@@ -8639,6 +8642,7 @@ async def respawn_player(player):
         del DEATH_LOG[:-DEATH_LOG_CAP]
     dropped, lost = _death_gold_split(player.gold)
     player.gold -= dropped + lost
+    _gold_destroyed(lost, "death")
     # Credit the floor pile next to the debit, before any await: a crash
     # between here and the old credit site vaporized `dropped` (neither on
     # the player nor on the floor).
@@ -8793,6 +8797,7 @@ def _treasury_credit(amount):
         tax_treasury = round(tax_treasury + banked, 2)
     if sunk:
         tax_sunk_lifetime = round(tax_sunk_lifetime + sunk, 2)
+        _gold_destroyed(sunk, "treasury_sink")
     return sunk
 
 
@@ -8823,6 +8828,7 @@ def _treasury_refund(amount):
         tax_treasury = round(tax_treasury + banked, 2)
     if sunk:
         tax_sunk_lifetime = round(tax_sunk_lifetime + sunk, 2)
+        _gold_destroyed(sunk, "treasury_sink")
 
 
 def bank_interest_amount(balance):
@@ -8937,6 +8943,8 @@ async def tick_bank_interest(now=None, force=False):
         if paid <= 0:
             continue
         entry["gold_bank"] = balance + paid
+        if BANK_INTEREST_SOURCE != 0:
+            _gold_created(paid, "bank_interest")
         entry["bank_interest_ts"] = now
         _bank_interest_paid += paid
         if BANK_INTEREST_SOURCE == 0:
@@ -8994,12 +9002,20 @@ def _auto_create_party(player):
 
 def _delete_party(party):
     if party.dungeon_id and party.dungeon_id in dungeons:
+        dungeon = dungeons[party.dungeon_id]
+        floors = getattr(dungeon, "floors", None)
+        if isinstance(floors, dict):
+            for floor in floors.values():
+                items = getattr(floor, "items", None)
+                if items:
+                    _item_destroyed(len(items), "dungeon_reset")
         del dungeons[party.dungeon_id]
         # Instance gold piles die with their dungeon: room ids look like
         # d_<id>_f<floor>, and without this the keys (and phantom gold)
         # outlive the instance forever.
         prefix = f"d_{party.dungeon_id}_f"
         for rid in [rid for rid in room_gold if rid.startswith(prefix)]:
+            _gold_destroyed(room_gold[rid], "dungeon_reset")
             del room_gold[rid]
         for rid in [rid for rid in ground_gathered if rid.startswith(prefix)]:
             del ground_gathered[rid]
@@ -9384,6 +9400,7 @@ async def cmd_login(player, msg):
         # characters keep whatever they hold. TTL-evicted entries re-grant
         # on return -- a ~10g/week welcome-back stipend at most.
         player.gold += STARTING_GOLD
+        _gold_created(STARTING_GOLD, "starting")
         entry["starting_purse_claimed"] = True
         mark_scores_dirty()
         await send(
@@ -9631,6 +9648,7 @@ async def cmd_attack(player, msg):
             return
         best = max(family, key=lambda iid: AMMO_BONUS.get(iid, 0))
         player.inventory.remove(best)
+        _item_destroyed(1, "ammo")
         _spend_gathered(player, best)
         ammo_bonus = AMMO_BONUS.get(best, 0)
         effect = ITEM_DEFS.get(best, {}).get("ammo_effect") or {}
@@ -9700,6 +9718,7 @@ async def cmd_attack(player, msg):
         _note_acquisition("boss", attempts=1, earned=companion_loot)
         for loot_id in loot:
             _add_ground(player.room, loot_id)
+            _item_created(1, "loot")
         contributors = npc["contributors"]
         # Quest-NPC kills pay no gold, ever (unreachable via player attacks
         # since #193 immunity, but the invariant holds regardless).
@@ -9780,6 +9799,7 @@ async def cmd_attack(player, msg):
             for p in players_by_name.get(cname, ()):
                 if p.logged_in and p.room == player.room:
                     p.gold += share_each
+                    _gold_created(share_each, "mob")
                     await send(p, stats_view(p))
         if str(npc["id"]).startswith("boss_"):
             npcs.pop(npc["id"], None)
@@ -9990,6 +10010,7 @@ async def cmd_gather(player, msg):
     # remaining space (a full pack already refused above, so >= 1 fits).
     quantity = min(quantity, _inventory_room(player))
     player.inventory.extend([node["item"]] * quantity)
+    _item_created(quantity, "gather")
     _credit_gathered(player.name, node["item"], quantity)
     item_name = _iname(node["item"])
     await send(
@@ -10046,6 +10067,7 @@ async def cmd_use(player, msg):
         )
         return
     player.inventory.remove(iid)
+    _item_destroyed(1, "use")
     _spend_gathered(player, iid)
     if heal > 0:
         # The sheep blessing is a fraction; HP is an int everywhere else.
@@ -10107,6 +10129,7 @@ async def cmd_rest(player, msg):
         )
         return
     player.gold -= REST_COST
+    _gold_destroyed(REST_COST, "rest")
     player.hp = min(player.max_hp, player.hp + 5)
     await send(
         player,
@@ -10146,6 +10169,7 @@ async def cmd_heal(player, msg):
         )
         return
     player.gold -= HEAL_COST
+    _gold_destroyed(HEAL_COST, "heal")
     player.hp = player.max_hp
     await send(
         player,
@@ -10282,7 +10306,9 @@ async def cmd_buy(player, msg):
         await send(player, {"type": "error", "text": _pack_full_error()})
         return
     player.gold -= price
+    _gold_destroyed(price, "shop")
     player.inventory.append(iid)
+    _item_created(1, "shop")
     if iid in COMPANION_ITEMS:
         _note_acquisition("shop", earned=True)
     await send(
@@ -10333,6 +10359,7 @@ async def cmd_sell(player, msg):
     gathered = int(credits.get(iid, 0) or 0) > 0 and held > 0
     value = merchant_sell_value(iid, gathered)
     player.inventory.remove(iid)
+    _item_destroyed(1, "shop")
     _spend_gathered(player, iid)
     if player.equipped == iid and iid not in player.inventory:
         player.equipped = None
@@ -10341,6 +10368,7 @@ async def cmd_sell(player, msg):
     if player.offhand == iid and iid not in player.inventory:
         player.offhand = None
     player.gold += value
+    _gold_created(value, "shop")
     await send(
         player, {"type": "message", "text": f"You sell {_iname(iid)} for {value} gold."}
     )
@@ -10561,7 +10589,8 @@ async def _record_craft_completion(
 ):
     global craft_feed_seq
     entry = entry or get_score_entry(name)
-    CRAFT_LEDGER["completed"] += sum(int(qty) for qty in (inputs or {}).values())
+    units = sum(int(qty) for qty in (inputs or {}).values())
+    CRAFT_LEDGER["completed"] += units
     tier_num = _craft_tier(tier)
     input_value = _craft_input_value(inputs)
     output_value = _craft_output_value(result, output_qty)
@@ -10649,12 +10678,25 @@ async def _finish_craft_job(entry, job, now):
     name = entry.get("display_name") or ""
     result = job.get("result")
     if not name or not result:
+        # The caller already dropped the job, so its escrowed inputs leave the
+        # world here; without this they would vanish uncounted.
+        _item_consumed(
+            sum(int(q or 0) for q in (job.get("inputs") or {}).values()),
+            "craft_corrupt",
+        )
         return False
     job_id = job.get("id")
     output_qty = (
         _finite_int(job.get("output_qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS) or 1
     )
     output_text = _craft_output_text(result, output_qty)
+    # The job already left craft_jobs, so this exchange is the whole held
+    # change: escrowed inputs out, output in. Both notes stay before the
+    # first await, or a snapshot taken mid-send would see half of it.
+    _item_consumed(
+        sum(int(q or 0) for q in (job.get("inputs") or {}).values()), "craft"
+    )
+    _item_created(output_qty, "craft")
     player = _online_player(name)
     room = _inventory_room(player) if player is not None else 0
     delivered = min(output_qty, room)
@@ -10713,10 +10755,13 @@ async def _deliver_craft_pending(player, entry=None):
         return 0
     remaining = []
     messages = []
+    hints = []
     delivered = 0
     changed = False
     for item in pending:
         if not isinstance(item, dict) or not item.get("result"):
+            if isinstance(item, dict):
+                _item_destroyed(_ledger_int(item.get("qty")), "craft_corrupt")
             changed = True
             continue
         room = _inventory_room(player)
@@ -10732,8 +10777,10 @@ async def _deliver_craft_pending(player, entry=None):
         if credit:
             _credit_gathered(player.name, item["result"], credit)
         # A charm crafted before acceptance reaches the pack only here, so the
-        # hint must run on delivery or turn-in stays soft-locked (#938).
-        await _craft_quest_hint(entry, item["result"], player)
+        # hint must run on delivery or turn-in stays soft-locked (#938). It is
+        # deferred past the craft_pending assignment: a send can suspend, and
+        # the delivered units must not be held twice meanwhile.
+        hints.append((entry, item["result"], player))
         output_text = _craft_output_text(item["result"], taken)
         job_id = item.get("id")
         if item.get("kind") == "refund":
@@ -10754,6 +10801,8 @@ async def _deliver_craft_pending(player, entry=None):
     entry["craft_pending"] = remaining
     if changed:
         mark_scores_dirty()
+    for hint_entry, hint_result, hint_player in hints:
+        await _craft_quest_hint(hint_entry, hint_result, hint_player)
     for message in messages:
         await send(player, message)
     return delivered
@@ -10943,6 +10992,7 @@ async def _cmd_craft_cancel(player, msg):
         refund = (qty * ticks_left) // total
         CRAFT_LEDGER["refunded"] += refund
         CRAFT_LEDGER["burned"] += qty - refund
+        _item_consumed(qty - refund, "craft")
         if not refund:
             continue
         gathered = min(int(gathered_inputs.get(iid, 0) or 0), refund)
@@ -11030,8 +11080,10 @@ async def cmd_craft(player, msg):
         )
         return
     gathered_inputs = _take_craft_inputs(player, recipe["inputs"])
+    _item_consumed(sum(int(qty) for qty in recipe["inputs"].values()), "craft")
     result = recipe["result"]
     output_qty = _craft_output_qty(recipe)
+    _item_created(output_qty, "craft")
     entry = get_score_entry(player.name)
     # Same rule as the job path (#501): never push the pack past the cap;
     # whatever does not fit waits for craft collect.
@@ -13719,7 +13771,7 @@ async def _claim_refuse(player, text):
 
 
 async def _claim_send(player, msg):
-    global CLAIM_SEQ, tax_treasury, tax_collected_lifetime, tax_sunk_lifetime
+    global CLAIM_SEQ
     record = _guild_for_member(player.name)
     if record is None:
         await _claim_refuse(player, CLAIM_NO_GUILD)
@@ -13771,11 +13823,9 @@ async def _claim_send(player, msg):
         await _claim_refuse(player, f"You need {cost} gold to send a claim.")
         return
     gold_before = player.gold
-    treasury_before = (tax_treasury, tax_collected_lifetime, tax_sunk_lifetime)
     seq_before = CLAIM_SEQ
     rows_before = list(CLAIM_ROWS)
     player.gold -= cost
-    _treasury_credit(cost)
     mark_scores_dirty()
     CLAIM_SEQ += 1
     row = {
@@ -13795,11 +13845,13 @@ async def _claim_send(player, msg):
         del CLAIM_ROWS[: len(CLAIM_ROWS) - CLAIM_MAX_ENTRIES]
     if not save_claims():
         player.gold = gold_before
-        tax_treasury, tax_collected_lifetime, tax_sunk_lifetime = treasury_before
         CLAIM_SEQ = seq_before
         CLAIM_ROWS[:] = rows_before
         await _claim_refuse(player, "The claim could not be saved; try again.")
         return
+    # The fee enters the treasury only once the claim is durable: recording the
+    # sink before a save that can fail left permanent drift on the rollback.
+    _treasury_credit(cost)
     await send(
         player,
         {
@@ -14475,6 +14527,7 @@ async def _freight_deliver(player, msg):
     if rec.get("poster_kind") == "station":
         # Stock the station already held, moved between two stations: the goods
         # land on this floor and only the fee was ever minted.
+        _gold_created(int(rec.get("fee") or 0), "freight_station")
         # Keep the key: normalize drops rows with no items list after a reload.
         goods = rec.pop("items", [])
         rec["items"] = []
@@ -15058,6 +15111,7 @@ async def cmd_companion(player, msg):
             )
             return
         player.inventory.remove(iid)
+        _item_destroyed(1, "adopt")
         _spend_gathered(player, iid)
         store["companions"] = [rec]
         store["active"] = 0
@@ -15839,6 +15893,7 @@ async def cmd_quest(player, msg):
         if qid == "guard_charm":
             # Guaranteed present by the gate above: unconditional consume.
             player.inventory.remove(QUEST_CHARM_RESULT)
+            _item_destroyed(1, "quest")
             _spend_gathered(player, QUEST_CHARM_RESULT)
             charm_gone = QUEST_CHARM_RESULT not in player.inventory
             if player.equipped == QUEST_CHARM_RESULT and charm_gone:
@@ -15856,6 +15911,7 @@ async def cmd_quest(player, msg):
             for iid, qty in quest.get("inputs", {}).items():
                 for _ in range(qty):
                     player.inventory.remove(iid)
+                    _item_destroyed(1, "quest")
                 _spend_gathered(player, iid, qty)
                 if player.equipped == iid and iid not in player.inventory:
                     player.equipped = None
@@ -15877,6 +15933,7 @@ async def cmd_quest(player, msg):
         await award_points(player, quest["reward_points"], f"completed quest {qid}")
         await award_xp(player.name, quest["reward_xp"], f"completed quest {qid}")
         await credit_gold(player.name, quest["reward_gold"])
+        _gold_created(quest["reward_gold"], "quest")
         await send(player, stats_view(player))
     else:
         await send(
@@ -17067,7 +17124,7 @@ def _is_gm(player):
     return (getattr(player, "name", "") or "").startswith("GM")
 
 
-async def _spend_tax(player, cost, what):
+async def _spend_tax(player, cost, what, transfers=False):
     global tax_treasury
     if tax_treasury < cost:
         await send(
@@ -17079,6 +17136,10 @@ async def _spend_tax(player, cost, what):
         )
         return False
     tax_treasury = round(tax_treasury - cost, 2)
+    if not transfers:
+        # A GM service (buff, spawn, heal, slay, announce) consumes the coins.
+        # A reward moves them to a player or a commission escrow instead.
+        _gold_destroyed(cost, "gm")
     mark_scores_dirty()
     return True
 
@@ -17108,7 +17169,7 @@ async def cmd_gm_reward(player, msg):
                 },
             )
             return
-        if not await _spend_tax(player, gold, f"reward {gold}g"):
+        if not await _spend_tax(player, gold, f"reward {gold}g", transfers=True):
             return
         # Exact name only: a GM typing "Alice" must not credit an earlier-
         # connected "Alice2" by substring match.
@@ -17160,9 +17221,11 @@ async def cmd_gm_reward(player, msg):
             return
         if p:
             p.inventory.append(iid)
+            _item_created(1, "gm")
             await send(p, stats_view(p))
         elif room:
             _add_ground(room, iid)
+            _item_created(1, "gm")
             await sync_room(room)
         await send(
             player,
@@ -17372,6 +17435,7 @@ async def cmd_gm_slay(player, msg):
     npc["respawn_at"] = _npc_respawn_at(npc, default_seconds=60)
     for loot_id in npc.get("loot", []):
         _add_ground(npc["room"], loot_id)
+        _item_created(1, "loot")
     await broadcast_room(
         npc["room"],
         {"type": "combat", "text": f"Divine lightning strikes {npc['name']} dead."},
@@ -17470,6 +17534,7 @@ def tables_payload():
         "players_online": len(players),
         "bank": _bank_snapshot(),
         "craft": _craft_ledger_snapshot(),
+        "ledger": _ledger_snapshot(),
         "guilds": guild_telemetry(),
         "acquisition": _acquisition_snapshot(),
         "npc_ai": _npc_ai_snapshot(),
@@ -19336,6 +19401,181 @@ def _companion_craft_cost_ratio():
         )
         ratios.append(cost / value)
     return round(min(ratios), 3) if ratios else None
+
+
+# Item and gold ledger (#1570). Process-lifetime counters for every unit the
+# world creates or destroys; moving a unit between stores changes no counter.
+# held is recomputed from the live stores on every read, so
+# created - consumed - destroyed == held holds only while every store is in the
+# snapshot and every mint and burn is counted. A transfer that is miscounted
+# as a mint, or a store missing from the snapshot, shows up as drift instead of
+# balancing silently.
+LEDGER = {
+    "items": {"created": 0, "consumed": 0, "destroyed": 0},
+    "gold": {"created": 0, "consumed": 0, "destroyed": 0},
+}
+LEDGER_REASONS = {"items": {}, "gold": {}}
+LEDGER_REBASES = 0
+
+
+def _ledger_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _ledger_note(kind, field, qty, reason):
+    try:
+        amount = float(qty)
+    except (TypeError, ValueError):
+        return 0
+    if amount <= 0:
+        return 0
+    if kind == "items":
+        amount = int(amount)
+        if amount <= 0:
+            return 0
+    else:
+        amount = round(amount, 6)
+    LEDGER[kind][field] = round(LEDGER[kind][field] + amount, 6)
+    row = LEDGER_REASONS[kind].setdefault(
+        reason, {"created": 0, "consumed": 0, "destroyed": 0}
+    )
+    row[field] = round(row[field] + amount, 6)
+    return amount
+
+
+def _item_created(qty=1, reason="other"):
+    return _ledger_note("items", "created", qty, reason)
+
+
+def _item_consumed(qty=1, reason="other"):
+    return _ledger_note("items", "consumed", qty, reason)
+
+
+def _item_destroyed(qty=1, reason="other"):
+    return _ledger_note("items", "destroyed", qty, reason)
+
+
+def _gold_created(amount, reason="other"):
+    return _ledger_note("gold", "created", amount, reason)
+
+
+def _gold_destroyed(amount, reason="other"):
+    return _ledger_note("gold", "destroyed", amount, reason)
+
+
+def _held_items():
+    """Every item unit the world holds, summed over its stores."""
+    total = sum(len(p.inventory) for p in players.values())
+    for entry in SCORES.values():
+        if not isinstance(entry, dict):
+            continue
+        total += len(entry.get("item_bank") or [])
+        for job in entry.get("craft_jobs") or []:
+            if isinstance(job, dict):
+                total += sum(_ledger_int(q) for q in (job.get("inputs") or {}).values())
+        for row in entry.get("craft_pending") or []:
+            if isinstance(row, dict):
+                total += _ledger_int(row.get("qty"))
+    for ground in room_items.values():
+        total += len(ground)
+    for dungeon in dungeons.values():
+        floors = getattr(dungeon, "floors", None)
+        if not isinstance(floors, dict):
+            continue
+        for floor in floors.values():
+            total += len(getattr(floor, "items", None) or [])
+    for order in market_orders:
+        if isinstance(order, dict) and isinstance(order.get("item"), str):
+            total += 1
+    for record in GUILDS.values():
+        if isinstance(record, dict):
+            total += len(record.get("vault_items") or [])
+    for rec in FREIGHT.values():
+        if isinstance(rec, dict):
+            total += len(rec.get("items") or [])
+    return total
+
+
+def _freight_held_gold(rec):
+    """Gold still escrowed by one freight row, by the state that owns it.
+
+    fee/deposit/bonus stay on the row after they were paid, so counting the
+    raw fields would double-count. A station posts no player money.
+    """
+    held = _ledger_int(rec.get("refund"))
+    if rec.get("poster_kind") == "station":
+        return held
+    state = rec.get("state")
+    if state == "open":
+        held += _ledger_int(rec.get("fee")) + _ledger_int(rec.get("bonus"))
+    elif state == "carried":
+        held += (
+            _ledger_int(rec.get("fee"))
+            + _ledger_int(rec.get("deposit"))
+            + _ledger_int(rec.get("bonus"))
+        )
+    return held
+
+
+def _held_gold():
+    """Every coin the world holds, summed over its stores."""
+    total = sum(int(p.gold or 0) for p in players.values())
+    for entry in SCORES.values():
+        if isinstance(entry, dict):
+            total += _ledger_int(entry.get("gold_bank"))
+    total += float(tax_treasury or 0)
+    total += sum(_ledger_int(value) for value in room_gold.values())
+    for record in GUILDS.values():
+        if isinstance(record, dict):
+            total += _guild_int(record.get("vault_gold"))
+    for bid in market_bids:
+        if isinstance(bid, dict):
+            total += _ledger_int(bid.get("price"))
+    for commission in _commissions.values():
+        if isinstance(commission, dict):
+            total += _ledger_int(commission.get("escrow"))
+    for rec in FREIGHT.values():
+        if isinstance(rec, dict):
+            total += _freight_held_gold(rec)
+    return round(total, 6)
+
+
+def _ledger_rebase():
+    """Start the identity from the state already on disk and in memory.
+
+    Called once after the world and its saved stores load. Everything held at
+    that moment counts as the genesis mint, so a restart neither reports the
+    saved world as creation nor loses counters that never persisted.
+    """
+    global LEDGER_REBASES
+    LEDGER["items"].update(created=_held_items(), consumed=0, destroyed=0)
+    LEDGER["gold"].update(created=_held_gold(), consumed=0, destroyed=0)
+    for rows in LEDGER_REASONS.values():
+        rows.clear()
+    LEDGER_REBASES += 1
+
+
+def _ledger_snapshot():
+    def block(kind, held):
+        row = dict(LEDGER[kind])
+        row["held"] = held
+        row["drift"] = round(
+            row["created"] - row["consumed"] - row["destroyed"] - held, 6
+        )
+        return row
+
+    return {
+        "items": block("items", _held_items()),
+        "gold": block("gold", _held_gold()),
+        "rebases": LEDGER_REBASES,
+        "reasons": {
+            kind: {reason: dict(row) for reason, row in rows.items()}
+            for kind, rows in LEDGER_REASONS.items()
+        },
+    }
 
 
 def _acquisition_snapshot():
@@ -22558,6 +22798,7 @@ async def main():
         # Startup state must come from the trace's seed, not this shell's:
         # the treasury, claim stream and world RNG are all derived from it.
         _apply_replay_seed(replay_trace.get("seed"))
+        _ledger_rebase()
     # Reproducible world RNG for the balance gate (#754).
     random.seed(int(float(WORLD_SEED)))
     if REPLAY_RECORD_PATH:
@@ -22766,6 +23007,12 @@ def parse_args(argv=None):
         "backup, then exit",
     )
     return ap.parse_args(argv)
+
+
+# Baseline the conservation identity on the state the process loaded. The
+# counters are process-lifetime and never persisted, so every start begins
+# from what the world already holds.
+_ledger_rebase()
 
 
 if __name__ == "__main__":
