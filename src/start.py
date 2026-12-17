@@ -348,22 +348,29 @@ def cmd_torch_farm(args):
     )
 
 
-def _spawn_dqn_child(name, steps, url, pid_file=None):
+def _spawn_dqn_child(name, steps, url, pid_file=None, weights=None, best_weights=None):
     """The DQN trainer is a direct child of the worker so its exit code is
     known and its lifetime can be bounded by the worker's finally block."""
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    argv = [
+        PYTHON,
+        os.path.join(HERE, "torch_agents", "dqn_agent.py"),
+        "--name",
+        name,
+        "--steps",
+        str(steps),
+        "--url",
+        url,
+    ]
+    # Each batch worker owns its checkpoint pair: four trainers sharing one
+    # data directory otherwise overwrite each other's weights and best file.
+    if weights:
+        argv += ["--weights", weights]
+    if best_weights:
+        argv += ["--best-weights", best_weights]
     child = subprocess.Popen(
-        [
-            PYTHON,
-            os.path.join(HERE, "torch_agents", "dqn_agent.py"),
-            "--name",
-            name,
-            "--steps",
-            str(steps),
-            "--url",
-            url,
-        ],
+        argv,
         cwd=os.getcwd(),
         env=env,
     )
@@ -382,7 +389,14 @@ def cmd_torch_batch_worker(args):
     child = None
     pid_file = args.done_file + ".pid"
     try:
-        child = _spawn_dqn_child(args.name, args.steps, args.url, pid_file)
+        child = _spawn_dqn_child(
+            args.name,
+            args.steps,
+            args.url,
+            pid_file,
+            getattr(args, "weights", None),
+            getattr(args, "best_weights", None),
+        )
         code = child.wait()
     except KeyboardInterrupt:
         print()
@@ -413,19 +427,26 @@ def _torch_worker_popen_kwargs():
     return {"start_new_session": True}
 
 
-def _spawn_torch_batch_worker(name, steps, done, url, log):
+def _spawn_torch_batch_worker(
+    name, steps, done, url, log, weights=None, best_weights=None
+):
+    argv = [
+        PYTHON,
+        os.path.join(HERE, "start.py"),
+        "torch-batch-worker",
+        name,
+        str(steps),
+        done,
+        "--url",
+        url,
+    ]
+    if weights:
+        argv += ["--weights", weights]
+    if best_weights:
+        argv += ["--best-weights", best_weights]
     with open(log, "w") as lf:
         return subprocess.Popen(
-            [
-                PYTHON,
-                os.path.join(HERE, "start.py"),
-                "torch-batch-worker",
-                name,
-                str(steps),
-                done,
-                "--url",
-                url,
-            ],
+            argv,
             cwd=os.getcwd(),
             stdout=lf,
             stderr=subprocess.STDOUT,
@@ -557,13 +578,15 @@ def cmd_torch_batch_loop(args):
                 except OSError:
                     pass
                 print(f"  Launching {name} > {log}")
+                weights = os.path.join(run_dir, name + "_weights.pt")
+                best_weights = os.path.join(run_dir, name + "_best.pt")
                 procs.append(
                     {
                         "name": name,
                         "log": log,
                         "done": done,
                         "proc": _spawn_torch_batch_worker(
-                            name, steps, done, args.url, log
+                            name, steps, done, args.url, log, weights, best_weights
                         ),
                     }
                 )
@@ -658,6 +681,8 @@ def parse_args(argv=None):
     p_worker.add_argument("name")
     p_worker.add_argument("steps", type=int)
     p_worker.add_argument("done_file")
+    p_worker.add_argument("--weights", default=None)
+    p_worker.add_argument("--best-weights", default=None)
     p_worker.set_defaults(func=cmd_torch_batch_worker)
 
     # No subcommand: serve with top-level serve flags (backward compatible).
