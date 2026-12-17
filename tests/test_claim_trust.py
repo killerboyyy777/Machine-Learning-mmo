@@ -702,5 +702,39 @@ async def main():
             srv._rebuild_guild_index()
 
 
+def test_trust_caps():
+    saved_rows = srv.TRUST_ROWS
+    saved_reported = set(srv._REPORTED_OUTCOMES)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "trust.json")
+        try:
+            srv.TRUST_ROWS = {}
+            srv._trust_update("r0", "s", True)
+            for i in range(1, 4097):
+                srv._trust_update(f"r{i}", "s", True)
+                srv._trust_update(f"r{i}", "s", True)
+            for _ in range(10):
+                srv._trust_update("r4096", "s", True)
+            assert srv.save_trust(path)
+            loaded = srv.load_trust(path)
+            assert len(loaded) == 4096, len(loaded)
+            assert "r0" not in loaded, "lowest-evidence receiver was kept"
+            assert "r4096" in loaded
+            srv.TRUST_ROWS = {}
+            for j in range(65):
+                for _ in range(j + 1):
+                    srv._trust_update("rx", f"s{j}", True)
+            assert srv.save_trust(path)
+            loaded = srv.load_trust(path)
+            assert len(loaded["rx"]) == 64, len(loaded["rx"])
+            assert "s0" not in loaded["rx"] and "s64" in loaded["rx"], loaded["rx"]
+        finally:
+            srv.TRUST_ROWS = saved_rows
+            srv._REPORTED_OUTCOMES.clear()
+            srv._REPORTED_OUTCOMES.update(saved_reported)
+    print("TRUST_CAPS_OK")
+
+
+test_trust_caps()
 asyncio.run(main())
 print("ALL_CLAIM_TRUST_OK")
