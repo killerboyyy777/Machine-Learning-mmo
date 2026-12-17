@@ -326,11 +326,12 @@ class RegistryStore:
             sizes[child.name] = total
         return sizes
 
-    def remove_agent_checkpoint(self, checkpoint_path):
+    def remove_agent_checkpoint(self, checkpoint_path, keep_paths=()):
         """Delete a retired row's checkpoint and its per-agent dir.
 
         Only the file itself and a directory directly under the registry
-        root go: a custom nested layout keeps its parents.
+        root go: a custom nested layout keeps its parents, and so does a
+        dir another row still points into.
         """
         target = self._contained_checkpoint(checkpoint_path)
         if target is None:
@@ -344,10 +345,18 @@ class RegistryStore:
                 return removed
         root = self.base_dir.resolve()
         parent = target.parent
-        if parent != root and parent.parent == root and parent.is_dir():
-            shutil.rmtree(parent, ignore_errors=True)
-            removed += 1
-        return removed
+        if parent == root or parent.parent != root or not parent.is_dir():
+            return removed
+        keep = set()
+        for path in keep_paths:
+            try:
+                keep.add(Path(path).resolve())
+            except (OSError, RuntimeError):
+                continue
+        if any(path == parent or parent in path.parents for path in keep):
+            return removed
+        shutil.rmtree(parent, ignore_errors=True)
+        return removed + 1
 
     def prune_orphan_agent_dirs(self, known_ids, keep_paths=()):
         """Delete per-agent dirs no row references that hold the default

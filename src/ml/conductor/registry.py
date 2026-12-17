@@ -556,7 +556,7 @@ class Registry(RegistryBackend):
                         continue
                 except (OSError, RuntimeError):
                     pass
-            checkpoints += self._store.remove_agent_checkpoint(path)
+            checkpoints += self._store.remove_agent_checkpoint(path, kept)
         lineages = self._store.prune_lineages(known)
         orphans = self._store.prune_orphan_agent_dirs(known, kept)
         return {

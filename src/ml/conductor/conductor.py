@@ -178,7 +178,9 @@ class Conductor:
         # writing: a marker names every live one, and the short-held lock
         # keeps two starters from pruning at the same time (#2242).
         self._retention = dict(retention or {})
-        if not self._startup_registry_pending:
+        # A no-resume start never loaded the rows, so it cannot tell live
+        # ids from orphans: leave the old tree for a later resume.
+        if not self._startup_registry_pending and self._resume_requested:
             lock = RunLock(self.base_dir)
             if lock.acquire():
                 try:

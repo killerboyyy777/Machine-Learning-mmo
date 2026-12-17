@@ -218,6 +218,25 @@ with open(os.path.join(_corruptbase, "registry.json"), "w") as _f:
 _out = _cr.retain_finished(keep=0)
 assert _out.get("skipped"), _out
 assert os.path.isdir(os.path.join(_corruptbase, "lineages", "keepme"))
+# A retired row sharing a checkpoint dir must not take the live row's file.
+_sharedbase = os.path.join(tmpdir, "retain-shared")
+_sr = Registry(_sharedbase, max_agents=5)
+_sdir = os.path.join(_sharedbase, "shared")
+os.makedirs(_sdir)
+_sdead = _sr.register("sdead", "linear", checkpoint=os.path.join(_sdir, "dead.pt"))
+with open(_sdead.checkpoint_path, "wb") as _f:
+    _f.write(b"dead")
+_sr.mark_dead("sdead")
+_sr.save_lineage("sdead")
+_salive = _sr.register("salive", "linear", checkpoint=os.path.join(_sdir, "alive.pt"))
+with open(_salive.checkpoint_path, "wb") as _f:
+    _f.write(b"alive")
+_sr.save_lineage("salive")
+_sr.save()
+_sr.retain_finished(keep=0)
+assert _sr.get("salive") is not None and _sr.get("sdead") is None
+assert os.path.isfile(os.path.join(_sdir, "alive.pt")), "live checkpoint removed"
+assert not os.path.exists(os.path.join(_sdir, "dead.pt"))
 print("RETENTION_PRUNE_OK")
 
 # --- #2242: a run holding the lock keeps every file; retention waits ---
@@ -247,6 +266,23 @@ _holder.close()
 _third = Conductor(_abase, max_agents=10, resume=True, retention={"keep": 1})
 assert set(os.listdir(os.path.join(_abase, "registry", "lineages"))) == {"run4"}
 _third.close()
+# A no-resume start leaves the old tree for a later resume.
+_nrbase = os.path.join(tmpdir, "no-resume")
+_nr = Conductor(_nrbase, max_agents=5, resume=False)
+for _i in range(4):
+    _e = _nr.registry.register(f"kept{_i}", "linear")
+    with open(_e.checkpoint_path, "wb") as _f:
+        _f.write(b"k")
+    _nr.registry.mark_dead(f"kept{_i}")
+    _nr.registry.save_lineage(f"kept{_i}")
+_nr.registry.save()
+_nr.close()
+_fresh = Conductor(_nrbase, max_agents=5, resume=False, retention={"keep": 1})
+assert len(os.listdir(os.path.join(_nrbase, "registry", "lineages"))) == 4
+_fresh.close()
+_resumed = Conductor(_nrbase, max_agents=5, resume=True, retention={"keep": 1})
+assert len(os.listdir(os.path.join(_nrbase, "registry", "lineages"))) == 1
+_resumed.close()
 print("RETENTION_ACTIVE_OK")
 
 # --- #2242: an oversized run log rotates instead of appending forever ---
