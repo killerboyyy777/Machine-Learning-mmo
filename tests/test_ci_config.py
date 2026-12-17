@@ -213,13 +213,20 @@ def test_concurrency_dedupes_push_and_pr_runs():
     PR run cancels the earlier push run. Only a PR run may cancel: a push that
     cancelled the PR run would leave required checks cancelled on the PR head.
     """
+    ref = (
+        "${{ startsWith(github.ref, 'refs/tags/') && github.ref"
+        " || github.head_ref || github.ref_name }}"
+    )
+    expected = (
+        "${{ github.workflow }}-"
+        "${{ github.event.pull_request.head.repo.full_name || github.repository }}-"
+        + ref
+    )
     for name in ("tests.yml", "docker.yml", "security.yml", "docs.yml"):
         text = _active_lines(_workflow(name))
         group = re.search(r"^  group: (.+)$", text, re.MULTILINE)
         assert group, name
-        expression = group.group(1)
-        assert "github.head_ref || github.ref_name" in expression, (name, expression)
-        assert "github.repository" in expression, (name, expression)
+        assert group.group(1) == expected, (name, group.group(1))
         cancel = re.search(r"^  cancel-in-progress: (.+)$", text, re.MULTILINE)
         assert cancel, name
         assert cancel.group(1) == "${{ github.event_name == 'pull_request' }}", (

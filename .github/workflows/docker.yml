@@ -10,11 +10,11 @@ on:
     branches: [master]
 
 concurrency:
-  # Push and pull_request runs of one branch share a group, so an internal PR
-  # runs the suite once instead of twice. The head repo keeps same-named
-  # branches in different forks apart, and only a PR run cancels: a push must
-  # never kill the run whose checks the merge gate waits on.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  # Push and pull_request runs of one branch share a group, so the PR run
+  # cancels the branch's push run instead of running beside it. Only a PR run
+  # cancels, so a push cannot kill the checks the merge gate waits on, and a
+  # tag keeps github.ref so a branch named like a tag cannot collide.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
