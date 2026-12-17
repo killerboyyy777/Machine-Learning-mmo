@@ -336,6 +336,19 @@ def test_persistence_runs_torch_halves():
     print("PERSISTENCE_TORCH_COVERAGE_OK")
 
 
+def test_pip_audit_covers_every_requirements_file():
+    """An unaudited requirements file is a dependency nobody checks."""
+    for workflow in ("tests.yml", "security-weekly.yml"):
+        text = _workflow(workflow)
+        for name in (
+            "requirements.txt",
+            "requirements-train.txt",
+            "requirements-redis.txt",
+        ):
+            assert f"pip-audit -r {name}" in text, (workflow, name)
+    print("PIP_AUDIT_COVERAGE_OK")
+
+
 def test_every_test_script_is_wired():
     raw = _workflow("tests.yml")
     workflow = _active_lines(raw)
@@ -1083,6 +1096,7 @@ if __name__ == "__main__":
     test_actions_are_pinned_to_shas()
     test_offline_covers_policy_budget_and_wheel()
     test_persistence_runs_torch_halves()
+    test_pip_audit_covers_every_requirements_file()
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
