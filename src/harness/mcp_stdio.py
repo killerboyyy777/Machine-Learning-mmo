@@ -336,10 +336,22 @@ RESOURCES = [
 
 
 class RpcError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, data=None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.data = data
+
+
+def _envelope(code, message, *, tool=None, action=None, retryable=False):
+    """One machine-readable error next to the human text (issue #2285)."""
+    return {
+        "code": code,
+        "message": message,
+        "tool": tool,
+        "action": action,
+        "retryable": retryable,
+    }
 
 
 def _arguments(tool, params):
@@ -475,7 +487,7 @@ class McpServer:
                 raise RpcError(-32601, f"unknown method: {method}")
             return {"jsonrpc": "2.0", "id": request_id, "result": result}
         except RpcError as exc:
-            return _error(request_id, exc.code, exc.message)
+            return _error(request_id, exc.code, exc.message, exc.data)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc(file=sys.stderr)
             return _error(request_id, -32603, f"internal error: {exc}")
@@ -506,13 +518,23 @@ class McpServer:
         name = params.get("name")
         tool = TOOL_BY_NAME.get(name) if isinstance(name, str) else None
         if tool is None:
-            raise RpcError(-32602, f"unknown tool: {name}")
+            message = f"unknown tool: {name}"
+            raise RpcError(
+                -32602,
+                message,
+                _envelope(
+                    "unknown_tool",
+                    message,
+                    tool=name if isinstance(name, str) else None,
+                ),
+            )
         arguments = _arguments(tool, params)
         dispatch = tool[_DISPATCH]
         envelope = await self._call(
             dispatch["command"],
             _command_params(dispatch, arguments),
             expect=dispatch["expect"],
+            tool=tool["name"],
         )
         return {
             "content": [
@@ -524,18 +546,30 @@ class McpServer:
             "isError": not envelope["ok"],
         }
 
-    async def _call(self, cmd, params=None, *, expect):
+    async def _call(self, cmd, params=None, *, expect, tool=None):
         try:
-            return await self.bridge.command(cmd, params, expect=expect)
+            result = await self.bridge.command(cmd, params, expect=expect)
         except BridgeError as exc:
+            message = str(exc) or exc.__class__.__name__
             return {
                 "ok": False,
                 "command": cmd,
                 "events": [],
                 "state": self.bridge.summary(),
-                "error": str(exc),
+                "error": message,
+                "error_detail": _envelope(
+                    "bridge_error",
+                    message,
+                    tool=tool,
+                    action=cmd,
+                    retryable=True,
+                ),
                 "truncated": False,
             }
+        detail = result.get("error_detail")
+        if detail is not None:
+            detail["tool"] = tool
+        return result
 
     def _resources_read(self, params):
         uri = params.get("uri")
@@ -628,9 +662,12 @@ def _feed_stdin(stream, loop, lines):
             discarding = True
 
 
-def _error(request_id, code, message):
+def _error(request_id, code, message, data=None):
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
     return {
         "jsonrpc": "2.0",
         "id": request_id,
-        "error": {"code": code, "message": message},
+        "error": error,
     }
