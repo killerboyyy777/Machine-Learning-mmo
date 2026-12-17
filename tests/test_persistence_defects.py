@@ -467,9 +467,10 @@ def test_login_track_log_bounded():
             name = f"TrackLeak{i}"
             srv.log_command(name, "login", {"cmd": "login", "name": name})
         assert srv.track_log == {}, srv.track_log
-        # An authenticated login still reaches the tracker feed.
+        # An authenticated login still reaches the tracker feed, keyed by the
+        # case-insensitive identity.
         asyncio.run(_login_once("TrackLoginProbe"))
-        per = srv.track_log.get("TrackLoginProbe", [])
+        per = srv.track_log.get("trackloginprobe", [])
         assert per and per[-1]["cmd"] == "login", per
     finally:
         srv.track_log.clear()
