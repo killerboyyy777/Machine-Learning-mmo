@@ -25,6 +25,7 @@ import math
 import os
 import random
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -77,6 +78,13 @@ DEFAULT_KIND_FIELDS = ("score", "steps", "total_steps")
 # reads.  The dashboard applies the same number before it builds a query.
 MAX_RUN_IDS = 24
 MAX_QUERY_CHARS = 4096
+
+# The Runs tab reads every manifest on each poll, and nothing used to delete
+# an old run: the ignore comment's "200-run archive" was history, not a cap.
+MAX_RUN_RECORDS = 200
+# A run dir untouched this long is not live work, whatever its manifest says:
+# a killed trainer leaves status "running" forever.
+STALE_RUN_SECONDS = 24 * 3600
 
 
 def repo_root():
@@ -221,6 +229,45 @@ def valid_run_id(run_id):
     if not (s[:8].isdigit() and s[8] == "-" and s[9:15].isdigit()):
         return False
     return len(s) == 15 or (s[15] == "-" and s[16:].isdigit())
+
+
+def prune_runs(root=None, keep=MAX_RUN_RECORDS, now=None):
+    """Drop the oldest run records past the keep cap.
+
+    Newest first by run id, which sorts chronologically. Inside the cap every
+    dir is kept. Past it, a finished run goes at once; a "running" manifest or
+    an unreadable one waits for the stale window, so a live trainer and a
+    crashed one are told apart by the last write, not by a flag a kill skips.
+    Returns how many dirs were removed.
+    """
+    root = root or default_root()
+    now = time.time() if now is None else now
+    try:
+        names = sorted(
+            (
+                name
+                for name in os.listdir(root)
+                if valid_run_id(name) and os.path.isdir(os.path.join(root, name))
+            ),
+            reverse=True,
+        )
+    except OSError:
+        return 0
+    pruned = 0
+    for name in names[keep:]:
+        path = os.path.join(root, name)
+        try:
+            age = now - os.path.getmtime(path)
+        except OSError:
+            continue
+        manifest = read_run(root, name)
+        status = manifest.get("status") if isinstance(manifest, dict) else None
+        if status in (None, "running") and age < STALE_RUN_SECONDS:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            pruned += 1
+    return pruned
 
 
 def seed_everything(seed):
@@ -398,7 +445,11 @@ def start_run(
     }
     manifest.update(_provenance())
     manifest.update(fields)
-    return Run(root, manifest)
+    run = Run(root, manifest)
+    # The index is the one artifact nothing else bounds: keep the newest
+    # records and let a killed "running" leftover age out.
+    prune_runs(root)
+    return run
 
 
 def _jsonable(value):
