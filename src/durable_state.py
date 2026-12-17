@@ -217,6 +217,16 @@ def _newer_than_payload(path, payload):
     return have > want
 
 
+def _sidecar_generation(text):
+    """The generation number in a sidecar suffix, or None when it is not one."""
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def sweep_sidecars(path, generations=1):
     """Remove interrupted-write temporaries and unreachable generations.
 
@@ -237,10 +247,11 @@ def sweep_sidecars(path, generations=1):
         suffix = name[len(prefix) :]
         drop = suffix == "tmp"
         if not drop and suffix.endswith(".tmp"):
-            index = suffix[:-4]
-            drop = index.isdigit() and int(index) >= 1
-        if not drop and suffix.isdigit():
-            drop = int(suffix) > generations
+            number = _sidecar_generation(suffix[:-4])
+            drop = number is not None and number >= 1
+        if not drop:
+            number = _sidecar_generation(suffix)
+            drop = number is not None and number > generations
         if not drop:
             continue
         try:

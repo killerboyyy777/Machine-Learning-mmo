@@ -143,6 +143,18 @@ def test_open_sweeps_crash_leftovers():
     print("OPEN_SWEEPS_CRASH_LEFTOVERS_OK")
 
 
+def test_sweep_ignores_non_ascii_generation():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "demo.json")
+        # A Unicode digit passes isdigit() but not int(); it must not crash.
+        weird = path + ".\u00b2"
+        with open(weird, "w") as handle:
+            handle.write("x")
+        assert ds.sweep_sidecars(path, 1) == 0
+        assert os.path.exists(weird)
+    print("SWEEP_IGNORES_NON_ASCII_OK")
+
+
 def test_newer_backup_survives_rotation():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -483,6 +495,7 @@ if __name__ == "__main__":
     test_round_trip()
     test_rotation()
     test_open_sweeps_crash_leftovers()
+    test_sweep_ignores_non_ascii_generation()
     test_newer_backup_survives_rotation()
     test_purge_backup_keeps_newer()
     test_recovery_from_backup()

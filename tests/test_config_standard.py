@@ -9,6 +9,7 @@ config_hash hashes the raw config bytes into every checkpoint.
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -449,6 +450,21 @@ def test_config_writes_fsync_before_replace():
     print("CONFIG_WRITE_FSYNC_OK")
 
 
+def test_config_temp_sweep_keeps_fresh_files():
+    with tempfile.TemporaryDirectory() as tmp:
+        old = Path(tmp) / ".config-old.tmp"
+        fresh = Path(tmp) / ".config-fresh.tmp"
+        other = Path(tmp) / "keep.txt"
+        for path in (old, fresh, other):
+            path.write_text("x", encoding="utf-8")
+        os.utime(old, (1000.0, 1000.0))
+        config_write._sweep_config_temps(tmp)
+        assert not old.exists(), "an hour-old temp should be swept"
+        assert fresh.exists(), "a fresh temp may belong to a live writer"
+        assert other.exists(), "unrelated files stay"
+    print("CONFIG_TEMP_SWEEP_OK")
+
+
 if __name__ == "__main__":
     test_registry()
     test_server_does_not_import_ml()
@@ -459,6 +475,7 @@ if __name__ == "__main__":
     test_writer_reports_temp_failure()
     test_migration_is_byte_stable_and_once()
     test_config_writes_fsync_before_replace()
+    test_config_temp_sweep_keeps_fresh_files()
     test_migrate_config_cli()
     test_shipped_files_declare_version()
     test_loaders_apply_named_knobs()
