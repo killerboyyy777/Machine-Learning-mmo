@@ -1235,10 +1235,16 @@ def _npc_bark_due(npc_id, now):
 async def _emit_npc_ambient(now):
     """At most NPC_BARK_MAX_PER_TICK additive messages in one world tick."""
     emitted = 0
+    occupied = {}
     for npc in list(all_npcs()):
         if emitted >= NPC_BARK_MAX_PER_TICK:
             break
-        if not npc.get("alive", False) or not players_in_room(npc["room"]):
+        room = npc["room"]
+        has_players = occupied.get(room)
+        if has_players is None:
+            has_players = bool(players_in_room(room))
+            occupied[room] = has_players
+        if not npc.get("alive", False) or not has_players:
             continue
         if not _npc_bark_due(npc["id"], now):
             continue
@@ -5695,8 +5701,14 @@ def mode_note_death(player, base_penalty):
 
 
 def mode_tick(player):
+    mode = player_mode(player)
+    # BaseMode.on_tick is a documented passthrough. Login already seeded the
+    # ledger through mode_on_login, so running a no-op hook every tick only
+    # builds a context per session per heartbeat.
+    if getattr(type(mode), "on_tick", None) is BaseMode.on_tick:
+        return
+
     def run():
-        mode = player_mode(player)
         mode.on_tick(mode_context(player, mode), player.name)
 
     _mode_call(player, "on_tick", run)
@@ -7939,7 +7951,8 @@ def _best_bid_for_ask(iid, seller_name, min_price):
 
 async def send(player, payload):
     if isinstance(payload, dict):
-        payload = json.dumps(payload)
+        cached_payload, cached_text = _wire_cache
+        payload = cached_text if payload is cached_payload else json.dumps(payload)
     if hasattr(player, "outbound") and player.outbound is not None:
         try:
             if len(player.outbound) >= player.outbound.maxlen:
@@ -7955,6 +7968,14 @@ async def send(player, payload):
         await player.ws.send(payload)
     except Exception:
         pass
+
+
+# send() dumps a dict payload per recipient. A room fan-out hands the same
+# object to every member, so it parks the serialized frame here for the
+# duration of the loop and send() reuses it by identity. The tuple keeps a
+# reference to the payload, so a recycled id can never hit the wrong text,
+# and anything outside the fan-out takes the plain dump path.
+_wire_cache = (None, None)
 
 
 async def _outbound_writer(player):
@@ -7987,11 +8008,32 @@ async def _outbound_writer(player):
             await asyncio.sleep(0.1)
 
 
+async def _fan_out(targets, payload, exclude=None):
+    """Send one payload to many sessions, serializing it once.
+
+    send() still receives the original payload, so a test or plugin that
+    wraps send sees exactly what it saw before; only the repeated dump
+    inside the real send() is skipped.
+    """
+    global _wire_cache
+    if exclude is not None:
+        targets = [p for p in targets if p is not exclude]
+    if not targets:
+        return
+    previous = _wire_cache
+    _wire_cache = (
+        payload,
+        json.dumps(payload) if isinstance(payload, dict) else payload,
+    )
+    try:
+        for p in targets:
+            await send(p, payload)
+    finally:
+        _wire_cache = previous
+
+
 async def broadcast_room(room_id, payload, exclude=None):
-    for p in players_in_room(room_id):
-        if exclude is not None and p is exclude:
-            continue
-        await send(p, payload)
+    await _fan_out(players_in_room(room_id), payload, exclude)
 
 
 def players_in_room(room_id):
@@ -8298,9 +8340,7 @@ def stats_view(player):
 
 
 async def sync_room(room_id):
-    view = room_view(room_id)
-    for p in players_in_room(room_id):
-        await send(p, view)
+    await _fan_out(players_in_room(room_id), room_view(room_id))
 
 
 def _sheltered_gold(name):
