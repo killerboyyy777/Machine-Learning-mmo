@@ -19422,6 +19422,59 @@ def world_snapshot():
 
 world_snapshot_json = None
 
+# /api/state, /health and /metrics serve this cache, so the refresh loop only
+# rebuilds while one of them has polled recently. HTTP threads write the
+# timestamp and the event loop reads it; one float store is atomic enough.
+SNAPSHOT_IDLE_SECONDS = 5.0
+last_snapshot_poll = 0.0
+last_snapshot_at = 0.0
+_snapshot_condition = threading.Condition()
+_snapshot_version = 0
+
+
+def note_snapshot_poll():
+    global last_snapshot_poll
+    last_snapshot_poll = time.time()
+
+
+def _snapshot_demanded(now=None):
+    now = time.time() if now is None else now
+    return now - last_snapshot_poll <= SNAPSHOT_IDLE_SECONDS
+
+
+def _snapshot_fresh():
+    return time.time() - last_snapshot_at <= SNAPSHOT_REFRESH_SECONDS * 2
+
+
+def _snapshot_version_now():
+    with _snapshot_condition:
+        return _snapshot_version
+
+
+def _publish_snapshot():
+    global _snapshot_version
+    with _snapshot_condition:
+        _snapshot_version += 1
+        _snapshot_condition.notify_all()
+
+
+def snapshot_for_response(timeout=2.5):
+    """The cached snapshot, waiting one tick for a rebuild after an idle gap.
+
+    A one-shot reader must not get a snapshot from before its own action, so
+    the first poll re-arms the loop and waits for the rebuild it triggers.
+    """
+    note_snapshot_poll()
+    if _snapshot_fresh():
+        return world_snapshot_json
+    seen = _snapshot_version_now()
+    if _snapshot_fresh():
+        return world_snapshot_json
+    with _snapshot_condition:
+        _snapshot_condition.wait_for(lambda: _snapshot_version > seen, timeout)
+    return world_snapshot_json
+
+
 # Parsing the full snapshot on every /health probe cost ms (#759). The
 # refresh loop builds these scalars beside the JSON string, so a probe is a
 # dict lookup; a cold cache still reads the JSON cache exactly once.
@@ -19445,13 +19498,23 @@ def _health_scalars():
 
 
 def refresh_snapshot_json():
-    global world_snapshot_json
+    global world_snapshot_json, last_snapshot_at
     try:
         snap = world_snapshot()
         world_snapshot_json = json.dumps(snap)
+        last_snapshot_at = time.time()
         _set_health_scalars(snap)
     except Exception:
         traceback.print_exc()
+        return
+    _publish_snapshot()
+
+
+def _refresh_snapshot_if_demanded(now=None):
+    if not _snapshot_demanded(now):
+        return False
+    refresh_snapshot_json()
+    return True
 
 
 async def dashboard_refresh_loop():
@@ -19488,7 +19551,7 @@ async def dashboard_refresh_loop():
             )
             if len(_dashboard_history) > _HISTORY_MAX_SAMPLES:
                 del _dashboard_history[0]
-        refresh_snapshot_json()
+        _refresh_snapshot_if_demanded(now)
 
 
 def _memory_mb():
@@ -20527,8 +20590,10 @@ def start_dashboard():
                 self.close_connection = True
             path = self.path.split("?")[0]
             if path == "/api/state":
-                state = world_snapshot_json if world_snapshot_json is not None else "{}"
-                self._send(state.encode(), "application/json")
+                state = snapshot_for_response()
+                self._send(
+                    (state if state is not None else "{}").encode(), "application/json"
+                )
             elif path.startswith("/api/arena/"):
                 # Following one match reads the live match, not the cached
                 # snapshot: a fight mutates every second. Built by the same
@@ -20554,6 +20619,7 @@ def start_dashboard():
                 # from the refresh loop's cached view, not a fresh parse of
                 # the whole snapshot; reading live `players` here also raced
                 # logins and failed probes under load (#224).
+                note_snapshot_poll()
                 body = json.dumps(
                     {
                         "status": "ok",
@@ -20627,6 +20693,7 @@ def start_dashboard():
                 else:
                     self._serve_activity_stream()
             elif path == "/metrics" and METRICS_ENABLED:
+                note_snapshot_poll()
                 self._send(
                     _metrics_text().encode(),
                     "text/plain; version=0.0.4; charset=utf-8",
