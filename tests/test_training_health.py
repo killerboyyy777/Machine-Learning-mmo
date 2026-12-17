@@ -271,6 +271,13 @@ for room in pool:
     # Every pooled room must actually be walkable to, or a trainee spends
     # its first steps failing a move it can never make.
     assert srv.ROOMS[room]["exits"], room
+# And walkable without crossing a hostile room, which the spawn walk now
+# refuses: a pool entry behind one would strand its trainee in the start room.
+_blocked = ml_env.hostile_room_ids()
+for room in pool:
+    assert (
+        reachable_path(srv.ROOMS, srv.START_ROOM, room, blocked=_blocked) is not None
+    ), f"spawn room {room} is behind a hostile transit"
 print("SAFE_SPREAD_ROOMS_OK")
 
 
@@ -373,9 +380,35 @@ async def _walk_to_checks():
             ], env.walked_rooms
         finally:
             ml_env.hostile_room_ids = real_hostiles
+    finally:
+        srv.ROOMS = real_rooms
 
-        # A death mid-walk respawns at the start room; the plan must be
-        # recomputed from there instead of following the stale one.
+    # The real map: town_square -> market is a single westward hop.
+    env = TextMMOEnv("WalkReal", spawn_room="market")
+    env.step_delay = 0
+    env._state["room_id"] = "town_square"
+    moves = []
+
+    async def _real_send(cmd, **kwargs):
+        moves.append(kwargs.get("dir"))
+        room = srv.ROOMS[env._state["room_id"]]["exits"]
+        env._state["room_id"] = room.get(kwargs.get("dir"), env._state["room_id"])
+
+    env._send = _real_send
+    assert await env._walk_to("market") is True
+    assert moves == ["west"], moves
+    assert env.walked_rooms == ["town_square", "market"], env.walked_rooms
+
+
+asyncio.run(_walk_to_checks())
+print("WALK_TO_OK")
+
+
+async def _walk_to_death_checks():
+    # A death mid-walk respawns at the start room; the plan must be
+    # recomputed from there instead of following the stale one.
+    real_rooms = srv.ROOMS
+    try:
         srv.ROOMS = {
             "a": {"exits": {"east": "b"}},
             "b": {"exits": {"east": "c"}},
@@ -405,25 +438,9 @@ async def _walk_to_checks():
     finally:
         srv.ROOMS = real_rooms
 
-    # The real map: town_square -> market is a single westward hop.
-    env = TextMMOEnv("WalkReal", spawn_room="market")
-    env.step_delay = 0
-    env._state["room_id"] = "town_square"
-    moves = []
 
-    async def _real_send(cmd, **kwargs):
-        moves.append(kwargs.get("dir"))
-        room = srv.ROOMS[env._state["room_id"]]["exits"]
-        env._state["room_id"] = room.get(kwargs.get("dir"), env._state["room_id"])
-
-    env._send = _real_send
-    assert await env._walk_to("market") is True
-    assert moves == ["west"], moves
-    assert env.walked_rooms == ["town_square", "market"], env.walked_rooms
-
-
-asyncio.run(_walk_to_checks())
-print("WALK_TO_OK")
+asyncio.run(_walk_to_death_checks())
+print("WALK_TO_DEATH_OK")
 
 
 try:

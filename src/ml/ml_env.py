@@ -918,6 +918,9 @@ def pack_full(state):
 
 RETRY_BASE_DELAY = 1.0
 RETRY_MAX_DELAY = 60.0
+# A moved character's room event can trail the move reply under latency; a
+# hop is only called refused after this many step delays with no room change.
+WALK_SETTLE_TRIES = 3
 # Same tuple the legacy supervisor already retries on. websockets raises
 # ConnectionClosed from a dead socket mid-step; OSError covers a refused
 # connect on Windows; asyncio.TimeoutError covers the connect/close waits.
@@ -977,21 +980,20 @@ def hostile_room_ids():
 
 def safe_spread_rooms(start=None):
     """Surface rooms a trainer may park a character in to break spatial
-    collapse: walkable from the spawn room, not inside a dungeon, and with
-    no hostile npc resident (a trainee dropped into a rat room starts the
-    episode already dying). Indoor rooms are fine -- the criterion is
-    safety, not weather. Sorted for stable per-index assignment.
+    collapse: walkable from the spawn room without crossing a hostile room,
+    not inside a dungeon, and with no hostile npc resident (a trainee dropped
+    into a rat room starts the episode already dying). Indoor rooms are fine
+    -- the criterion is safety, not weather. Sorted for stable per-index
+    assignment.
     """
     start = start or srv.START_ROOM
-    hostile_rooms = {
-        v.get("room") for v in srv.WORLD["npcs"].values() if v.get("hostile")
-    }
+    hostile_rooms = hostile_room_ids()
     return sorted(
         room_id
         for room_id in srv.ROOMS
         if room_id not in hostile_rooms
         and not srv.dungeon_for_room(room_id)
-        and reachable_path(srv.ROOMS, start, room_id) is not None
+        and reachable_path(srv.ROOMS, start, room_id, blocked=hostile_rooms) is not None
     )
 
 
@@ -1974,8 +1976,12 @@ class TextMMOEnv:
             if not path:
                 break
             await self._send(cmd="move", dir=path[0])
-            await asyncio.sleep(self.step_delay)
-            moved_to = self._state.get("room_id")
+            moved_to = here
+            for _ in range(WALK_SETTLE_TRIES):
+                await asyncio.sleep(self.step_delay)
+                moved_to = self._state.get("room_id")
+                if moved_to != here:
+                    break
             if moved_to == here:
                 # The exit did not take (blocked, or refused): repeating the
                 # same plan would send it forever.
