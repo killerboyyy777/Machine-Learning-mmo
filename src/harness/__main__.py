@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from harness import docs_mcp
 from harness.bridge import BridgeError, GameBridge
-from harness.mcp_stdio import McpServer
+from harness.mcp_stdio import FULL, PRESET_NAMES, McpServer, tools_for_preset
 
 
 def _is_loopback(host):
@@ -62,6 +62,15 @@ def _parser():
         help="Permit a non-loopback ws:// host (plaintext transport).",
     )
     parser.add_argument("--connect-timeout", type=_positive_float, default=5.0)
+    parser.add_argument(
+        "--preset",
+        choices=PRESET_NAMES,
+        default=FULL,
+        help=(
+            "Tool set to expose: basic keeps look, move, attack, gather and "
+            "stats; full keeps every tool."
+        ),
+    )
     parser.add_argument(
         "--docs",
         action="store_true",
@@ -167,7 +176,7 @@ async def _run(args, token):
         return 2
     _report_issued_token(bridge, args)
     try:
-        await McpServer(bridge).serve()
+        await McpServer(bridge, tools_for_preset(args.preset)).serve()
     finally:
         await bridge.close()
     return 0

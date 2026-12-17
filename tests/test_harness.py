@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO))
 
 import harness.bridge as bridge_module  # noqa: E402
 import harness.mcp_stdio as mcp_stdio  # noqa: E402
+import harness.__main__ as main_module  # noqa: E402
 from harness.__main__ import _parser, _run, _validate_url  # noqa: E402
 from harness.bridge import (  # noqa: E402
     DRAIN_FRAME_LIMIT,
@@ -941,6 +942,57 @@ def test_connect_timeout_validation():
     print("HARNESS_CONNECT_TIMEOUT_OK")
 
 
+async def test_preset_flag_reaches_server():
+    """#2286: --preset selects the MCP tool set and defaults to full."""
+    parser = _parser()
+    assert parser.parse_args(["--name", "X"]).preset == "full"
+    basic = parser.parse_args(["--name", "X", "--preset", "basic"])
+    assert basic.preset == "basic"
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            parser.parse_args(["--name", "X", "--preset", "nope"])
+        except SystemExit as exc:
+            assert exc.code == 2, exc.code
+        else:
+            raise AssertionError("unknown preset accepted")
+
+    recorded = {}
+
+    class FakeBridge:
+        issued_token = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class FakeServer:
+        def __init__(self, bridge, tools=None):
+            recorded["tools"] = tools
+
+        async def serve(self):
+            pass
+
+    with (
+        patch.object(main_module, "GameBridge", FakeBridge),
+        patch.object(main_module, "McpServer", FakeServer),
+    ):
+        assert await main_module._run(basic, None) == 0
+    names = {tool["name"] for tool in recorded["tools"]}
+    assert names == {
+        "game_look",
+        "game_move",
+        "game_attack",
+        "game_gather",
+        "game_stats",
+    }, names
+    print("HARNESS_PRESET_OK")
+
+
 async def main():
     await test_bridge_recursion_frame()
     await test_bridge_backlog()
@@ -951,6 +1003,7 @@ async def main():
     test_bridge_protocol_version_is_shared()
     test_url_validation_errors()
     test_connect_timeout_validation()
+    await test_preset_flag_reaches_server()
     test_bridge_import_has_no_server_side_effects()
     await test_bridge_protocol_mismatch_warns()
     await test_run_reports_issued_token_on_failed_login()
@@ -1107,6 +1160,7 @@ async def main():
         names = {tool["name"] for tool in listed["result"]["tools"]}
         expected = {
             "game_look",
+            "game_stats",
             "game_move",
             "game_attack",
             "game_take",
