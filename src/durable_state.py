@@ -19,7 +19,13 @@ import errno
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
+
+
+# A save loop retries every few seconds, so an unreported failure would repeat
+# forever. One warning per store per window is enough to notice it.
+SAVE_FAILURE_LOG_SECONDS = 60.0
 
 
 class Ref:
@@ -327,6 +333,7 @@ class Store:
         # Stores without a legacy blocked global still refuse saves after a
         # newer-version file was seen.
         self._own_blocked = False
+        self._failure_logged_at = None
 
     @property
     def name(self):
@@ -542,6 +549,21 @@ class Store:
         """
         return self._settle(recovery)
 
+    def _report_save_failure(self, path):
+        """Warn about a failed write, at most once per window per store."""
+        now = time.monotonic()
+        if (
+            self._failure_logged_at is not None
+            and now - self._failure_logged_at < SAVE_FAILURE_LOG_SECONDS
+        ):
+            return
+        self._failure_logged_at = now
+        print(
+            f"Warning: {self.name} save failed ({os.path.basename(path)}); "
+            "will retry",
+            flush=True,
+        )
+
     def save(self, path=None, payload=None):
         adapter = self.adapter
         path = self._path(path)
@@ -568,7 +590,9 @@ class Store:
             payload = adapter.encode()
         write = adapter.write or atomic_write
         if not write(path, payload, generations, adapter.json_kwargs):
+            self._report_save_failure(path)
             return False
+        self._failure_logged_at = None
         if generations and adapter.rotation_committed is not None:
             adapter.rotation_committed()
         if adapter.clear_dirty_on_save:

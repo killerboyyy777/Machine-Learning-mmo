@@ -6,6 +6,8 @@ Run from the repo root:  python tests/test_durable_state.py
 """
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import sys
@@ -491,6 +493,36 @@ def test_settle_refuses_newer_file():
     print("SETTLE_NEWER_FILE_OK")
 
 
+def test_save_failure_is_reported_once():
+    # A save loop retries forever, so a silent failure would never surface
+    # and a per-attempt warning would spam. One warning per window, and a
+    # success re-arms it.
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        demo.adapter.write = lambda *args, **kwargs: False
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert store.save() is False
+            assert store.save() is False
+        assert output.getvalue().count("demo save failed") == 1, output.getvalue()
+        old_window = ds.SAVE_FAILURE_LOG_SECONDS
+        ds.SAVE_FAILURE_LOG_SECONDS = 0
+        try:
+            with contextlib.redirect_stdout(output):
+                assert store.save() is False
+        finally:
+            ds.SAVE_FAILURE_LOG_SECONDS = old_window
+        assert output.getvalue().count("demo save failed") == 2, output.getvalue()
+        demo.adapter.write = None
+        assert store.save() is True
+        demo.adapter.write = lambda *args, **kwargs: False
+        with contextlib.redirect_stdout(output):
+            assert store.save() is False
+        assert output.getvalue().count("demo save failed") == 3, output.getvalue()
+    print("SAVE_FAILURE_REPORTED_OK")
+
+
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
@@ -513,4 +545,5 @@ if __name__ == "__main__":
     test_atomic_write_fsyncs_backups_and_directory()
     test_failed_backup_fsync_keeps_backup()
     test_on_saved_hook()
+    test_save_failure_is_reported_once()
     print("ALL_DURABLE_STATE_OK")

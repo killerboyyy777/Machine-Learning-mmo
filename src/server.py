@@ -2851,6 +2851,13 @@ _scores_dirty = False
 # and entries owed banked gold or banked items are never evicted.
 SCORE_ENTRY_MAX = 2000
 SCORE_ENTRY_TTL_SECONDS = 7 * 24 * 3600
+# An evicted entry keeps its name's token as a stub so no stranger can claim
+# the name; progress, bank and history still expire. The stub map has its own
+# cap, so the stalest identity eventually falls off too.
+IDENTITY_KEEP_MAX = SCORE_ENTRY_MAX
+IDENTITY_STUB_KEYS = frozenset(
+    {"auth_token", "auth_token_unconfirmed", "display_name", "last_seen"}
+)
 _last_score_prune = 0.0
 
 
@@ -2858,8 +2865,48 @@ def mark_scores_dirty():
     DURABLE.mark_dirty("scores")
 
 
+def _identity_stub(entry):
+    """True for the token-only stub an evicted entry leaves behind."""
+    return (
+        isinstance(entry, dict)
+        and "auth_token" in entry
+        and set(entry) <= IDENTITY_STUB_KEYS
+    )
+
+
+def _keep_identity(entry):
+    """The stub that keeps a name claimed after its progress expires."""
+    stub = {
+        "auth_token": entry["auth_token"],
+        "last_seen": entry.get("last_seen", 0),
+    }
+    if entry.get("auth_token_unconfirmed"):
+        stub["auth_token_unconfirmed"] = True
+    if isinstance(entry.get("display_name"), str):
+        stub["display_name"] = entry["display_name"]
+    return stub
+
+
+def _bound_identity_stubs():
+    """Drop the stalest stubs past the cap: the identity map stays bounded."""
+    stubs = sorted(
+        (key for key, entry in SCORES.items() if _identity_stub(entry)),
+        key=lambda key: SCORES[key].get("last_seen", 0),
+    )
+    for key in stubs[: max(0, len(stubs) - IDENTITY_KEEP_MAX)]:
+        del SCORES[key]
+        mark_scores_dirty()
+
+
 def prune_score_entries(now=None):
-    """Evict stale score entries plus their track/score history."""
+    """Evict stale score entries plus their track/score history.
+
+    A named entry is not deleted outright. Its token stays as a bounded
+    identity stub, because a full delete would let anyone claim the name with
+    a new token after seven idle days. The stub keeps no progress, bank or
+    history, and the stub map is capped, so only the stalest identity is ever
+    released.
+    """
     global _last_score_prune
     now = now if now is not None else time.time()
     if now - _last_score_prune < 60:
@@ -2867,13 +2914,12 @@ def prune_score_entries(now=None):
     _last_score_prune = now
     online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
     evicted = 0
-    for key in sorted(SCORES.keys(), key=lambda k: SCORES[k].get("last_seen", 0)):
-        if len(SCORES) <= SCORE_ENTRY_MAX:
-            entry = SCORES[key]
+    progress = [key for key in SCORES if not _identity_stub(SCORES[key])]
+    for key in sorted(progress, key=lambda k: SCORES[k].get("last_seen", 0)):
+        entry = SCORES[key]
+        if len(progress) - evicted <= SCORE_ENTRY_MAX:
             if (now - entry.get("last_seen", now)) <= SCORE_ENTRY_TTL_SECONDS:
                 continue
-        else:
-            entry = SCORES[key]
         if key in online:
             continue
         if (
@@ -2883,11 +2929,15 @@ def prune_score_entries(now=None):
             or entry.get("craft_pending")
         ):
             continue
-        del SCORES[key]
+        if entry.get("auth_token"):
+            SCORES[key] = _keep_identity(entry)
+        else:
+            del SCORES[key]
         track_log.pop(key, None)
         _score_history.pop(key, None)
         evicted += 1
         mark_scores_dirty()
+    _bound_identity_stubs()
     return evicted
 
 
@@ -9397,8 +9447,9 @@ async def cmd_login(player, msg):
     banked = list(entry.get("item_bank") or [])
     if not entry.get("starting_purse_claimed"):
         # First-ever login only (flag persists in scores.json): returning
-        # characters keep whatever they hold. TTL-evicted entries re-grant
-        # on return -- a ~10g/week welcome-back stipend at most.
+        # characters keep whatever they hold. A TTL-evicted entry keeps only
+        # its token, so a rightful return re-grants -- a ~10g/week
+        # welcome-back stipend at most.
         player.gold += STARTING_GOLD
         _gold_created(STARTING_GOLD, "starting")
         entry["starting_purse_claimed"] = True
@@ -14699,7 +14750,11 @@ async def cmd_who(player, msg):
 
 
 async def cmd_leaderboard(player, msg):
-    scored = sorted(SCORES.values(), key=lambda e: e.get("score", 0), reverse=True)[:10]
+    scored = sorted(
+        (e for e in SCORES.values() if not _identity_stub(e)),
+        key=lambda e: e.get("score", 0),
+        reverse=True,
+    )[:10]
     await send(
         player,
         {
@@ -19806,6 +19861,7 @@ def world_snapshot():
                 "level": e.get("level", 1),
             }
             for e in score_list
+            if not _identity_stub(e)
         ],
         key=lambda x: x["score"],
         reverse=True,
@@ -20049,6 +20105,7 @@ async def dashboard_refresh_loop():
                         "score": round(e.get("score", 0), 2),
                     }
                     for e in SCORES.values()
+                    if not _identity_stub(e)
                 ],
                 key=lambda x: x["score"],
                 reverse=True,
@@ -20850,6 +20907,9 @@ def _agents_start(body):
     script = os.path.join(root, "ml", "conductor", "soak.py")
     if not os.path.exists(script):
         return 500, {"ok": False, "error": "conductor script not found"}
+    # Like the trainer above: caller state lives under DATA_DIR, never in the
+    # package tree a wheel install may not be able to write.
+    base_dir = os.path.join(DATA_DIR, "soak_run", "dashboard")
     argv = [
         sys.executable,
         script,
@@ -20860,7 +20920,7 @@ def _agents_start(body):
         "--duration",
         str(duration),
         "--base-dir",
-        os.path.join("soak_run", "dashboard"),
+        base_dir,
         "--slot",
         _agent_slot(name, config),
     ]
@@ -20873,7 +20933,7 @@ def _agents_start(body):
                 "status": _agent_payload(),
             }
         kwargs = {
-            "cwd": root,
+            "cwd": DATA_DIR,
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -22817,6 +22877,64 @@ def _install_stop_handlers(loop, stop):
             pass
 
 
+def save_all_at_shutdown():
+    """Flush every store; return the names whose save failed.
+
+    One failed store must not stop the others, so each save is attempted and
+    an exception counts as that store's failure. The caller names the failed
+    stores and exits nonzero.
+    """
+    failed = []
+    for name, save in (
+        ("scores", save_scores),
+        ("bank", save_bank),
+        ("companions", save_companions),
+        ("guilds", save_guilds),
+        ("market", save_market),
+        ("commissions", save_commissions),
+        ("claims", save_claims),
+        ("trust", save_trust),
+        ("intel", save_intel),
+        ("arena", save_arena),
+        ("season", save_season),
+        ("freight", save_freight),
+    ):
+        try:
+            ok = save()
+        except Exception as error:  # noqa: BLE001 - one store, not the shutdown
+            print(
+                f"Warning: {name} save failed: {type(error).__name__}: {error}",
+                flush=True,
+            )
+            ok = False
+        if not ok:
+            failed.append(name)
+    return failed
+
+
+# The final saves run in main's finally, so an interrupt that skips main's
+# return still leaves a verdict to report.
+_SHUTDOWN_SAVE_FAILURES = []
+
+
+def shutdown_save_status():
+    """Exit status the final saves decided, for the interrupted path."""
+    return 1 if _SHUTDOWN_SAVE_FAILURES else 0
+
+
+def run_status(run):
+    """The exit status of a run that KeyboardInterrupt may cut short.
+
+    asyncio.run() cancels main() on an interrupt, so the finally saves but
+    the return never runs. Without this, a platform with no asyncio signal
+    handlers (Windows) would exit 0 over a failed save.
+    """
+    try:
+        return run() or 0
+    except KeyboardInterrupt:
+        return shutdown_save_status()
+
+
 async def main():
     replay_trace = None
     if REPLAY_PLAY_PATH:
@@ -22864,6 +22982,7 @@ async def main():
     # snapshot it loaded can be older than the running server's, and the
     # first save also rotates the backup generations (#1527).
     served = False
+    failed_saves = []
     replay_task = None
     replay_failed = False
     try:
@@ -22956,22 +23075,20 @@ async def main():
         _stop_replay_recording()
         _restore_logical_clock()
         if served:
-            save_scores()
-            save_bank()
-            save_companions()
-            save_guilds()
-            save_market()
-            save_commissions()
-            save_intel()
-            save_arena()
-            save_season()
-            save_freight()
-            print("Scores saved. Bye.", flush=True)
+            failed_saves = save_all_at_shutdown()
+            if failed_saves:
+                print(
+                    "Shutdown save failed for: " + ", ".join(failed_saves),
+                    flush=True,
+                )
+            else:
+                print("Scores saved. Bye.", flush=True)
         else:
             print("Never bound a listener; state not saved.", flush=True)
+        _SHUTDOWN_SAVE_FAILURES[:] = failed_saves
     if replay_failed:
         print("[replay] exiting with failure status", flush=True)
-        raise SystemExit(1)
+    return 1 if replay_failed or failed_saves else 0
 
 
 def parse_args(argv=None):
@@ -23094,11 +23211,12 @@ if __name__ == "__main__":
     os.environ["TEXTMMO_SERVER_CONFIG"] = abspath(CONFIG_FILE)
     os.environ["TEXTMMO_ML_CONFIG"] = abspath(_ML_CONFIG_FILE)
     try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+        _status = run_status(lambda: asyncio.run(main()))
     except OSError as e:
         # A failed bind means no listener ever started, so the exit code has
         # to say so to a supervisor (#2024).
         print(f"Could not start server: {e}")
         raise SystemExit(1) from None
+    if _status:
+        # A failed final save already named its stores; the supervisor sees it.
+        raise SystemExit(_status)
