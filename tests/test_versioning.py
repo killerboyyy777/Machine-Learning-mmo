@@ -177,15 +177,11 @@ def test_live_config_paths_are_hashed():
         }
         try:
             os.environ["TEXTMMO_SERVER_CONFIG"] = live_server
-            assert (
-                versioning.checkpoint_version(4, 2, root=root)["config_hash"]
-                != template
-            )
+            server_only = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            assert server_only != template
             os.environ["TEXTMMO_ML_CONFIG"] = live_ml
-            assert (
-                versioning.checkpoint_version(4, 2, root=root)["config_hash"]
-                != template
-            )
+            both = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            assert both != server_only, "the ml config path was ignored"
         finally:
             for name, value in saved.items():
                 if value is None:

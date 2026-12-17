@@ -586,6 +586,11 @@ sv = re.search(r"async function saveConfig\(\) \{(.*?)\n\}\n", html, re.DOTALL)
 assert sv and "cfgData.editable" in sv.group(1), "save ignores the editable verdict"
 # Tooltips: every field carries its help text, from the server schema.
 assert 'title="${esc(field.help)}"' in html
+# An overlay inherits values from the file it layers on; the row names that
+# source instead of calling every absent value a code default.
+assert 'field.source === "base"' in html, "inherited config values unlabelled"
+assert '<span class="tag">inherited</span>' in html
+assert "inherited from base" in html
 # Restart, not live-apply: both loaders read these files at startup.
 assert "restart" in html.lower() and "Restart" in html
 print("CONFIG_EDITOR_OK")

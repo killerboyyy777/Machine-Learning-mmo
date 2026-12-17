@@ -642,6 +642,16 @@ def config_editor_check(folder):
             assert window["source"] == "file", window
         finally:
             srv._config_base_path = real_base
+        # The real resolver: an overlay layers on the default file, the ml
+        # file has no overlay, and the default path has no base of its own.
+        assert srv._config_base_path("server") == srv._config_file("server_config.json")
+        assert srv._config_base_path("ml") is None
+        _real_conf = srv.CONFIG_FILE
+        try:
+            srv.CONFIG_FILE = srv._config_file("server_config.json")
+            assert srv._config_base_path("server") is None
+        finally:
+            srv.CONFIG_FILE = _real_conf
     finally:
         srv.CONFIG_FILE, srv._ML_CONFIG_FILE = real_srv, real_ml
 
