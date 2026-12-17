@@ -28,6 +28,10 @@ m = re.search(
 assert m and m.group(1) == "overview", "default tab is not overview"
 # Vendored chart lib referenced (served by the dashboard HTTP handler).
 assert '<script src="/uplot.min.js">' in html, "uplot script tag missing"
+# An inline icon stops the automatic /favicon.ico request (#2149).
+icon = re.search(r'<link rel="icon" href="(data:image/svg\+xml,[^"]+)">', html)
+assert icon, "inline favicon link missing"
+assert "/favicon.ico" not in html, "dashboard still points at /favicon.ico"
 # Design tokens: spacing/type scales + font + radius on top of legacy vars.
 for tok in ("--sp-md", "--fs-md", "--font", "--r-md"):
     assert tok in html, f"token {tok} missing"
