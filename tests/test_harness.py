@@ -648,6 +648,78 @@ async def test_mcp_attack_combat_settles():
     print("HARNESS_MCP_ATTACK_SETTLES_OK")
 
 
+class _ReplyWS(FakeQueueWS):
+    """Queue socket that answers every command with prepared frames."""
+
+    def __init__(self, replies):
+        super().__init__()
+        self.replies = replies
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+        for frame in self.replies:
+            self.push(frame)
+
+
+async def test_mcp_error_envelopes():
+    """#2285: unknown tool, unknown target and unexpected frame are structured."""
+    server = McpServer(bridge=None)
+    reply = await server._handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "game_nope", "arguments": {}},
+        }
+    )
+    assert reply["error"]["code"] == -32602, reply
+    assert reply["error"]["message"] == "unknown tool: game_nope", reply
+    assert reply["error"]["data"] == {
+        "code": "unknown_tool",
+        "message": "unknown tool: game_nope",
+        "tool": "game_nope",
+        "action": None,
+        "retryable": False,
+    }, reply
+
+    bridge = GameBridge("ws://127.0.0.1:1", "EnvelopeTest", command_timeout=0.3)
+    bridge._ws = _ReplyWS([{"type": "error", "text": "No 'rat' here to attack."}])
+    result = await McpServer(bridge)._tools_call(
+        {"name": "game_attack", "arguments": {"target": "rat"}}
+    )
+    payload = json.loads(result["content"][0]["text"])
+    assert result["isError"] is True, payload
+    assert payload["error"] == "No 'rat' here to attack.", payload
+    assert payload["error_detail"] == {
+        "code": "unknown_target",
+        "message": "No 'rat' here to attack.",
+        "tool": "game_attack",
+        "action": "attack",
+        "retryable": False,
+    }, payload
+
+    bridge = GameBridge("ws://127.0.0.1:1", "EnvelopeTest", command_timeout=0.3)
+    bridge._ws = _ReplyWS([{"type": "message", "text": "still here"}])
+    result = await McpServer(bridge)._tools_call({"name": "game_look"})
+    payload = json.loads(result["content"][0]["text"])
+    assert result["isError"] is True, payload
+    assert payload["error_detail"] == {
+        "code": "unexpected_frame",
+        "message": payload["error"],
+        "tool": "game_look",
+        "action": "look",
+        "retryable": True,
+    }, payload
+
+    bridge = GameBridge("ws://127.0.0.1:1", "EnvelopeTest", command_timeout=0.3)
+    bridge._ws = _ReplyWS([{"type": "error", "text": ""}])
+    result = await McpServer(bridge)._tools_call({"name": "game_look"})
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["error"], payload
+    assert payload["error_detail"]["message"] == payload["error"], payload
+    print("HARNESS_MCP_ERROR_ENVELOPE_OK")
+
+
 async def test_mcp_stdio_batch_and_resource_errors():
     """#1342/#1343/#1618: batch gating and the missing-resource error code."""
     server = McpServer(bridge=None)
@@ -939,6 +1011,7 @@ async def main():
     await test_mcp_stdio_reads_utf8()
     await test_mcp_noop_message_settles()
     await test_mcp_attack_combat_settles()
+    await test_mcp_error_envelopes()
     await test_mcp_stdio_batch_and_resource_errors()
     await test_mcp_stdio_caps_stdin_line()
     await test_mcp_stdio_line_cap_parity()

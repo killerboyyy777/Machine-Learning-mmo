@@ -182,19 +182,34 @@ class GameBridge:
                         break
 
                 if terminal is None:
+                    code = "unexpected_frame" if seen else "no_response"
                     return self._result(
-                        cmd, seen, f"timed out after {timeout:g}s waiting for {expect}"
+                        cmd,
+                        seen,
+                        f"timed out after {timeout:g}s waiting for {expect}",
+                        code=code,
+                        retryable=True,
                     )
                 if terminal.get("type") == "error":
+                    text = str(terminal.get("text") or "").strip()
                     return self._result(
-                        cmd, seen, str(terminal.get("text", "command failed"))
+                        cmd,
+                        seen,
+                        text or "the game rejected the command",
+                        code=_error_code(text),
                     )
                 return self._result(cmd, seen)
             except ConnectionLost as exc:
                 detail = "result indeterminate" if sent else "command not sent"
-                return self._result(cmd, seen, f"connection lost; {detail}: {exc}")
+                return self._result(
+                    cmd,
+                    seen,
+                    f"connection lost; {detail}: {exc}",
+                    code="connection_lost",
+                    retryable=True,
+                )
             except BacklogError as exc:
-                return self._result(cmd, seen, str(exc))
+                return self._result(cmd, seen, str(exc), code="backlog", retryable=True)
 
     def summary(self):
         stats = self.cache["stats"] or {}
@@ -221,9 +236,9 @@ class GameBridge:
             "room": room,
         }
 
-    def _result(self, cmd, seen, error=None):
+    def _result(self, cmd, seen, error=None, code=None, retryable=False):
         events, truncated = _clip_events(seen)
-        return {
+        result = {
             "ok": error is None,
             "command": cmd,
             "events": events,
@@ -231,6 +246,17 @@ class GameBridge:
             "error": error,
             "truncated": truncated,
         }
+        if error is not None:
+            message = error or "the game did not explain the failure"
+            result["error"] = message
+            result["error_detail"] = {
+                "code": code or "command_rejected",
+                "message": message,
+                "tool": None,
+                "action": cmd,
+                "retryable": retryable,
+            }
+        return result
 
     async def _drain(self):
         """Consume queued broadcasts up to a quiet boundary or fail as busy."""
@@ -309,6 +335,30 @@ def _clip_text(value):
     if isinstance(value, str) and len(value) > TEXT_LIMIT:
         return value[:TEXT_LIMIT] + "..."
     return value
+
+
+# Server refusals are plain text, so a missing target is recognized by the
+# wording the game uses for it; anything else stays a generic rejection.
+_TARGET_MISSING = (
+    "no '",
+    "not here",
+    "can't go",
+    "cannot go",
+    "don't see",
+    "do not see",
+    "no such",
+    "unknown room",
+    "not found",
+    "doesn't exist",
+    "does not exist",
+)
+
+
+def _error_code(text):
+    lowered = text.lower()
+    if any(marker in lowered for marker in _TARGET_MISSING):
+        return "unknown_target"
+    return "command_rejected"
 
 
 def _clip_events(events):
