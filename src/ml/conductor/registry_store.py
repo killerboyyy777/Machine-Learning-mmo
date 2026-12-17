@@ -290,6 +290,82 @@ class RegistryStore:
                 pruned += 1
         return pruned
 
+    def lineage_sizes(self):
+        """Bytes per lineage dir, checkpoint copies included."""
+        base = self.base_dir / "lineages"
+        sizes = {}
+        if not base.is_dir():
+            return sizes
+        for child in base.iterdir():
+            if not child.is_dir():
+                continue
+            total = 0
+            for root, _dirs, files in os.walk(child):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        continue
+            sizes[child.name] = total
+        return sizes
+
+    def remove_agent_checkpoint(self, checkpoint_path):
+        """Delete a retired row's checkpoint and its per-agent dir.
+
+        Only the file itself and a directory directly under the registry
+        root go: a custom nested layout keeps its parents.
+        """
+        target = self._contained_checkpoint(checkpoint_path)
+        if target is None:
+            return 0
+        removed = 0
+        if target.is_file():
+            try:
+                os.remove(target)
+                removed += 1
+            except OSError:
+                return removed
+        root = self.base_dir.resolve()
+        parent = target.parent
+        if parent != root and parent.parent == root and parent.is_dir():
+            shutil.rmtree(parent, ignore_errors=True)
+            removed += 1
+        return removed
+
+    def prune_orphan_agent_dirs(self, known_ids, keep_paths=()):
+        """Delete per-agent dirs no row references that hold the default
+        checkpoint.
+
+        A custom layout is left alone: its name alone is not proof it is
+        conductor state. Returns the number of dirs removed.
+        """
+        root = self.base_dir.resolve()
+        known = {str(agent_id).casefold() for agent_id in known_ids}
+        keep = set()
+        for path in keep_paths:
+            try:
+                keep.add(Path(path).resolve())
+            except (OSError, RuntimeError):
+                continue
+        removed = 0
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            return 0
+        for child in children:
+            if not child.is_dir() or child.name.casefold() in known:
+                continue
+            if child.name.casefold() == "lineages":
+                continue
+            if not (child / "checkpoint.pt").is_file():
+                continue
+            resolved = child.resolve()
+            if any(p == resolved or resolved in p.parents for p in keep):
+                continue
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+        return removed
+
     def remove_lineages(self):
         """Delete the lineage tree for a reset; returns the removed path."""
         lin = self.base_dir / "lineages"

@@ -34,6 +34,7 @@ from root_paths import asset_root, data_dir, plugin_dir  # noqa: E402
 sys.path.insert(0, asset_root())
 
 from ml.conductor.conductor import Conductor
+from ml.conductor.retention import rotate_log
 from ml.runlog import new_session_id, seed_everything, start_run
 from ml.structured_log import StructuredLog
 from ml.telemetry import Telemetry
@@ -72,6 +73,9 @@ def setup_file_logging(base_dir):
     the asyncio handler cover Python-level deaths; a periodic traceback
     dump covers silent event-loop wedges. Returns the log file object."""
     os.makedirs(base_dir, exist_ok=True)
+    # Shift an oversized log before opening it: appending forever is how the
+    # base dir grew without bound (#2242).
+    rotate_log(os.path.join(base_dir, "soak.log"))
     # Long-lived handle by design (the whole run logs here); not a leak.
     logf = open(os.path.join(base_dir, "soak.log"), "a", buffering=1)  # noqa: SIM115
     faulthandler.enable(file=logf)
@@ -637,7 +641,9 @@ async def main():
     if structured_dir is not None or _truthy_env("TEXTMMO_STRUCTURED_LOG"):
         structured_dir = structured_dir or args.base_dir
         os.makedirs(structured_dir, exist_ok=True)
-        structured_log = StructuredLog(os.path.join(structured_dir, "structured.jsonl"))
+        structured_path = os.path.join(structured_dir, "structured.jsonl")
+        rotate_log(structured_path)
+        structured_log = StructuredLog(structured_path)
     loop = asyncio.get_running_loop()
 
     def _async_handler(loop, context):
@@ -715,6 +721,7 @@ async def main():
         except OSError:
             pass
     status_file = args.status_file or os.path.join(args.base_dir, "soak_status.jsonl")
+    rotate_log(status_file)
     print(
         f"[soak] {args.agents} agents for {args.duration:.0f}s "
         f"(checkpoint={ckpt or 'fresh'})",

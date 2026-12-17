@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .registry_backend import RegistryBackend
 from .registry_store import RegistryStore, case_variant_of, is_safe_agent_id
+from .retention import KEEP_FINISHED, MAX_LINEAGE_BYTES
 
 # Reset ladder for the resume CLI (#290, slice 6/6): increasing wipe
 # scope over the registry tree, applied before load. Modes after `none`
@@ -490,6 +491,70 @@ class Registry(RegistryBackend):
         with self._lock:
             known = set(self._agents)
         return self._store.prune_lineages(known)
+
+    def _retire_finished(self, keep):
+        """Pop the oldest dead rows past keep; returns the removed entries.
+
+        Caller holds the lock. Alive rows are resume state and never go.
+        """
+        dead = [aid for aid, entry in self._agents.items() if not entry.alive]
+        excess = len(dead) - max(0, keep)
+        if excess <= 0:
+            return []
+        return [self._agents.pop(aid) for aid in dead[:excess]]
+
+    def retain_finished(self, keep=KEEP_FINISHED, max_bytes=MAX_LINEAGE_BYTES):
+        """Prune history-only state left by finished runs (#2242).
+
+        Live rows, their lineages and their checkpoints always stay: they
+        are what a resume restarts. The oldest dead rows past `keep` go,
+        then more while the lineage tree exceeds `max_bytes`. The caller
+        holds the base-dir run lock, so no live process is writing here.
+        """
+        retired = []
+        with self._lock:
+            retired.extend(self._retire_finished(keep))
+            sizes = {
+                name.casefold(): size
+                for name, size in self._store.lineage_sizes().items()
+            }
+            total = sum(sizes.values())
+            while total > max_bytes:
+                dead = [entry for entry in self._agents.values() if not entry.alive]
+                if not dead:
+                    break
+                entry = self._agents.pop(dead[0].agent_id)
+                retired.append(entry)
+                total -= sizes.pop(entry.agent_id.casefold(), 0)
+            snapshot = self.snapshot() if retired else None
+            known = set(self._agents)
+            kept = set()
+            for entry in self._agents.values():
+                if entry.checkpoint_path:
+                    try:
+                        kept.add(Path(entry.checkpoint_path).resolve())
+                    except (OSError, RuntimeError):
+                        continue
+        if snapshot is not None:
+            self._store.write_snapshot(snapshot)
+        checkpoints = 0
+        for entry in retired:
+            path = entry.checkpoint_path
+            if path:
+                try:
+                    if Path(path).resolve() in kept:
+                        continue
+                except (OSError, RuntimeError):
+                    pass
+            checkpoints += self._store.remove_agent_checkpoint(path)
+        lineages = self._store.prune_lineages(known)
+        orphans = self._store.prune_orphan_agent_dirs(known, kept)
+        return {
+            "rows": len(retired),
+            "lineages": lineages,
+            "checkpoints": checkpoints,
+            "orphans": orphans,
+        }
 
     def reset_state(self, mode="none"):
         """Wipe persisted state per the reset ladder. Returns the list of
