@@ -13,6 +13,11 @@ after caches are dropped, and it is idle. Campaign mode needs the published
 index (campaign-*.json), keeps it and every measurement beside it, and
 deletes only runs/. --older-than-days keeps the newest runs. Every mode
 takes --dry-run.
+
+A path held by a running process is refused. The scan reads /proc on POSIX
+and Win32_Process on Windows, where it sees command lines and executable
+paths but not working directories. When the scan cannot run, nothing is
+pruned.
 """
 
 import argparse
@@ -46,6 +51,8 @@ def _same_path(left, right):
 def _inside(child, parent):
     child = _normal(child)
     parent = _normal(parent)
+    if parent.endswith(os.sep):
+        return child.startswith(parent)
     return child == parent or child.startswith(parent + os.sep)
 
 
@@ -58,7 +65,10 @@ def _mentions(text, target):
         if index < 0:
             return False
         end = index + len(target)
-        if end == len(haystack) or not haystack[end].isalnum():
+        if end == len(haystack):
+            return True
+        following = haystack[end]
+        if not following.isalnum() and following not in "-_.":
             return True
         start = end
 
@@ -132,8 +142,8 @@ def _posix_processes(proc_root="/proc"):
     processes = []
     try:
         names = os.listdir(proc_root)
-    except OSError:
-        return processes
+    except OSError as exc:
+        raise RuntimeError(f"no process table at {proc_root}: {exc}") from exc
     for name in names:
         if not name.isdigit():
             continue
@@ -183,7 +193,11 @@ def process_paths():
 
 def _rmtree(path):
     def _retry(function, target, _error):
-        os.chmod(target, stat.S_IWRITE)
+        mode = os.stat(target).st_mode
+        extra = stat.S_IWUSR | stat.S_IRUSR
+        if stat.S_ISDIR(mode):
+            extra |= stat.S_IXUSR
+        os.chmod(target, mode | extra)
         function(target)
 
     shutil.rmtree(path, onexc=_retry)
@@ -254,6 +268,8 @@ def _git(repo, *args):
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if completed.returncode != 0:
@@ -340,20 +356,34 @@ def prune_campaign(out_dir, older_than_days=0.0, processes=None, dry_run=False):
     if not runs.is_dir():
         return f"{target}: no runs/ to prune"
     cutoff = time.time() - older_than_days * 86400.0
+    index_mtime = _safe_mtime(index)
     removed = 0
     kept = 0
+    failed = []
     for run in sorted(path for path in runs.iterdir() if path.is_dir()):
-        if _newest_mtime(run) >= cutoff:
+        newest = _newest_mtime(run)
+        # A run newer than the index belongs to a re-run that has not
+        # published its own index yet, so it is never pruned (#2232 review).
+        if newest >= cutoff or newest > index_mtime:
             kept += 1
             continue
         if not dry_run:
-            _rmtree(run)
+            try:
+                _rmtree(run)
+            except OSError as exc:
+                failed.append(f"{run.name}: {exc}")
+                continue
         removed += 1
     if not dry_run:
         if not any(runs.iterdir()):
             runs.rmdir()
         drop_caches(target)
     verb = "would remove" if dry_run else "removed"
+    if failed:
+        raise Refused(
+            f"{target}: {verb} {removed} run(s), kept {kept}, "
+            f"{len(failed)} failed, first {failed[0]}"
+        )
     return f"{target}: {verb} {removed} run(s), kept {kept} (index {index.name})"
 
 
@@ -390,12 +420,13 @@ def main(argv=None):
                 "--older-than-days",
                 type=float,
                 default=0.0,
-                help="keep runs newer than this many days (default 0: all)",
+                help="remove runs whose newest file is older than this many days"
+                " (default 0: every run)",
             )
     args = parser.parse_args(argv)
     try:
         processes = process_paths()
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"ERROR: cannot inspect running processes: {exc}", file=sys.stderr)
         return 1
     failures = 0
@@ -414,6 +445,10 @@ def main(argv=None):
                 line = prune_caches(path, processes=processes, dry_run=args.dry_run)
         except Refused as exc:
             print(f"REFUSED {path}: {exc}")
+            failures += 1
+            continue
+        except OSError as exc:
+            print(f"FAILED {path}: {exc}")
             failures += 1
             continue
         print(line)

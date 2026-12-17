@@ -117,8 +117,12 @@ def test_in_use_matches_whole_names():
         target.mkdir()
         longer = [(900001, None, [str(Path(tmp, "campaign-10e-out", "runs"))])]
         assert not prune.in_use(target, longer), "a longer name matched"
-        held = [(900001, None, [str(Path(tmp, "campaign-10", "runs", "H2"))])]
+        suffixed = [(900001, None, [str(target) + "-probe"])]
+        assert not prune.in_use(target, suffixed), "a suffixed name matched"
+        held = [(900001, None, [str(target) + os.sep + "runs"])]
         assert prune.in_use(target, held)
+        quoted = [(900001, None, ['"' + str(target) + '"'])]
+        assert prune.in_use(target, quoted)
         assert not prune.in_use(target, [(os.getpid(), None, [str(target)])])
         chain = [
             (os.getpid(), 900002, [str(target)]),
@@ -129,6 +133,9 @@ def test_in_use_matches_whole_names():
 
 
 def test_in_use_sees_a_live_process():
+    if os.name != "nt" and not Path("/proc").is_dir():
+        print("IN_USE_LIVE_SKIPPED (no /proc)")
+        return
     prune = _prune()
     with tempfile.TemporaryDirectory() as tmp:
         child = subprocess.Popen(
@@ -159,6 +166,14 @@ def test_posix_process_scan():
         pid, ppid, texts = processes[0]
         assert pid == 1234 and ppid == 1, (pid, ppid)
         assert held in texts, texts
+        try:
+            prune._posix_processes(str(Path(tmp, "missing")))
+        except RuntimeError as exc:
+            assert "process table" in str(exc), exc
+        else:
+            raise AssertionError("a missing process table must refuse, not pass")
+        root = os.path.abspath(os.sep)
+        assert prune._inside(os.path.join(root, "tmp"), root), "root is not a parent"
     print("POSIX_SCAN_OK")
 
 
@@ -210,7 +225,6 @@ def test_prune_campaign_keeps_index_and_measurements():
     prune = _prune()
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
-        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
         (out / "measurements-gate-700.json").write_text("{}", encoding="utf-8")
         run = out / "runs" / "H2-gate-12h-700-r0"
         (run / "measurements").mkdir(parents=True)
@@ -218,12 +232,30 @@ def test_prune_campaign_keeps_index_and_measurements():
             "{}", encoding="utf-8"
         )
         (run / "conductor").mkdir()
+        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
         line = prune.prune_campaign(out, processes=[])
         assert "removed 1 run(s)" in line, line
         assert not (out / "runs").exists()
         assert (out / "campaign-core.json").exists()
         assert (out / "measurements-gate-700.json").exists()
     print("PRUNE_CAMPAIGN_OK")
+
+
+def test_prune_campaign_keeps_runs_newer_than_the_index():
+    prune = _prune()
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        run = out / "runs" / "fresh"
+        run.mkdir(parents=True)
+        (run / "metrics.jsonl").write_text("x", encoding="utf-8")
+        index = out / "campaign-core.json"
+        index.write_text("{}", encoding="utf-8")
+        past = time.time() - 3600
+        os.utime(index, (past, past))
+        line = prune.prune_campaign(out, processes=[])
+        assert "removed 0 run(s)" in line and "kept 1" in line, line
+        assert run.exists(), "a run newer than the index belongs to a re-run"
+    print("PRUNE_CAMPAIGN_INDEX_MTIME_OK")
 
 
 def test_prune_campaign_refuses_without_index():
@@ -257,7 +289,6 @@ def test_prune_campaign_older_than_days():
     prune = _prune()
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
-        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
         old = out / "runs" / "old"
         new = out / "runs" / "new"
         old.mkdir(parents=True)
@@ -267,6 +298,7 @@ def test_prune_campaign_older_than_days():
         past = time.time() - 9 * 86400
         os.utime(marker, (past, past))
         os.utime(old, (past, past))
+        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
         line = prune.prune_campaign(out, older_than_days=7, processes=[])
         assert "removed 1 run(s)" in line and "kept 1" in line, line
         assert not old.exists()
@@ -278,9 +310,9 @@ def test_prune_campaign_dry_run_changes_nothing():
     prune = _prune()
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
-        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
         run = out / "runs" / "H0"
         run.mkdir(parents=True)
+        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
         line = prune.prune_campaign(out, processes=[], dry_run=True)
         assert "would remove 1 run(s)" in line, line
         assert run.exists()
@@ -341,6 +373,62 @@ def test_prune_worktree_refuses_in_use():
     print("PRUNE_WORKTREE_IN_USE_OK")
 
 
+def _fake_worktrees(target, **flags):
+    main = {
+        "path": str(Path(target).parent / "main"),
+        "branch": "refs/heads/master",
+        "detached": False,
+        "locked": False,
+        "prunable": False,
+    }
+    entry = {
+        "path": str(target),
+        "branch": None,
+        "detached": True,
+        "locked": False,
+        "prunable": False,
+    }
+    entry.update(flags)
+    return [main, entry]
+
+
+def test_prune_worktree_refuses_locked_and_prunable():
+    prune = _prune()
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp, "wave")
+        target.mkdir()
+        for flag, word in (("locked", "locked"), ("prunable", "prunable")):
+            entries = _fake_worktrees(target, **{flag: True})
+            with patch.object(prune, "list_worktrees", return_value=entries):
+                message = _refused(
+                    prune, lambda: prune.prune_worktree(target, processes=[])
+                )
+            assert word in message, message
+    print("PRUNE_WORKTREE_FLAGS_OK")
+
+
+def test_prune_worktree_refuses_cwd_inside():
+    prune = _prune()
+    target = Path(os.getcwd())
+    entries = _fake_worktrees(target)
+    with patch.object(prune, "list_worktrees", return_value=entries):
+        message = _refused(prune, lambda: prune.prune_worktree(target, processes=[]))
+    assert "current directory" in message, message
+    print("PRUNE_WORKTREE_CWD_OK")
+
+
+def test_prune_caches_refuses_in_use():
+    prune = _prune()
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "__pycache__"
+        cache.mkdir()
+        processes = [(900001, None, [tmp])]
+        message = _refused(prune, lambda: prune.prune_caches(tmp, processes=processes))
+        assert "running process" in message, message
+        assert cache.exists()
+    print("PRUNE_CACHES_IN_USE_OK")
+
+
 def test_main_reports_refusals():
     prune = _prune()
     with tempfile.TemporaryDirectory() as tmp:
@@ -359,6 +447,7 @@ if __name__ == "__main__":
     test_windows_process_scan()
     test_drop_caches()
     test_prune_campaign_keeps_index_and_measurements()
+    test_prune_campaign_keeps_runs_newer_than_the_index()
     test_prune_campaign_refuses_without_index()
     test_prune_campaign_refuses_a_held_dir()
     test_prune_campaign_older_than_days()
@@ -367,4 +456,7 @@ if __name__ == "__main__":
     test_prune_worktree_drops_caches_before_the_dirty_check()
     test_prune_worktree_refuses_dirty()
     test_prune_worktree_refuses_in_use()
+    test_prune_worktree_refuses_locked_and_prunable()
+    test_prune_worktree_refuses_cwd_inside()
+    test_prune_caches_refuses_in_use()
     test_main_reports_refusals()
