@@ -26,9 +26,10 @@ RUN if [ "$INSTALL_TORCH" = "1" ]; then \
 COPY src/ ./src/
 COPY plugins/ ./src/plugins/
 
-# Docker turns a non-existent volume target into a directory; seed the file
-# so the opt-in server-scores mount lands on scores.json and saves still rotate.
-RUN printf '{}\n' > scores.json
+# The compose volume (and TEXTMMO_DATA_DIR) points at /app/data. Docker
+# creates a missing volume target as root, so the runtime user must own it
+# here; the chown below covers that.
+RUN mkdir -p /app/data
 
 RUN PYTHONPATH=/app/src python -c "import rich, start, tui.app; print('DOCKER_TUI_IMPORT_OK')"
 

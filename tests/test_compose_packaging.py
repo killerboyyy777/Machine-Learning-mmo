@@ -6,7 +6,6 @@ Docker is not available in every environment, so these checks read the
 checked-in packaging files directly. No third-party YAML parser is needed.
 """
 
-import json
 import re
 from pathlib import Path
 
@@ -56,24 +55,21 @@ def _command(body):
     return args
 
 
-# #743: the image must contain a file at the opt-in mount target. Docker
-# otherwise creates a directory there and save_scores rotation fails.
+# #743: the opt-in compose volume mounts a directory, not one file. Docker
+# creates a missing mount target as root, so the image must create /app/data
+# and the chown must cover it for the runtime user.
 docker_lines = DOCKERFILE.splitlines()
 assert "WORKDIR /app" in docker_lines, "Dockerfile lost /app workdir"
 copy_end = max(i for i, line in enumerate(docker_lines) if line.startswith("COPY "))
-seeds = [
-    i
-    for i, line in enumerate(docker_lines)
-    if re.fullmatch(r"RUN printf '([^']*)' > scores\.json", line)
-]
-assert len(seeds) == 1, "Dockerfile must seed scores.json exactly once"
-assert seeds[0] > copy_end, "seed must follow the COPY block"
-payload = re.fullmatch(
-    r"RUN printf '([^']*)' > scores\.json", docker_lines[seeds[0]]
-).group(1)
-assert json.loads(payload.replace("\\n", "\n")) == {}, "seed must be empty JSON"
-assert "server-scores:/app/scores.json" in COMPOSE, "opt-in volume target changed"
-print("DOCKERFILE_SEED_OK")
+makes = [i for i, line in enumerate(docker_lines) if line == "RUN mkdir -p /app/data"]
+assert len(makes) == 1, "Dockerfile must create /app/data exactly once"
+assert makes[0] > copy_end, "data dir must follow the COPY block"
+assert makes[0] < next(
+    i for i, line in enumerate(docker_lines) if "chown --recursive app:app /app" in line
+), "data dir must exist before the chown"
+assert 'TEXTMMO_DATA_DIR: "/app/data"' in COMPOSE, "server data dir changed"
+assert "server-data:/app/data" in COMPOSE, "opt-in volume target changed"
+print("DOCKERFILE_DATA_DIR_OK")
 
 # #744: soak joins the server netns so the loopback-only GM gate accepts it.
 soak = _service("soak")

@@ -28,12 +28,13 @@ services:
     environment:
       TEXTMMO_GM_HOST: "0.0.0.0"   # GM bind; soak reaches it via shared netns loopback
       TEXTMMO_HTTP_HOST: "0.0.0.0"  # dashboard port is published to the host
+      TEXTMMO_DATA_DIR: "/app/data"  # every state file lives here
       TEXTMMO_GM_SEED: "${TEXTMMO_GM_SEED:-700}"
       TEXTMMO_VERBOSE: "${TEXTMMO_VERBOSE:-}"
-    # Ephemeral world state by default (fresh scores.json each `up`).
+    # Ephemeral world state by default (fresh state each `up`).
     # For persistence across restarts, uncomment:
     # volumes:
-    #   - server-scores:/app/scores.json
+    #   - server-data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8766/health').read()"]
       interval: 10s
@@ -119,6 +120,6 @@ services:
     restart: "no"
     profiles: ["torch"]
 
-# Uncomment with the server-scores volume above for persistent scores.json.
+# Uncomment with the server-data volume above for persistent world state.
 # volumes:
-#   server-scores:
+#   server-data:
