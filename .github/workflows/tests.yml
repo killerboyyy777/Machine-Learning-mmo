@@ -15,8 +15,12 @@ on:
   workflow_call: {}
 
 concurrency:
-  group: Tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Push and pull_request runs of one branch share a group, so the PR run
+  # cancels the branch's push run instead of running beside it. Only a PR run
+  # cancels, so a push cannot kill the checks the merge gate waits on, and a
+  # tag keeps github.ref so a branch named like a tag cannot collide.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -42,6 +46,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            .github/workflows/tests.yml
       - run: pip install -r requirements.txt
       - run: pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
       - name: Install and smoke the built wheel
@@ -211,6 +219,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
       - run: pip install websockets==17.4
       - run: echo '{}' > scores.json
       - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
@@ -247,6 +257,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-train.txt
       - run: pip install -r requirements.txt
       - run: pip install -r requirements-train.txt
       - run: python tests/test_persistence.py
@@ -281,8 +295,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            .github/workflows/tests.yml
       - run: pip install -r requirements.txt pip-audit==2.10.1
       - run: pip-audit -r requirements.txt
+      - run: pip-audit -r requirements-redis.txt
+      # torch publishes only a +cpu build on its own index, so pip-audit
+      # skips torch itself but still checks numpy and torch's dependencies.
+      - run: pip-audit -r requirements-train.txt
 
   lint:
     name: Full-repository Ruff + Black
@@ -293,6 +315,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
       - run: pip install black==24.8.0 ruff==0.6.9
       - name: Check all Python files with Ruff
         run: ruff check .
@@ -311,6 +335,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
@@ -321,8 +347,9 @@ jobs:
       # held, which a retry cannot clear. Point apt at the fast mirror instead.
       # Azure can still drop a fetch, so apt retries with a short timeout and
       # the install gets a few attempts with dpkg reconfigured between them.
-      - name: Cache Playwright browser
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-firefox-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
@@ -343,6 +370,14 @@ jobs:
           exit 1
       - name: Install Firefox browser
         run: python -m playwright install firefox
+      # One ~120 MB browser copy per branch filled the 10 GB Actions cache
+      # cap; restoring everywhere but saving only on master keeps one copy.
+      - name: Save Playwright browser cache
+        if: github.ref == 'refs/heads/master' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       - run: echo '{}' > scores.json
       - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
       - name: Wait for server health
@@ -377,6 +412,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-redis.txt
       - run: pip install -r requirements.txt
       - run: pip install -r requirements-redis.txt
       - run: python tests/test_registry_redis_client.py
