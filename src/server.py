@@ -175,6 +175,9 @@ BREED_JOURNAL_ORDER = "scores_first"
 # Lifetime lineage lives beside the bounded recovery entries in the same atomic
 # write, so a done transition and its aggregate cannot split across a crash.
 LINEAGE_SUMMARY_VERSION = 1
+# The parents and owner_depth maps are keyed by player name and otherwise
+# only grow; this keeps a long-lived journal bounded (#2254).
+LINEAGE_SUMMARY_MAX_NAMES = 4096
 BREED_OFFERS = {}
 
 DRONELANG_MAX_CHARS = 2000
@@ -3116,6 +3119,15 @@ def _new_lineage_summary():
     }
 
 
+def _trim_lineage_names(mapping, limit=None):
+    """Keep the best-evidenced names, dropping the tail once over the cap."""
+    limit = LINEAGE_SUMMARY_MAX_NAMES if limit is None else limit
+    if len(mapping) <= limit:
+        return mapping
+    kept = sorted(mapping.items(), key=lambda item: (-item[1], item[0]))[:limit]
+    return dict(kept)
+
+
 def _normalize_lineage_summary(raw):
     if not isinstance(raw, dict) or raw.get("version") != LINEAGE_SUMMARY_VERSION:
         return None
@@ -3149,8 +3161,8 @@ def _normalize_lineage_summary(raw):
         "breeds": breeds,
         "max_depth": max_depth,
         "depth": clean_depth,
-        "parents": clean_parents,
-        "owner_depth": clean_owners,
+        "parents": _trim_lineage_names(clean_parents),
+        "owner_depth": _trim_lineage_names(clean_owners),
     }
 
 
@@ -3176,6 +3188,8 @@ def _lineage_apply(summary, sender, target):
     for parent in (sender, target):
         if parent:
             summary["parents"][parent] = summary["parents"].get(parent, 0) + 1
+    summary["parents"] = _trim_lineage_names(summary["parents"])
+    summary["owner_depth"] = _trim_lineage_names(summary["owner_depth"])
 
 
 def _lineage_fact(entry):
