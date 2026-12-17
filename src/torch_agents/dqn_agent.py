@@ -408,7 +408,12 @@ class TorchDQNAgent:
     @property
     def best_weights(self) -> str:
         """The peak snapshot, beside the weights unless the caller names one."""
-        return self._best_weights or BEST_WEIGHTS
+        if self._best_weights is not None:
+            return self._best_weights
+        if self._weights is None:
+            return BEST_WEIGHTS
+        path = Path(self.weights)
+        return str(path.with_name(path.stem + "_best" + path.suffix))
 
     def _epsilon(self) -> float:
         progress = min(1.0, self.t_step / max(1, self.epsilon_decay_steps))
@@ -863,7 +868,7 @@ class TorchDQNAgent:
         return True
 
     def load_weights(self, path: str | None = None) -> bool:
-        return checkpoint.load(self, path)
+        return checkpoint.load(self, path or self.weights)
 
     def log_reset_retry(self, attempt, delay, error):
         self.last_reset_error = f"reset attempt {attempt}: {error}"
