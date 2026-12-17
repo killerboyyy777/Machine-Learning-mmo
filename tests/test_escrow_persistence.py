@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -2056,6 +2057,72 @@ def cancelled_commission_does_not_return():
             srv.SCORES.update(saved_scores)
 
 
+def stranded_recovery_journal_settled_at_boot():
+    """A crash-left journal whose payout is saved must not outlive the boot.
+
+    The replay proves the claims, but only a scores save clears the sidecar,
+    and an idle restart may never make one. A journal whose claim is not on
+    disk yet stays, so a crash between the two cannot lose the payout.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "market.json")
+        settled = "0123456789abcdef"
+        unpaid = "fedcba9876543210"
+        item = _item()
+        _write(
+            os.path.join(d, "scores.json"),
+            {
+                "version": srv.SCORES_VERSION,
+                "scores": {"StrandedSeller": {"recovery_claims": [settled]}},
+            },
+        )
+        _write(path, {"version": srv.MARKET_VERSION, "orders": [], "bids": []})
+        for claim in (settled, unpaid):
+            _write(
+                srv._recovery_sidecar(path, claim),
+                {
+                    "store": "market",
+                    "path": path,
+                    "payload": {
+                        "version": srv.MARKET_VERSION,
+                        "orders": [],
+                        "bids": [],
+                    },
+                    "rows": [
+                        {
+                            "row": {
+                                "id": 5,
+                                "seller": "StrandedSeller",
+                                "item": item,
+                                "price": 2,
+                                "ts": 1.0,
+                            },
+                            "owner": "seller",
+                        }
+                    ],
+                    "claim": claim,
+                    "claims": [claim],
+                    "before": "0" * 64,
+                    "version": srv.RECOVERY_VERSION,
+                    "seq": 1,
+                },
+            )
+        env = dict(os.environ)
+        env["TEXTMMO_DATA_DIR"] = d
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [sys.executable, "-c", "import server"],
+            cwd=d,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        left = [os.path.basename(p) for p in srv._recovery_sidecars(path)]
+        assert left == [os.path.basename(srv._recovery_sidecar(path, unpaid))], left
+    print("STRANDED_RECOVERY_JOURNAL_OK")
+
+
 if __name__ == "__main__":
     market_fill_journal()
     market_fill_kept_until_market_save()
@@ -2083,6 +2150,7 @@ if __name__ == "__main__":
     terminal_commission_escrow_refunded()
     freight_recovery_survives_crash()
     market_recovery_survives_crash()
+    stranded_recovery_journal_settled_at_boot()
     freight_station_recovery_does_not_pin_journal()
     market_recovery_without_primary()
     commission_recovery_survives_crash()

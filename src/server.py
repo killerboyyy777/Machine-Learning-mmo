@@ -16405,6 +16405,10 @@ def _replay_market_fills():
 
 
 _replay_market_fills()
+# A crash can strand a journal whose payout already reached both files: the
+# replays above prove the claims, but only a scores save clears the sidecar,
+# and an idle restart may never make one. Settle that backlog once at boot.
+_recovery_after_scores_save()
 
 
 async def _settle_market_fill(
