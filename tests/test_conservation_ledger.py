@@ -96,7 +96,9 @@ def test_shop_round_trip():
     player.gold = 1000
     srv._ledger_rebase()
     asyncio.run(srv.cmd_buy(player, {"item": iid}))
+    assert iid in player.inventory, "shop buy delivered nothing"
     asyncio.run(srv.cmd_sell(player, {"item": iid}))
+    assert iid not in player.inventory, "shop sell kept the item"
     assert_balanced("LEDGER_SHOP")
     unplayer(player)
 
@@ -111,11 +113,15 @@ def test_craft_start_cancel_and_finish():
     asyncio.run(srv._cmd_craft_start(player, {"recipe": "arrows"}))
     job = entry["craft_jobs"][0]
     asyncio.run(srv._cmd_craft_cancel(player, {"id": job["id"]}))
+    assert not entry["craft_jobs"], "cancelled job stayed in escrow"
     assert_balanced("LEDGER_CRAFT_CANCEL")
     asyncio.run(srv._cmd_craft_start(player, {"recipe": "arrows"}))
     job = entry["craft_jobs"][0]
     entry["craft_jobs"] = [j for j in entry["craft_jobs"] if j is not job]
     asyncio.run(srv._finish_craft_job(entry, job, 10**12))
+    assert player.inventory.count(recipe["result"]) or entry.get(
+        "craft_pending"
+    ), "craft finish delivered nothing"
     assert_balanced("LEDGER_CRAFT_FINISH")
     unplayer(player)
 
@@ -144,6 +150,7 @@ def test_consumable_use():
     player.hp = 1
     srv._ledger_rebase()
     asyncio.run(srv.cmd_use(player, {"item": consumable}))
+    assert consumable not in player.inventory, "consumable was not spent"
     assert_balanced("LEDGER_USE")
     unplayer(player)
 
@@ -157,6 +164,7 @@ def test_death_split():
     player.equipped = player.armor = player.offhand = None
     srv._ledger_rebase()
     asyncio.run(srv.respawn_player(player))
+    assert player.gold < 100, "death kept the whole purse"
     assert_balanced("LEDGER_DEATH")
     unplayer(player)
 
@@ -171,6 +179,9 @@ def test_quest_turn_in():
         player.inventory.extend([iid] * qty)
     srv._ledger_rebase()
     asyncio.run(srv.cmd_quest(player, {"action": "turn_in", "quest": "remedy"}))
+    assert not any(
+        iid in player.inventory for iid in quest["inputs"]
+    ), "quest inputs were not consumed"
     assert_balanced("LEDGER_QUEST")
     unplayer(player)
 
@@ -183,6 +194,11 @@ def test_market_ask_round_trip():
     asyncio.run(srv.cmd_market_post(player, {"item": iid, "price": 3}))
     order = srv.market_orders[-1]
     asyncio.run(srv.cmd_market_cancel(player, {"id": order["id"]}))
+    assert order not in srv.market_orders, "cancelled ask stayed on the book"
+    entry = srv.get_score_entry(player.name)
+    assert iid in player.inventory or iid in (
+        entry.get("item_bank") or []
+    ), "cancelled ask returned nothing"
     assert_balanced("LEDGER_MARKET_ASK")
     unplayer(player)
 
@@ -197,6 +213,9 @@ def test_market_fill():
     asyncio.run(srv.cmd_market_post(seller, {"item": iid, "price": 3}))
     order = srv.market_orders[-1]
     asyncio.run(srv.cmd_market_buy(player, {"id": order["id"]}))
+    assert player.gold < 30, "buyer paid nothing"
+    assert iid in player.inventory, "buyer received nothing"
+    assert seller.gold > 0, "seller was not paid"
     assert_balanced("LEDGER_MARKET_FILL")
     unplayer(seller)
     unplayer(player)
@@ -208,6 +227,10 @@ def test_bank_round_trip():
     srv._ledger_rebase()
     asyncio.run(srv.cmd_bank(player, {"action": "deposit", "gold": 20}))
     asyncio.run(srv.cmd_bank(player, {"action": "withdraw", "gold": 5}))
+    assert player.gold == 35 and srv.get_score_entry(player.name)["gold_bank"] == 15, (
+        player.gold,
+        srv.get_score_entry(player.name)["gold_bank"],
+    )
     assert_balanced("LEDGER_BANK")
     unplayer(player)
 
@@ -243,6 +266,7 @@ def test_gm_item_reward():
     iid = next(iter(srv.ITEM_DEFS))
     srv._ledger_rebase()
     asyncio.run(srv.cmd_gm_reward(player, {"item": iid, "player": target.name}))
+    assert iid in target.inventory, "GM reward delivered nothing"
     assert_balanced("LEDGER_GM_ITEM")
     unplayer(target)
     unplayer(player)
@@ -254,8 +278,10 @@ def test_companion_deed():
     player.inventory = [iid]
     srv._ledger_rebase()
     asyncio.run(srv.cmd_companion(player, {"action": "adopt", "species": "wolf"}))
-    assert_balanced("LEDGER_COMPANION")
+    assert iid not in player.inventory, "deed was not spent"
     store = srv._companion_store(player.name)
+    assert store and store.get("companions"), "companion was not stored"
+    assert_balanced("LEDGER_COMPANION")
     if store is not None:
         store["companions"] = []
     unplayer(player)
@@ -281,6 +307,11 @@ def test_guild_vault_round_trip():
     asyncio.run(srv._guild_vault_withdraw_item(player, record, iid))
     asyncio.run(srv._guild_vault_deposit_gold(player, record, "5"))
     asyncio.run(srv._guild_vault_withdraw_gold(player, record, "5"))
+    assert record["vault_items"] == [] and record["vault_gold"] == 0, record
+    assert iid in player.inventory and player.gold == 20, (
+        player.inventory,
+        player.gold,
+    )
     assert_balanced("LEDGER_GUILD_VAULT")
     srv.GUILDS.pop(9601, None)
     srv.GUILD_BY_MEMBER.pop(player.name.lower(), None)
@@ -306,9 +337,12 @@ def test_freight_round_trip():
     hauler.room = rec["origin"]
     asyncio.run(srv._freight_accept(hauler, {"id": rec["id"]}))
     hauler.room = destination
+    hauler_before = hauler.gold
     asyncio.run(srv._freight_deliver(hauler, {"id": rec["id"]}))
+    assert hauler.gold > hauler_before, "hauler was not paid"
     player.room = destination
     asyncio.run(srv._freight_claim(player, {"id": rec["id"]}))
+    assert iid in player.inventory, "package did not return to the poster"
     assert_balanced("LEDGER_FREIGHT")
     unplayer(hauler)
     unplayer(player)
@@ -332,6 +366,9 @@ def test_disconnect_banks():
     player.inventory = [next(iter(srv.ITEM_DEFS))] * 3
     srv._ledger_rebase()
     srv._bank_carried(player)
+    entry = srv.get_score_entry(player.name)
+    assert entry["gold_bank"] >= 25, entry["gold_bank"]
+    assert len(entry.get("item_bank") or []) >= 3, entry.get("item_bank")
     player.gold = 0
     player.inventory = []
     assert_balanced("LEDGER_DISCONNECT")
@@ -370,6 +407,120 @@ def test_craft_partial_cancel():
     unplayer(player)
 
 
+def test_craft_exchange_is_atomic_at_awaits():
+    """A sample taken inside a craft send must still see zero drift."""
+    player = mkplayer("LedgerAtomic", 96023)
+    entry = srv.get_score_entry(player.name)
+    recipe = srv.RECIPES["arrows"]
+    for iid, qty in recipe["inputs"].items():
+        player.inventory.extend([iid] * qty)
+    asyncio.run(srv._cmd_craft_start(player, {"recipe": "arrows"}))
+    job = entry["craft_jobs"][0]
+    srv._ledger_rebase()
+    entry["craft_jobs"] = [j for j in entry["craft_jobs"] if j is not job]
+    drifts = []
+    original = srv.send
+
+    async def sampling_send(sample_player, payload):
+        snap = srv._ledger_snapshot()
+        drifts.append((snap["items"]["drift"], snap["gold"]["drift"]))
+
+    srv.send = sampling_send
+    try:
+        asyncio.run(srv._finish_craft_job(entry, job, 10**12))
+    finally:
+        srv.send = original
+    assert drifts, "no await was sampled"
+    assert all(items == 0 and gold == 0 for items, gold in drifts), drifts
+    print("LEDGER_ATOMIC_FINISH_OK")
+    unplayer(player)
+
+
+def test_pending_delivery_is_atomic_at_await():
+    """Delivered units must leave craft_pending before the hint can suspend."""
+    player = mkplayer("LedgerPending", 96024)
+    entry = srv.get_score_entry(player.name)
+    entry["quest_guard_active"] = True
+    entry["craft_pending"] = [
+        {
+            "id": 1,
+            "result": srv.QUEST_CHARM_RESULT,
+            "qty": 2,
+            "kind": "output",
+            "gathered": 0,
+        }
+    ]
+    srv._ledger_rebase()
+    drifts = []
+    original = srv.send
+
+    async def sampling_send(sample_player, payload):
+        # The hint sends inside the delivery loop: by then the delivered
+        # units must already be out of craft_pending.
+        assert entry["craft_pending"] == [], entry["craft_pending"]
+        snap = srv._ledger_snapshot()
+        drifts.append((snap["items"]["drift"], snap["gold"]["drift"]))
+
+    srv.send = sampling_send
+    try:
+        asyncio.run(srv._deliver_craft_pending(player))
+    finally:
+        srv.send = original
+    assert drifts, "no await was sampled"
+    assert all(items == 0 and gold == 0 for items, gold in drifts), drifts
+    assert entry["craft_pending"] == [], entry["craft_pending"]
+    assert player.inventory.count(srv.QUEST_CHARM_RESULT) == 2, player.inventory
+    assert entry["guard_charm_crafted"] is True, "the charm hint did not run"
+    entry["quest_guard_active"] = False
+    print("LEDGER_ATOMIC_PENDING_OK")
+    unplayer(player)
+
+
+def test_failed_claim_save_leaves_no_drift():
+    player = mkplayer("LedgerClaim", 96025)
+    record = {
+        "id": 9602,
+        "name": "Ledger Claim Guild",
+        "vault_gold": 0,
+        "vault_items": [],
+        "members": {player.name.lower(): {"rank": "leader"}},
+        "audit": [],
+    }
+    srv.GUILDS[9602] = record
+    srv.GUILD_BY_MEMBER[player.name.lower()] = 9602
+    player.room = "town_square"
+    player.gold = 100
+    direction = next(iter(srv.ROOMS[player.room]["exits"]))
+    gold_before = player.gold
+    # At the reserve every coin of the fee is sunk, so a rollback that leaves
+    # the sink counted is exactly the permanent drift this pins.
+    srv.tax_treasury = srv.TREASURY_RESERVE
+    treasury_before = srv.tax_treasury
+    original = srv.save_claims
+    srv.save_claims = lambda *a, **k: False
+    srv._ledger_rebase()
+    try:
+        asyncio.run(
+            srv._claim_send(
+                player,
+                {
+                    "kind": "route",
+                    "subject": player.room,
+                    "value": direction,
+                    "worth": 50,
+                },
+            )
+        )
+    finally:
+        srv.save_claims = original
+        srv.GUILDS.pop(9602, None)
+        srv.GUILD_BY_MEMBER.pop(player.name.lower(), None)
+    assert player.gold == gold_before, (player.gold, gold_before)
+    assert srv.tax_treasury == treasury_before, (srv.tax_treasury, treasury_before)
+    assert_balanced("LEDGER_CLAIM_ROLLBACK")
+    unplayer(player)
+
+
 def main():
     setup()
     test_gather()
@@ -377,6 +528,9 @@ def main():
     test_craft_start_cancel_and_finish()
     test_craft_instant_full_pack()
     test_craft_partial_cancel()
+    test_craft_exchange_is_atomic_at_awaits()
+    test_pending_delivery_is_atomic_at_await()
+    test_failed_claim_save_leaves_no_drift()
     test_pack_drop_take()
     test_consumable_use()
     test_death_split()

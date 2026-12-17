@@ -10413,7 +10413,6 @@ async def _record_craft_completion(
     entry = entry or get_score_entry(name)
     units = sum(int(qty) for qty in (inputs or {}).values())
     CRAFT_LEDGER["completed"] += units
-    _item_consumed(units, "craft")
     tier_num = _craft_tier(tier)
     input_value = _craft_input_value(inputs)
     output_value = _craft_output_value(result, output_qty)
@@ -10513,6 +10512,12 @@ async def _finish_craft_job(entry, job, now):
         _finite_int(job.get("output_qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS) or 1
     )
     output_text = _craft_output_text(result, output_qty)
+    # The job already left craft_jobs, so this exchange is the whole held
+    # change: escrowed inputs out, output in. Both notes stay before the
+    # first await, or a snapshot taken mid-send would see half of it.
+    _item_consumed(
+        sum(int(q or 0) for q in (job.get("inputs") or {}).values()), "craft"
+    )
     _item_created(output_qty, "craft")
     player = _online_player(name)
     room = _inventory_room(player) if player is not None else 0
@@ -10572,6 +10577,7 @@ async def _deliver_craft_pending(player, entry=None):
         return 0
     remaining = []
     messages = []
+    hints = []
     delivered = 0
     changed = False
     for item in pending:
@@ -10593,8 +10599,10 @@ async def _deliver_craft_pending(player, entry=None):
         if credit:
             _credit_gathered(player.name, item["result"], credit)
         # A charm crafted before acceptance reaches the pack only here, so the
-        # hint must run on delivery or turn-in stays soft-locked (#938).
-        await _craft_quest_hint(entry, item["result"], player)
+        # hint must run on delivery or turn-in stays soft-locked (#938). It is
+        # deferred past the craft_pending assignment: a send can suspend, and
+        # the delivered units must not be held twice meanwhile.
+        hints.append((entry, item["result"], player))
         output_text = _craft_output_text(item["result"], taken)
         job_id = item.get("id")
         if item.get("kind") == "refund":
@@ -10615,6 +10623,8 @@ async def _deliver_craft_pending(player, entry=None):
     entry["craft_pending"] = remaining
     if changed:
         mark_scores_dirty()
+    for hint_entry, hint_result, hint_player in hints:
+        await _craft_quest_hint(hint_entry, hint_result, hint_player)
     for message in messages:
         await send(player, message)
     return delivered
@@ -10892,6 +10902,7 @@ async def cmd_craft(player, msg):
         )
         return
     gathered_inputs = _take_craft_inputs(player, recipe["inputs"])
+    _item_consumed(sum(int(qty) for qty in recipe["inputs"].values()), "craft")
     result = recipe["result"]
     output_qty = _craft_output_qty(recipe)
     _item_created(output_qty, "craft")
@@ -13606,7 +13617,7 @@ async def _claim_refuse(player, text):
 
 
 async def _claim_send(player, msg):
-    global CLAIM_SEQ, tax_treasury, tax_collected_lifetime, tax_sunk_lifetime
+    global CLAIM_SEQ
     record = _guild_for_member(player.name)
     if record is None:
         await _claim_refuse(player, CLAIM_NO_GUILD)
@@ -13658,11 +13669,9 @@ async def _claim_send(player, msg):
         await _claim_refuse(player, f"You need {cost} gold to send a claim.")
         return
     gold_before = player.gold
-    treasury_before = (tax_treasury, tax_collected_lifetime, tax_sunk_lifetime)
     seq_before = CLAIM_SEQ
     rows_before = list(CLAIM_ROWS)
     player.gold -= cost
-    _treasury_credit(cost)
     mark_scores_dirty()
     CLAIM_SEQ += 1
     row = {
@@ -13682,11 +13691,13 @@ async def _claim_send(player, msg):
         del CLAIM_ROWS[: len(CLAIM_ROWS) - CLAIM_MAX_ENTRIES]
     if not save_claims():
         player.gold = gold_before
-        tax_treasury, tax_collected_lifetime, tax_sunk_lifetime = treasury_before
         CLAIM_SEQ = seq_before
         CLAIM_ROWS[:] = rows_before
         await _claim_refuse(player, "The claim could not be saved; try again.")
         return
+    # The fee enters the treasury only once the claim is durable: recording the
+    # sink before a save that can fail left permanent drift on the rollback.
+    _treasury_credit(cost)
     await send(
         player,
         {

@@ -266,6 +266,20 @@ def test_conservation_identity():
     )
     # -0.5 is as wrong as +0.5: the identity allows no drift either way.
     assert "conservation.items_drift" in _failing(report)
+    # Both signs fail for gold too: a dropped mint is negative drift, and a
+    # double-counted held store is positive. The band is symmetric.
+    leaked = dict(
+        LEDGER, gold={"created": 100, "consumed": 20, "destroyed": 10, "held": 71}
+    )
+    derived = bal.derive(make_samples(), leaked, TELEMETRY)
+    assert derived["conservation"]["gold_drift"] == -1
+    report = bal.evaluate_run(
+        {"meta": {}, "samples": [], "derived": derived},
+        bal.load_thresholds(profile="smoke"),
+        "smoke",
+        700,
+    )
+    assert "conservation.gold_drift" in _failing(report)
     print("CONSERVATION_IDENTITY_OK")
 
 
