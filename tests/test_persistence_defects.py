@@ -823,6 +823,27 @@ def test_trust_backup_survives_save_after_recovery():
         print("PERSIST_TRUST_BACKUP_OK")
 
 
+def test_lineage_summary_name_maps_stay_bounded():
+    # #2254: the parents and owner_depth maps were keyed by name with no cap.
+    summary = srv._new_lineage_summary()
+    for i in range(4200):
+        srv._lineage_apply(summary, f"p{i}", f"p{i - 1}")
+    assert len(summary["parents"]) <= 4096, len(summary["parents"])
+    assert len(summary["owner_depth"]) <= 4096, len(summary["owner_depth"])
+    raw = {
+        "version": srv.LINEAGE_SUMMARY_VERSION,
+        "breeds": 1,
+        "max_depth": 1,
+        "depth": {"1": 1},
+        "parents": {f"n{i}": i + 1 for i in range(5000)},
+        "owner_depth": {f"n{i}": i + 1 for i in range(5000)},
+    }
+    clean = srv._normalize_lineage_summary(raw)
+    assert len(clean["parents"]) == 4096 and len(clean["owner_depth"]) == 4096
+    assert "n4999" in clean["parents"] and "n0" not in clean["parents"], clean
+    print("PERSIST_LINEAGE_NAMES_BOUNDED_OK")
+
+
 def main():
     test_freight_backup_survives_save_after_recovery()
     test_guild_backup_survives_save_after_recovery()
@@ -836,6 +857,7 @@ def main():
     test_claims_backup_survives_save_after_recovery()
     test_trust_backup_survives_save_after_recovery()
     test_lineage_rows_stay_bounded()
+    test_lineage_summary_name_maps_stay_bounded()
     test_legacy_full_rows_do_not_double_count()
     test_foreign_journal_is_kept_and_blocks_writes()
     test_empty_session_maps_drop_their_keys()
