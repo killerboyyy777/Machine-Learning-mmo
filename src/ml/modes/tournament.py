@@ -18,6 +18,7 @@ import math
 import os
 import random
 import shutil
+import time
 from os.path import abspath, join
 
 from ml.league import DEFAULT_SEASON_MATCHES, RATING_FLOOR, LeagueBook
@@ -44,6 +45,10 @@ STATE_FILE = join(
     abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd()),
     "arena_tournaments.json",
 )
+
+# A save on another thread owns <state>.tmp and <state>.1.tmp; only a file old
+# enough that no live write can hold it is a crash leftover.
+TEMP_AGE_SECONDS = 3600
 
 _CAPS = {
     "history": MAX_HISTORY,
@@ -201,6 +206,15 @@ def load_state(path=None):
     at, so a downgrade cannot write a half-understood record back to disk.
     """
     path = path or STATE_FILE
+    # A kill mid-save leaves these beside the state; nothing else owns them
+    # once they are older than any live write.
+    for suffix in (".tmp", ".1.tmp"):
+        candidate = path + suffix
+        try:
+            if time.time() - os.path.getmtime(candidate) > TEMP_AGE_SECONDS:
+                os.remove(candidate)
+        except OSError:
+            pass
     data, error = _read_state_file(path)
     if error is None and os.path.isfile(path) and data in (None, {}):
         # A file that parses to null or {} is a torn write, not a state: the

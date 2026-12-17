@@ -15,6 +15,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -696,6 +697,25 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
         json.dump({"version": 2, "league": None, "tournaments": []}, handle)
     refused = t.SeasonRecord(path=future_path, matches_per_season=8)
     assert refused.state["tournaments"] == [], refused.state["tournaments"]
+    # #2237: a kill mid-save leaves temporaries beside the state; load clears
+    # the old ones but must not unlink a temp a live save still owns.
+    leftover_path = os.path.join(tmp, "leftover.json")
+    assert t.save_state(t.new_state(), leftover_path) is True
+    for suffix in (".tmp", ".1.tmp"):
+        with open(leftover_path + suffix, "w", encoding="utf-8") as handle:
+            handle.write("{")
+        old = time.time() - t.TEMP_AGE_SECONDS - 1
+        os.utime(leftover_path + suffix, (old, old))
+    t.load_state(leftover_path)
+    assert not os.path.exists(leftover_path + ".tmp")
+    assert not os.path.exists(leftover_path + ".1.tmp")
+    fresh_path = os.path.join(tmp, "fresh.json")
+    with open(fresh_path + ".tmp", "w", encoding="utf-8") as handle:
+        handle.write("{")
+    t.load_state(fresh_path)
+    assert os.path.exists(fresh_path + ".tmp"), "a fresh temp must survive"
+    os.remove(fresh_path + ".tmp")
+    print("TOURNAMENT_LEFTOVERS_OK")
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")
