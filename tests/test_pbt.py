@@ -742,13 +742,33 @@ def test_gcrl_opt_in_flag():
 
 def test_gcrl_sparse_reward_rule():
     two = [0.5, 0.5] + [0.0] * (gcrl.GOAL_DIM - 2)
-    assert gcrl.sparse_reward([0.5, 0.5], two) == 1.0
-    assert gcrl.sparse_reward([0.5, 0.49], two) == 0.0
-    assert gcrl.sparse_reward([0.5, 0.5], two, threshold=1.2) == 0.0
-    assert gcrl.sparse_reward([0.6, 0.6], two, threshold=1.2) == 1.0
+    matched = [0.5, 0.5] + [0.0] * (gcrl.GOAL_DIM - 2)
+    assert gcrl.sparse_reward(matched, two) == 1.0
+    assert gcrl.sparse_reward([0.5, 0.49] + [0.0] * (gcrl.GOAL_DIM - 2), two) == 0.0
+    assert gcrl.sparse_reward(matched, two, threshold=1.2) == 0.0
+    assert (
+        gcrl.sparse_reward([0.6, 0.6] + [0.0] * (gcrl.GOAL_DIM - 2), two, threshold=1.2)
+        == 1.0
+    )
     assert gcrl.sparse_reward([0.0, 9.0], [0.5, 0.0]) == 0.0
     assert gcrl.sparse_reward([9.0, 9.0], [0.0, 0.0]) == 0.0
     print("GCRL_SPARSE_REWARD_OK")
+
+
+def test_gcrl_vector_lengths_are_checked():
+    # A truncating zip silently compared only the shared prefix, so a short
+    # achieved vector could satisfy every target it never carried.
+    for call in (
+        lambda: gcrl.add_vectors([1.0, 2.0], [1.0]),
+        lambda: gcrl.sparse_reward([1.0], [1.0, 0.0]),
+    ):
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a mismatched vector length was truncated")
+    print("GCRL_LENGTH_MISMATCH_OK")
 
 
 def test_gcrl_goal_and_flow_vectors():
@@ -1416,6 +1436,7 @@ def test_gcrl_farm_goals_stay_with_runner():
 
 test_gcrl_opt_in_flag()
 test_gcrl_sparse_reward_rule()
+test_gcrl_vector_lengths_are_checked()
 test_gcrl_goal_and_flow_vectors()
 test_gcrl_her_relabeling()
 test_gcrl_checkpoint_refusal()
