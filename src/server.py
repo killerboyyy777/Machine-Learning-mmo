@@ -5434,11 +5434,15 @@ def _player_defense(player):
     return total
 
 
-def adaptive_score(player):
+def adaptive_score(player, entry=None):
     """Advisory descent-readiness hint (#335): own level + gear + healing
     supplies, plus floor depth, minus personal death history. Observation
-    and snapshot only -- nothing in the server gates on it."""
-    entry = get_score_entry(player.name)
+    and snapshot only -- nothing in the server gates on it.
+
+    A snapshot that already resolved the score entry passes it in; the
+    hint then costs no second full entry init per player per refresh.
+    """
+    entry = entry if entry is not None else get_score_entry(player.name)
     heals = sum(
         1
         for iid in player.inventory
@@ -8671,16 +8675,23 @@ def bank_interest_amount(balance):
     return min(BANK_INTEREST_CAP, int(gross + 1e-9))
 
 
-def _bank_snapshot():
-    """Bank balances and interest settings for the dashboard and GM stream."""
+def _bank_snapshot(entries=None):
+    """Bank balances and interest settings for the dashboard and GM stream.
+
+    entries optionally carries score entries a caller already resolved, so a
+    snapshot refresh does not init each player's entry a second time.
+    """
     balances = []
     for p in players.values():
         if p.logged_in and p.name:
+            entry = entries.get(p.name.lower()) if entries else None
+            if entry is None:
+                entry = get_score_entry(p.name)
             balances.append(
                 {
                     "name": p.name,
                     "purse": p.gold,
-                    "bank": get_score_entry(p.name).get("gold_bank", 0),
+                    "bank": entry.get("gold_bank", 0),
                 }
             )
     balances.sort(key=lambda row: (-row["bank"], row["name"].lower()))
@@ -19192,6 +19203,19 @@ def world_snapshot():
     market_order_list = list(market_orders)
     market_bid_list = list(market_bids)
     score_list = list(SCORES.values())
+    # One score entry per player per snapshot: the room roster, the player
+    # panel, the Bank tab and adaptive_score all read the same entry, and
+    # each raw lookup re-runs the full default backfill.
+    entries = {}
+
+    def entry_for(name):
+        key = name.lower()
+        entry = entries.get(key)
+        if entry is None:
+            entry = get_score_entry(name)
+            entries[key] = entry
+        return entry
+
     for rid, r in ROOMS.items():
         rooms.append(
             {
@@ -19206,7 +19230,7 @@ def world_snapshot():
                     for d, t in r.get("exits", {}).items()
                 ],
                 "players": [
-                    {"name": p.name, "level": get_score_entry(p.name)["level"]}
+                    {"name": p.name, "level": entry_for(p.name)["level"]}
                     for p in players_in_room(rid)
                 ],
                 "npcs": [
@@ -19227,7 +19251,7 @@ def world_snapshot():
     for p in player_list:
         if not p.logged_in:
             continue
-        e = get_score_entry(p.name)
+        e = entry_for(p.name)
         online_players.append(
             {
                 "name": p.name,
@@ -19244,7 +19268,7 @@ def world_snapshot():
                 "max_hp": p.max_hp,
                 "defense": _player_defense(p),
                 **_player_status_view(p),
-                "adaptive_score": adaptive_score(p),
+                "adaptive_score": adaptive_score(p, e),
                 "variety": round(compute_variety(e), 2),
                 "room": p.room,
                 "last_action": (
@@ -19335,7 +19359,7 @@ def world_snapshot():
             "lost": FREIGHT_STATS["lost"],
             "deposits_forfeited": FREIGHT_STATS["deposits_forfeited"],
         },
-        "bank": _bank_snapshot(),
+        "bank": _bank_snapshot(entries),
         "market": {
             "treasury": round(tax_treasury, 2),
             "collected_lifetime": round(tax_collected_lifetime, 2),
