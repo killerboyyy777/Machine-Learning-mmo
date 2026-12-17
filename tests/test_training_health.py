@@ -36,7 +36,8 @@ from ml_env import (
     safe_spread_rooms,
 )
 
-import server as srv
+import ml_env  # noqa: E402
+import server as srv  # noqa: E402
 
 # --- #418: reset() retries are logged, bounded, and stoppable ----------------
 
@@ -336,6 +337,71 @@ async def _walk_to_checks():
         env._state["room_id"] = "market"
         assert await env._walk_to("market") is True
         assert sent == [] and env.walked_rooms == ["market"], env.walked_rooms
+
+        # A hostile transit room is avoided even when it is the shortest
+        # route: crossing it costs a tick of every resident's damage.
+        srv.ROOMS = {
+            "a": {"exits": {"east": "bridge", "north": "safe1"}},
+            "bridge": {"exits": {"east": "target"}},
+            "safe1": {"exits": {"east": "safe2"}},
+            "safe2": {"exits": {"east": "target"}},
+            "target": {"exits": {}},
+        }
+        real_hostiles = ml_env.hostile_room_ids
+        ml_env.hostile_room_ids = lambda: {"bridge"}
+        try:
+            env = TextMMOEnv("WalkHostile", spawn_room="target")
+            env.step_delay = 0
+            env._state["room_id"] = "a"
+            sent = []
+
+            async def _hostile_send(cmd, **kwargs):
+                sent.append(kwargs.get("dir"))
+                room = env._state["room_id"]
+                env._state["room_id"] = srv.ROOMS[room]["exits"].get(
+                    kwargs.get("dir"), room
+                )
+
+            env._send = _hostile_send
+            assert await env._walk_to("target") is True
+            assert sent == ["north", "east", "east"], sent
+            assert env.walked_rooms == [
+                "a",
+                "safe1",
+                "safe2",
+                "target",
+            ], env.walked_rooms
+        finally:
+            ml_env.hostile_room_ids = real_hostiles
+
+        # A death mid-walk respawns at the start room; the plan must be
+        # recomputed from there instead of following the stale one.
+        srv.ROOMS = {
+            "a": {"exits": {"east": "b"}},
+            "b": {"exits": {"east": "c"}},
+            "c": {"exits": {"east": "target"}},
+            "target": {"exits": {}},
+        }
+        env = TextMMOEnv("WalkDeath", spawn_room="target")
+        env.step_delay = 0
+        env._state["room_id"] = "b"
+        sent = []
+
+        async def _dying_send(cmd, **kwargs):
+            sent.append(kwargs.get("dir"))
+            if len(sent) == 1:
+                env._state["room_id"] = "a"  # died, respawned at the start room
+                return
+            room = env._state["room_id"]
+            env._state["room_id"] = srv.ROOMS[room]["exits"].get(
+                kwargs.get("dir"), room
+            )
+
+        env._send = _dying_send
+        assert await env._walk_to("target") is True
+        # The stale plan sent two east moves and ended back at b.
+        assert sent == ["east"] * 4, sent
+        assert env._state["room_id"] == "target"
     finally:
         srv.ROOMS = real_rooms
 

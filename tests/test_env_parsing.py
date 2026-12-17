@@ -1610,6 +1610,70 @@ def test_market_event_drops_non_dict_rows():
     print("MARKET_EVENT_ROW_TYPES_OK")
 
 
+def test_market_event_drops_non_finite_prices():
+    # A price like "oops" used to reach min()/market_net() and crash.
+    e = TextMMOEnv("ProbePrice", step_delay=0)
+    e._apply_event(
+        {
+            "type": "market",
+            "orders": [
+                {"item": "x", "price": "oops", "seller": "someone"},
+                {"item": "x", "price": float("inf"), "seller": "someone"},
+                {"item": "x", "price": 12.0, "seller": "someone"},
+            ],
+            "bids": [{"item": "x", "price": None, "buyer": "someone"}],
+        }
+    )
+    market = e._state["market_state"]
+    assert market["orders"] == [{"item": "x", "price": 12, "seller": "someone"}]
+    assert market["bids"] == []
+    e._build_obs()  # must not raise
+    # The book helpers refuse the same rows on raw data.
+    assert best_market_ask([{"item": "x", "price": "oops"}], "x") is None
+    assert (
+        best_market_ask(
+            [{"item": "x", "price": "oops"}, {"item": "x", "price": 5}], "x"
+        )
+        == 5
+    )
+    assert (
+        best_market_bid(
+            [{"item": "x", "price": float("inf")}, {"item": "x", "price": 3}], "x"
+        )
+        == 3
+    )
+    print("MARKET_EVENT_PRICE_OK")
+
+
+def test_commission_rows_need_their_fields():
+    # The fill/cancel masks index id, poster, gold and xp unguarded.
+    e = TextMMOEnv("ProbeCommission", step_delay=0)
+    e._apply_event(
+        {
+            "type": "message",
+            "text": "Open commissions:",
+            "commissions": [
+                {"id": 1, "poster": "Alice", "gold": 5},
+                {"id": 2, "poster": "Bob", "gold": 3, "xp": 4},
+                {"id": None, "poster": "Eve", "gold": 9, "xp": 9},
+                {"id": 4, "poster": "Dan", "gold": "oops", "xp": 0},
+                {"id": 5, "poster": None, "gold": 1, "xp": 1},
+                "junk",
+            ],
+        }
+    )
+    assert [row["id"] for row in e._state["open_commissions"]] == [2]
+    e._state["room_id"] = getattr(srv, "GUILD_ROOM", "guild_hall")
+    assert e._action_to_cmd("commission_fill") == {
+        "cmd": "commission_fill",
+        "commission_id": 2,
+    }
+    assert e._action_to_cmd("commission_cancel") is None
+    print("COMMISSION_ROW_FIELDS_OK")
+
+
 test_market_buy_reply_sets_fill_cost()
 test_market_event_drops_non_dict_rows()
+test_market_event_drops_non_finite_prices()
+test_commission_rows_need_their_fields()
 print("ALL_ENV_PARSE_OK")

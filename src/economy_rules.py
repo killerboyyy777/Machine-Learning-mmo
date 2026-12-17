@@ -10,6 +10,7 @@ than rely on the default. The formulas themselves live once, here, so a rules
 change lands in one place instead of drifting between copies.
 """
 
+import math
 import re
 from decimal import Decimal
 
@@ -123,25 +124,46 @@ def _same_identity(owner, exclude):
     return str(owner or "").strip().lower() == str(exclude).strip().lower()
 
 
+def _finite_price(row):
+    """The row's price when it is a finite number, else None.
+
+    A float must be finite: inf or nan would poison every min/max. An int
+    is always finite and stays exact, however large, so a huge listing
+    price still prices an item instead of vanishing (#1727).
+    """
+    value = row.get("price") if isinstance(row, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def best_ask(orders, item_name, exclude_seller=None):
     """Cheapest open ask for `item_name` from other sellers (None if none)."""
-    asks = [
-        o["price"]
-        for o in orders or []
-        if o.get("item") == item_name
-        and not _same_identity(o.get("seller"), exclude_seller)
-    ]
+    asks = []
+    for order in orders or []:
+        if not isinstance(order, dict) or order.get("item") != item_name:
+            continue
+        if _same_identity(order.get("seller"), exclude_seller):
+            continue
+        price = _finite_price(order)
+        if price is not None:
+            asks.append(price)
     return min(asks) if asks else None
 
 
 def best_bid(bids, item_name, exclude_buyer=None):
     """Highest open bid for `item_name` from other buyers (None if none)."""
-    prices = [
-        b["price"]
-        for b in bids or []
-        if b.get("item") == item_name
-        and not _same_identity(b.get("buyer"), exclude_buyer)
-    ]
+    prices = []
+    for bid in bids or []:
+        if not isinstance(bid, dict) or bid.get("item") != item_name:
+            continue
+        if _same_identity(bid.get("buyer"), exclude_buyer):
+            continue
+        price = _finite_price(bid)
+        if price is not None:
+            prices.append(price)
     return max(prices) if prices else None
 
 

@@ -485,6 +485,45 @@ def _price_float(price):
     return value if math.isfinite(value) else None
 
 
+def _market_row(row):
+    """A market order/bid row with a usable price, or None.
+
+    Rows come off the wire and masks index price unguarded: one with
+    price "oops" turned a min() or market_net() into a crash. Dropping it
+    here keeps every stored row safe to index (#2173).
+    """
+    if not isinstance(row, dict) or row.get("price") is None:
+        return None
+    price = _price_float(row.get("price"))
+    if price is None:
+        return None
+    normalized = dict(row)
+    normalized["price"] = int(price) if price.is_integer() else price
+    return normalized
+
+
+def _commission_row(row):
+    """An open-commission row the fill/cancel masks can index, or None.
+
+    The masks read id, poster, gold and xp without a guard, so a row
+    missing one of them is dropped at the source.
+    """
+    if not isinstance(row, dict) or row.get("id") is None:
+        return None
+    if not str(row.get("poster") or "").strip():
+        return None
+    if row.get("gold") is None or row.get("xp") is None:
+        return None
+    gold = _price_float(row.get("gold"))
+    xp = _price_float(row.get("xp"))
+    if gold is None or xp is None:
+        return None
+    normalized = dict(row)
+    normalized["gold"] = int(gold) if gold.is_integer() else gold
+    normalized["xp"] = int(xp) if xp.is_integer() else xp
+    return normalized
+
+
 def attribute_market_pnl(
     prev_orders, cur_orders, gold_delta, pending_gold=0.0, inv_names=()
 ):
@@ -890,18 +929,23 @@ CONNECTION_ERRORS = (
 )
 
 
-def reachable_path(rooms, start, goal):
+def reachable_path(rooms, start, goal, blocked=()):
     """Shortest direction sequence walking `start` -> `goal` over a
     {room_id: {"exits": {dir: room}}} map, or None when unreachable.
 
     Directed edges only, on purpose: world.json carries one-way exits (the
     four escape shafts from #415), so a BFS that invented the reverse edge
     would hand trainers paths that do not exist.
+
+    `blocked` rooms are never used as transit, but the goal itself may be
+    one: callers that deliberately enter a dangerous room still need a way
+    to get there.
     """
     if start == goal:
         return []
     if start not in rooms or goal not in rooms:
         return None
+    blocked = set(blocked)
     seen = {start}
     queue = [(start, [])]
     while queue:
@@ -912,9 +956,23 @@ def reachable_path(rooms, start, goal):
             walked = path + [direction]
             if dest == goal:
                 return walked
+            if dest in blocked:
+                continue
             seen.add(dest)
             queue.append((dest, walked))
     return None
+
+
+def hostile_room_ids():
+    """Rooms with a hostile resident, from the static world and live table."""
+    rooms = {v.get("room") for v in srv.WORLD["npcs"].values() if v.get("hostile")}
+    rooms.update(
+        npc.get("room")
+        for npc in (getattr(srv, "npcs", {}) or {}).values()
+        if npc.get("hostile")
+    )
+    rooms.discard(None)
+    return rooms
 
 
 def safe_spread_rooms(start=None):
@@ -1666,13 +1724,20 @@ class TextMMOEnv:
         elif t == "market":
             # Rows come off the wire: a malformed one must not reach the
             # observation build, which calls .get on every row (#2173). A
-            # non-list container is just as malformed (#2217).
-            for key in ("orders", "bids", "history"):
+            # non-list container is just as malformed (#2217), and so is a
+            # row whose price is not finite, which every book consumer
+            # indexes without a guard.
+            for key in ("orders", "bids"):
                 rows = event.get(key)
                 if not isinstance(rows, list):
                     event[key] = []
                     continue
-                event[key] = [row for row in rows if isinstance(row, dict)]
+                event[key] = [row for row in map(_market_row, rows) if row is not None]
+            rows = event.get("history")
+            if not isinstance(rows, list):
+                event["history"] = []
+            else:
+                event["history"] = [row for row in rows if isinstance(row, dict)]
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
@@ -1729,7 +1794,13 @@ class TextMMOEnv:
             guild = str(self._state.get("guild_name") or "")
             rows = event.get("commissions")
             if rows is not None:
-                self._state["open_commissions"] = list(rows)
+                if isinstance(rows, list):
+                    rows = [
+                        row for row in map(_commission_row, rows) if row is not None
+                    ]
+                else:
+                    rows = []
+                self._state["open_commissions"] = rows
             elif "Open commissions:" in text:
                 self._state["open_commissions"] = _parse_commissions(text)
             elif "No open commissions" in text:
@@ -1883,22 +1954,37 @@ class TextMMOEnv:
         spawn_room degrades to the server's placement instead of losing the
         episode. A dead socket propagates, so the caller's reset retry
         reconnects and tries the walk again.
+
+        Every hop re-reads the room and re-plans: a death mid-walk respawns
+        at the start room, and following the old path from there walked the
+        wrong way. The plan also avoids hostile transit rooms, since crossing
+        one costs a tick of every resident's damage (#590).
         """
         walked = []
         here = self._state.get("room_id")
         if here:
             walked.append(here)
-        path = reachable_path(srv.ROOMS, here, room)
-        if path is None:
-            self.walked_rooms = walked
-            return False
-        for direction in path:
-            await self._send(cmd="move", dir=direction)
+        blocked = hostile_room_ids()
+        # Re-planning after a death can revisit rooms; bound the walk so a
+        # respawn loop or an oscillating exit cannot spin forever.
+        for _ in range(2 * max(1, len(srv.ROOMS))):
+            if here == room:
+                break
+            path = reachable_path(srv.ROOMS, here, room, blocked=blocked)
+            if not path:
+                break
+            await self._send(cmd="move", dir=path[0])
             await asyncio.sleep(self.step_delay)
-            if self._state.get("room_id"):
-                walked.append(self._state["room_id"])
+            moved_to = self._state.get("room_id")
+            if moved_to == here:
+                # The exit did not take (blocked, or refused): repeating the
+                # same plan would send it forever.
+                break
+            here = moved_to
+            if here:
+                walked.append(here)
         self.walked_rooms = walked
-        return self._state.get("room_id") == room
+        return here == room
 
     def _reset_episode_counters(self):
         """Clear per-episode reward state (#435).
