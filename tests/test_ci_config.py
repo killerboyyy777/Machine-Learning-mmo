@@ -1024,10 +1024,19 @@ def test_soak_gate_follows_agents():
     # Inputs are shell data: interpolating them into the script text would run
     # whatever a crafted dispatch value contains.
     assert len(re.findall(r"\$\{\{ inputs\.", text)) == 3, "inputs outside env"
+    assert "github.event.inputs" not in text, "inputs reachable outside env"
+    assert "inputs[" not in text, "inputs reachable outside env"
+    outside_env = "\n".join(
+        line
+        for line in text.splitlines()
+        if not line.strip().startswith(("AGENTS:", "MIN_AGENTS:", "DURATION:"))
+    )
+    assert "${{ inputs." not in outside_env, "an input is interpolated outside env"
     for check in (
         'case "$AGENTS" in',
         'case "$DURATION" in',
         'case "$MIN_AGENTS" in',
+        "10#",
     ):
         assert check in text, check
     assert "agents * 4 / 5" in text, "proportional default missing"
