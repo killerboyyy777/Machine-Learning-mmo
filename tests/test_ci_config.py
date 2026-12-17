@@ -207,16 +207,34 @@ def test_test_branch_triggers():
 
 
 def test_setup_python_restores_the_pip_cache():
-    """Every setup-python step caches pip downloads, keyed on its installs."""
-    blocks = re.findall(
-        r"^      - uses: actions/setup-python@[^\n]+\n((?:        [^\n]*\n)*)",
-        _workflow("tests.yml"),
-        re.MULTILINE,
-    )
-    assert len(blocks) == 7, len(blocks)
-    for block in blocks:
-        assert "cache: pip" in block, block
-        assert "cache-dependency-path:" in block, block
+    """Every setup-python step caches pip, keyed on everything it installs."""
+    jobs = _docs_jobs(_workflow("tests.yml"))
+    checked = 0
+    for job, entry in jobs.items():
+        lines = [line for step in entry["steps"] for line in step]
+        if not any(line.startswith("uses: actions/setup-python@") for line in lines):
+            continue
+        checked += 1
+        assert "cache: pip" in lines, job
+        paths = []
+        for index, line in enumerate(lines):
+            if not line.startswith("cache-dependency-path:"):
+                continue
+            value = line.split(":", 1)[1].strip()
+            if value and value != "|":
+                paths.append(value)
+            for extra in lines[index + 1 :]:
+                if ":" in extra or " " in extra:
+                    break
+                paths.append(extra)
+        assert paths, job
+        for install in (line for line in lines if line.startswith("run: pip install ")):
+            for name in re.findall(r"-r (\S+)", install):
+                assert name in paths, (job, name, paths)
+            # A pin written inline lives in the workflow, so the key must too.
+            if re.search(r"(?<!-r )\S+==\S+", install):
+                assert ".github/workflows/tests.yml" in paths, (job, install, paths)
+    assert checked == 7, checked
     print("PIP_CACHE_OK")
 
 
