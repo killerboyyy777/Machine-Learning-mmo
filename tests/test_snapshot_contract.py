@@ -273,7 +273,7 @@ for h in s["history"]:
 
 # --- live activity entry shape, seeded then cleaned up ---
 n_log = len(srv.command_log)
-n_per = len(srv.track_log.get("ContractProbe", []))
+n_per = len(srv.track_log.get("contractprobe", []))
 had_score = "contractprobe" in {k.lower() for k in srv.SCORES}
 try:
     srv.log_command("ContractProbe", "look", {})
@@ -288,7 +288,7 @@ try:
 finally:
     while len(srv.command_log) > n_log:
         srv.command_log.pop()
-    per = srv.track_log.get("ContractProbe", [])
+    per = srv.track_log.get("contractprobe", [])
     while len(per) > n_per:
         per.pop()
     if not had_score:
