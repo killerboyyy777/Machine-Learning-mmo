@@ -696,6 +696,16 @@ with tempfile.TemporaryDirectory(prefix="arena-season-record-") as tmp:
         json.dump({"version": 2, "league": None, "tournaments": []}, handle)
     refused = t.SeasonRecord(path=future_path, matches_per_season=8)
     assert refused.state["tournaments"] == [], refused.state["tournaments"]
+    # #2237: a kill mid-save leaves temporaries beside the state; load clears them.
+    leftover_path = os.path.join(tmp, "leftover.json")
+    assert t.save_state(t.new_state(), leftover_path) is True
+    for suffix in (".tmp", ".1.tmp"):
+        with open(leftover_path + suffix, "w", encoding="utf-8") as handle:
+            handle.write("{")
+    t.load_state(leftover_path)
+    assert not os.path.exists(leftover_path + ".tmp")
+    assert not os.path.exists(leftover_path + ".1.tmp")
+    print("TOURNAMENT_LEFTOVERS_OK")
 print("SEASON_RECORD_OK")
 
 print("ALL_ARENA_TOURNAMENT_OK")

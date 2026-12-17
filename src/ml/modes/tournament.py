@@ -201,6 +201,12 @@ def load_state(path=None):
     at, so a downgrade cannot write a half-understood record back to disk.
     """
     path = path or STATE_FILE
+    # A kill mid-save leaves these beside the state; nothing else owns them.
+    for suffix in (".tmp", ".1.tmp"):
+        try:
+            os.remove(path + suffix)
+        except OSError:
+            pass
     data, error = _read_state_file(path)
     if error is None and os.path.isfile(path) and data in (None, {}):
         # A file that parses to null or {} is a torn write, not a state: the

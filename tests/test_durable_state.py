@@ -122,6 +122,27 @@ def test_rotation():
     print("ROTATION_OK")
 
 
+def test_open_sweeps_crash_leftovers():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        demo.rows = [{"id": 1}]
+        assert store.save() is True
+        demo.rows = [{"id": 2}]
+        assert store.save() is True
+        for name in (
+            "demo.json.tmp",
+            "demo.json.1.tmp",
+            "demo.json.2",
+            "demo.json.3.tmp",
+        ):
+            _write(os.path.join(tmp, name), {"version": 1, "rows": []})
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 2}]}, opened
+        assert sorted(os.listdir(tmp)) == ["demo.json", "demo.json.1"], os.listdir(tmp)
+    print("OPEN_SWEEPS_CRASH_LEFTOVERS_OK")
+
+
 def test_newer_backup_survives_rotation():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -461,6 +482,7 @@ def test_settle_refuses_newer_file():
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
+    test_open_sweeps_crash_leftovers()
     test_newer_backup_survives_rotation()
     test_purge_backup_keeps_newer()
     test_recovery_from_backup()

@@ -217,6 +217,40 @@ def _newer_than_payload(path, payload):
     return have > want
 
 
+def sweep_sidecars(path, generations=1):
+    """Remove interrupted-write temporaries and unreachable generations.
+
+    A kill during atomic_write leaves <path>.tmp or <path>.N.tmp behind, and a
+    store that dropped its generation count leaves <path>.N copies that open()
+    never reads. Nothing else owns these names, so a boot-time sweep is safe.
+    """
+    directory = os.path.dirname(path) or "."
+    prefix = os.path.basename(path) + "."
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(prefix) :]
+        drop = suffix == "tmp"
+        if not drop and suffix.endswith(".tmp"):
+            index = suffix[:-4]
+            drop = index.isdigit() and int(index) >= 1
+        if not drop and suffix.isdigit():
+            drop = int(suffix) > generations
+        if not drop:
+            continue
+        try:
+            os.remove(os.path.join(directory, name))
+        except OSError:
+            continue
+        removed += 1
+    return removed
+
+
 def atomic_write(path, payload, generations=0, json_kwargs=None):
     """Write one payload through tmp+fsync, rotate copies, then replace.
 
@@ -351,6 +385,9 @@ class Store:
         if adapter.reset_recovered_on_open and adapter.recovered is not None:
             adapter.recovered.set(False)
         generations = adapter.read_generations()
+        # A crash can leave temporaries and generations this read side never
+        # touches; clear them before the read so a stale .tmp cannot linger.
+        sweep_sidecars(path, generations)
         for index in range(generations + 1):
             candidate = path if index == 0 else f"{path}.{index}"
             try:

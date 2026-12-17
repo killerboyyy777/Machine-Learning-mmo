@@ -23,8 +23,13 @@ import json
 import os
 import re
 import tempfile
+import time
 
 from config_schema import CONFIG_VERSION, FILES, format_value, knob
+
+# A killed writer cannot remove its own temp file. An hour is long past any
+# live write, so a later save may sweep it without racing a concurrent one.
+CONFIG_TEMP_AGE_SECONDS = 3600
 
 # One scalar per line: "KEY": value, with the value running to the line end.
 # Anchored on the full line so a key whose name is a prefix of another
@@ -57,6 +62,25 @@ def _json_equal(a, b):
             # so the loader's answer is still available (#2211).
             return a == b
     return a == b
+
+
+def _sweep_config_temps(directory):
+    """Remove .config-*.tmp files left by a killed writer."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    cutoff = time.time() - CONFIG_TEMP_AGE_SECONDS
+    for name in names:
+        if not (name.startswith(".config-") and name.endswith(".tmp")):
+            continue
+        candidate = os.path.join(directory, name)
+        try:
+            if os.path.getmtime(candidate) > cutoff:
+                continue
+            os.remove(candidate)
+        except OSError:
+            continue
 
 
 def _read(path):
@@ -395,6 +419,7 @@ def write_edits(path, file_id, edits):
         return True, "no changes", []
 
     directory = os.path.dirname(os.path.abspath(path)) or "."
+    _sweep_config_temps(directory)
     try:
         handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
     except OSError as exc:
@@ -522,6 +547,7 @@ def migrate_file(path, file_id):
         return "error", f"{label}: migration would write invalid JSON ({exc})"
 
     directory = os.path.dirname(os.path.abspath(path)) or "."
+    _sweep_config_temps(directory)
     try:
         handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
     except OSError as exc:
