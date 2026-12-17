@@ -25,6 +25,17 @@ from distributed import DistributedConfig  # noqa: E402
 from ml_env import N_ACTIONS, OBS_SIZE  # noqa: E402
 
 
+def _tmp_leftovers(path):
+    """Temp files a save of `path` left behind, whatever the writer suffix."""
+    folder = os.path.dirname(path) or "."
+    stem = os.path.basename(path)
+    return [
+        name
+        for name in os.listdir(folder)
+        if name.startswith(stem + ".") and name.endswith(".tmp")
+    ]
+
+
 def test_device_policy():
     # A distributed launch follows the collective backend.
     assert (
@@ -287,7 +298,7 @@ if HAVE_TORCH:
             pass
         else:
             raise AssertionError("save over a directory must fail")
-        assert not os.path.exists(target + ".tmp"), "orphaned .tmp checkpoint"
+        assert not _tmp_leftovers(target), "orphaned .tmp checkpoint"
         print("SAVE_TMP_CLEANUP_OK")
 
     def test_save_removes_tmp_when_serialize_fails(tmp):
@@ -310,7 +321,7 @@ if HAVE_TORCH:
                 raise AssertionError("a failed torch.save must surface")
         finally:
             torch.save = real_save
-        assert not os.path.exists(target + ".tmp"), "orphaned .tmp checkpoint"
+        assert not _tmp_leftovers(target), "orphaned .tmp checkpoint"
         assert not os.path.exists(target)
         print("SAVE_TMP_CLEANUP_ON_SERIALIZE_FAILURE_OK")
 
@@ -358,8 +369,59 @@ if HAVE_TORCH:
             os.replace = real_replace
             checkpoint.time.sleep = real_sleep
         assert len(calls) == 10, len(calls)
-        assert not os.path.exists(path + ".tmp"), "orphaned .tmp after exhaustion"
+        assert not _tmp_leftovers(path), "orphaned .tmp after exhaustion"
         print("SAVE_RETRY_ON_LOCK_OK")
+
+    def test_save_temp_is_per_writer(tmp):
+        # #2261: overlapping saves must not share one temp file. The two
+        # writers open with different first-chunk lengths, so a shared temp
+        # leaves a mix of both payloads instead of one complete checkpoint.
+        import threading
+        from unittest.mock import patch
+
+        path = os.path.join(tmp, "shared-writer.pt")
+        first_chunk = {b"A" * 100: 10, b"B" * 100: 30}
+        payloads = tuple(first_chunk)
+        barrier = threading.Barrier(2)
+        seen = []
+        lock = threading.Lock()
+
+        def interleaved_save(payload, target):
+            with lock:
+                seen.append(target)
+            split = first_chunk[payload]
+            with open(target, "wb") as handle:
+                handle.write(payload[:split])
+                handle.flush()
+                barrier.wait(5)
+                handle.write(payload[split:])
+
+        errors = []
+
+        def writer(payload):
+            agent = SimpleNamespace(payload=payload, _epsilon=lambda: 0.0)
+            try:
+                checkpoint.save(agent, path)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        with (
+            patch.object(torch, "save", interleaved_save),
+            patch.object(checkpoint, "_payload", lambda agent: agent.payload),
+        ):
+            threads = [threading.Thread(target=writer, args=(p,)) for p in payloads]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+
+        assert not errors, errors
+        assert len(seen) == 2 and len(set(seen)) == 2, seen
+        with open(path, "rb") as handle:
+            final = handle.read()
+        assert final in payloads, final
+        assert not _tmp_leftovers(path), _tmp_leftovers(path)
+        print("SAVE_PER_WRITER_OK")
 
     def test_startup_resume_uses_the_best_file(tmp):
         # #2016: a crash between primary saves leaves only the best file.
@@ -1129,6 +1191,7 @@ with tempfile.TemporaryDirectory() as folder:
         test_save_removes_tmp_when_replace_fails(folder)
         test_save_removes_tmp_when_serialize_fails(folder)
         test_save_retries_a_locked_destination(folder)
+        test_save_temp_is_per_writer(folder)
         test_startup_resume_uses_the_best_file(folder)
         test_torch_checkpoint_names_do_not_collide(folder)
         test_rnd_restore_chain(folder)
