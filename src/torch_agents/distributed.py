@@ -21,10 +21,10 @@ instead of skipping its collective.
 
 A rank or runner failure invalidates the run. Restart the full torchrun group
 rather than resuming from a checkpoint. A local alignment check spots a
-reserved step whose collective never ran; on shutdown the farm then skips the
-final best/RND collectives and writes the checkpoint first (see torch_farm).
-A rank that is aligned while a peer is not can still block in a final
-collective, which is why the checkpoint is written before them.
+reserved step whose collective never ran; on shutdown the farm closes any
+still-reserved step, then one go/no-go all-reduce decides the final best/RND
+collectives together, so an aligned rank cannot block behind a misaligned
+peer. The checkpoint is written before them regardless (see torch_farm).
 """
 
 import os
@@ -143,6 +143,12 @@ class ProcessGroup:
     def all_reduce_grads(self, parameters, best=None):
         return best
 
+    def all_reduce_flag(self, value):
+        return value
+
+    def broadcast_object(self, value):
+        return value
+
     def average_pair(self, first, second):
         return first, second
 
@@ -257,6 +263,20 @@ class TorchProcessGroup(ProcessGroup):
             best = float(value[0])
         return best
 
+    def all_reduce_flag(self, value):
+        """Sum a small integer across ranks, e.g. a go/no-go vote."""
+        import torch
+
+        tensor = torch.tensor([int(value)], dtype=torch.int64, device=self._device())
+        self._dist.all_reduce(tensor, op=self._dist.ReduceOp.SUM)
+        return int(tensor[0])
+
+    def broadcast_object(self, value):
+        """Rank 0's value to every rank, over the same group."""
+        objects = [value if self.config.is_primary else None]
+        self._dist.broadcast_object_list(objects, src=0)
+        return objects[0]
+
     def average_pair(self, first, second):
         import torch
 
@@ -309,6 +329,18 @@ class DistributedContext:
         if not self.config.is_distributed:
             return steps, last_save_step
         return self.pg.broadcast_counters(steps, last_save_step)
+
+    def broadcast_launch(self, values):
+        """Rank 0's launch digest to every rank, or the local one alone."""
+        if not self.config.is_distributed:
+            return values
+        return tuple(self.pg.broadcast_object(tuple(values)))
+
+    def all_reduce_flag(self, value):
+        """Sum a flag across ranks; single-rank runs leave it unchanged."""
+        if not self.config.is_distributed:
+            return value
+        return self.pg.all_reduce_flag(value)
 
     def sync_q_gradients(self, q_module, best=None):
         if self.config.is_distributed:
@@ -368,6 +400,16 @@ class StepSync:
 
     def aligned(self):
         return self.collectives == self.steps
+
+    def agreed(self, can):
+        """One all-reduce so every rank makes the same final-collective call.
+
+        A local alignment check is not enough: an aligned rank that enters
+        the final best/RND reduces while a peer still holds a reserved step
+        blocks forever. Every rank votes once, and only a unanimous go enters.
+        """
+        total = self.context.all_reduce_flag(1 if can else 0)
+        return total == self.context.config.world_size
 
     def check_aligned(self):
         """Fail fast rather than enter another collective out of order."""
