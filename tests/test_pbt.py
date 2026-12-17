@@ -1009,8 +1009,14 @@ def test_gcrl_agent_learn_with_torch():
     from torch_agents.dqn_agent import TorchDQNAgent
     from ml_env import N_ACTIONS
 
+    import torch
+
     plain = TorchDQNAgent(replay_size=8, batch_size=4)
     assert plain.q.trunk[0].in_features == gcrl.OBS_SIZE
+    # get_q is a shortcut through the same trunk and head as forward; if the
+    # two ever disagree, act() and the TD target train on different Q values.
+    probe = torch.rand(4, gcrl.OBS_SIZE)
+    assert torch.equal(plain.q.get_q(probe), plain.q(probe)["q"])
     her = TorchDQNAgent(her=True, replay_size=8, batch_size=4)
     assert her.q.trunk[0].in_features == gcrl.policy_input_size(True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -1039,21 +1045,21 @@ def test_gcrl_agent_learn_with_torch():
         }
 
     widths = []
-    real_plain_q = plain.q.get_q
+    real_plain_q = plain.q.forward
 
     def plain_q(x):
         widths.append(int(x.shape[1]))
         return real_plain_q(x)
 
-    with patch.object(plain.q, "get_q", side_effect=plain_q):
+    with patch.object(plain.q, "forward", side_effect=plain_q):
         for step in range(4):
             plain.store(base_transition(step))
         plain.learn()
-    assert widths and set(widths) == {gcrl.OBS_SIZE}, widths
+    assert widths == [gcrl.OBS_SIZE], widths
 
     goal = [5.0] + [0.0] * (gcrl.GOAL_DIM - 1)
     her_widths = []
-    real_her_q = her.q.get_q
+    real_her_q = her.q.forward
 
     def her_q(x):
         her_widths.append(int(x.shape[1]))
@@ -1078,7 +1084,7 @@ def test_gcrl_agent_learn_with_torch():
         return result
 
     with patch.object(dqn_module, "her_relabel", side_effect=spy_relabel):
-        with patch.object(her.q, "get_q", side_effect=her_q):
+        with patch.object(her.q, "forward", side_effect=her_q):
             losses = her.learn()
     assert all(v is not None for v in losses.values()), losses
     assert len(relabeled) >= 2
@@ -1090,7 +1096,7 @@ def test_gcrl_agent_learn_with_torch():
     # The suffix includes the step that reached the sampled goal, so at least
     # one copy pays the hindsight success reward.
     assert any(copy["reward"] == 1.0 for copy in relabeled), relabeled
-    assert set(her_widths) == {gcrl.policy_input_size(True)}, her_widths
+    assert her_widths == [gcrl.policy_input_size(True)], her_widths
     print("GCRL_TORCH_LEARN_OK")
 
 

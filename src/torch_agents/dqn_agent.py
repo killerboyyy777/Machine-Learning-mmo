@@ -203,7 +203,9 @@ class DQN(nn.Module):
         }
 
     def get_q(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward(x)["q"]
+        # Same trunk and Q head as forward(), without building the four
+        # auxiliary heads a caller of get_q never reads.
+        return self.q_head(self.trunk(x))
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +300,10 @@ class TorchDQNAgent:
         self.target.load_state_dict(self.q.state_dict())
         self.target.eval()
 
-        self.optimizer = optim.Adam(self.q.parameters(), lr=alpha)
+        # foreach batches the per-parameter elementwise updates into one
+        # kernel per tensor list: same arithmetic per tensor, several times
+        # faster on the CPU farm's many small layers.
+        self.optimizer = optim.Adam(self.q.parameters(), lr=alpha, foreach=True)
 
         self.gamma = gamma
         self.epsilon_start = epsilon_start
@@ -344,7 +349,7 @@ class TorchDQNAgent:
         self.rnd_pred = RNDNet(OBS_SIZE, hidden=rnd_hidden, out_dim=rnd_dim).to(
             self.device
         )
-        self.rnd_opt = optim.Adam(self.rnd_pred.parameters(), lr=rnd_lr)
+        self.rnd_opt = optim.Adam(self.rnd_pred.parameters(), lr=rnd_lr, foreach=True)
         self._rnd_mean = 0.0
         self._rnd_var = 1.0
 
@@ -422,7 +427,11 @@ class TorchDQNAgent:
                 device=self.device,
             )
             q_vals = self.q.get_q(x).squeeze(0)
-            best = max(valid, key=lambda a: float(q_vals[a].item()))
+            # One conversion for the whole row: indexing a float list keeps
+            # the same values and the same first-max tie break as
+            # q_vals[a].item(), without a tensor op per action.
+            q_list = q_vals.tolist()
+            best = max(valid, key=q_list.__getitem__)
         return int(best)
 
     def _rnd_weight(self) -> float:
@@ -434,10 +443,14 @@ class TorchDQNAgent:
         return self.rnd_lambda + (self.rnd_lambda_min - self.rnd_lambda) * progress
 
     def _rnd_error(self, x: torch.Tensor) -> torch.Tensor:
-        """Per-row mean-squared prediction error (no grad)."""
+        """Per-row mean-squared prediction error (no grad).
+
+        The bonus is a reward scalar, never differentiated, so the predictor
+        pass builds no graph here either.
+        """
         with torch.no_grad():
             target = self.rnd_target(x)
-        pred = self.rnd_pred(x)
+            pred = self.rnd_pred(x)
         return ((pred - target) ** 2).mean(dim=1)
 
     def rnd_bonus(self, features: list[float]) -> float:
@@ -465,6 +478,18 @@ class TorchDQNAgent:
         return float(loss.detach())
 
     def store(self, transition: dict) -> None:
+        # A transition is sampled many times over its replay lifetime, so the
+        # list-to-tensor conversion happens once here instead of on every
+        # learn(). Values are unchanged: the same float32 rows come out.
+        if not self.her:
+            for key in ("state", "next_state"):
+                if key in transition:
+                    transition[key] = torch.as_tensor(
+                        transition[key], dtype=torch.float32
+                    )
+        mask = transition.get("next_mask")
+        if mask is not None and not torch.is_tensor(mask):
+            transition["next_mask"] = torch.as_tensor(mask, dtype=torch.float32)
         old = self.replay[self.replay_idx]
         # The per-episode index only serves the HER rescan (#1623); keeping
         # it on the default path costs an O(replay_size) shift per step
@@ -598,45 +623,44 @@ class TorchDQNAgent:
                     relabeled.append(her_relabel(original, achieved))
             batch = batch + relabeled
 
-        states = torch.tensor(
-            [
-                (
-                    list(b["state"]) + list(b.get("goal", self.goal))
-                    if self.her
-                    else b["state"]
-                )
-                for b in batch
-            ],
-            dtype=torch.float32,
-            device=self.device,
-        )
+        if self.her:
+            states = torch.tensor(
+                [list(b["state"]) + list(b.get("goal", self.goal)) for b in batch],
+                dtype=torch.float32,
+                device=self.device,
+            )
+        else:
+            states = torch.stack([b["state"] for b in batch]).to(self.device)
         actions = torch.tensor(
             [b["action"] for b in batch], dtype=torch.int64, device=self.device
         )
         rewards = torch.tensor(
             [b["reward"] for b in batch], dtype=torch.float32, device=self.device
         )
-        next_states = torch.tensor(
-            [
-                (
-                    list(b["next_state"]) + list(b.get("goal", self.goal))
-                    if self.her
-                    else b["next_state"]
-                )
-                for b in batch
-            ],
-            dtype=torch.float32,
-            device=self.device,
-        )
+        if self.her:
+            next_states = torch.tensor(
+                [list(b["next_state"]) + list(b.get("goal", self.goal)) for b in batch],
+                dtype=torch.float32,
+                device=self.device,
+            )
+        else:
+            next_states = torch.stack([b["next_state"] for b in batch]).to(self.device)
         dones = torch.tensor(
             [b["done"] for b in batch], dtype=torch.float32, device=self.device
         )
-        noop = _noop_mask(states, next_states, dones)
-        next_masks = torch.tensor(
-            [b.get("next_mask", [1] * N_ACTIONS) for b in batch],
-            dtype=torch.float32,
-            device=self.device,
-        )
+        # The no-op mask and the bootstrap cut only matter when a penalty is
+        # configured; at the default 0.0 both terms are exactly zero.
+        noop = _noop_mask(states, next_states, dones) if self.noop_penalty else None
+        next_masks = torch.stack(
+            [
+                (
+                    b["next_mask"]
+                    if b.get("next_mask") is not None
+                    else torch.ones(N_ACTIONS)
+                )
+                for b in batch
+            ]
+        ).to(self.device)
 
         gold_targets = torch.tensor(
             [b.get("gold_delta", 0.0) for b in batch],
@@ -670,19 +694,24 @@ class TorchDQNAgent:
         )
 
         # (forward() returns a dict of heads; Q-values live under "q")
-        q_vals = self.q.get_q(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+        # One forward feeds both the TD loss and the auxiliary heads below:
+        # a second pass over the same states recomputed the identical Q rows.
+        heads = self.q(states)
+        q_vals = heads["q"].gather(1, actions.unsqueeze(1)).squeeze(1)
 
         # r = score + quest-intrinsic + RND curiosity (the exploration
         # bonuses ride the TD target; the predictor itself trains below).
         # Turn-in points already live inside `rewards` (score-delta), so
         # quest_targets must NOT ride the TD target too (#378); they
         # supervise the aux quest head only.
+        rnd_weight = self._rnd_weight()
         shaped = (
             rewards
             + self.intrinsic_lambda * intrinsic_targets
-            + self._rnd_weight() * rnd_targets
-            - self.noop_penalty * noop
+            + rnd_weight * rnd_targets
         )
+        if noop is not None:
+            shaped = shaped - self.noop_penalty * noop
         with torch.no_grad():
             next_q = self.target.get_q(next_states)
             valid = next_masks > 0.5
@@ -698,8 +727,12 @@ class TorchDQNAgent:
             # A no-op keeps next_states equal to states, so the max bootstrap
             # feeds V(s) back into the no-op's own target and swallows the
             # penalty. Only cut the bootstrap when a penalty is set.
-            cut = noop * float(self.noop_penalty > 0.0)
-            td_targets = shaped + self.gamma * target_q * (1.0 - dones) * (1.0 - cut)
+            if noop is not None and self.noop_penalty > 0.0:
+                td_targets = shaped + self.gamma * target_q * (1.0 - dones) * (
+                    1.0 - noop
+                )
+            else:
+                td_targets = shaped + self.gamma * target_q * (1.0 - dones)
 
         # #416b: fit q toward its own value plus a per-batch normalized,
         # clipped advantage. Normalizing the residual (not the target)
@@ -707,23 +740,26 @@ class TorchDQNAgent:
         # which a centered target would destroy: centering td_targets
         # would make every state's target zero-mean and unlearnable.
         adv_raw = td_targets - q_vals.detach()
-        # #416b NaN guard. std() defaults to the unbiased estimator, which
-        # divides by n-1: a batch of one returns NaN, and that NaN would
-        # reach the loss and then the weights, so a single short minibatch
-        # silently ends the run. The population std is the right
-        # denominator for a batch statistic regardless.
-        adv_std = (
-            float(adv_raw.std(unbiased=False).item()) if adv_raw.numel() >= 2 else 0.0
-        )
-        # Degeneracy is judged relative to the residual level, not against
-        # an absolute epsilon. A batch of mathematically identical rows
-        # still carries float32 rounding spread, and that spread scales
-        # with the magnitude: a -5000 residual lands at std ~5e-4, which
-        # an absolute 1e-8 threshold would sail straight past, leaving the
-        # division by ~0 in place. Comparing the spread to the level
-        # catches true degeneracy at any reward scale while still
-        # standardizing any batch with real variation.
-        adv_level = abs(float(adv_raw.mean().item())) + 1.0
+        if self.td_norm:
+            # #416b NaN guard. std() defaults to the unbiased estimator, which
+            # divides by n-1: a batch of one returns NaN, and that NaN would
+            # reach the loss and then the weights, so a single short minibatch
+            # silently ends the run. The population std is the right
+            # denominator for a batch statistic regardless.
+            adv_std = (
+                float(adv_raw.std(unbiased=False).item())
+                if adv_raw.numel() >= 2
+                else 0.0
+            )
+            # Degeneracy is judged relative to the residual level, not against
+            # an absolute epsilon. A batch of mathematically identical rows
+            # still carries float32 rounding spread, and that spread scales
+            # with the magnitude: a -5000 residual lands at std ~5e-4, which
+            # an absolute 1e-8 threshold would sail straight past, leaving the
+            # division by ~0 in place. Comparing the spread to the level
+            # catches true degeneracy at any reward scale while still
+            # standardizing any batch with real variation.
+            adv_level = abs(float(adv_raw.mean().item())) + 1.0
         if self.td_norm and adv_std > 1e-6 * adv_level:
             adv_scale = adv_std
             adv = (adv_raw - adv_raw.mean()) / (adv_std + 1e-6)
@@ -745,7 +781,6 @@ class TorchDQNAgent:
             adv = adv_raw
         td_loss = nn.functional.smooth_l1_loss(q_vals, q_vals.detach() + adv)
 
-        heads = self.q(states)
         pred_gold = heads["gold"]
         pred_loot = heads["loot"]
         pred_market = heads["market"]
@@ -771,11 +806,20 @@ class TorchDQNAgent:
 
         # RND predictor chase: fit visited states toward the frozen target
         # (own optimizer -- curiosity representation stays independent of
-        # the Q-value trunk). Skipped when curiosity is disabled.
-        obs_states = torch.tensor(
-            [b["state"] for b in batch], dtype=torch.float32, device=self.device
-        )
-        rnd_loss = self.update_rnd(obs_states) if self._rnd_weight() > 0 else 0.0
+        # the Q-value trunk). Skipped when curiosity is disabled. Without
+        # HER, states already holds exactly these rows.
+        rnd_loss = 0.0
+        if rnd_weight > 0:
+            obs_states = (
+                torch.tensor(
+                    [b["state"] for b in batch],
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                if self.her
+                else states
+            )
+            rnd_loss = self.update_rnd(obs_states)
 
         if self.gradient_sync is None:
             self.advance_learn_step()
