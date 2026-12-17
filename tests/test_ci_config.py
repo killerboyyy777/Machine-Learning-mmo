@@ -206,6 +206,20 @@ def test_test_branch_triggers():
     print("BRANCH_TRIGGERS_OK")
 
 
+def test_setup_python_restores_the_pip_cache():
+    """Every setup-python step caches pip downloads, keyed on its installs."""
+    blocks = re.findall(
+        r"^      - uses: actions/setup-python@[^\n]+\n((?:        [^\n]*\n)*)",
+        _workflow("tests.yml"),
+        re.MULTILINE,
+    )
+    assert len(blocks) == 7, len(blocks)
+    for block in blocks:
+        assert "cache: pip" in block, block
+        assert "cache-dependency-path:" in block, block
+    print("PIP_CACHE_OK")
+
+
 def test_contributing_branch_prefixes_are_watched():
     """#2135: every branch prefix the guide recommends has push CI."""
     guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
@@ -1075,6 +1089,7 @@ def test_automerge_uses_a_public_repo_trigger():
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
+    test_setup_python_restores_the_pip_cache()
     test_contributing_branch_prefixes_are_watched()
     test_dependabot_ecosystems()
     test_dependabot_groups_codeql()
