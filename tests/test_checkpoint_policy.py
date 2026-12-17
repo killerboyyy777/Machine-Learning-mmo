@@ -451,6 +451,30 @@ if HAVE_TORCH:
         assert torch.equal(agent.q.q_head.bias.detach(), peak.q.q_head.bias.detach())
         print("STARTUP_RESUME_BEST_OK")
 
+    def test_weights_paths_default_to_each_other(tmp):
+        # A caller that names only --weights keeps its best file beside it,
+        # not in the shared default, and load_weights() reads its own pair.
+        from unittest.mock import patch
+
+        import dqn_agent
+
+        weights = os.path.join(tmp, "custom_weights.pt")
+        agent = TorchDQNAgent(rnd_lambda=0.0, weights=weights)
+        assert agent.weights == weights
+        assert agent.best_weights == os.path.join(tmp, "custom_weights_best.pt")
+        # No override: the single agent's default pair is unchanged.
+        assert TorchDQNAgent(rnd_lambda=0.0).best_weights == dqn_agent.BEST_WEIGHTS
+        # save/load round-trip through the agent's own pair, not the default.
+        agent.t_step = 11
+        checkpoint.save(agent, weights)
+        fresh = TorchDQNAgent(rnd_lambda=0.0, weights=weights)
+        with patch.object(
+            checkpoint, "default_weights_path", lambda: os.path.join(tmp, "absent.pt")
+        ):
+            assert fresh.load_weights() is True
+        assert fresh.t_step == 11
+        print("WEIGHTS_PAIR_OK")
+
     def test_torch_checkpoint_names_do_not_collide(tmp):
         # #2013: the torch agent and the linear trainers must not share
         # ml_weights.json / ml_best.json.
@@ -1193,6 +1217,7 @@ with tempfile.TemporaryDirectory() as folder:
         test_save_retries_a_locked_destination(folder)
         test_save_temp_is_per_writer(folder)
         test_startup_resume_uses_the_best_file(folder)
+        test_weights_paths_default_to_each_other(folder)
         test_torch_checkpoint_names_do_not_collide(folder)
         test_rnd_restore_chain(folder)
         test_resume_prefers_primary_and_falls_back(folder)
