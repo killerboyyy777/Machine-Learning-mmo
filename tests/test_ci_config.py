@@ -1018,12 +1018,36 @@ def test_soak_gate_follows_agents():
     text = _workflow("soak.yml")
     assert re.search(r"^      min_agents:$", text, re.MULTILINE), "input missing"
     assert "--min-agents 40" not in text, "gate still hardcoded"
-    assert 'min="${{ inputs.min_agents }}"' in text, "input not read"
+    assert "AGENTS: ${{ inputs.agents || '50' }}" in text, "agents not in env"
+    assert "MIN_AGENTS: ${{ inputs.min_agents }}" in text, "min_agents not in env"
+    assert "DURATION: ${{ inputs.duration || '3600' }}" in text, "duration not in env"
+    # Inputs are shell data: interpolating them into the script text would run
+    # whatever a crafted dispatch value contains.
+    assert len(re.findall(r"\$\{\{ inputs\.", text)) == 3, "inputs outside env"
+    for check in (
+        'case "$AGENTS" in',
+        'case "$DURATION" in',
+        'case "$MIN_AGENTS" in',
+    ):
+        assert check in text, check
     assert "agents * 4 / 5" in text, "proportional default missing"
     # #1894: the argument must be the computed value, not just some number.
     assert '--min-agents "$min"' in text, "gate is not the computed minimum"
     assert 'if [ "$min" -lt 1 ]; then min=1; fi' in text, "no positive floor"
     print("SOAK_GATE_OK")
+
+
+def test_workflows_declare_minimal_permissions():
+    """An unset permissions block grants the repository's default token."""
+    for name in WORKFLOWS:
+        assert re.search(r"^permissions:", _workflow(name), re.MULTILINE), (
+            name + " declares no permissions"
+        )
+    for name in ("tests.yml", "soak.yml"):
+        assert re.search(
+            r"^permissions:\n  contents: read$", _workflow(name), re.MULTILINE
+        ), (name + " does not narrow to contents: read")
+    print("PERMISSIONS_OK")
 
 
 def _automerge_gate(text):
@@ -1086,6 +1110,7 @@ if __name__ == "__main__":
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
+    test_workflows_declare_minimal_permissions()
     test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
