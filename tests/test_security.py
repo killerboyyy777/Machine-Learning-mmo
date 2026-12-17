@@ -232,6 +232,46 @@ async def main():
         unplayer(blocked)
         drop_entry("WelcomeLost")
 
+        # --- 1c. TTL eviction keeps the name claimed ------------------------
+        # Progress expires after seven idle days, but the token stays as a
+        # bounded stub: a stranger with a new token must not get the name,
+        # and the owner's token must still work.
+        old_prune = srv._last_score_prune
+        try:
+            keeper = srv.Player(ws=FakeWS(), id=92105, name="", logged_in=False)
+            await srv.cmd_login(
+                keeper, {"name": "DormantKept", "token": "dormant-secret"}
+            )
+            unplayer(keeper)
+            srv.name_owners.pop("dormantkept", None)
+            srv.SCORES["dormantkept"]["last_seen"] = 1
+            srv._last_score_prune = 0.0
+            srv.prune_score_entries()
+            stub = srv.SCORES.get("dormantkept", {})
+            assert stub.get("auth_token"), "eviction dropped the token"
+            assert "level" not in stub and "starting_purse_claimed" not in stub, stub
+
+            stranger = srv.Player(ws=FakeWS(), id=92106, name="", logged_in=False)
+            INBOX.clear()
+            await srv.cmd_login(
+                stranger, {"name": "DormantKept", "token": "attacker-owned"}
+            )
+            assert (
+                not stranger.logged_in
+            ), "an evicted name was claimable with a new token"
+            assert "protected by a token" in texts()[-1], texts()
+            unplayer(stranger)
+
+            owner = srv.Player(ws=FakeWS(), id=92107, name="", logged_in=False)
+            await srv.cmd_login(
+                owner, {"name": "DormantKept", "token": "dormant-secret"}
+            )
+            assert owner.logged_in, "the owner's token must survive eviction"
+            unplayer(owner)
+        finally:
+            srv._last_score_prune = old_prune
+            drop_entry("DormantKept")
+
         # --- 2. tokened owner relog and wrong-token probe -------------------
         owner = srv.Player(ws=FakeWS(), id=92003, name="", logged_in=False)
         await srv.cmd_login(owner, {"name": "Tokened", "token": "owner-secret"})

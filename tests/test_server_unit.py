@@ -1102,6 +1102,27 @@ def training_launch_check(folder):
                     flag,
                     value,
                 )
+            # The conductor launch follows the same rule: absolute base dir
+            # under DATA_DIR, cwd DATA_DIR, so a wheel install stays read-only.
+            os.makedirs(os.path.join(pkg, "ml", "conductor"))
+            open(os.path.join(pkg, "ml", "conductor", "soak.py"), "wb").close()
+            saved_agents = (
+                srv._inventory,
+                srv._agent_proc,
+                srv._agent_meta,
+            )
+            try:
+                srv._inventory = lambda root: {"plugins": [{"name": "linear"}]}
+                srv._agent_proc, srv._agent_meta = None, {}
+                seen.clear()
+                code, body = srv._agents_start({"plugin": "linear"})
+                assert code == 200, (code, body)
+                assert seen["kwargs"]["cwd"] == data, seen["kwargs"]
+                base = seen["argv"][seen["argv"].index("--base-dir") + 1]
+                assert os.path.isabs(base), base
+                assert base == os.path.join(data, "soak_run", "dashboard"), base
+            finally:
+                srv._inventory, srv._agent_proc, srv._agent_meta = saved_agents
         finally:
             srv.DATA_DIR, srv.__file__, srv.subprocess.Popen = saved_state
             srv._train_proc, srv._train_meta = saved_train
@@ -6045,6 +6066,109 @@ async def main():
             else:
                 write_bytes(_p, _data)
     print("SHUTDOWN_TASKS_OK")
+
+    # A failed final save must be named and exit nonzero, not print
+    # "Scores saved. Bye." over lost state. One failing store must not stop
+    # the others, and an exception is that store's failure too.
+    import contextlib as _contextlib
+    import io as _io
+
+    _fail_names = (
+        "save_scores",
+        "save_bank",
+        "save_companions",
+        "save_guilds",
+        "save_market",
+        "save_commissions",
+        "save_intel",
+        "save_arena",
+        "save_season",
+        "save_freight",
+    )
+    _real_fail_saves = {_name: getattr(srv, _name) for _name in _fail_names}
+    _fail_calls = []
+
+    def _fake_save(_name):
+        def fake(*args, **kwargs):
+            _fail_calls.append(_name)
+            if _name == "save_intel":
+                raise OSError("disk gone")
+            return _name != "save_market"
+
+        return fake
+
+    for _name in _fail_names:
+        setattr(srv, _name, _fake_save(_name))
+    try:
+        _failed = srv.save_all_at_shutdown()
+        assert _failed == ["market", "intel"], _failed
+        assert _fail_calls == list(_fail_names), _fail_calls
+    finally:
+        for _name, _fn in _real_fail_saves.items():
+            setattr(srv, _name, _fn)
+
+    _real_saves_fail = {_name: getattr(srv, _name) for _name in _fail_names}
+    for _name in _fail_names:
+        setattr(srv, _name, _fake_save(_name))
+    _fail_calls.clear()
+    saved_ports4 = (srv.PORT, srv.GM_PORT, srv.HTTP_PORT)
+    saved_scores4 = {}
+    for _sfx in ("", ".1", ".2"):
+        _p = srv.SCORES_FILE + _sfx
+        saved_scores4[_sfx] = read_bytes(_p) if _os.path.exists(_p) else None
+    _real_install_stop = srv._install_stop_handlers
+    _stop_timer = []
+
+    def _install_stop_soon(loop, stop):
+        # Drive the real graceful path (the stop event), not task
+        # cancellation, so the shutdown result is observable.
+        _stop_timer.append(loop.call_later(0.5, stop.set))
+
+    srv._install_stop_handlers = _install_stop_soon
+    srv.PORT, srv.GM_PORT, srv.HTTP_PORT = 18801, 18802, 18803
+    try:
+        _fail_main = asyncio.create_task(srv.main())
+        for _ in range(100):
+            await asyncio.sleep(0.1)
+            try:
+                _probe4 = _socket.socket()
+                _probe4.connect(("127.0.0.1", 18801))
+                _probe4.close()
+                break
+            except OSError:
+                pass
+        else:
+            if _fail_main.done():
+                _fail_main.result()  # surface the startup failure
+            raise AssertionError("save-failure test server did not boot")
+        output = _io.StringIO()
+        with _contextlib.redirect_stdout(output):
+            status = await _fail_main
+        assert status == 1, status
+        printed = output.getvalue()
+        assert "Shutdown save failed for: market, intel" in printed, printed
+        assert "Scores saved. Bye." not in printed, printed
+    finally:
+        if not _fail_main.done():
+            _fail_main.cancel()
+            try:
+                await _fail_main
+            except asyncio.CancelledError:
+                pass
+        for _handle in _stop_timer:
+            _handle.cancel()
+        srv._install_stop_handlers = _real_install_stop
+        for _name, _fn in _real_saves_fail.items():
+            setattr(srv, _name, _fn)
+        srv.PORT, srv.GM_PORT, srv.HTTP_PORT = saved_ports4
+        for _sfx, _data in saved_scores4.items():
+            _p = srv.SCORES_FILE + _sfx
+            if _data is None:
+                if _os.path.exists(_p):
+                    _os.remove(_p)
+            else:
+                write_bytes(_p, _data)
+    print("SHUTDOWN_SAVE_FAILURE_OK")
 
     # #865: drive the real main() wiring so an unregistered save loop or a
     # shutdown flush that skips freight cannot pass this round trip.
