@@ -603,24 +603,41 @@ async def main():
     # ---- Dashboard snapshot has the new sections
     import urllib.request
 
-    state = json.loads(
-        urllib.request.urlopen(
+    def read_state():
+        with urllib.request.urlopen(
             f"http://127.0.0.1:{HTTP_PORT}/api/state", timeout=3
-        ).read()
-    )
+        ) as res:
+            return json.loads(res.read())
+
+    def guild_escrow(snap):
+        # Standing guild bounties earmark treasury escrow at post time
+        # (refunded on expiry): subtract open Adventurers Guild escrow from
+        # expected. For open bounties escrow == reward_gold (only fills or
+        # expiry ever move it).
+        return sum(
+            c.get("reward_gold", 0)
+            for c in snap["commissions"]
+            if c.get("status") == "open" and c.get("poster") == "Adventurers Guild"
+        )
+
+    state = await asyncio.to_thread(read_state)
     assert isinstance(state["dungeons"], list) and len(state["dungeons"]) >= 1
-    # Standing guild bounties earmark treasury escrow at post time (refunded
-    # on expiry): subtract open Adventurers Guild escrow from expected. For
-    # open bounties escrow == reward_gold (only fills/expiry ever move it).
-    # Uses the just-fetched state (no second fetch, no extra tick race).
-    open_escrow = sum(
-        c.get("reward_gold", 0)
-        for c in state["commissions"]
-        if c.get("status") == "open" and c.get("poster") == "Adventurers Guild"
+    heal_sum = sum(heal_spent)
+    open_escrow = guild_escrow(state)
+    expected = 275.0 - heal_sum - open_escrow
+    if state["market"]["treasury"] != expected:
+        # The dashboard serves a cached snapshot, rebuilt about once a second
+        # while polled and kept for two: a read can predate the last heal that
+        # already spent treasury. Read once more past that window so treasury
+        # and escrow come from a rebuild that saw every heal.
+        await asyncio.sleep(2.1)
+        state = await asyncio.to_thread(read_state)
+        open_escrow = guild_escrow(state)
+        expected = 275.0 - heal_sum - open_escrow
+    assert state["market"]["treasury"] == expected, (
+        f"treasury {state['market']['treasury']} != expected {expected} "
+        f"(275.0 - heal_spent {heal_sum} {heal_spent} - open_escrow {open_escrow})"
     )
-    assert state["market"]["treasury"] == 275.0 - sum(heal_spent) - open_escrow, state[
-        "market"
-    ]
     assert state["market"]["collected_lifetime"] == 5.0, state["market"]
     assert "buffs" in state and "bosses" in state
     assert state["server"]["ws_port"] == GAME_PORT
