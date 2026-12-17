@@ -1057,11 +1057,16 @@ def training_launch_check(folder):
             code, body = srv._train_start({})
             assert code == 200, (code, body)
             assert seen["kwargs"]["cwd"] == data, seen["kwargs"]
+            # The launcher returns canonical paths, and on Windows TEMP can be
+            # the 8.3 short form (RUNNER~1), so compare against the resolved
+            # root or the two spellings look unrelated.
+            root = os.path.normcase(os.path.realpath(data))
             for flag in ("--weights", "--best-weights"):
                 value = seen["argv"][seen["argv"].index(flag) + 1]
-                assert os.path.normcase(
-                    os.path.commonpath([value, data])
-                ) == os.path.normcase(data), (flag, value)
+                assert os.path.normcase(os.path.commonpath([value, root])) == root, (
+                    flag,
+                    value,
+                )
         finally:
             srv.DATA_DIR, srv.__file__, srv.subprocess.Popen = saved_state
             srv._train_proc, srv._train_meta = saved_train
