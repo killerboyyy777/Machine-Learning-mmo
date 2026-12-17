@@ -20,6 +20,7 @@ This file is for humans and agents working in this repo.
 - Workflows under `.github/workflows/` may be edited when the change requires it; think through the consequences first. Market buy orders and standing bids are real (`cmd_market_buy_order`). Do not add new buy-side trading to agent code unless asked.
 - Audit the repo when needed and keep it fully functional, configured, and free of open issues. File verified findings as issues and track them to resolution.
 - Clean up unneeded local branches and temp scripts as soon as possible, but never delete without a reason; keep artifacts that live work still needs.
+- End a finished wave by pruning its leftovers: `python scripts/prune_worktrees.py worktree <path>` for each worktree, `python scripts/prune_worktrees.py campaign <out-dir>` once the campaign index is published, and `git gc` after a large merge batch. The helper keeps the campaign index and the measurements beside it, drops caches, and refuses any path a running process holds.
 - Keep the issue tracker current: update, close, delete, or split issues as work changes. Prefer subagents for research and audits, and keep going without check-in questions.
 - Every new pull request needs a subagent review before it is merged, in addition to the main-account review and green CI. Address any requested changes first.
 - Never add Co-Authored-By or any other commit trailer unless asked. Dependabot PRs need a rebase request before merge.
