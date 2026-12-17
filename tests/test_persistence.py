@@ -422,6 +422,56 @@ def runlog_check(folder):
     with open(os.path.join(root, rid, "metrics.jsonl"), "a", encoding="utf-8") as fh:
         fh.write("[" * 5000 + "]" * 5000 + "\n")
     assert len(runlog.runs_payload(root=root, ids=[rid])["series"][rid]) == 2
+
+    # Retention: past the cap a finished run goes at once, a fresh "running"
+    # one stays (it may be live), and a stale one goes (a kill leaves it
+    # "running" forever).
+    prune_root = os.path.join(folder, "runs_prune")
+
+    def add_run(name, status, age=0.0):
+        path = os.path.join(prune_root, name)
+        os.makedirs(path)
+        with open(
+            os.path.join(path, runlog.MANIFEST_NAME), "w", encoding="utf-8"
+        ) as fh:
+            json.dump(
+                {"run_id": name, "started": 1.0, "status": status, "metrics": {}}, fh
+            )
+        if age:
+            stamp = time.time() - age
+            os.utime(path, (stamp, stamp))
+        return path
+
+    for n in range(1, 6):
+        add_run(f"20260101-00000{n}", "finished")
+    add_run("20250101-000000", "running", runlog.STALE_RUN_SECONDS + 60)
+    add_run("20260101-000009", "running")
+    assert runlog.prune_runs(prune_root, keep=2) == 5
+    assert sorted(os.listdir(prune_root)) == [
+        "20260101-000005",
+        "20260101-000009",
+    ], sorted(os.listdir(prune_root))
+
+    # start_run keeps the index at the cap by itself.
+    cap_root = os.path.join(folder, "runs_cap")
+    for n in range(runlog.MAX_RUN_RECORDS + 3):
+        path = os.path.join(cap_root, f"20250101-{n:06d}")
+        os.makedirs(path)
+        with open(
+            os.path.join(path, runlog.MANIFEST_NAME), "w", encoding="utf-8"
+        ) as fh:
+            json.dump(
+                {
+                    "run_id": os.path.basename(path),
+                    "started": 1.0,
+                    "status": "finished",
+                },
+                fh,
+            )
+    capped = runlog.start_run("soak", root=cap_root)
+    assert len(os.listdir(cap_root)) == runlog.MAX_RUN_RECORDS
+    assert os.path.isdir(capped.path)
+    print("RUNLOG_PRUNE_OK")
     print("RUNLOG_OK")
 
 
