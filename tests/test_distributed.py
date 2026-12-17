@@ -85,6 +85,13 @@ class FakeProcessGroup:
             return max(self.best.values())
         return best
 
+    def all_reduce_flag(self, value):
+        # Without a peer, every rank is assumed to send this rank's value.
+        return int(value) * self.world_size
+
+    def broadcast_object(self, value):
+        return value
+
     def average_pair(self, first, second):
         self.pair_calls += 1
         if not self.rnd_peers:
@@ -178,6 +185,7 @@ class _FakeDist:
 
 class _FakeTorch:
     float64 = "float64"
+    int64 = "int64"
 
     def __init__(self, dist):
         self.distributed = dist
@@ -472,6 +480,26 @@ def test_missing_gradient_receives_reduced_buffer():
     assert reduced_best == 9.0
     assert fake_dist.calls == [([0.0, 0.0], "SUM"), ([1.0], "MAX")]
     print("MISSING_GRAD_INSTALLED_OK")
+
+
+def test_torch_group_reduces_flag():
+    from unittest.mock import patch
+
+    class _VoteDist(_FakeDist):
+        def all_reduce(self, tensor, op=None):
+            self.calls.append((list(tensor.values), op))
+            tensor.values = [tensor.values[0] + 1]  # one peer said go
+
+    fake_dist = _VoteDist()
+    fake_torch = _FakeTorch(fake_dist)
+    with patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
+        group = TorchProcessGroup(DistributedConfig(True, 0, 2))
+        assert group.all_reduce_flag(1) == 2
+        group.close()
+    assert fake_dist.calls == [([1], "SUM")]
+    # gloo reduces only CPU tensors, so the vote is built on the CPU.
+    assert fake_torch.devices == ["cpu"], fake_torch.devices
+    print("FLAG_REDUCE_OK")
 
 
 try:
@@ -1305,6 +1333,151 @@ if HAVE_TORCH:
             assert saved["status"] == "finished", saved
         print("MISALIGNED_SHUTDOWN_SAVES_OK")
 
+    class _VotePG(FakeProcessGroup):
+        """Two ranks in one process: the go/no-go sees both flags."""
+
+        def __init__(self, rank, world, hub):
+            super().__init__(rank, world)
+            self.hub = hub
+            self.flag_calls = 0
+
+        def all_reduce_flag(self, value):
+            self.flag_calls += 1
+            self.hub[self.rank] = int(value)
+            return sum(self.hub.values())
+
+    def test_misaligned_peer_skips_final_collectives():
+        # A rank that is aligned must not enter the final best/RND reduces
+        # while a peer still holds a reserved step: the peer never joins and
+        # the aligned rank blocks forever. One go/no-go all-reduce decides.
+        from unittest.mock import patch
+
+        from runlog import start_run
+
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            runs_dir = os.path.join(tmp, "runs")
+            args = _torch_args(weights, best)
+            args.agents = 0
+            args.run_record = True
+            args.runs_dir = runs_dir
+            # This rank is aligned; the peer's vote is already a no.
+            hub = {1: 0}
+            pg = _VotePG(0, 2, hub)
+            context = DistributedContext(DistributedConfig(True, 0, 2), pg)
+            farm = TorchFarm(args, dist_context=context)
+            run = start_run("torch_farm", root=runs_dir, seed=None, hparams=vars(args))
+            with (
+                patch("torch_farm.TorchFarm", return_value=farm),
+                patch("torch_farm.open_run", return_value=run),
+            ):
+                rc = asyncio.run(main_async(args))
+            assert rc == 0, rc
+            assert pg.flag_calls == 1, pg.flag_calls
+            # No final collective ran: the peer would never join it.
+            assert pg.grad_calls == 0, pg.grad_calls
+            assert pg.pair_calls == 0, pg.pair_calls
+            assert pg.close_calls == 1
+            assert os.path.exists(weights)
+        print("MISALIGNED_PEER_SKIPS_FINAL_OK")
+
+    class _LaunchPG(FakeProcessGroup):
+        """Two ranks in one process: rank 0's launch digest reaches rank 1."""
+
+        def __init__(self, rank, world, hub):
+            super().__init__(rank, world)
+            self.hub = hub
+
+        def broadcast_object(self, value):
+            if self.rank == 0:
+                self.hub["launch"] = value
+                return value
+            return self.hub["launch"]
+
+    def test_launch_config_mismatch_refuses():
+        # --steps is divided locally: ranks with different values stop
+        # reserving at different points and deadlock in the next collective.
+        _set_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = {}
+            shared = _torch_args(os.path.join(tmp, "w0.pt"), os.path.join(tmp, "b0.pt"))
+            TorchFarm(
+                shared,
+                dist_context=DistributedContext(
+                    DistributedConfig(True, 0, 2), _LaunchPG(0, 2, hub)
+                ),
+            )
+            for mutate in (
+                lambda args: setattr(args, "steps", 200),
+                lambda args: setattr(args, "her", True),
+            ):
+                other = _torch_args(
+                    os.path.join(tmp, "w1.pt"), os.path.join(tmp, "b1.pt")
+                )
+                mutate(other)
+                try:
+                    TorchFarm(
+                        other,
+                        dist_context=DistributedContext(
+                            DistributedConfig(True, 1, 2), _LaunchPG(1, 2, hub)
+                        ),
+                    )
+                except RuntimeError as exc:
+                    assert "disagree" in str(exc), exc
+                else:
+                    raise AssertionError("a launch mismatch was not refused")
+            # The same launch proceeds.
+            same = _torch_args(os.path.join(tmp, "w2.pt"), os.path.join(tmp, "b2.pt"))
+            TorchFarm(
+                same,
+                dist_context=DistributedContext(
+                    DistributedConfig(True, 1, 2), _LaunchPG(1, 2, hub)
+                ),
+            )
+        print("LAUNCH_MISMATCH_REFUSED_OK")
+
+    def test_failed_step_closes_its_collective():
+        # An exception between reserve and learn must still run this step's
+        # collective, or the ranks' counts drift and shutdown deadlocks.
+        from ml_env import N_ACTIONS, OBS_SIZE
+
+        class _BrokenEnv:
+            async def step(self, action):
+                raise RuntimeError("boom")
+
+            def valid_action_mask(self):
+                return [1] * N_ACTIONS
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = os.path.join(tmp, "w.pt")
+            best = os.path.join(tmp, "b.pt")
+            pg = FakeProcessGroup(0, 2)
+            context = DistributedContext(DistributedConfig(True, 0, 2), pg)
+            farm = TorchFarm(_torch_args(weights, best), dist_context=context)
+            farm.step_limit = 1
+            runner = Runner(0, farm)
+
+            async def _reset():
+                runner.features = [0.0] * OBS_SIZE
+                runner.obs = {"score_raw": 0.0}
+
+            runner.reset = _reset
+            runner.env = _BrokenEnv()
+            try:
+                asyncio.run(runner.run())
+            except RuntimeError as exc:
+                assert "boom" in str(exc)
+            else:
+                raise AssertionError("the runner hid its env failure")
+            assert farm.sync.aligned(), (farm.sync.collectives, farm.sync.steps)
+            assert pg.grad_calls == 1, pg.grad_calls
+        print("FAILED_STEP_COLLECTIVE_CLOSED_OK")
+
     class _BestHubPG(FakeProcessGroup):
         """Shares the reduced best across ranks without a process group."""
 
@@ -1706,6 +1879,7 @@ def main():
     test_two_farms_uneven_steps_stay_paired()
     test_misaligned_sync_fails_before_collective()
     test_torch_group_uses_pooled_variance()
+    test_torch_group_reduces_flag()
     test_scalar_collectives_follow_backend_device()
     test_missing_gradient_receives_reduced_buffer()
     if HAVE_TORCH:
@@ -1730,6 +1904,9 @@ def main():
         test_farm_defaults_live_in_data_dir()
         test_non_primary_best_score_is_saved_by_rank_zero()
         test_misaligned_shutdown_still_saves_checkpoint()
+        test_misaligned_peer_skips_final_collectives()
+        test_launch_config_mismatch_refuses()
+        test_failed_step_closes_its_collective()
         test_final_step_best_is_flushed_in_distributed_mode()
         test_final_step_best_matches_local_farm()
     test_fingerprint_separates_wall_clock()
