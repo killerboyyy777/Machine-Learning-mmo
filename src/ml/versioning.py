@@ -52,9 +52,20 @@ def _world_hash(path):
     return h.hexdigest()[:16]
 
 
-def checkpoint_version(obs_size, n_actions, root=None):
-    root = os.path.abspath(root or asset_root())
-    sha = "unknown"
+_GIT_SHA = {}
+
+
+def _git_sha(root):
+    """HEAD of the checkout at root, memoized per root.
+
+    A training process runs the revision it started on, and the subprocess
+    costs tens of milliseconds on Windows, paid on every checkpoint save and
+    load. A failed lookup is not cached, so a later call can still succeed.
+    """
+    key = os.path.normcase(root)
+    cached = _GIT_SHA.get(key)
+    if cached is not None:
+        return cached
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -64,9 +75,21 @@ def checkpoint_version(obs_size, n_actions, root=None):
             timeout=5,
             check=False,
         )
-        sha = out.stdout.strip() or "unknown"
     except (OSError, subprocess.SubprocessError) as e:
         print(f"checkpoint_version: git lookup failed ({e}); using 'unknown'")
+        return "unknown"
+    # An unborn HEAD exits nonzero but still prints "HEAD", so a non-empty
+    # stdout alone is not a revision.
+    sha = out.stdout.strip()
+    if out.returncode != 0 or not sha:
+        return "unknown"
+    _GIT_SHA[key] = sha
+    return sha
+
+
+def checkpoint_version(obs_size, n_actions, root=None):
+    root = os.path.abspath(root or asset_root())
+    sha = _git_sha(root)
     server_path, ml_path, world_path = _data_paths(root)
     h = hashlib.sha256()
     for p in (server_path, ml_path):
