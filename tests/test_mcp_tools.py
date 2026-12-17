@@ -16,13 +16,22 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC))
 
-from harness.mcp_stdio import TOOL_SCHEMAS, TOOLS, McpServer, RpcError  # noqa: E402
+from harness.mcp_stdio import (  # noqa: E402
+    PRESET_NAMES,
+    TOOL_SCHEMAS,
+    TOOLS,
+    McpServer,
+    RpcError,
+    tools_for_preset,
+)
 
 WIRE_KEYS = {"name", "title", "description", "inputSchema", "annotations"}
+TAGS = {"presets"}
 GOLDEN = Path(__file__).with_name("mcp_tools_expected.json")
 
 CALLS = {
     "game_look": ({}, ("look", None, ("room",))),
+    "game_stats": ({}, ("stats", None, ("stats",))),
     "game_move": (
         {"dir": "west"},
         ("move", {"dir": "west"}, ("room", "stats", "death")),
@@ -116,7 +125,7 @@ def call(name, arguments=None):
 def test_table_shape():
     assert {tool["name"] for tool in TOOLS} == set(CALLS)
     for tool in TOOLS:
-        assert set(tool) - {"dispatch"} <= WIRE_KEYS, set(tool)
+        assert set(tool) - {"dispatch"} <= WIRE_KEYS | TAGS, set(tool)
         assert set(tool) >= {"name", "dispatch"}
         dispatch = tool["dispatch"]
         assert dispatch["command"]
@@ -126,11 +135,62 @@ def test_table_shape():
     print("MCP_TOOL_TABLE_OK")
 
 
+def test_preset_tags():
+    for tool in TOOLS:
+        assert "presets" in tool, tool["name"]
+        tags = tool["presets"]
+        assert tags, tool["name"]
+        assert set(tags) <= set(PRESET_NAMES), (tool["name"], tags)
+        assert len(set(tags)) == len(tags), (tool["name"], tags)
+    basic = {tool["name"] for tool in tools_for_preset("basic")}
+    assert basic == {
+        "game_look",
+        "game_move",
+        "game_attack",
+        "game_gather",
+        "game_stats",
+    }, basic
+    full = {tool["name"] for tool in tools_for_preset("full")}
+    assert full == {tool["name"] for tool in TOOLS}, full
+    try:
+        tools_for_preset("nope")
+    except ValueError as exc:
+        assert "nope" in str(exc), exc
+    else:
+        raise AssertionError("unknown preset accepted")
+    print("MCP_TOOL_PRESETS_OK")
+
+
 def test_wire_schemas_unchanged():
     expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert TOOL_SCHEMAS == expected["tools"]
     assert all("dispatch" not in tool for tool in TOOL_SCHEMAS)
+    assert all("presets" not in tool for tool in TOOL_SCHEMAS)
     print("MCP_TOOL_WIRE_OK")
+
+
+def test_server_preset_filters_tools():
+    server = McpServer(RecordingBridge(), tools=tools_for_preset("basic"))
+    reply = asyncio.run(
+        server._handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    )
+    assert {tool["name"] for tool in reply["result"]["tools"]} == {
+        "game_look",
+        "game_move",
+        "game_attack",
+        "game_gather",
+        "game_stats",
+    }, reply
+    assert all("presets" not in tool for tool in reply["result"]["tools"])
+    try:
+        asyncio.run(
+            server._tools_call({"name": "game_buy", "arguments": {"item": "potion"}})
+        )
+    except RpcError as exc:
+        assert exc.code == -32602, exc.code
+    else:
+        raise AssertionError("tool outside the preset was accepted")
+    print("MCP_TOOL_PRESET_SERVER_OK")
 
 
 def test_dispatch_matches_expectations():
@@ -168,7 +228,9 @@ def test_rejected_calls_never_reach_the_bridge():
 
 if __name__ == "__main__":
     test_table_shape()
+    test_preset_tags()
     test_wire_schemas_unchanged()
+    test_server_preset_filters_tools()
     test_dispatch_matches_expectations()
     test_rejected_calls_never_reach_the_bridge()
     print("MCP_TOOLS_OK")

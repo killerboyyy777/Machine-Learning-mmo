@@ -29,10 +29,15 @@ ACTION_FRAMES = ("room", "stats", "death")
 # so it must settle on those too (#1771).
 ATTACK_FRAMES = ACTION_FRAMES + ("combat", "message")
 _DISPATCH = "dispatch"
+_PRESETS = "presets"
+BASIC = "basic"
+FULL = "full"
+PRESET_NAMES = (BASIC, FULL)
 
 TOOLS = [
     {
         "name": "game_look",
+        "presets": (BASIC, FULL),
         "dispatch": {"command": "look", "expect": ("room",)},
         "title": "Look at the current room",
         "description": (
@@ -44,7 +49,20 @@ TOOLS = [
         "annotations": {"readOnlyHint": True},
     },
     {
+        "name": "game_stats",
+        "presets": (BASIC, FULL),
+        "dispatch": {"command": "stats", "expect": ("stats",)},
+        "title": "Character stats",
+        "description": (
+            "Read HP, max HP, gold, level, pack and party size, and refresh "
+            "the cached state. Read-only."
+        ),
+        "inputSchema": MINIMAL,
+        "annotations": {"readOnlyHint": True},
+    },
+    {
         "name": "game_move",
+        "presets": (BASIC, FULL),
         "dispatch": {
             "command": "move",
             "args": ("dir",),
@@ -75,6 +93,7 @@ TOOLS = [
     },
     {
         "name": "game_attack",
+        "presets": (BASIC, FULL),
         "dispatch": {
             "command": "attack",
             "args": ("target",),
@@ -96,6 +115,7 @@ TOOLS = [
     },
     {
         "name": "game_take",
+        "presets": (FULL,),
         "dispatch": {
             "command": "take",
             "args": ("item",),
@@ -117,6 +137,7 @@ TOOLS = [
     },
     {
         "name": "game_rest",
+        "presets": (FULL,),
         "dispatch": {"command": "rest", "expect": STATE_OR_MESSAGE},
         "title": "Rest",
         "description": "Rest to recover HP (costs gold).",
@@ -124,6 +145,7 @@ TOOLS = [
     },
     {
         "name": "game_buy",
+        "presets": (FULL,),
         "dispatch": {
             "command": "buy",
             "args": ("item",),
@@ -145,6 +167,7 @@ TOOLS = [
     },
     {
         "name": "game_sell",
+        "presets": (FULL,),
         "dispatch": {
             "command": "sell",
             "args": ("item",),
@@ -166,6 +189,7 @@ TOOLS = [
     },
     {
         "name": "game_equip",
+        "presets": (FULL,),
         "dispatch": {
             "command": "equip",
             "args": ("item",),
@@ -187,6 +211,7 @@ TOOLS = [
     },
     {
         "name": "game_use",
+        "presets": (FULL,),
         "dispatch": {
             "command": "use",
             "args": ("item",),
@@ -208,6 +233,7 @@ TOOLS = [
     },
     {
         "name": "game_craft",
+        "presets": (FULL,),
         "dispatch": {
             "command": "craft",
             "args": ("recipe",),
@@ -229,6 +255,7 @@ TOOLS = [
     },
     {
         "name": "game_gather",
+        "presets": (BASIC, FULL),
         "dispatch": {"command": "gather", "expect": ACTION_FRAMES},
         "title": "Gather",
         "description": "Gather resources from the room.",
@@ -236,6 +263,7 @@ TOOLS = [
     },
     {
         "name": "game_heal",
+        "presets": (FULL,),
         "dispatch": {"command": "heal", "expect": STATE_OR_MESSAGE},
         "title": "Heal",
         "description": "Full heal at Sister Maren's tile (costs gold).",
@@ -243,6 +271,7 @@ TOOLS = [
     },
     {
         "name": "game_drop",
+        "presets": (FULL,),
         "dispatch": {
             "command": "drop",
             "args": ("item",),
@@ -264,6 +293,7 @@ TOOLS = [
     },
     {
         "name": "companion_script_set",
+        "presets": (FULL,),
         "dispatch": {
             "command": "companion",
             "args": ("script",),
@@ -286,6 +316,7 @@ TOOLS = [
     },
     {
         "name": "companion_script_show",
+        "presets": (FULL,),
         "dispatch": {
             "command": "companion",
             "fixed": {"action": "script", "sub": "show"},
@@ -297,6 +328,7 @@ TOOLS = [
     },
     {
         "name": "companion_script_clear",
+        "presets": (FULL,),
         "dispatch": {
             "command": "companion",
             "fixed": {"action": "script", "sub": "clear"},
@@ -308,6 +340,7 @@ TOOLS = [
     },
     {
         "name": "companion_status",
+        "presets": (FULL,),
         "dispatch": {
             "command": "companion",
             "fixed": {"action": "status"},
@@ -319,10 +352,21 @@ TOOLS = [
     },
 ]
 
-TOOL_BY_NAME = {tool["name"]: tool for tool in TOOLS}
-TOOL_SCHEMAS = [
-    {key: value for key, value in tool.items() if key != _DISPATCH} for tool in TOOLS
-]
+
+def _wire_schema(tool):
+    return {
+        key: value for key, value in tool.items() if key not in (_DISPATCH, _PRESETS)
+    }
+
+
+TOOL_SCHEMAS = [_wire_schema(tool) for tool in TOOLS]
+
+
+def tools_for_preset(preset):
+    """The tool rows one preset exposes; the preset tag lives on each row."""
+    if preset not in PRESET_NAMES:
+        raise ValueError(f"unknown preset: {preset}")
+    return [tool for tool in TOOLS if preset in tool[_PRESETS]]
 
 
 RESOURCES = [
@@ -372,9 +416,12 @@ def _command_params(dispatch, arguments):
 
 
 class McpServer:
-    def __init__(self, bridge):
+    def __init__(self, bridge, tools=None):
         self.bridge = bridge
         self.protocol_version = None
+        self.tools = list(TOOLS if tools is None else tools)
+        self.tool_by_name = {tool["name"]: tool for tool in self.tools}
+        self.tool_schemas = [_wire_schema(tool) for tool in self.tools]
 
     async def serve(self):
         # MCP stdio messages are UTF-8 by spec. Reading the text wrapper
@@ -462,7 +509,7 @@ class McpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOL_SCHEMAS}
+                result = {"tools": self.tool_schemas}
             elif method == "tools/call":
                 result = await self._tools_call(params)
             elif method == "resources/list":
@@ -504,7 +551,7 @@ class McpServer:
 
     async def _tools_call(self, params):
         name = params.get("name")
-        tool = TOOL_BY_NAME.get(name) if isinstance(name, str) else None
+        tool = self.tool_by_name.get(name) if isinstance(name, str) else None
         if tool is None:
             raise RpcError(-32602, f"unknown tool: {name}")
         arguments = _arguments(tool, params)
