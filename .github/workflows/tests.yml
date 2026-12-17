@@ -301,6 +301,10 @@ jobs:
             .github/workflows/tests.yml
       - run: pip install -r requirements.txt pip-audit==2.10.1
       - run: pip-audit -r requirements.txt
+      - run: pip-audit -r requirements-redis.txt
+      # torch publishes only a +cpu build on its own index, so pip-audit
+      # skips torch itself but still checks numpy and torch's dependencies.
+      - run: pip-audit -r requirements-train.txt
 
   lint:
     name: Full-repository Ruff + Black
