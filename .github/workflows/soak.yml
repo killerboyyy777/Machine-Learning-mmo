@@ -19,6 +19,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   soak:
     name: Conductor soak (50 agents, 1hr)
@@ -44,14 +47,42 @@ jobs:
           echo "Server did not answer /health within 60s"
           cat server.soak.log
           exit 1
-      - run: |
-          agents="${{ inputs.agents || 50 }}"
-          min="${{ inputs.min_agents }}"
-          if [ -z "$min" ]; then
+      - name: Run soak
+        # Dispatch inputs are shell data: passing them through env keeps a
+        # crafted value out of the script text, and the checks reject it.
+        env:
+          AGENTS: ${{ inputs.agents || '50' }}
+          MIN_AGENTS: ${{ inputs.min_agents }}
+          DURATION: ${{ inputs.duration || '3600' }}
+        run: |
+          case "$AGENTS" in
+            ''|*[!0-9]*) echo "agents must be a whole number, got '$AGENTS'"; exit 1 ;;
+          esac
+          case "$DURATION" in
+            ''|*[!0-9]*) echo "duration must be a whole number, got '$DURATION'"; exit 1 ;;
+          esac
+          case "$MIN_AGENTS" in
+            *[!0-9]*) echo "min_agents must be a whole number, got '$MIN_AGENTS'"; exit 1 ;;
+          esac
+          # 10# stops bash reading a leading zero as octal, and the digit bound
+          # keeps the 64-bit gate math from wrapping on an absurd value.
+          if [ "${#AGENTS}" -gt 9 ] || [ "${#DURATION}" -gt 9 ] || [ "${#MIN_AGENTS}" -gt 9 ]; then
+            echo "agents, duration and min_agents must be at most 9 digits"; exit 1
+          fi
+          agents=$((10#$AGENTS))
+          duration=$((10#$DURATION))
+          min=$((10#${MIN_AGENTS:-0}))
+          if [ "$agents" -lt 1 ] || [ "$agents" -gt 1000 ] || [ "$duration" -lt 1 ] || [ "$duration" -gt 86400 ]; then
+            echo "agents must be 1-1000 and duration 1-86400, got $agents and $duration"; exit 1
+          fi
+          if [ "$min" -gt "$agents" ]; then
+            echo "min_agents cannot exceed agents, got $min and $agents"; exit 1
+          fi
+          if [ -z "$MIN_AGENTS" ]; then
             min=$(( agents * 4 / 5 ))
             if [ "$min" -lt 1 ]; then min=1; fi
           fi
-          python src/ml/conductor/soak.py --agents "$agents" --duration ${{ inputs.duration || 3600 }} --min-agents "$min" --server-log server.soak.log --slot linear --slot linear --slot gather --slot dungeon --slot market --slot commissioner
+          python src/ml/conductor/soak.py --agents "$agents" --duration "$duration" --min-agents "$min" --server-log server.soak.log --slot linear --slot linear --slot gather --slot dungeon --slot market --slot commissioner
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

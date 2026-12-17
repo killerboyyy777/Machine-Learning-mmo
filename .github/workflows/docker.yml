@@ -10,8 +10,12 @@ on:
     branches: [master]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Push and pull_request runs of one branch share a group, so the PR run
+  # cancels the branch's push run instead of running beside it. Only a PR run
+  # cancels, so a push cannot kill the checks the merge gate waits on, and a
+  # tag keeps github.ref so a branch named like a tag cannot collide.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

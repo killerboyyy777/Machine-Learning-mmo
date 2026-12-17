@@ -206,6 +206,68 @@ def test_test_branch_triggers():
     print("BRANCH_TRIGGERS_OK")
 
 
+def test_setup_python_restores_the_pip_cache():
+    """Every setup-python step caches pip, keyed on everything it installs."""
+    jobs = _docs_jobs(_workflow("tests.yml"))
+    checked = 0
+    for job, entry in jobs.items():
+        lines = [line for step in entry["steps"] for line in step]
+        if not any(line.startswith("uses: actions/setup-python@") for line in lines):
+            continue
+        checked += 1
+        assert "cache: pip" in lines, job
+        paths = []
+        for index, line in enumerate(lines):
+            if not line.startswith("cache-dependency-path:"):
+                continue
+            value = line.split(":", 1)[1].strip()
+            if value and value != "|":
+                paths.append(value)
+            for extra in lines[index + 1 :]:
+                if ":" in extra or " " in extra:
+                    break
+                paths.append(extra)
+        assert paths, job
+        for install in (line for line in lines if line.startswith("run: pip install ")):
+            for name in re.findall(r"-r (\S+)", install):
+                assert name in paths, (job, name, paths)
+            # A pin written inline lives in the workflow, so the key must too.
+            if re.search(r"(?<!-r )\S+==\S+", install):
+                assert ".github/workflows/tests.yml" in paths, (job, install, paths)
+    assert checked == 7, checked
+    print("PIP_CACHE_OK")
+
+
+def test_concurrency_dedupes_push_and_pr_runs():
+    """An internal PR must not run the suite twice for one commit.
+
+    Push and pull_request runs of a branch share a concurrency group, so the
+    PR run cancels the earlier push run. Only a PR run may cancel: a push that
+    cancelled the PR run would leave required checks cancelled on the PR head.
+    """
+    ref = (
+        "${{ startsWith(github.ref, 'refs/tags/') && github.ref"
+        " || github.head_ref || github.ref_name }}"
+    )
+    expected = (
+        "${{ github.workflow }}-"
+        "${{ github.event.pull_request.head.repo.full_name || github.repository }}-"
+        + ref
+    )
+    for name in ("tests.yml", "docker.yml", "security.yml", "docs.yml"):
+        text = _active_lines(_workflow(name))
+        group = re.search(r"^  group: (.+)$", text, re.MULTILINE)
+        assert group, name
+        assert group.group(1) == expected, (name, group.group(1))
+        cancel = re.search(r"^  cancel-in-progress: (.+)$", text, re.MULTILINE)
+        assert cancel, name
+        assert cancel.group(1) == "${{ github.event_name == 'pull_request' }}", (
+            name,
+            "a push run must not cancel the PR run the merge gate waits on",
+        )
+    print("CONCURRENCY_DEDUPE_OK")
+
+
 def test_contributing_branch_prefixes_are_watched():
     """#2135: every branch prefix the guide recommends has push CI."""
     guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
@@ -334,6 +396,21 @@ def test_persistence_runs_torch_halves():
     ):
         assert f"python tests/{script}" in persistence, script
     print("PERSISTENCE_TORCH_COVERAGE_OK")
+
+
+def test_pip_audit_covers_every_requirements_file():
+    """An unaudited requirements file is a dependency nobody checks."""
+    # requirements-docker.txt is the hashed lock of requirements.txt for the
+    # Linux image. The audit runs on py3.12 and cannot verify its wheel
+    # hashes, so those dependencies are audited through requirements.txt.
+    skip = {"requirements-docker.txt"}
+    names = sorted(p.name for p in ROOT.glob("requirements*.txt") if p.name not in skip)
+    assert names, "no requirements files to audit"
+    for workflow in ("tests.yml", "security-weekly.yml"):
+        text = _active_lines(_workflow(workflow))
+        for name in names:
+            assert f"pip-audit -r {name}" in text, (workflow, name)
+    print("PIP_AUDIT_COVERAGE_OK")
 
 
 def test_every_test_script_is_wired():
@@ -697,7 +774,13 @@ def test_docs_guard_rejects_disabled_checks(root=None):
     with tempfile.TemporaryDirectory() as tmp:
         for sub in (".github", "tests", "scripts"):
             shutil.copytree(base / sub, Path(tmp) / sub)
-        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md"):
+        for name in (
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "CONTRIBUTING.md",
+            ".pre-commit-config.yaml",
+            *(p.name for p in base.glob("requirements*.txt")),
+        ):
             shutil.copy2(base / name, Path(tmp) / name)
         proc = subprocess.run(
             [sys.executable, "tests/test_ci_config.py"],
@@ -711,7 +794,13 @@ def test_docs_guard_rejects_disabled_checks(root=None):
         with tempfile.TemporaryDirectory() as tmp:
             for sub in (".github", "tests", "scripts"):
                 shutil.copytree(base / sub, Path(tmp) / sub)
-            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md"):
+            for name in (
+                "LICENSE",
+                "THIRD_PARTY_NOTICES.md",
+                "CONTRIBUTING.md",
+                ".pre-commit-config.yaml",
+                *(p.name for p in base.glob("requirements*.txt")),
+            ):
                 shutil.copy2(base / name, Path(tmp) / name)
             workflow = Path(tmp) / ".github" / "workflows" / "docs.yml"
             text = workflow.read_text(encoding="utf-8")
@@ -1035,7 +1124,27 @@ def test_soak_gate_follows_agents():
     text = _workflow("soak.yml")
     assert re.search(r"^      min_agents:$", text, re.MULTILINE), "input missing"
     assert "--min-agents 40" not in text, "gate still hardcoded"
-    assert 'min="${{ inputs.min_agents }}"' in text, "input not read"
+    assert "AGENTS: ${{ inputs.agents || '50' }}" in text, "agents not in env"
+    assert "MIN_AGENTS: ${{ inputs.min_agents }}" in text, "min_agents not in env"
+    assert "DURATION: ${{ inputs.duration || '3600' }}" in text, "duration not in env"
+    # Inputs are shell data: interpolating them into the script text would run
+    # whatever a crafted dispatch value contains.
+    assert len(re.findall(r"\$\{\{ inputs\.", text)) == 3, "inputs outside env"
+    assert "github.event.inputs" not in text, "inputs reachable outside env"
+    assert "inputs[" not in text, "inputs reachable outside env"
+    outside_env = "\n".join(
+        line
+        for line in text.splitlines()
+        if not line.strip().startswith(("AGENTS:", "MIN_AGENTS:", "DURATION:"))
+    )
+    assert "${{ inputs." not in outside_env, "an input is interpolated outside env"
+    for check in (
+        'case "$AGENTS" in',
+        'case "$DURATION" in',
+        'case "$MIN_AGENTS" in',
+        "10#",
+    ):
+        assert check in text, check
     assert "agents * 4 / 5" in text, "proportional default missing"
     # #1894: the argument must be the computed value, not just some number.
     assert '--min-agents "$min"' in text, "gate is not the computed minimum"
@@ -1043,10 +1152,60 @@ def test_soak_gate_follows_agents():
     print("SOAK_GATE_OK")
 
 
+def test_playwright_cache_saves_only_on_master():
+    """A browser cache copy per branch is what filled the 10 GB Actions cap."""
+    jobs = _docs_jobs(_active_lines(_workflow("tests.yml")))
+    steps = jobs["node-harness"]["steps"]
+
+    def matching(action):
+        return [
+            step
+            for step in steps
+            if any(line.startswith("uses: actions/" + action + "@") for line in step)
+        ]
+
+    assert not matching("cache"), "combined cache action saves on every branch"
+    restore = matching("cache/restore")
+    save = matching("cache/save")
+    assert len(restore) == 1, len(restore)
+    assert len(save) == 1, len(save)
+    guard = " ".join(save[0])
+    assert "refs/heads/master" in guard, guard
+    assert "cache-hit" in guard, guard
+    print("PLAYWRIGHT_CACHE_OK")
+
+
+def test_workflows_declare_minimal_permissions():
+    """An unset permissions block grants the repository's default token."""
+    for name in WORKFLOWS:
+        assert re.search(r"^permissions:", _workflow(name), re.MULTILINE), (
+            name + " declares no permissions"
+        )
+    for name in ("tests.yml", "soak.yml"):
+        assert re.search(
+            r"^permissions:\n  contents: read$", _workflow(name), re.MULTILINE
+        ), (name + " does not narrow to contents: read")
+    print("PERMISSIONS_OK")
+
+
 def _automerge_gate(text):
     """The automerge job's if: block, or None when the job cannot run."""
     match = re.search(r"^    if: >-\n((?:      .+\n)+)", text, re.MULTILINE)
     return match.group(1) if match else None
+
+
+def test_pre_commit_pins_match_ci():
+    """A hook on a different black/ruff version than CI hides its failures."""
+    pre = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    revs = dict(re.findall(r"- repo: (\S+)\n    rev: (\S+)", pre))
+    tests = _workflow("tests.yml")
+    black = revs["https://github.com/psf/black"]
+    ruff = revs["https://github.com/astral-sh/ruff-pre-commit"].lstrip("v")
+    assert f"black=={black}" in tests, black
+    assert f"ruff=={ruff}" in tests, ruff
+    hooks = revs["https://github.com/pre-commit/pre-commit-hooks"]
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", hooks), hooks
+    print("PRE_COMMIT_PINS_OK")
 
 
 def test_automerge_uses_a_public_repo_trigger():
@@ -1092,6 +1251,8 @@ def test_automerge_uses_a_public_repo_trigger():
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
+    test_concurrency_dedupes_push_and_pr_runs()
+    test_setup_python_restores_the_pip_cache()
     test_contributing_branch_prefixes_are_watched()
     test_dependabot_ecosystems()
     test_dependabot_groups_codeql()
@@ -1100,9 +1261,13 @@ if __name__ == "__main__":
     test_actions_are_pinned_to_shas()
     test_offline_covers_policy_budget_and_wheel()
     test_persistence_runs_torch_halves()
+    test_pip_audit_covers_every_requirements_file()
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
+    test_playwright_cache_saves_only_on_master()
+    test_workflows_declare_minimal_permissions()
+    test_pre_commit_pins_match_ci()
     test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
