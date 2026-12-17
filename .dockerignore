@@ -19,7 +19,7 @@ soak_logs/
 val_soak/
 wiki/
 .DS_Store
-# Build output and local history the image never copies.
+# Build output, archives and local artifacts the image never copies.
 build/
 dist/
 runs/
