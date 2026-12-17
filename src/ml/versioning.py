@@ -62,7 +62,8 @@ def _git_sha(root):
     costs tens of milliseconds on Windows, paid on every checkpoint save and
     load. A failed lookup is not cached, so a later call can still succeed.
     """
-    cached = _GIT_SHA.get(root)
+    key = os.path.normcase(root)
+    cached = _GIT_SHA.get(key)
     if cached is not None:
         return cached
     try:
@@ -74,12 +75,15 @@ def _git_sha(root):
             timeout=5,
             check=False,
         )
-        sha = out.stdout.strip() or "unknown"
     except (OSError, subprocess.SubprocessError) as e:
         print(f"checkpoint_version: git lookup failed ({e}); using 'unknown'")
         return "unknown"
-    if sha != "unknown":
-        _GIT_SHA[root] = sha
+    # An unborn HEAD exits nonzero but still prints "HEAD", so a non-empty
+    # stdout alone is not a revision.
+    sha = out.stdout.strip()
+    if out.returncode != 0 or not sha:
+        return "unknown"
+    _GIT_SHA[key] = sha
     return sha
 
 
