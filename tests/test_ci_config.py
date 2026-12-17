@@ -1076,6 +1076,29 @@ def test_soak_gate_follows_agents():
     print("SOAK_GATE_OK")
 
 
+def test_playwright_cache_saves_only_on_master():
+    """A browser cache copy per branch is what filled the 10 GB Actions cap."""
+    jobs = _docs_jobs(_active_lines(_workflow("tests.yml")))
+    steps = jobs["node-harness"]["steps"]
+
+    def matching(action):
+        return [
+            step
+            for step in steps
+            if any(line.startswith("uses: actions/" + action + "@") for line in step)
+        ]
+
+    assert not matching("cache"), "combined cache action saves on every branch"
+    restore = matching("cache/restore")
+    save = matching("cache/save")
+    assert len(restore) == 1, len(restore)
+    assert len(save) == 1, len(save)
+    guard = " ".join(save[0])
+    assert "refs/heads/master" in guard, guard
+    assert "cache-hit" in guard, guard
+    print("PLAYWRIGHT_CACHE_OK")
+
+
 def test_workflows_declare_minimal_permissions():
     """An unset permissions block grants the repository's default token."""
     for name in WORKFLOWS:
@@ -1150,6 +1173,7 @@ if __name__ == "__main__":
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
+    test_playwright_cache_saves_only_on_master()
     test_workflows_declare_minimal_permissions()
     test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()

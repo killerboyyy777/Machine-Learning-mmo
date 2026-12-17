@@ -325,8 +325,9 @@ jobs:
       # held, which a retry cannot clear. Point apt at the fast mirror instead.
       # Azure can still drop a fetch, so apt retries with a short timeout and
       # the install gets a few attempts with dpkg reconfigured between them.
-      - name: Cache Playwright browser
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-firefox-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
@@ -347,6 +348,14 @@ jobs:
           exit 1
       - name: Install Firefox browser
         run: python -m playwright install firefox
+      # One ~120 MB browser copy per branch filled the 10 GB Actions cache
+      # cap; restoring everywhere but saving only on master keeps one copy.
+      - name: Save Playwright browser cache
+        if: github.ref == 'refs/heads/master' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       - run: echo '{}' > scores.json
       - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
       - name: Wait for server health
