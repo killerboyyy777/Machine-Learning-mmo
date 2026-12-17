@@ -6080,6 +6080,8 @@ async def main():
         "save_guilds",
         "save_market",
         "save_commissions",
+        "save_claims",
+        "save_trust",
         "save_intel",
         "save_arena",
         "save_season",
@@ -6148,6 +6150,7 @@ async def main():
         printed = output.getvalue()
         assert "Shutdown save failed for: market, intel" in printed, printed
         assert "Scores saved. Bye." not in printed, printed
+        assert srv.shutdown_save_status() == 1
     finally:
         if not _fail_main.done():
             _fail_main.cancel()
@@ -6169,6 +6172,21 @@ async def main():
             else:
                 write_bytes(_p, _data)
     print("SHUTDOWN_SAVE_FAILURE_OK")
+
+    # An interrupt skips main's return but not its finally: the save verdict
+    # must still decide the exit status (Windows has no signal handlers).
+    def _interrupted():
+        raise KeyboardInterrupt
+
+    try:
+        srv._SHUTDOWN_SAVE_FAILURES[:] = ["market"]
+        assert srv.run_status(_interrupted) == 1
+        assert srv.run_status(lambda: 1) == 1
+        srv._SHUTDOWN_SAVE_FAILURES[:] = []
+        assert srv.run_status(_interrupted) == 0
+        assert srv.run_status(lambda: 0) == 0
+    finally:
+        srv._SHUTDOWN_SAVE_FAILURES[:] = []
 
     # #865: drive the real main() wiring so an unregistered save loop or a
     # shutdown flush that skips freight cannot pass this round trip.
@@ -6561,6 +6579,36 @@ async def main():
     del srv.SCORES["prunecraftpending"]
     srv._last_score_prune = time.time()
     print("PRUNE_BANK_OK")
+
+    # (6) identity stubs are bounded and round-trip as stubs.
+    _saved_cap = srv.IDENTITY_KEEP_MAX
+    _saved_scores_path = srv.SCORES_FILE
+    _saved_table = dict(srv.SCORES)
+    _stub_dir = tempfile.mkdtemp(prefix="stubs-")
+    try:
+        srv.IDENTITY_KEEP_MAX = 2
+        srv.SCORES.clear()
+        for _i, _age in enumerate((-3, -2, -1)):
+            srv.SCORES[f"stub{_i}"] = {"auth_token": f"hash{_i}", "last_seen": _age}
+        srv._bound_identity_stubs()
+        assert "stub0" not in srv.SCORES, "the stalest stub must drop past the cap"
+        assert set(srv.SCORES) == {"stub1", "stub2"}, sorted(srv.SCORES)
+        # Saved and loaded, a stub is still a stub with its token.
+        srv.SCORES_FILE = os.path.join(_stub_dir, "scores.json")
+        assert srv.save_scores() is True
+        srv.SCORES.clear()
+        loaded = srv.load_scores()
+        assert loaded.get("stub1", {}).get("auth_token") == "hash1", loaded.get("stub1")
+        assert srv._identity_stub(loaded["stub1"]), loaded["stub1"]
+    finally:
+        srv.IDENTITY_KEEP_MAX = _saved_cap
+        srv.SCORES_FILE = _saved_scores_path
+        srv.SCORES.clear()
+        srv.SCORES.update(_saved_table)
+        for _f in os.listdir(_stub_dir):
+            os.remove(os.path.join(_stub_dir, _f))
+        os.rmdir(_stub_dir)
+    print("IDENTITY_STUB_CAP_OK")
 
     # --- clear-reward gate: missing floor pays/logs nothing, fresh pays
     # once, flagged never re-pays (phantom-log guard, #373 1b) ---

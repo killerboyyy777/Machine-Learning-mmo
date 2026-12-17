@@ -22892,6 +22892,8 @@ def save_all_at_shutdown():
         ("guilds", save_guilds),
         ("market", save_market),
         ("commissions", save_commissions),
+        ("claims", save_claims),
+        ("trust", save_trust),
         ("intel", save_intel),
         ("arena", save_arena),
         ("season", save_season),
@@ -22908,6 +22910,29 @@ def save_all_at_shutdown():
         if not ok:
             failed.append(name)
     return failed
+
+
+# The final saves run in main's finally, so an interrupt that skips main's
+# return still leaves a verdict to report.
+_SHUTDOWN_SAVE_FAILURES = []
+
+
+def shutdown_save_status():
+    """Exit status the final saves decided, for the interrupted path."""
+    return 1 if _SHUTDOWN_SAVE_FAILURES else 0
+
+
+def run_status(run):
+    """The exit status of a run that KeyboardInterrupt may cut short.
+
+    asyncio.run() cancels main() on an interrupt, so the finally saves but
+    the return never runs. Without this, a platform with no asyncio signal
+    handlers (Windows) would exit 0 over a failed save.
+    """
+    try:
+        return run() or 0
+    except KeyboardInterrupt:
+        return shutdown_save_status()
 
 
 async def main():
@@ -23060,6 +23085,7 @@ async def main():
                 print("Scores saved. Bye.", flush=True)
         else:
             print("Never bound a listener; state not saved.", flush=True)
+        _SHUTDOWN_SAVE_FAILURES[:] = failed_saves
     if replay_failed:
         print("[replay] exiting with failure status", flush=True)
     return 1 if replay_failed or failed_saves else 0
@@ -23185,9 +23211,7 @@ if __name__ == "__main__":
     os.environ["TEXTMMO_SERVER_CONFIG"] = abspath(CONFIG_FILE)
     os.environ["TEXTMMO_ML_CONFIG"] = abspath(_ML_CONFIG_FILE)
     try:
-        _status = asyncio.run(main())
-    except KeyboardInterrupt:
-        _status = 0
+        _status = run_status(lambda: asyncio.run(main()))
     except OSError as e:
         # A failed bind means no listener ever started, so the exit code has
         # to say so to a supervisor (#2024).
