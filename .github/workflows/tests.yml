@@ -157,6 +157,7 @@ jobs:
       - run: python tests/test_data_dir.py
       - run: python tests/test_src_layout.py
       - run: python tests/test_ci_config.py
+      - run: python tests/test_prune_worktrees.py
       - run: python tests/test_arena_probe.py
       - run: python tests/test_season_probe.py
       - run: python tests/test_diversity.py
