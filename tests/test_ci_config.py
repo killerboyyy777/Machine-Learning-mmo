@@ -338,13 +338,15 @@ def test_persistence_runs_torch_halves():
 
 def test_pip_audit_covers_every_requirements_file():
     """An unaudited requirements file is a dependency nobody checks."""
+    # requirements-docker.txt is the hashed lock of requirements.txt for the
+    # Linux image. The audit runs on py3.12 and cannot verify its wheel
+    # hashes, so those dependencies are audited through requirements.txt.
+    skip = {"requirements-docker.txt"}
+    names = sorted(p.name for p in ROOT.glob("requirements*.txt") if p.name not in skip)
+    assert names, "no requirements files to audit"
     for workflow in ("tests.yml", "security-weekly.yml"):
-        text = _workflow(workflow)
-        for name in (
-            "requirements.txt",
-            "requirements-train.txt",
-            "requirements-redis.txt",
-        ):
+        text = _active_lines(_workflow(workflow))
+        for name in names:
             assert f"pip-audit -r {name}" in text, (workflow, name)
     print("PIP_AUDIT_COVERAGE_OK")
 
@@ -710,7 +712,12 @@ def test_docs_guard_rejects_disabled_checks(root=None):
     with tempfile.TemporaryDirectory() as tmp:
         for sub in (".github", "tests", "scripts"):
             shutil.copytree(base / sub, Path(tmp) / sub)
-        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md"):
+        for name in (
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "CONTRIBUTING.md",
+            *(p.name for p in base.glob("requirements*.txt")),
+        ):
             shutil.copy2(base / name, Path(tmp) / name)
         proc = subprocess.run(
             [sys.executable, "tests/test_ci_config.py"],
@@ -724,7 +731,12 @@ def test_docs_guard_rejects_disabled_checks(root=None):
         with tempfile.TemporaryDirectory() as tmp:
             for sub in (".github", "tests", "scripts"):
                 shutil.copytree(base / sub, Path(tmp) / sub)
-            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CONTRIBUTING.md"):
+            for name in (
+                "LICENSE",
+                "THIRD_PARTY_NOTICES.md",
+                "CONTRIBUTING.md",
+                *(p.name for p in base.glob("requirements*.txt")),
+            ):
                 shutil.copy2(base / name, Path(tmp) / name)
             workflow = Path(tmp) / ".github" / "workflows" / "docs.yml"
             text = workflow.read_text(encoding="utf-8")
