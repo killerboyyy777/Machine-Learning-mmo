@@ -76,7 +76,8 @@ async def main():
             help_text = inbox[-1]["text"]
             assert (
                 "guild [create|info|invite|join|leave|kick|promote|demote|"
-                "disband|vault|audit|transfer|accept|decline|cancel]" in help_text
+                "disband|vault|audit|permissions|transfer|accept|decline|cancel]"
+                in help_text
             ), help_text
             print("SURFACE_OK")
 

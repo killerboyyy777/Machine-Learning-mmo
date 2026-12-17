@@ -183,6 +183,10 @@ BREED_OFFERS = {}
 DRONELANG_MAX_CHARS = 2000
 DRONELANG_MAX_RULES = 32
 DRONELANG_MAX_VISITS = 200
+# Parsed scripts are cached by source text: a summoned companion runs its
+# script every world tick, but the text only changes through the companion
+# command. Bounded because the text comes from players.
+DRONELANG_RULE_CACHE_MAX = 256
 # tick_mod must count companion ticks, not wall-clock seconds: a real-time
 # clock fires scripts at arbitrary points in the AI loop (#909).
 DRONELANG_TICK = 0
@@ -279,8 +283,9 @@ XP_LOSS_PCT = 5.0
 FLEE_THRESHOLD = 0.25
 # Flee odds (#436). Escape is a percentile roll, not a guarantee: deeper
 # floors and lower levels make it harder, and a sealed (uncleared) floor costs
-# a penalty. A dedicated RNG keeps the roll seedable without shifting the
-# world's combat stream. Scalars only so server_config.json can override them.
+# a penalty. The roll draws from the world RNG stream (random), the same one
+# combat and shuffles use, so a seeded run reproduces it but fleeing shifts
+# what later rolls see. Scalars only so server_config.json can override them.
 FLEE_BASE_PCT = 90
 FLEE_PER_FLOOR_PCT = 4
 FLEE_PER_LEVEL_PCT = 5
@@ -310,6 +315,14 @@ def _env_int(name, default):
 
 
 MAX_TOTAL_CONNECTIONS = max(1, _env_int("TEXTMMO_MAX_CONNECTIONS", 1000))
+# One peer must not reserve the whole pool. The default is far above a local
+# bot farm's connection count, so only a single abusive peer is capped.
+MAX_PEER_CONNECTIONS = max(1, _env_int("TEXTMMO_MAX_PEER_CONNECTIONS", 256))
+# A connection that never logs in holds a player slot, task, writer and
+# socket forever, so the game port closes it after this long. The first
+# well-formed command earns one more window; a logged-in session is exempt.
+LOGIN_TIMEOUT = max(1, _env_int("TEXTMMO_LOGIN_TIMEOUT", 120))
+LOGIN_TIMEOUT_TEXT = "Login timed out."
 # WebSocket liveness bounds (#1578, #1584). Pings keep an idle client that
 # answers them, and drop one that went silent. A TCP connection that never
 # finishes the handshake costs a file descriptor for at most the open timeout.
@@ -519,9 +532,9 @@ MARKET_ORDER_SLOTS_BASE = economy_rules.MARKET_ORDER_SLOTS_BASE
 MARKET_SLOT_PRICE_BASE = economy_rules.MARKET_SLOT_PRICE_BASE
 MARKET_SLOTS_MAX = economy_rules.MARKET_SLOTS_MAX
 # Stale market listings: shelves, not storage. A day is generous for a live
-# game and bounds forgotten listings. Expired items go back to online
-# sellers; offline sellers keep listings until they return -- there is no
-# item bank, and voiding player property is worse than listing it.
+# game and bounds forgotten listings. An expired ask or bid leaves the market
+# and its property returns to the owner: pack or purse when online, item or
+# gold bank when offline.
 MARKET_ORDER_TTL_SECONDS = 86400
 MARKET_TIME_SKEW_SECONDS = 300
 # The broker fee and the sale tax are priced in floating point, so an
@@ -561,6 +574,11 @@ COMMISSION_REFUND_MAX_GOLD = config_schema.field_spec(
 # escrow forever and pollutes the list. 100 kills ~= a long grinding
 # session; anything above is grief-shaped, not a real bounty.
 COMMISSION_MAX_KILLS = 100
+# Per-bounty progress is a display-only map keyed by hunter name and persisted
+# with the bounty, so every matching kill by a new name grows it forever. The
+# dashboard only shows the leader; keep the best-evidenced hunters like the
+# trust table (#2236). Fill verification reads kill timestamps, not this map.
+COMMISSION_PROGRESS_CAP = 64
 # Max open bounties per poster: open listings hold real escrow and are
 # never pruned, so without a cap one poster grows the table (and fragments
 # escrow) without bound. Five is plenty -- post, fill-or-cancel, post again.
@@ -2246,6 +2264,10 @@ SCORE_TIME_SKEW_SECONDS = 300
 SCORE_HISTORY_MAX = 200
 SCORE_SIGNATURE_MAX = 8
 CRAFT_SAVE_MAX_UNITS = 24
+# A finished or refunded craft row waits here for pack space, each holding up
+# to CRAFT_SAVE_MAX_UNITS units. The writer merges a matching row or banks the
+# overflow past this many rows, so one entry cannot grow without bound.
+CRAFT_PENDING_MAX = 16
 CRAFT_SAVE_MAX_TICKS = 100
 CRAFT_SAVE_DEFAULT_TICKS = 5
 SCORE_INT_FIELDS = {
@@ -2388,6 +2410,28 @@ def _normalize_score_pending(item):
     return row
 
 
+def _cap_craft_pending(entry):
+    """Bound the pending rows on load the way the writer does.
+
+    The newest rows stay pending (they are the ones the player just earned);
+    older overflow goes to the item bank, which delivers at login, so the cap
+    never destroys output.
+    """
+    pending = entry.get("craft_pending")
+    if not isinstance(pending, list) or len(pending) <= CRAFT_PENDING_MAX:
+        return
+    overflow = pending[:-CRAFT_PENDING_MAX]
+    entry["craft_pending"] = pending[-CRAFT_PENDING_MAX:]
+    bank = entry.get("item_bank")
+    if not isinstance(bank, list):
+        bank = entry["item_bank"] = []
+    for row in overflow:
+        if not isinstance(row, dict) or not isinstance(row.get("result"), str):
+            continue
+        qty = _finite_int(row.get("qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS) or 1
+        bank.extend([row["result"]] * qty)
+
+
 def _normalize_score_signature(sig):
     if not isinstance(sig, (list, tuple)) or len(sig) > SCORE_SIGNATURE_MAX:
         return None
@@ -2476,6 +2520,7 @@ def _normalize_score_entry(entry):
                 if isinstance(value, list)
                 else []
             )
+    _cap_craft_pending(norm)
     for key in SCORE_COUNT_MAPPINGS:
         if key in norm:
             value = norm[key]
@@ -2814,8 +2859,7 @@ def prune_score_entries(now=None):
         ):
             continue
         del SCORES[key]
-        for tk in [k for k in track_log if k.lower() == key]:
-            del track_log[tk]
+        track_log.pop(key, None)
         _score_history.pop(key, None)
         evicted += 1
         mark_scores_dirty()
@@ -5021,6 +5065,22 @@ def record_npc_kill(name, npc_name):
     _attribute_commission_progress(name, key)
 
 
+def _prune_commission_progress(progress, cap=None):
+    """Keep the best-evidenced hunters in a display-only progress map.
+
+    The map is keyed by names that may never return, so a busy bounty must not
+    grow it without bound. Verification never reads it, so dropping the tail
+    changes no payout. The name is the tie-break for determinism.
+    """
+    cap = COMMISSION_PROGRESS_CAP if cap is None else cap
+    if not isinstance(progress, dict) or len(progress) <= cap:
+        return progress
+    ranked = sorted(progress.items(), key=lambda item: (-item[1], item[0]))[:cap]
+    progress.clear()
+    progress.update(ranked)
+    return progress
+
+
 def _attribute_commission_progress(name, npc_key):
     """Credit one kill toward every open matching bounty (#325).
 
@@ -5051,6 +5111,7 @@ def _attribute_commission_progress(name, npc_key):
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             count = 0
         prog[hunter] = count + 1
+        _prune_commission_progress(prog)
         changed = True
     if changed:
         mark_commissions_dirty()
@@ -5546,6 +5607,8 @@ class Player:
 
 
 players = {}
+# peer address -> live connections, so one peer cannot take every slot.
+_peer_connections = {}
 name_owners = {}  # lower name -> pid
 room_members = {}  # room_id -> set of pid
 players_by_name = {}  # lower name -> list of Player
@@ -6672,6 +6735,7 @@ def _decode_commissions(data, source, path):
             # loading it and pruning the gold later (#1830).
             invalid.append(row)
             continue
+        _prune_commission_progress(row.get("progress"))
         loaded[cid] = row
     # An identical copy is the same escrowed gold as the kept row, so only a
     # colliding row that differs may be refunded (#1712).
@@ -7722,6 +7786,28 @@ def dronelang_parse(script: str):
     return parser.parse()
 
 
+# Parsed rules by script text. The cache lives beside the companion records,
+# not in them, because records are persisted wholesale; the parsed rules are
+# derived state and would only bloat companions.json.
+_DRONELANG_RULES = {}
+
+
+def _dronelang_rules(script):
+    """Parsed rules for a script, parsing each distinct text once."""
+    rules = _DRONELANG_RULES.get(script)
+    if rules is None:
+        rules = dronelang_parse(script)
+        if len(_DRONELANG_RULES) >= DRONELANG_RULE_CACHE_MAX:
+            _DRONELANG_RULES.clear()
+        _DRONELANG_RULES[script] = rules
+    return rules
+
+
+def _dronelang_forget(script):
+    """Drop a cached parse when its script is replaced or cleared."""
+    _DRONELANG_RULES.pop(script, None)
+
+
 def _dronelang_eval_predicate(owner, rec, pred, now):
     """Evaluate a single predicate. Returns True/False."""
     name = pred["name"]
@@ -7849,7 +7935,7 @@ async def dronelang_tick(owner, rec, now=None):
         return (False, None)
 
     try:
-        rules = dronelang_parse(script)
+        rules = _dronelang_rules(script)
     except DroneLangError as e:
         # Parse error at runtime - shouldn't happen if validated on set, but handle it
         rec["_dronelang_error"] = str(e)
@@ -10348,18 +10434,54 @@ def _queue_craft_pending(
     if not isinstance(pending, list):
         pending = []
         entry["craft_pending"] = pending
-    pending.append(
-        {
-            "id": job_id,
-            "recipe": recipe,
-            "result": result,
-            "qty": qty,
-            "notified": notified,
-            "completed_at": now,
-            "kind": kind,
-            "gathered": int(gathered),
-        }
-    )
+    qty = max(1, int(qty))
+    gathered = max(0, int(gathered))
+    if len(pending) >= CRAFT_PENDING_MAX:
+        # Fold into a row the player collects the same way before growing the
+        # list; one row holds at most CRAFT_SAVE_MAX_UNITS units.
+        for row in pending:
+            if not isinstance(row, dict):
+                continue
+            if row.get("result") != result or row.get("kind") != kind:
+                continue
+            have = (
+                _finite_int(row.get("qty"), minimum=1, maximum=CRAFT_SAVE_MAX_UNITS)
+                or 1
+            )
+            moved = min(qty, CRAFT_SAVE_MAX_UNITS - have)
+            if moved <= 0:
+                continue
+            credit = min(gathered, moved)
+            row["qty"] = have + moved
+            row["gathered"] = int(row.get("gathered", 0) or 0) + credit
+            row["notified"] = bool(row.get("notified") or notified)
+            qty -= moved
+            gathered -= credit
+            break
+    if qty > 0 and len(pending) < CRAFT_PENDING_MAX:
+        pending.append(
+            {
+                "id": job_id,
+                "recipe": recipe,
+                "result": result,
+                "qty": qty,
+                "notified": notified,
+                "completed_at": now,
+                "kind": kind,
+                "gathered": gathered,
+            }
+        )
+    elif qty > 0:
+        # The cap bounds rows, not what the player owns: bank the overflow and
+        # keep harvest credit with it, since bank delivery does not replay it.
+        bank = entry.get("item_bank")
+        if not isinstance(bank, list):
+            bank = entry["item_bank"] = []
+        bank.extend([result] * qty)
+        owner_name = entry.get("display_name") or ""
+        if gathered and owner_name:
+            _credit_gathered(owner_name, result, gathered)
+        mark_scores_dirty()
 
 
 def _craft_job_view(job, now):
@@ -13191,55 +13313,32 @@ async def _cmd_guild_cancel(player, msg):
     )
 
 
+GUILD_ACTIONS = (
+    ("create", _cmd_guild_create),
+    ("info", _cmd_guild_info),
+    ("invite", _cmd_guild_invite),
+    ("join", _cmd_guild_join),
+    ("leave", _cmd_guild_leave),
+    ("kick", _cmd_guild_kick),
+    ("promote", _cmd_guild_promote),
+    ("demote", _cmd_guild_demote),
+    ("disband", _cmd_guild_disband),
+    ("vault", _cmd_guild_vault),
+    ("audit", _cmd_guild_audit),
+    ("permissions", _cmd_guild_permissions),
+    ("transfer", _cmd_guild_transfer),
+    ("accept", _cmd_guild_accept),
+    ("decline", _cmd_guild_decline),
+    ("cancel", _cmd_guild_cancel),
+)
+_GUILD_HANDLERS = dict(GUILD_ACTIONS)
+
+
 async def cmd_guild(player, msg):
     action = str(msg.get("action") or "info").strip().lower()
-    if action == "create":
-        await _cmd_guild_create(player, msg)
-        return
-    if action == "info":
-        await _cmd_guild_info(player, msg)
-        return
-    if action == "invite":
-        await _cmd_guild_invite(player, msg)
-        return
-    if action == "join":
-        await _cmd_guild_join(player, msg)
-        return
-    if action == "leave":
-        await _cmd_guild_leave(player, msg)
-        return
-    if action == "kick":
-        await _cmd_guild_kick(player, msg)
-        return
-    if action == "promote":
-        await _cmd_guild_promote(player, msg)
-        return
-    if action == "demote":
-        await _cmd_guild_demote(player, msg)
-        return
-    if action == "disband":
-        await _cmd_guild_disband(player, msg)
-        return
-    if action == "vault":
-        await _cmd_guild_vault(player, msg)
-        return
-    if action == "audit":
-        await _cmd_guild_audit(player, msg)
-        return
-    if action == "permissions":
-        await _cmd_guild_permissions(player, msg)
-        return
-    if action == "transfer":
-        await _cmd_guild_transfer(player, msg)
-        return
-    if action == "accept":
-        await _cmd_guild_accept(player, msg)
-        return
-    if action == "decline":
-        await _cmd_guild_decline(player, msg)
-        return
-    if action == "cancel":
-        await _cmd_guild_cancel(player, msg)
+    handler = _GUILD_HANDLERS.get(action)
+    if handler is not None:
+        await handler(player, msg)
         return
     await send(
         player,
@@ -15019,6 +15118,7 @@ async def cmd_companion(player, msg):
             except DroneLangError as e:
                 await send(player, {"type": "error", "text": f"Invalid script: {e}"})
                 return
+            _dronelang_forget(rec.get("script", ""))
             rec["script"] = script[:DRONELANG_MAX_CHARS]
             rec.pop("_dronelang_error", None)
             rec.pop("_dronelang_error_logged", None)
@@ -15047,6 +15147,7 @@ async def cmd_companion(player, msg):
             if rec is None:
                 await send(player, {"type": "error", "text": "You have no companion."})
                 return
+            _dronelang_forget(rec.get("script", ""))
             rec["script"] = ""
             rec.pop("_dronelang_error", None)
             rec.pop("_dronelang_error_logged", None)
@@ -15073,6 +15174,35 @@ async def cmd_companion(player, msg):
     )
 
 
+# Sub-actions shown in help for commands that take one. The guild list comes
+# from GUILD_ACTIONS, the same table the dispatcher uses, so help cannot drift
+# from what the command accepts.
+_HELP_SUBCOMMANDS = {
+    "bank": "balance|deposit|withdraw",
+    "craft": "start|status|collect|cancel",
+    "companion": (
+        "summon|dismiss|status|revive|adopt|breed|breed_accept|breed_decline|"
+        "breed_cancel|script"
+    ),
+    "guild": "|".join(action for action, _ in GUILD_ACTIONS),
+    "intel": "log|query",
+    "claim": "send|query|outcome",
+    "freight": "post|quote|accept|deliver|claim|cancel|list|status",
+    "arena": "enter|leave|status|ladder|watch|unwatch",
+}
+
+
+def _help_command_list():
+    """Every player command from COMMANDS, with the documented sub-actions."""
+    parts = []
+    for name, spec in COMMANDS.items():
+        if spec.game is None or name.startswith("gm_"):
+            continue
+        subs = _HELP_SUBCOMMANDS.get(name)
+        parts.append(f"{name} [{subs}]" if subs else name)
+    return " ".join(parts)
+
+
 async def cmd_help(player, msg):
     recipe_names = sorted(
         _iname(recipe.get("result", recipe_id)) for recipe_id, recipe in RECIPES.items()
@@ -15086,19 +15216,7 @@ async def cmd_help(player, msg):
         {
             "type": "help",
             "text": (
-                "Commands: login look move attack take gather drop equip use rest heal buy sell "
-                "bank [balance|deposit|withdraw] "
-                "craft [start|status|collect|cancel] companion [summon|dismiss|status|revive|adopt|"
-                "breed|breed_accept|breed_decline|breed_cancel|script] "
-                "commission_post commission_list commission_fill commission_cancel "
-                "guild [create|info|invite|join|leave|kick|promote|demote|disband|vault|audit|"
-                "transfer|accept|decline|cancel] "
-                "intel [log|query] "
-                "claim [send|query|outcome] "
-                "freight [post|quote|accept|deliver|claim|cancel|list|status] "
-                "inventory stats who leaderboard help party_invite party_accept party_leave party_info "
-                "market_post market_list market_cancel market_buy market_expand market_buy_order market_buy_modify quest "
-                "arena [enter|leave|status|ladder|watch|unwatch]. "
+                f"Commands: {_help_command_list()}. "
                 f"Recipes: {', '.join(recipe_names)}. "
                 f"Ammo: {', '.join(ammo_names)}. "
                 f"Buff consumables: {', '.join(buff_names)}. "
@@ -18839,26 +18957,59 @@ class CommandPort:
         raise NotImplementedError
 
     async def serve(self, ws):
+        async for raw in ws:
+            await self.receive(raw)
+
+    async def receive(self, raw):
         # Envelope errors are replies, not disconnects: malformed input from
         # an untrusted client must never take the connection down (#190).
-        async for raw in ws:
-            try:
-                msg = safe_json_loads(raw)
-            except (ValueError, RecursionError):
-                await self.error("invalid JSON")
-                continue
-            if not isinstance(msg, dict):
-                await self.error(self.non_object_text)
-                continue
-            cmd = msg.get("cmd")
-            if not isinstance(cmd, str):
-                await self.error(self.bad_cmd_text)
-                continue
-            await self.dispatch(cmd, msg)
+        try:
+            msg = safe_json_loads(raw)
+        except (ValueError, RecursionError):
+            await self.error("invalid JSON")
+            return False
+        if not isinstance(msg, dict):
+            await self.error(self.non_object_text)
+            return False
+        cmd = msg.get("cmd")
+        if not isinstance(cmd, str):
+            await self.error(self.bad_cmd_text)
+            return False
+        await self.dispatch(cmd, msg)
+        return True
 
 
 class GamePort(CommandPort):
     """The player-facing port: login, arena and input guards, then the handler."""
+
+    async def serve(self, ws):
+        """Serve the socket with a deadline until the session logs in.
+
+        The first well-formed command earns one more window, so a slow login
+        is not cut off; after login the deadline stops applying.
+        """
+        frames = ws.__aiter__()
+        deadline = time.monotonic() + LOGIN_TIMEOUT
+        extended = False
+        while True:
+            timeout = None
+            if not self.player.logged_in:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    await self.error(LOGIN_TIMEOUT_TEXT)
+                    await ws.close()
+                    return
+            try:
+                raw = await asyncio.wait_for(frames.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                return
+            except asyncio.TimeoutError:
+                await self.error(LOGIN_TIMEOUT_TEXT)
+                await ws.close()
+                return
+            if await self.receive(raw) and not extended and not self.player.logged_in:
+                extended = True
+                deadline = time.monotonic() + LOGIN_TIMEOUT
 
     def handler_for(self, spec):
         return spec.game
@@ -19008,6 +19159,9 @@ activity_subscribers = []
 # HTTP threads append and remove concurrently, so the cap is a reservation
 # under this lock rather than a racy len() check.
 _activity_subscribers_lock = threading.Lock()
+# log_command runs on the asyncio thread while dashboard HTTP threads read the
+# log and the stream replays it, so every access goes through this lock.
+_command_log_lock = threading.Lock()
 _activity_peer_counts = {}
 _score_history = {}
 # [{ts, players_online, top_scores, market_orders, treasury, trades}]
@@ -19017,7 +19171,10 @@ _HISTORY_MAX_SAMPLES = 120  # ~1 hour of samples at 30s intervals
 
 
 def _track_action(name, entry_log):
-    per = track_log.setdefault(name, [])
+    # Identity is case-insensitive everywhere else (SCORES, name_owners), so a
+    # reconnect with different casing must land in the same bucket. The entry
+    # keeps the display name.
+    per = track_log.setdefault(name.lower(), [])
     per.append(entry_log)
     while len(per) > TRACK_LOG_SIZE:
         del per[0]
@@ -19068,27 +19225,37 @@ def log_command(name, cmd, msg):
     )
     lvl = entry["level"] if entry else 1
     global activity_seq
-    activity_seq += 1
-    entry_log = {
-        "seq": activity_seq,
-        "time": time.strftime("%H:%M:%S"),
-        "name": name or "<new>",
-        "cmd": cmd,
-        "detail": detail,
-        "level": lvl,
-    }
-    command_log.append(entry_log)
-    for q in activity_subscribers:
+    with _command_log_lock:
+        activity_seq += 1
+        entry_log = {
+            "seq": activity_seq,
+            "time": time.strftime("%H:%M:%S"),
+            "name": name or "<new>",
+            "cmd": cmd,
+            "detail": detail,
+            "level": lvl,
+        }
+        command_log.append(entry_log)
+        if len(command_log) > ACTIVITY_LOG_SIZE:
+            del command_log[0]
+    # Snapshot under the lock: HTTP threads add and remove subscribers.
+    with _activity_subscribers_lock:
+        subscribers = list(activity_subscribers)
+    for q in subscribers:
         try:
             q.put_nowait(entry_log)
         except queue.Full:
             pass
-    if len(command_log) > ACTIVITY_LOG_SIZE:
-        del command_log[0]
     if name and name != "<new>" and cmd != "login":
         # A rejected login never authenticates, so tracking it here would mint
         # a permanent key for every attempted name (#1346).
         _track_action(name, entry_log)
+
+
+def _activity_snapshot():
+    """Copy the activity log under its lock (HTTP threads read it)."""
+    with _command_log_lock:
+        return list(command_log)
 
 
 def record_score_point(name, score):
@@ -19326,12 +19493,12 @@ def world_snapshot():
                 "variety": round(compute_variety(e), 2),
                 "room": p.room,
                 "last_action": (
-                    track_log.get(p.name, [{}])[-1].get("cmd", "")
-                    if track_log.get(p.name)
+                    track_log.get(p.name.lower(), [{}])[-1].get("cmd", "")
+                    if track_log.get(p.name.lower())
                     else ""
                 ),
                 "companion": _companion_view(p),
-                "recent_actions": list(track_log.get(p.name, [])),
+                "recent_actions": list(track_log.get(p.name.lower(), [])),
             }
         )
     scores = sorted(
@@ -19403,7 +19570,7 @@ def world_snapshot():
         "rooms": rooms,
         "players": online_players,
         "scores": scores,
-        "activity": list(command_log),
+        "activity": _activity_snapshot(),
         "death_log": list(DEATH_LOG),
         "freight": {
             "open": sum(1 for r in FREIGHT.values() if r["state"] == "open"),
@@ -20937,11 +21104,13 @@ def start_dashboard():
                         f"id: {entry['seq']}\n" f"data: {json.dumps(entry)}\n\n"
                     ).encode()
 
-                missed = [e for e in command_log if e.get("seq", 0) > since][-100:]
-                if not missed and since > activity_seq:
-                    # Stale cursor (e.g. server restarted, seq reset): send a
-                    # fresh tail so the viewer never waits on a dead offset.
-                    missed = list(command_log[-30:])
+                with _command_log_lock:
+                    missed = [e for e in command_log if e.get("seq", 0) > since][-100:]
+                    if not missed and since > activity_seq:
+                        # Stale cursor (e.g. server restarted, seq reset): send
+                        # a fresh tail so the viewer never waits on a dead
+                        # offset.
+                        missed = list(command_log[-30:])
                 for e in missed:
                     self.wfile.write(_frame(e))
                 self.wfile.flush()
@@ -22175,8 +22344,20 @@ async def disconnect_player(player):
         players.pop(player.id, None)
 
 
+def _peer_address(ws):
+    """The connecting host, or "" when the socket has no usable address."""
+    address = getattr(ws, "remote_address", None)
+    if isinstance(address, (tuple, list)) and address:
+        return str(address[0])
+    return "" if address is None else str(address)
+
+
 async def handle_connection(ws):
-    if len(players) >= MAX_TOTAL_CONNECTIONS:
+    peer = _peer_address(ws)
+    if (
+        len(players) >= MAX_TOTAL_CONNECTIONS
+        or _peer_connections.get(peer, 0) >= MAX_PEER_CONNECTIONS
+    ):
         try:
             await ws.send(
                 json.dumps(
@@ -22189,6 +22370,7 @@ async def handle_connection(ws):
         finally:
             await ws.close()
         return
+    _peer_connections[peer] = _peer_connections.get(peer, 0) + 1
     pid = next(_id_counter)
     player = Player(ws=ws, id=pid)
     player.outbound_event = asyncio.Event()
@@ -22220,6 +22402,11 @@ async def handle_connection(ws):
         try:
             await disconnect_player(player)
         finally:
+            left = _peer_connections.get(peer, 1) - 1
+            if left > 0:
+                _peer_connections[peer] = left
+            else:
+                _peer_connections.pop(peer, None)
             _connection_tasks.discard(asyncio.current_task())
 
 
