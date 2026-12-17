@@ -22,13 +22,18 @@ WALL_CLOCK_TABLE_PATHS = (
     ("intel", "ages"),
 )
 ACQUISITION_WALL_CLOCK_KEYS = ("first_earn_at", "first_earn_s")
+# Process-lifetime instrumentation, not simulation state: the item/gold
+# ledger counters depend on how much economy traffic the process saw, so
+# they stay out of the reproducibility fingerprint (#1570). They ride with
+# the gauges as evidence.
+INSTRUMENTATION_TABLE_PATHS = (("ledger",),)
 
 
 def _split_wall_clock(tables):
     """Return (simulation view, wall-clock gauges) for one gm_tables snapshot."""
     state = copy.deepcopy(tables or {})
     gauges = {}
-    for path in WALL_CLOCK_TABLE_PATHS:
+    for path in WALL_CLOCK_TABLE_PATHS + INSTRUMENTATION_TABLE_PATHS:
         parent = state
         for key in path[:-1]:
             parent = parent.get(key) if isinstance(parent, dict) else None

@@ -2966,6 +2966,58 @@ def test_craft_ledger_identity_and_restart_segment():
     print("CRAFT_LEDGER_OK")
 
 
+def _gm_ledger_sample(t, items, gold):
+    return {"t": t, "tables": {"ledger": {"items": items, "gold": gold}}}
+
+
+def _ledger_block(created, consumed, destroyed, held):
+    return {
+        "created": created,
+        "consumed": consumed,
+        "destroyed": destroyed,
+        "held": held,
+    }
+
+
+def test_gm_ledger_window_and_restart_segment():
+    rows = [
+        _gm_ledger_sample(
+            0, _ledger_block(10, 3, 1, 6), _ledger_block(100, 20, 10, 70)
+        ),
+        _gm_ledger_sample(
+            60, _ledger_block(15, 3, 1, 11), _ledger_block(110, 20, 10, 80)
+        ),
+    ]
+    ledger = bal._ledger(rows)
+    assert ledger["items_drift"] == 0, ledger
+    assert ledger["gold_drift"] == 0, ledger
+    # -0.5 is as wrong as +0.5, and gold drifts the other way.
+    leaked = list(rows)
+    leaked[-1] = _gm_ledger_sample(
+        60, _ledger_block(15, 5, 1, 10), _ledger_block(110, 20, 10, 81)
+    )
+    ledger = bal._ledger(leaked)
+    assert ledger["items_drift"] == -1, ledger
+    assert ledger["gold_drift"] == -1, ledger
+    # A restart resets the counters and re-bases held; only the segment after
+    # the reset is scored, so the pre-restart window cannot poison it.
+    restarted = rows + [
+        _gm_ledger_sample(120, _ledger_block(2, 0, 0, 2), _ledger_block(5, 0, 0, 5)),
+        _gm_ledger_sample(180, _ledger_block(4, 1, 0, 3), _ledger_block(9, 1, 0, 8)),
+    ]
+    ledger = bal._ledger(restarted)
+    assert ledger["items_drift"] == 0, ledger
+    assert ledger["gold_drift"] == 0, ledger
+    # The drift reaches the conservation rows the gate scores.
+    derived = bal.derive(make_samples(), bal._ledger(rows), TELEMETRY)
+    assert derived["conservation"]["items_drift"] == 0
+    assert derived["conservation"]["gold_drift"] == 0
+    # One sample is no window, and no ledger stays a skip.
+    assert bal._ledger(rows[:1]) == {}
+    assert bal._ledger([{"t": 0, "tables": {}}]) == {}
+    print("GM_LEDGER_OK")
+
+
 def test_guild_probe_completed_is_the_blocking_row():
     measurements = make_measurements(profile="gate", alive=16)
     measurements["meta"]["duration_s"] = 14400
@@ -3084,6 +3136,7 @@ def main():
     test_treasury_reserve_band_replaces_the_instant_reading()
     test_stability_slopes_are_a_floor_decided_on_the_median()
     test_craft_ledger_identity_and_restart_segment()
+    test_gm_ledger_window_and_restart_segment()
     test_guild_probe_completed_is_the_blocking_row()
     test_mixed_horizons_keep_a_long_run_failure()
     test_campaign_profiles()
