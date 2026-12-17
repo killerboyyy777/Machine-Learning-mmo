@@ -7,8 +7,10 @@ import math
 import os
 import sys
 import tempfile
+from pathlib import Path
 from urllib.parse import urlparse
 
+from harness import docs_mcp
 from harness.bridge import BridgeError, GameBridge
 from harness.mcp_stdio import FULL, PRESET_NAMES, McpServer, tools_for_preset
 
@@ -40,7 +42,9 @@ def _parser():
         description="MCP stdio bridge for one Text MMO character.",
     )
     parser.add_argument("--url", default="ws://127.0.0.1:8765")
-    parser.add_argument("--name", required=True, help="Character name to log in as.")
+    parser.add_argument(
+        "--name", help="Character name to log in as (required without --docs)."
+    )
     parser.add_argument(
         "--token-env",
         help="Environment variable holding the login token. Preferred over argv.",
@@ -66,6 +70,19 @@ def _parser():
             "Tool set to expose: basic keeps look, move, attack, gather and "
             "stats; full keeps every tool."
         ),
+    )
+    parser.add_argument(
+        "--docs",
+        action="store_true",
+        help=(
+            "Run the read-only docs MCP server instead of the game bridge. "
+            "It serves the in-repo docs; the GitHub wiki is a separate "
+            "repository, so it is only served with --wiki PATH."
+        ),
+    )
+    parser.add_argument(
+        "--wiki",
+        help="Local wiki snapshot directory for --docs (optional).",
     )
     return parser
 
@@ -166,11 +183,21 @@ async def _run(args, token):
 
 
 def main(argv=None):
-    """Parse CLI arguments and run the stdio MCP bridge over the game character."""
+    """Parse CLI arguments and run the stdio MCP bridge or the docs server."""
     parser = _parser()
     args = parser.parse_args(argv)
-    if not args.name.strip():
-        parser.error("--name must not be empty")
+    if args.docs:
+        if args.wiki and not Path(args.wiki).is_dir():
+            parser.error(f"--wiki {args.wiki!r} is not a directory")
+        try:
+            asyncio.run(docs_mcp.DocsServer(wiki=args.wiki).serve())
+        except KeyboardInterrupt:
+            return 130
+        return 0
+    if args.wiki:
+        parser.error("--wiki needs --docs")
+    if not args.name or not args.name.strip():
+        parser.error("--name is required without --docs")
     if args.name.strip().lower() == "adventurers guild":
         parser.error("that name is reserved by the server")
     args.name = args.name.strip()
