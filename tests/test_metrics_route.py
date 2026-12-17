@@ -10,6 +10,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -305,6 +307,39 @@ def test_snapshot_demand_gate():
     print("SNAPSHOT_DEMAND_GATE_OK")
 
 
+def test_snapshot_response_waits_for_rebuild():
+    saved = (
+        srv.last_snapshot_at,
+        srv.last_snapshot_poll,
+        srv.world_snapshot_json,
+        srv._snapshot_version,
+    )
+    try:
+        srv.world_snapshot_json = "{}"
+        srv.last_snapshot_at = 0.0
+        srv.last_snapshot_poll = 0.0
+        srv._snapshot_version = 0
+
+        def publish():
+            time.sleep(0.05)
+            srv.world_snapshot_json = '{"fresh": true}'
+            srv.last_snapshot_at = time.time()
+            srv._publish_snapshot()
+
+        thread = threading.Thread(target=publish)
+        thread.start()
+        assert srv.snapshot_for_response(timeout=2.0) == '{"fresh": true}'
+        thread.join()
+    finally:
+        (
+            srv.last_snapshot_at,
+            srv.last_snapshot_poll,
+            srv.world_snapshot_json,
+            srv._snapshot_version,
+        ) = saved
+    print("SNAPSHOT_RESPONSE_WAITS_OK")
+
+
 if __name__ == "__main__":
     test_flag_off_404()
     test_flag_on_text()
@@ -313,4 +348,5 @@ if __name__ == "__main__":
     test_activity_stream_guard()
     test_health_cached_scalars()
     test_snapshot_demand_gate()
+    test_snapshot_response_waits_for_rebuild()
     print("ALL_METRICS_OK")
