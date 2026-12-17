@@ -25,6 +25,7 @@ from ml.conductor import (
     Supervisor,
 )
 from ml.conductor.churn import geometric_lifetime, poisson_interval, wave_startup
+from ml.conductor.retention import RunLock, rotate_log
 
 # #47: public classes are importable from the package root
 assert {
@@ -160,6 +161,147 @@ regr.remove("p0")
 regr.save()
 assert regr.load_lineage("p0") is None
 print("LINEAGE_OK")
+
+# --- #2242: finished-run retention keeps resume state, drops old history ---
+_rbase = os.path.join(tmpdir, "retain")
+_rr = Registry(_rbase, max_agents=20)
+for _i in range(10):
+    _e = _rr.register(f"old{_i}", "linear")
+    with open(_e.checkpoint_path, "wb") as _f:
+        _f.write(b"w" * 32)
+    _rr.mark_dead(f"old{_i}")
+    _rr.save_lineage(f"old{_i}")
+_live = _rr.register("live", "linear")
+with open(_live.checkpoint_path, "wb") as _f:
+    _f.write(b"live")
+_rr.save_lineage("live")
+_rr.save()
+_counts = _rr.retain_finished(keep=3)
+assert _counts["rows"] == 7, _counts
+assert _rr.get("live") is not None and _rr.get("old0") is None
+assert _rr.get("old9") is not None
+_dirs = set(os.listdir(os.path.join(_rbase, "lineages")))
+assert _dirs == {"live", "old7", "old8", "old9"}, _dirs
+for _i in range(7):
+    assert not os.path.isdir(os.path.join(_rbase, f"old{_i}")), _i
+for _i in range(7, 10):
+    assert os.path.isdir(os.path.join(_rbase, f"old{_i}")), _i
+assert os.path.isdir(os.path.join(_rbase, "live"))
+_rresumed = Registry(_rbase, max_agents=20)
+_rresumed.load()
+assert _rresumed.get("live") is not None and _rresumed.get("old0") is None
+# The byte ceiling trims more history but never the live row.
+_bytebase = os.path.join(tmpdir, "retain-bytes")
+_br = Registry(_bytebase, max_agents=10)
+for _i in range(3):
+    _e = _br.register(f"dead{_i}", "linear")
+    with open(_e.checkpoint_path, "wb") as _f:
+        _f.write(b"z" * 64)
+    _br.mark_dead(f"dead{_i}")
+    _br.save_lineage(f"dead{_i}")
+_blive = _br.register("alive", "linear")
+with open(_blive.checkpoint_path, "wb") as _f:
+    _f.write(b"a")
+_br.save_lineage("alive")
+_br.save()
+_br.retain_finished(keep=10, max_bytes=0)
+assert _br.get("alive") is not None and _br.get("dead0") is None, _br.snapshot()
+assert set(os.listdir(os.path.join(_bytebase, "lineages"))) == {"alive"}
+# A corrupt snapshot leaves the live ids unknown: prune nothing.
+_corruptbase = os.path.join(tmpdir, "retain-corrupt")
+_cr = Registry(_corruptbase, max_agents=5)
+_cr.register("keepme", "linear")
+_cr.save_lineage("keepme")
+_cr.save()
+with open(os.path.join(_corruptbase, "registry.json"), "w") as _f:
+    _f.write("{not json")
+_out = _cr.retain_finished(keep=0)
+assert _out.get("skipped"), _out
+assert os.path.isdir(os.path.join(_corruptbase, "lineages", "keepme"))
+# A retired row sharing a checkpoint dir must not take the live row's file.
+_sharedbase = os.path.join(tmpdir, "retain-shared")
+_sr = Registry(_sharedbase, max_agents=5)
+_sdir = os.path.join(_sharedbase, "shared")
+os.makedirs(_sdir)
+_sdead = _sr.register("sdead", "linear", checkpoint=os.path.join(_sdir, "dead.pt"))
+with open(_sdead.checkpoint_path, "wb") as _f:
+    _f.write(b"dead")
+_sr.mark_dead("sdead")
+_sr.save_lineage("sdead")
+_salive = _sr.register("salive", "linear", checkpoint=os.path.join(_sdir, "alive.pt"))
+with open(_salive.checkpoint_path, "wb") as _f:
+    _f.write(b"alive")
+_sr.save_lineage("salive")
+_sr.save()
+_sr.retain_finished(keep=0)
+assert _sr.get("salive") is not None and _sr.get("sdead") is None
+assert os.path.isfile(os.path.join(_sdir, "alive.pt")), "live checkpoint removed"
+assert not os.path.exists(os.path.join(_sdir, "dead.pt"))
+print("RETENTION_PRUNE_OK")
+
+# --- #2242: a run holding the lock keeps every file; retention waits ---
+_lockbase = os.path.join(tmpdir, "locked")
+_held = RunLock(_lockbase)
+assert _held.acquire()
+assert not RunLock(_lockbase).acquire(), "second lock holder on one base dir"
+_held.release()
+_again = RunLock(_lockbase)
+assert _again.acquire(), "released lock is not reusable"
+_again.release()
+_abase = os.path.join(tmpdir, "active-run")
+_holder = Conductor(_abase, max_agents=10, resume=False)
+for _i in range(5):
+    _e = _holder.registry.register(f"run{_i}", "linear")
+    with open(_e.checkpoint_path, "wb") as _f:
+        _f.write(b"x")
+    _holder.registry.mark_dead(f"run{_i}")
+    _holder.registry.save_lineage(f"run{_i}")
+_holder.registry.save()
+_second = Conductor(_abase, max_agents=10, resume=True, retention={"keep": 1})
+assert set(os.listdir(os.path.join(_abase, "registry", "lineages"))) == {
+    f"run{_i}" for _i in range(5)
+}, "retention pruned under a live run"
+_second.close()
+_holder.close()
+_third = Conductor(_abase, max_agents=10, resume=True, retention={"keep": 1})
+assert set(os.listdir(os.path.join(_abase, "registry", "lineages"))) == {"run4"}
+_third.close()
+# A no-resume start leaves the old tree for a later resume.
+_nrbase = os.path.join(tmpdir, "no-resume")
+_nr = Conductor(_nrbase, max_agents=5, resume=False)
+for _i in range(4):
+    _e = _nr.registry.register(f"kept{_i}", "linear")
+    with open(_e.checkpoint_path, "wb") as _f:
+        _f.write(b"k")
+    _nr.registry.mark_dead(f"kept{_i}")
+    _nr.registry.save_lineage(f"kept{_i}")
+_nr.registry.save()
+_nr.close()
+_fresh = Conductor(_nrbase, max_agents=5, resume=False, retention={"keep": 1})
+assert len(os.listdir(os.path.join(_nrbase, "registry", "lineages"))) == 4
+_fresh.close()
+_resumed = Conductor(_nrbase, max_agents=5, resume=True, retention={"keep": 1})
+assert len(os.listdir(os.path.join(_nrbase, "registry", "lineages"))) == 1
+_resumed.close()
+print("RETENTION_ACTIVE_OK")
+
+# --- #2242: an oversized run log rotates instead of appending forever ---
+_logdir = os.path.join(tmpdir, "logs")
+os.makedirs(_logdir)
+_lpath = os.path.join(_logdir, "soak.log")
+with open(_lpath, "wb") as _f:
+    _f.write(b"x" * 100)
+assert not rotate_log(_lpath, max_bytes=1000)
+assert not os.path.exists(_lpath + ".1")
+assert rotate_log(_lpath, max_bytes=10)
+assert not os.path.exists(_lpath)
+assert os.path.getsize(_lpath + ".1") == 100
+with open(_lpath, "wb") as _f:
+    _f.write(b"y" * 100)
+assert rotate_log(_lpath, max_bytes=10)
+assert os.path.getsize(_lpath + ".2") == 100
+assert os.path.getsize(_lpath + ".1") == 100
+print("RETENTION_LOG_OK")
 
 intervals = [poisson_interval(60.0) for _ in range(100)]
 assert all(i >= 0 for i in intervals)

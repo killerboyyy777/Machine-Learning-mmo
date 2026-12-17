@@ -18,6 +18,7 @@ from . import registry as _registry
 from .registry import RESET_MODES, AgentEntry
 from .registry_backend import REDIS_URL_ENV, RegistryBackend, RegistryBusy
 from .registry_store import RegistryStore, case_variant_of, is_safe_agent_id
+from .retention import KEEP_FINISHED, MAX_LINEAGE_BYTES
 
 
 def _raise_if_lock_error(exc):
@@ -657,6 +658,29 @@ class RedisRegistry(RegistryBackend):
 
     def prune_lineages(self):
         return self._store.prune_lineages(set(self._rows()))
+
+    def retain_finished(self, keep=KEEP_FINISHED, max_bytes=MAX_LINEAGE_BYTES):
+        """Prune disk history no Redis row references (#2242).
+
+        The rows live in Redis and are shared with peers, so retention
+        never deletes one: it only clears the lineages and default agent
+        dirs left on this machine.
+        """
+        rows = self._rows()
+        known = set(rows)
+        kept = set()
+        for row in rows.values():
+            entry = _safe_entry(row)
+            if entry is not None and entry.checkpoint_path:
+                kept.add(entry.checkpoint_path)
+        lineages = self._store.prune_lineages(known)
+        orphans = self._store.prune_orphan_agent_dirs(known, kept)
+        return {
+            "rows": 0,
+            "lineages": lineages,
+            "checkpoints": 0,
+            "orphans": orphans,
+        }
 
     def reset_state(self, mode="none"):
         if mode not in RESET_MODES:
