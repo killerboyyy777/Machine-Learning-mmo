@@ -153,9 +153,11 @@ def same_frame_curve(frames, weights=None, bin_steps=3600):
     curves = {name: [] for name in ARCHETYPES}
     curves["generalist"] = []
     running = {name: 0.0 for name in curves}
+    # Bad samples are dropped before binning, not skipped inside it: a
+    # skipped frame still consumed its bin boundary and shifted every later
+    # bin against the policies' shared frame index.
+    frames = [frame for frame in frames if isinstance(frame, dict)]
     for index, frame in enumerate(frames):
-        if not isinstance(frame, dict):
-            continue
         running["generalist"] += cross_archetype_reward(frame, weights)
         for name in ARCHETYPES:
             running[name] += archetype_reward(frame, name)

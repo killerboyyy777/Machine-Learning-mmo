@@ -56,6 +56,13 @@ def test_same_frame_curve():
     assert curves["generalist"] == [8, 12], curves["generalist"]
     assert curves["fighter"] == [2, 3]
     assert curves["trader"] == [2, 3]
+    # A bad frame is dropped before binning, so it does not shift the bins
+    # the policies share.
+    mixed = generalist.same_frame_curve(
+        [frames[0], "junk", frames[1], frames[2]], bin_steps=2
+    )
+    assert mixed["generalist"] == curves["generalist"], mixed["generalist"]
+    assert mixed["fighter"] == curves["fighter"], mixed["fighter"]
     assert generalist.same_frame_curve([], bin_steps=2) == {
         name: [] for name in list(generalist.ARCHETYPES) + ["generalist"]
     }
