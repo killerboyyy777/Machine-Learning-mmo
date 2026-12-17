@@ -206,6 +206,29 @@ def test_test_branch_triggers():
     print("BRANCH_TRIGGERS_OK")
 
 
+def test_concurrency_dedupes_push_and_pr_runs():
+    """An internal PR must not run the suite twice for one commit.
+
+    Push and pull_request runs of a branch share a concurrency group, so the
+    PR run cancels the earlier push run. Only a PR run may cancel: a push that
+    cancelled the PR run would leave required checks cancelled on the PR head.
+    """
+    for name in ("tests.yml", "docker.yml", "security.yml", "docs.yml"):
+        text = _active_lines(_workflow(name))
+        group = re.search(r"^  group: (.+)$", text, re.MULTILINE)
+        assert group, name
+        expression = group.group(1)
+        assert "github.head_ref || github.ref_name" in expression, (name, expression)
+        assert "github.repository" in expression, (name, expression)
+        cancel = re.search(r"^  cancel-in-progress: (.+)$", text, re.MULTILINE)
+        assert cancel, name
+        assert cancel.group(1) == "${{ github.event_name == 'pull_request' }}", (
+            name,
+            "a push run must not cancel the PR run the merge gate waits on",
+        )
+    print("CONCURRENCY_DEDUPE_OK")
+
+
 def test_contributing_branch_prefixes_are_watched():
     """#2135: every branch prefix the guide recommends has push CI."""
     guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
@@ -1075,6 +1098,7 @@ def test_automerge_uses_a_public_repo_trigger():
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
+    test_concurrency_dedupes_push_and_pr_runs()
     test_contributing_branch_prefixes_are_watched()
     test_dependabot_ecosystems()
     test_dependabot_groups_codeql()

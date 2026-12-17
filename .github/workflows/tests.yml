@@ -15,8 +15,12 @@ on:
   workflow_call: {}
 
 concurrency:
-  group: Tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Push and pull_request runs of one branch share a group, so an internal PR
+  # runs the suite once instead of twice. The head repo keeps same-named
+  # branches in different forks apart, and only a PR run cancels: a push must
+  # never kill the run whose checks the merge gate waits on.
+  group: Tests-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   offline:
