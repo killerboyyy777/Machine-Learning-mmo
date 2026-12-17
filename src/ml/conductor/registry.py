@@ -511,6 +511,16 @@ class Registry(RegistryBackend):
         then more while the lineage tree exceeds `max_bytes`. The caller
         holds the base-dir run lock, so no live process is writing here.
         """
+        if not self._store.snapshot_readable():
+            # Without a trustworthy row table, every lineage looks like an
+            # orphan: keep them all until the snapshot can be read.
+            return {
+                "rows": 0,
+                "lineages": 0,
+                "checkpoints": 0,
+                "orphans": 0,
+                "skipped": "registry.json unreadable",
+            }
         retired = []
         with self._lock:
             retired.extend(self._retire_finished(keep))

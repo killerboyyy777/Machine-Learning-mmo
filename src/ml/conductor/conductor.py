@@ -145,6 +145,10 @@ class Conductor:
     ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        # Claimed before the registry reads: a second starter must already
+        # see this one while it loads (#2242).
+        self._run_marker = RunMarker(self.base_dir)
+        self._run_marker.claim()
         self.telemetry = telemetry
         self.structured_log = structured_log
         self._watcher = CheckpointWatcher(reload, interval=5.0) if reload else None
@@ -174,8 +178,6 @@ class Conductor:
         # writing: a marker names every live one, and the short-held lock
         # keeps two starters from pruning at the same time (#2242).
         self._retention = dict(retention or {})
-        self._run_marker = RunMarker(self.base_dir)
-        self._run_marker.claim()
         if not self._startup_registry_pending:
             lock = RunLock(self.base_dir)
             if lock.acquire():

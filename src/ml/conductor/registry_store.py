@@ -168,6 +168,23 @@ class RegistryStore:
     def registry_path(self, path=None):
         return path or str(self.base_dir / "registry.json")
 
+    def snapshot_readable(self, path=None):
+        """False when a registry snapshot exists but cannot be trusted.
+
+        Retention uses this: a corrupt snapshot means the live ids are
+        unknown, so nothing may be treated as an orphan. A missing file is
+        fine, a fresh dir has nothing to keep.
+        """
+        path = self.registry_path(path)
+        if not os.path.exists(path):
+            return True
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, RecursionError):
+            return False
+        return isinstance(data, dict) and isinstance(data.get("agents"), list)
+
     def write_snapshot(self, snapshot, path=None):
         """Write the snapshot atomically: a crash never leaves a torn file.
 

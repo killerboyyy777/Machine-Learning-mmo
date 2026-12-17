@@ -207,6 +207,17 @@ _br.save()
 _br.retain_finished(keep=10, max_bytes=0)
 assert _br.get("alive") is not None and _br.get("dead0") is None, _br.snapshot()
 assert set(os.listdir(os.path.join(_bytebase, "lineages"))) == {"alive"}
+# A corrupt snapshot leaves the live ids unknown: prune nothing.
+_corruptbase = os.path.join(tmpdir, "retain-corrupt")
+_cr = Registry(_corruptbase, max_agents=5)
+_cr.register("keepme", "linear")
+_cr.save_lineage("keepme")
+_cr.save()
+with open(os.path.join(_corruptbase, "registry.json"), "w") as _f:
+    _f.write("{not json")
+_out = _cr.retain_finished(keep=0)
+assert _out.get("skipped"), _out
+assert os.path.isdir(os.path.join(_corruptbase, "lineages", "keepme"))
 print("RETENTION_PRUNE_OK")
 
 # --- #2242: a run holding the lock keeps every file; retention waits ---
