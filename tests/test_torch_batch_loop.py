@@ -51,7 +51,7 @@ def _run_loop(rounds, on_sleep, url="ws://127.0.0.1:1"):
     created = []
     killed = []
 
-    def fake_spawn(name, steps, done, url, log):
+    def fake_spawn(name, steps, done, url, log, weights=None, best_weights=None):
         proc = FakePopen(1000 + len(created))
         created.append((name, proc, done, log))
         return proc
@@ -126,7 +126,7 @@ os._exit(3)
         args = types.SimpleNamespace(url="ws://127.0.0.1:1", steps=1, rounds=1)
         created = []
 
-        def fake_spawn(name, steps, done, url, log):
+        def fake_spawn(name, steps, done, url, log, weights=None, best_weights=None):
             if name.endswith("_0"):
                 proc = subprocess.Popen(
                     [sys.executable, script, done + ".pid"],
@@ -237,6 +237,55 @@ def test_spawn_dqn_child_records_pid_and_env():
         with open(pid_file) as marker:
             assert marker.read().strip() == "424242"
     print("DQN_CHILD_PID_OK")
+
+
+def test_each_batch_worker_gets_its_own_checkpoints():
+    """#2261: four trainers in one data dir must not share weights or best."""
+    created = []
+
+    def fake_spawn(name, steps, done, url, log, weights=None, best_weights=None):
+        proc = FakePopen(1000 + len(created))
+        created.append((name, proc, done, log, weights, best_weights))
+        return proc
+
+    def fake_sleep(seconds):
+        for _name, proc, done, _log, _weights, _best in created:
+            with open(done, "w") as marker:
+                marker.write("0")
+            proc.returncode = 0
+
+    args = types.SimpleNamespace(url="ws://127.0.0.1:1", steps=1, rounds=1)
+    with (
+        patch.object(start, "_spawn_torch_batch_worker", fake_spawn),
+        patch.object(start, "_kill_process_tree", lambda *a, **k: None),
+        patch.object(start.time, "sleep", fake_sleep),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        assert start.cmd_torch_batch_loop(args) == 0
+    assert len(created) == 4, created
+    weights = {rec[4] for rec in created}
+    best = {rec[5] for rec in created}
+    assert len(weights) == 4 and None not in weights, weights
+    assert len(best) == 4 and None not in best, best
+    print("PER_WORKER_CHECKPOINTS_OK")
+
+
+def test_dqn_child_receives_checkpoint_flags():
+    captured = {}
+
+    class StubChild:
+        pid = 1
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        return StubChild()
+
+    with patch.object(start.subprocess, "Popen", fake_popen):
+        start._spawn_dqn_child("n", 4, "ws://x", None, "w.pt", "b.pt")
+    argv = captured["args"]
+    assert argv[argv.index("--weights") + 1] == "w.pt", argv
+    assert argv[argv.index("--best-weights") + 1] == "b.pt", argv
+    print("DQN_CHILD_CHECKPOINTS_OK")
 
 
 def test_worker_owns_dqn_child():
@@ -381,6 +430,8 @@ if __name__ == "__main__":
     test_ctrl_c_stops_live_workers()
     test_banners_report_configured_url_and_agents()
     test_spawn_dqn_child_records_pid_and_env()
+    test_each_batch_worker_gets_its_own_checkpoints()
+    test_dqn_child_receives_checkpoint_flags()
     test_worker_owns_dqn_child()
     test_log_root_is_stable_across_runs()
     test_kill_process_tree_reaps_descendant()
