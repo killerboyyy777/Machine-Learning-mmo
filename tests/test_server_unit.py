@@ -1059,14 +1059,6 @@ def training_launch_check(folder):
             assert seen["kwargs"]["cwd"] == data, seen["kwargs"]
             for flag in ("--weights", "--best-weights"):
                 value = seen["argv"][seen["argv"].index(flag) + 1]
-                print(
-                    "WEIGHTS_DEBUG",
-                    flag,
-                    repr(value),
-                    repr(data),
-                    repr(os.path.realpath(data)),
-                    repr(os.path.commonpath([value, data])),
-                )
                 assert os.path.normcase(
                     os.path.commonpath([value, data])
                 ) == os.path.normcase(data), (flag, value)

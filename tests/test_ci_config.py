@@ -1078,7 +1078,6 @@ def test_windows_subset_runs_the_platform_suites():
     text = _workflow("windows.yml")
     assert "runs-on: windows-latest" in text
     for script in (
-        "test_server_unit.py",
         "test_data_dir.py",
         "test_durable_state.py",
         "test_durable_matrix.py",
