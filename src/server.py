@@ -5913,6 +5913,10 @@ COMMISSIONS_SAVE_SECONDS = 5.0
 CLAIM_ROWS = []
 CLAIM_SEQ = 0
 TRUST_ROWS = {}
+# trust.json is keyed by player name and outlives the players it names; these
+# caps keep it bounded while keeping the best-evidenced rows (#2236).
+TRUST_RECEIVER_CAP = 4096
+TRUST_SOURCE_CAP = 64
 _REPORTED_OUTCOMES = set()
 
 
@@ -6077,6 +6081,40 @@ def _prune_reported_outcomes():
     return len(stale)
 
 
+def _prune_trust_rows(store=None, receivers=None, sources=None):
+    """Drop the least-evidenced trust rows past the caps (#2236).
+
+    The table is keyed by names that may never return, so a flood of new names
+    must not grow memory or the file without bound. Rows with the highest
+    claim totals survive; the name is the tie-break for determinism.
+    """
+    store = TRUST_ROWS if store is None else store
+    receivers = TRUST_RECEIVER_CAP if receivers is None else receivers
+    sources = TRUST_SOURCE_CAP if sources is None else sources
+    dropped = 0
+    for receiver in list(store):
+        rows = store[receiver]
+        if not isinstance(rows, dict) or len(rows) <= sources:
+            continue
+        ranked = sorted(
+            rows.items(), key=lambda item: (-(item[1].get("total", 0)), item[0])
+        )[:sources]
+        dropped += len(rows) - len(ranked)
+        store[receiver] = dict(ranked)
+    if len(store) > receivers:
+        ranked = sorted(
+            store.items(),
+            key=lambda item: (
+                -sum(row.get("total", 0) for row in item[1].values()),
+                item[0],
+            ),
+        )[:receivers]
+        dropped += len(store) - len(ranked)
+        store.clear()
+        store.update(ranked)
+    return dropped
+
+
 def _decode_trust(data, source, path):
     raw = data.get("receivers")
     if _torn_collection(data, "receivers", dict, source):
@@ -6104,6 +6142,7 @@ def _decode_trust(data, source, path):
             for source_name, row in record.items()
             if isinstance(source_name, str) and source_name.strip()
         }
+    _prune_trust_rows(loaded)
     _REPORTED_OUTCOMES.clear()
     _REPORTED_OUTCOMES.update(_valid_reported_outcomes(data.get("reported")))
     return loaded, None
@@ -6152,6 +6191,7 @@ def load_trust(path=None):
 
 def save_trust(path=None):
     _prune_reported_outcomes()
+    _prune_trust_rows()
     return _TRUST_STORE.save(path)
 
 
