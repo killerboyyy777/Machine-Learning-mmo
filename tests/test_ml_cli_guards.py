@@ -638,6 +638,8 @@ if HAVE_TORCH:
     class _FakeDQNAgent:
         seen = None
         seen_kwargs = None
+        weights = "fake-weights.pt"
+        best_weights = "fake-best.pt"
 
         def __init__(self, **kwargs):
             type(self).seen_kwargs = kwargs
