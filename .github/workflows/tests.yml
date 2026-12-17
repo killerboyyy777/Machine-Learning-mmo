@@ -18,6 +18,9 @@ concurrency:
   group: Tests-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   offline:
     name: Unit, grind, conductor (py${{ matrix.python-version }})
