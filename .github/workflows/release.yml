@@ -118,19 +118,13 @@ jobs:
       contents: read
       packages: write
 
-  publish-pypi:
-    name: Publish wheel and sdist to PyPI
-    # #1697: PyPI files are immutable, so only publish once the bundles are
-    # built and smoke tested and the GitHub release exists.
+  build-dist:
+    name: Build wheel and sdist
+    # The build runs repository code, so it stays out of the job that holds
+    # id-token: write; publish-pypi only downloads and publishes this artifact.
     needs: [preflight, release]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    environment:
-      name: pypi
-      url: https://pypi.org/p/small-text-mmo-engine
-    permissions:
-      contents: read
-      id-token: write
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -140,10 +134,36 @@ jobs:
         run: python scripts/check_release_version.py --tag "$GITHUB_REF_NAME"
       - name: Build and verify distributions
         run: |
-          # #1698: pin the toolchain instead of resolving it fresh in a job
-          # that holds id-token: write; the versions match the offline job.
+          # #1698: pin the toolchain instead of resolving it fresh; the
+          # versions match the offline job.
           python -m pip install build==1.6.1 setuptools==78.1.0 twine==7.0.0
           python -m build --no-isolation
           python -m twine check dist/*
+      - name: Upload distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish wheel and sdist to PyPI
+    # #1697: PyPI files are immutable, so only publish once the bundles are
+    # built and smoke tested and the GitHub release exists.
+    needs: [preflight, release, build-dist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/small-text-mmo-engine
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist
       - name: Publish with attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
