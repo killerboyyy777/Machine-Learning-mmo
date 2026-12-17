@@ -778,6 +778,7 @@ def test_docs_guard_rejects_disabled_checks(root=None):
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
             "CONTRIBUTING.md",
+            ".pre-commit-config.yaml",
             *(p.name for p in base.glob("requirements*.txt")),
         ):
             shutil.copy2(base / name, Path(tmp) / name)
@@ -797,6 +798,7 @@ def test_docs_guard_rejects_disabled_checks(root=None):
                 "LICENSE",
                 "THIRD_PARTY_NOTICES.md",
                 "CONTRIBUTING.md",
+                ".pre-commit-config.yaml",
                 *(p.name for p in base.glob("requirements*.txt")),
             ):
                 shutil.copy2(base / name, Path(tmp) / name)
@@ -1175,6 +1177,20 @@ def _automerge_gate(text):
     return match.group(1) if match else None
 
 
+def test_pre_commit_pins_match_ci():
+    """A hook on a different black/ruff version than CI hides its failures."""
+    pre = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    revs = dict(re.findall(r"- repo: (\S+)\n    rev: (\S+)", pre))
+    tests = _workflow("tests.yml")
+    black = revs["https://github.com/psf/black"]
+    ruff = revs["https://github.com/astral-sh/ruff-pre-commit"].lstrip("v")
+    assert f"black=={black}" in tests, black
+    assert f"ruff=={ruff}" in tests, ruff
+    hooks = revs["https://github.com/pre-commit/pre-commit-hooks"]
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", hooks), hooks
+    print("PRE_COMMIT_PINS_OK")
+
+
 def test_automerge_uses_a_public_repo_trigger():
     """#1820: pull_request_target is blocked, and PR code must not run."""
     text = _active_lines(_workflow("automerge.yml"))
@@ -1234,6 +1250,7 @@ if __name__ == "__main__":
     test_soak_gate_follows_agents()
     test_playwright_cache_saves_only_on_master()
     test_workflows_declare_minimal_permissions()
+    test_pre_commit_pins_match_ci()
     test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
