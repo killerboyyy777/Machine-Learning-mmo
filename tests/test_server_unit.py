@@ -9,6 +9,7 @@ generation + seal/respawn rules, market tax math, GM treasury spending
 import asyncio
 import json
 import os
+import random
 import socket
 import sys
 import tempfile
@@ -2102,10 +2103,18 @@ async def main():
     srv.remove_member(slayer)
     slayer.room = wroom
     srv.add_member(slayer)
-    for _ in range(60):
-        if not boss["alive"]:
-            break
-        await srv.cmd_attack(slayer, {"target": "warden"})
+    # Combat rolls come from the global random stream, so an unlucky run can
+    # kill the slayer before the Warden drops (seed 262 does) and the same
+    # head passes or fails by chance. Pin the fight, then hand the stream back.
+    fight_state = random.getstate()
+    random.seed(0)
+    try:
+        for _ in range(60):
+            if not boss["alive"]:
+                break
+            await srv.cmd_attack(slayer, {"target": "warden"})
+    finally:
+        random.setstate(fight_state)
     assert not boss["alive"], "geared slayer must drop the Warden"
     assert "warden_trophy" in d.floor(srv.DUNGEON_MAX_FLOOR).items
     assert d.floor(srv.DUNGEON_MAX_FLOOR).cleared is True
