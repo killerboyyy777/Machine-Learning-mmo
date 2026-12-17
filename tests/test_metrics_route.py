@@ -284,6 +284,27 @@ def test_health_cached_scalars():
     print("HEALTH_CACHED_SCALARS_OK")
 
 
+def test_snapshot_demand_gate():
+    saved_poll = srv.last_snapshot_poll
+    saved_refresh = srv.refresh_snapshot_json
+    calls = []
+    try:
+        srv.refresh_snapshot_json = lambda: calls.append(1)
+        srv.last_snapshot_poll = 0.0
+        assert srv._refresh_snapshot_if_demanded(now=100.0) is False
+        assert calls == []
+        srv.last_snapshot_poll = 100.0
+        assert srv._refresh_snapshot_if_demanded(now=100.0) is True
+        assert calls == [1]
+        later = 100.0 + srv.SNAPSHOT_IDLE_SECONDS + 1
+        assert srv._refresh_snapshot_if_demanded(now=later) is False
+        assert calls == [1]
+    finally:
+        srv.last_snapshot_poll = saved_poll
+        srv.refresh_snapshot_json = saved_refresh
+    print("SNAPSHOT_DEMAND_GATE_OK")
+
+
 if __name__ == "__main__":
     test_flag_off_404()
     test_flag_on_text()
@@ -291,4 +312,5 @@ if __name__ == "__main__":
     test_cli_and_source_gate()
     test_activity_stream_guard()
     test_health_cached_scalars()
+    test_snapshot_demand_gate()
     print("ALL_METRICS_OK")

@@ -19422,6 +19422,23 @@ def world_snapshot():
 
 world_snapshot_json = None
 
+# /api/state, /health and /metrics serve this cache, so the refresh loop only
+# rebuilds while one of them has polled recently. HTTP threads write the
+# timestamp and the event loop reads it; one float store is atomic enough.
+SNAPSHOT_IDLE_SECONDS = 5.0
+last_snapshot_poll = 0.0
+
+
+def note_snapshot_poll():
+    global last_snapshot_poll
+    last_snapshot_poll = time.time()
+
+
+def _snapshot_demanded(now=None):
+    now = time.time() if now is None else now
+    return now - last_snapshot_poll <= SNAPSHOT_IDLE_SECONDS
+
+
 # Parsing the full snapshot on every /health probe cost ms (#759). The
 # refresh loop builds these scalars beside the JSON string, so a probe is a
 # dict lookup; a cold cache still reads the JSON cache exactly once.
@@ -19452,6 +19469,13 @@ def refresh_snapshot_json():
         _set_health_scalars(snap)
     except Exception:
         traceback.print_exc()
+
+
+def _refresh_snapshot_if_demanded(now=None):
+    if not _snapshot_demanded(now):
+        return False
+    refresh_snapshot_json()
+    return True
 
 
 async def dashboard_refresh_loop():
@@ -19488,7 +19512,7 @@ async def dashboard_refresh_loop():
             )
             if len(_dashboard_history) > _HISTORY_MAX_SAMPLES:
                 del _dashboard_history[0]
-        refresh_snapshot_json()
+        _refresh_snapshot_if_demanded(now)
 
 
 def _memory_mb():
@@ -20527,6 +20551,7 @@ def start_dashboard():
                 self.close_connection = True
             path = self.path.split("?")[0]
             if path == "/api/state":
+                note_snapshot_poll()
                 state = world_snapshot_json if world_snapshot_json is not None else "{}"
                 self._send(state.encode(), "application/json")
             elif path.startswith("/api/arena/"):
@@ -20554,6 +20579,7 @@ def start_dashboard():
                 # from the refresh loop's cached view, not a fresh parse of
                 # the whole snapshot; reading live `players` here also raced
                 # logins and failed probes under load (#224).
+                note_snapshot_poll()
                 body = json.dumps(
                     {
                         "status": "ok",
@@ -20627,6 +20653,7 @@ def start_dashboard():
                 else:
                     self._serve_activity_stream()
             elif path == "/metrics" and METRICS_ENABLED:
+                note_snapshot_poll()
                 self._send(
                     _metrics_text().encode(),
                     "text/plain; version=0.0.4; charset=utf-8",
