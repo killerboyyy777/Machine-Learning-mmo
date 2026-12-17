@@ -236,7 +236,7 @@ def flip_margin(iid, orders, exclude_seller=None, gathered=False):
 
 # Item ids the agent must never liquidate blindly (resolved once; rules
 # degrade gracefully to "no exception" if the catalog ever renames them).
-_HEALING_HERB_ID = srv.find_item_by_name(list(srv.ITEM_DEFS), "healing herb")
+_HEALING_HERB_ID = srv.find_item_by_name(srv.ITEM_DEFS, "healing herb")
 
 # Display names that must never be attacked (merchants, quest givers,
 # healers). Everything else in a room -- hostile static NPCs and unknown
@@ -571,7 +571,7 @@ def inventory_value(names, gathered_units=None):
     credits = _credit_counts(gathered_units)
     total = 0
     for n in names or []:
-        iid = srv.find_item_by_name(list(srv.ITEM_DEFS), n)
+        iid = srv.find_item_by_name(srv.ITEM_DEFS, n)
         if not iid:
             continue
         gathered = credits.get(iid, 0) > 0
@@ -821,9 +821,26 @@ AMMO_EFFECT_KINDS = ("none",) + tuple(
 )
 
 
+# Exact display-name and id hits in the server resolver's own priority order
+# (first item wins), so a known name answers without the linear scan. A hit is
+# validated against the live table below: a renamed or removed item falls back
+# to the server's resolver instead of answering from a stale map.
+_ITEM_EXACT = {}
+for _iid in srv.ITEM_DEFS:
+    _defn = srv.ITEM_DEFS.get(_iid, {})
+    _ITEM_EXACT.setdefault(_defn.get("name", _iid).lower(), _iid)
+    _ITEM_EXACT.setdefault(_iid.lower(), _iid)
+
+
 def _is_ammo_name(name):
     """Resolve through the server: AMMO_BONUS is the authoritative family."""
-    return srv.find_item_by_name(list(srv.ITEM_DEFS), name) in AMMO_IDS
+    frag = (name or "").lower()
+    iid = _ITEM_EXACT.get(frag)
+    if iid is not None:
+        defn = srv.ITEM_DEFS.get(iid, {})
+        if frag == defn.get("name", iid).lower() or frag == iid.lower():
+            return iid in AMMO_IDS
+    return srv.find_item_by_name(srv.ITEM_DEFS, name) in AMMO_IDS
 
 
 def pack_units(state):
@@ -1476,6 +1493,10 @@ class TextMMOEnv:
         self._last_formation_step = -(10**9)  # paid-formation cooldown cursor
         self._mask_cache = None  # refreshed by every _build_obs()
         self._inv_type_cache = {}  # ditto: item-type -> first display name
+        # Display name -> item id, resolved once. The item table is fixed for
+        # a running env (dynamic shard ids register on the server, not here),
+        # and the mask rebuild asks for the same names dozens of times.
+        self._item_ids = {}
         self._flip_table = []  # ditto: per-holding value/margin rows
         # Rooms traversed by the last reset()'s spawn walk, so a trainer can
         # tell setup apart from wherever the character wanders next (#417).
@@ -2549,7 +2570,7 @@ class TextMMOEnv:
         credits = _credit_counts(s.get("gathered_units"))
         rows = []
         for name in s.get("inv_names") or []:
-            iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+            iid = self._item_id(name)
             if not iid:
                 continue
             gathered = credits.get(iid, 0) > 0
@@ -2634,7 +2655,7 @@ class TextMMOEnv:
         if exclude_equipped and item_type in self._inv_type_cache:
             return self._inv_type_cache[item_type]
         for name in self._state["inv_names"] or []:
-            iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+            iid = self._item_id(name)
             if not iid:
                 continue
             if srv.ITEM_DEFS[iid].get("type") != item_type:
@@ -2652,6 +2673,20 @@ class TextMMOEnv:
 
     def _first_ground_item(self):
         return (self._state["item_names"] or [None])[0]
+
+    def _item_id(self, name):
+        """Resolve a display name to an item id, memoized for this env.
+
+        Same result as srv.find_item_by_name(srv.ITEM_DEFS, name); the memo
+        only skips repeating the linear scan.
+        """
+        key = name or ""
+        try:
+            return self._item_ids[key]
+        except KeyError:
+            iid = srv.find_item_by_name(srv.ITEM_DEFS, key)
+            self._item_ids[key] = iid
+            return iid
 
     def _refresh_mask_cache(self):
         """Rebuild the action mask from the current state: the one owner of
@@ -2780,7 +2815,7 @@ class TextMMOEnv:
             player_atk = 3 + srv.LEVEL_ATK_PER_LEVEL * (max(1, s.get("level", 1)) - 1)
             equipped = s.get("equipped")
             if equipped:
-                equipped_iid = srv.find_item_by_name(list(srv.ITEM_DEFS), equipped)
+                equipped_iid = self._item_id(equipped)
                 if equipped_iid:
                     player_atk += srv.ITEM_DEFS[equipped_iid].get("damage", 0)
             player_atk += int(s.get("buff_attack_amount", 0) or 0)
@@ -2936,7 +2971,7 @@ class TextMMOEnv:
                 return None
             if pack_full(s):
                 return None
-            arrow_iid = srv.find_item_by_name(list(srv.ITEM_DEFS), "arrow")
+            arrow_iid = self._item_id("arrow")
             arrow_name = srv.ITEM_DEFS.get(arrow_iid, {}).get("name", "arrow")
             return {"cmd": "buy", "item": arrow_name}
         if action == "sell":
@@ -2988,7 +3023,7 @@ class TextMMOEnv:
             # action when it can actually do something.
             have = {}
             for name in s.get("inv_names") or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             for rid in _GENERIC_CRAFT_RECIPES:
@@ -3006,7 +3041,7 @@ class TextMMOEnv:
             # a missing-mat step becomes a no-op like other gated actions.
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = getattr(
@@ -3023,7 +3058,7 @@ class TextMMOEnv:
             # world.json stays the single source of truth.
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("iron_plate", {}).get(
@@ -3037,8 +3072,7 @@ class TextMMOEnv:
             # the server's generic recipe system. Gate on ore so the agent
             # avoids guaranteed errors.
             if any(
-                srv.find_item_by_name(list(srv.ITEM_DEFS), name) == "iron_ore"
-                for name in (s["inv_names"] or [])
+                self._item_id(name) == "iron_ore" for name in (s["inv_names"] or [])
             ):
                 return {"cmd": "craft", "recipe": "arrows"}
             return None
@@ -3046,7 +3080,7 @@ class TextMMOEnv:
             # 1x Iron Ore + 1x Wolf Pelt -> 1 Sharpening Oil (tier 2, attack +2)
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("sharpening_oil", {}).get(
@@ -3059,7 +3093,7 @@ class TextMMOEnv:
             # 1x Iron Ore + 1x Mountain Berry + 1x Mountain Herb -> 1 Fortitude Tonic (tier 2, damage reduction +1)
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("fortitude_tonic", {}).get(
@@ -3072,7 +3106,7 @@ class TextMMOEnv:
             # 2x Iron Ore + 1x Serpent Scale -> 1 Greater Sharpening Oil (tier 3, attack +4)
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("greater_sharpening_oil", {}).get(
@@ -3085,7 +3119,7 @@ class TextMMOEnv:
             # 1x Troll Hide + 1x Iron Ore + 1x Ectoplasm -> 1 Ironhide Draught (tier 3, damage reduction +2)
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("ironhide_draught", {}).get(
@@ -3099,7 +3133,7 @@ class TextMMOEnv:
             # Blade (tier 4, fixed damage 13, never scaling).
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("wardens_blade", {}).get(
@@ -3112,7 +3146,7 @@ class TextMMOEnv:
             # 1x Iron Ore -> 1 Iron Arrow (+1 bow damage). Same gating pattern.
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("iron_arrows", {}).get("inputs", {"iron_ore": 1})
@@ -3123,7 +3157,7 @@ class TextMMOEnv:
             # 2x Iron Ore + 1x Serpent Scale + 1x Heron Feather -> Steel Arrow (+2).
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("steel_arrows", {}).get(
@@ -3136,7 +3170,7 @@ class TextMMOEnv:
             # 2x Serpent Scale + 2x Iron Ore + 1x Resin -> Serpentbrand (10 dmg).
             have = {}
             for name in s["inv_names"] or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     have[iid] = have.get(iid, 0) + 1
             need = srv.RECIPES.get("serpentbrand", {}).get(
@@ -3310,7 +3344,7 @@ class TextMMOEnv:
             if not others:
                 return None
             top = max(others, key=lambda o: o.get("price", 0))
-            iid = srv.find_item_by_name(list(srv.ITEM_DEFS), top.get("item", ""))
+            iid = self._item_id(top.get("item", ""))
             if not iid:
                 return None
             price = max(merchant_value(iid) + 1, top.get("price", 0) - 1)
@@ -3532,7 +3566,7 @@ class TextMMOEnv:
                 return None
             inv_ids = set()
             for name in s.get("inv_names") or []:
-                iid = srv.find_item_by_name(list(srv.ITEM_DEFS), name)
+                iid = self._item_id(name)
                 if iid:
                     inv_ids.add(iid)
             for iid, species in (
@@ -3618,7 +3652,7 @@ class TextMMOEnv:
         quest_ready = 1.0 if s.get("guard_charm_crafted") else 0.0
         inv_ids = set()
         for n in s["inv_names"] or []:
-            iid = srv.find_item_by_name(list(srv.ITEM_DEFS), n)
+            iid = self._item_id(n)
             if iid:
                 inv_ids.add(iid)
         quest_has_charm = 1.0 if QUEST_RESULT_ID in inv_ids else 0.0
@@ -3658,8 +3692,7 @@ class TextMMOEnv:
             },
         )
         held_bonus = [
-            ammo_bonus.get(srv.find_item_by_name(list(srv.ITEM_DEFS), n), -1)
-            for n in (s["inv_names"] or [])
+            ammo_bonus.get(self._item_id(n), -1) for n in (s["inv_names"] or [])
         ]
         held_bonus = [b for b in held_bonus if b >= 0]
         # cmd_attack picks from the whole pack; stats.inv stops at 20 names,
@@ -3676,7 +3709,7 @@ class TextMMOEnv:
             carried_ids = inv_ids
             arrows_held = len(held_bonus)
         arrows_norm = min(arrows_held, 20) / 20.0
-        equipped_id = srv.find_item_by_name(list(srv.ITEM_DEFS), s.get("equipped"))
+        equipped_id = self._item_id(s.get("equipped"))
         ammo_id = (
             srv.ITEM_DEFS.get(equipped_id, {}).get("ammo") if equipped_id else None
         )
