@@ -322,7 +322,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-firefox-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}-${{ hashFiles('.github/workflows/tests.yml') }}
+          key: playwright-firefox-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
       - name: Pin apt mirror to Azure
         run: |
           printf 'http://azure.archive.ubuntu.com/ubuntu/\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
