@@ -94,7 +94,7 @@ def flows_vector(vector):
 
 
 def add_vectors(left, right):
-    return [float(a) + float(b) for a, b in zip(left, right, strict=False)]
+    return [float(a) + float(b) for a, b in zip(left, right, strict=True)]
 
 
 def sparse_reward(achieved, desired, threshold=GOAL_THRESHOLD):
@@ -106,7 +106,7 @@ def sparse_reward(achieved, desired, threshold=GOAL_THRESHOLD):
     targeted = [float(d) for d in desired if float(d) > 0.0]
     if not targeted:
         return 0.0
-    for got, want in zip(achieved, desired, strict=False):
+    for got, want in zip(achieved, desired, strict=True):
         if float(want) > 0.0 and float(got) < threshold * float(want):
             return 0.0
     return 1.0
