@@ -11,6 +11,8 @@ import os
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+from .retention import KEEP_FINISHED, MAX_LINEAGE_BYTES
+
 BACKEND_ENV = "TEXTMMO_REGISTRY_BACKEND"
 REDIS_URL_ENV = "TEXTMMO_REDIS_URL"
 MEMORY_BACKENDS = ("", "memory", "inprocess", "in-process")
@@ -122,6 +124,14 @@ class RegistryBackend(ABC):
     @abstractmethod
     def prune_lineages(self):
         """Drop lineage records for ids no longer in the registry."""
+
+    def retain_finished(self, keep=KEEP_FINISHED, max_bytes=MAX_LINEAGE_BYTES):
+        """Prune finished-run history under the local registry root.
+
+        The default keeps everything: a backend that owns no local tree
+        has nothing to prune.
+        """
+        return None
 
     @abstractmethod
     def reset_state(self, mode="none"):

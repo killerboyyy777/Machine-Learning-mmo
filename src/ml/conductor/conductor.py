@@ -16,6 +16,7 @@ from .mixer import Mixer
 from .pbt import PBTManager
 from .reload import CheckpointWatcher, canonical_path
 from .registry_backend import RegistryBusy, create_registry_backend
+from .retention import RunLock, RunMarker, other_run_active
 from .supervisor import Supervisor
 
 
@@ -140,9 +141,14 @@ class Conductor:
         replay=None,
         seed=None,
         trace=None,
+        retention=None,
     ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        # Claimed before the registry reads: a second starter must already
+        # see this one while it loads (#2242).
+        self._run_marker = RunMarker(self.base_dir)
+        self._run_marker.claim()
         self.telemetry = telemetry
         self.structured_log = structured_log
         self._watcher = CheckpointWatcher(reload, interval=5.0) if reload else None
@@ -168,6 +174,20 @@ class Conductor:
         self._startup_done = 0
         self._resume_baseline = {}
         self._run_registry_startup()
+        # Retention must not touch a dir another conductor may still be
+        # writing: a marker names every live one, and the short-held lock
+        # keeps two starters from pruning at the same time (#2242).
+        self._retention = dict(retention or {})
+        # A no-resume start never loaded the rows, so it cannot tell live
+        # ids from orphans: leave the old tree for a later resume.
+        if not self._startup_registry_pending and self._resume_requested:
+            lock = RunLock(self.base_dir)
+            if lock.acquire():
+                try:
+                    if not other_run_active(self.base_dir, self._run_marker.path):
+                        self._retain_finished()
+                finally:
+                    lock.release()
         self.mixer = Mixer(self.registry, floors or ["town_square", "graveyard", "d1"])
         self.metrics = MetricsLogger(str(self.base_dir / "metrics.jsonl"))
         self.churn = ChurnManager(
@@ -285,6 +305,13 @@ class Conductor:
             for a in self.registry.snapshot()["agents"]
         }
         return True
+
+    def _retain_finished(self):
+        """Trim finished-run history under the held run lock (#2242)."""
+        try:
+            self.registry.retain_finished(**self._retention)
+        except Exception as e:  # noqa: BLE001 - cleanup must not block a run
+            print(f"[conductor] retention skipped: {e}")
 
     @property
     def _running(self):
@@ -915,6 +942,7 @@ class Conductor:
                     # must still finish (#1949, #1953).
                     pass
                 self.lifecycle.finish()
+                self.close()
         elapsed = time.time() - self._start_time
         # The registry may still be unreachable after teardown (#2162). Its
         # final read is evidence for the report, not part of the lifecycle.
@@ -1127,6 +1155,12 @@ class Conductor:
     def stop(self, reason="stop requested"):
         """Request shutdown; run()'s teardown records the end."""
         return self.lifecycle.stop(reason)
+
+    def close(self):
+        """Drop the base-dir run marker; safe to call twice."""
+        if self._run_marker is not None:
+            self._run_marker.release()
+            self._run_marker = None
 
     def pause(self):
         """Hold the run loop without tearing agents down.
