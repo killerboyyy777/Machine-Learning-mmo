@@ -238,6 +238,36 @@ def test_setup_python_restores_the_pip_cache():
     print("PIP_CACHE_OK")
 
 
+def test_concurrency_dedupes_push_and_pr_runs():
+    """An internal PR must not run the suite twice for one commit.
+
+    Push and pull_request runs of a branch share a concurrency group, so the
+    PR run cancels the earlier push run. Only a PR run may cancel: a push that
+    cancelled the PR run would leave required checks cancelled on the PR head.
+    """
+    ref = (
+        "${{ startsWith(github.ref, 'refs/tags/') && github.ref"
+        " || github.head_ref || github.ref_name }}"
+    )
+    expected = (
+        "${{ github.workflow }}-"
+        "${{ github.event.pull_request.head.repo.full_name || github.repository }}-"
+        + ref
+    )
+    for name in ("tests.yml", "docker.yml", "security.yml", "docs.yml"):
+        text = _active_lines(_workflow(name))
+        group = re.search(r"^  group: (.+)$", text, re.MULTILINE)
+        assert group, name
+        assert group.group(1) == expected, (name, group.group(1))
+        cancel = re.search(r"^  cancel-in-progress: (.+)$", text, re.MULTILINE)
+        assert cancel, name
+        assert cancel.group(1) == "${{ github.event_name == 'pull_request' }}", (
+            name,
+            "a push run must not cancel the PR run the merge gate waits on",
+        )
+    print("CONCURRENCY_DEDUPE_OK")
+
+
 def test_contributing_branch_prefixes_are_watched():
     """#2135: every branch prefix the guide recommends has push CI."""
     guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
@@ -1050,12 +1080,68 @@ def test_soak_gate_follows_agents():
     text = _workflow("soak.yml")
     assert re.search(r"^      min_agents:$", text, re.MULTILINE), "input missing"
     assert "--min-agents 40" not in text, "gate still hardcoded"
-    assert 'min="${{ inputs.min_agents }}"' in text, "input not read"
+    assert "AGENTS: ${{ inputs.agents || '50' }}" in text, "agents not in env"
+    assert "MIN_AGENTS: ${{ inputs.min_agents }}" in text, "min_agents not in env"
+    assert "DURATION: ${{ inputs.duration || '3600' }}" in text, "duration not in env"
+    # Inputs are shell data: interpolating them into the script text would run
+    # whatever a crafted dispatch value contains.
+    assert len(re.findall(r"\$\{\{ inputs\.", text)) == 3, "inputs outside env"
+    assert "github.event.inputs" not in text, "inputs reachable outside env"
+    assert "inputs[" not in text, "inputs reachable outside env"
+    outside_env = "\n".join(
+        line
+        for line in text.splitlines()
+        if not line.strip().startswith(("AGENTS:", "MIN_AGENTS:", "DURATION:"))
+    )
+    assert "${{ inputs." not in outside_env, "an input is interpolated outside env"
+    for check in (
+        'case "$AGENTS" in',
+        'case "$DURATION" in',
+        'case "$MIN_AGENTS" in',
+        "10#",
+    ):
+        assert check in text, check
     assert "agents * 4 / 5" in text, "proportional default missing"
     # #1894: the argument must be the computed value, not just some number.
     assert '--min-agents "$min"' in text, "gate is not the computed minimum"
     assert 'if [ "$min" -lt 1 ]; then min=1; fi' in text, "no positive floor"
     print("SOAK_GATE_OK")
+
+
+def test_playwright_cache_saves_only_on_master():
+    """A browser cache copy per branch is what filled the 10 GB Actions cap."""
+    jobs = _docs_jobs(_active_lines(_workflow("tests.yml")))
+    steps = jobs["node-harness"]["steps"]
+
+    def matching(action):
+        return [
+            step
+            for step in steps
+            if any(line.startswith("uses: actions/" + action + "@") for line in step)
+        ]
+
+    assert not matching("cache"), "combined cache action saves on every branch"
+    restore = matching("cache/restore")
+    save = matching("cache/save")
+    assert len(restore) == 1, len(restore)
+    assert len(save) == 1, len(save)
+    guard = " ".join(save[0])
+    assert "refs/heads/master" in guard, guard
+    assert "cache-hit" in guard, guard
+    print("PLAYWRIGHT_CACHE_OK")
+
+
+def test_workflows_declare_minimal_permissions():
+    """An unset permissions block grants the repository's default token."""
+    for name in WORKFLOWS:
+        assert re.search(r"^permissions:", _workflow(name), re.MULTILINE), (
+            name + " declares no permissions"
+        )
+    for name in ("tests.yml", "soak.yml"):
+        assert re.search(
+            r"^permissions:\n  contents: read$", _workflow(name), re.MULTILINE
+        ), (name + " does not narrow to contents: read")
+    print("PERMISSIONS_OK")
 
 
 def _automerge_gate(text):
@@ -1107,6 +1193,7 @@ def test_automerge_uses_a_public_repo_trigger():
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
+    test_concurrency_dedupes_push_and_pr_runs()
     test_setup_python_restores_the_pip_cache()
     test_contributing_branch_prefixes_are_watched()
     test_dependabot_ecosystems()
@@ -1119,6 +1206,8 @@ if __name__ == "__main__":
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
     test_soak_gate_follows_agents()
+    test_playwright_cache_saves_only_on_master()
+    test_workflows_declare_minimal_permissions()
     test_automerge_uses_a_public_repo_trigger()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
