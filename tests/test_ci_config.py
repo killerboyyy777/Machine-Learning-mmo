@@ -49,6 +49,7 @@ WORKFLOWS = (
     "label.yml",
     "automerge.yml",
     "docs.yml",
+    "windows.yml",
 )
 
 LYCHEE_PIN = "lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8"
@@ -1248,6 +1249,21 @@ def test_automerge_uses_a_public_repo_trigger():
     print("AUTOMERGE_TRIGGER_OK")
 
 
+def test_windows_subset_runs_the_platform_suites():
+    """Windows bundles ship, so the platform gets at least an advisory run."""
+    text = _workflow("windows.yml")
+    assert "runs-on: windows-latest" in text
+    for script in (
+        "test_server_unit.py",
+        "test_data_dir.py",
+        "test_durable_state.py",
+        "test_durable_matrix.py",
+        "test_escrow_persistence.py",
+    ):
+        assert f"python tests/{script}" in text, script
+    print("WINDOWS_SUBSET_OK")
+
+
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
@@ -1282,4 +1298,5 @@ if __name__ == "__main__":
     test_bundle_ships_license()
     test_required_checks_match_job_names()
     test_protection_script_resolves_ruleset()
+    test_windows_subset_runs_the_platform_suites()
     print("CI_CONFIG_OK")
