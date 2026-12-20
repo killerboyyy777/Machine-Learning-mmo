@@ -1,0 +1,325 @@
+{
+  "_comment": "The documented public surface. Regenerate with python tests/test_public_api.py --update, and only in a major release: see tests/test_public_api.py.",
+  "entries": {
+    "harness.bridge.BacklogError": {
+      "kind": "class",
+      "signature": "<no signature>"
+    },
+    "harness.bridge.BridgeError": {
+      "kind": "class",
+      "signature": "<no signature>"
+    },
+    "harness.bridge.ConnectionLost": {
+      "kind": "class",
+      "signature": "<no signature>"
+    },
+    "harness.bridge.GameBridge": {
+      "kind": "class",
+      "signature": "(url, name, token=None, *, connect_timeout=5.0, command_timeout=8.0, move_timeout=15.0)"
+    },
+    "harness.bridge.LoginError": {
+      "kind": "class",
+      "signature": "<no signature>"
+    },
+    "harness.mcp_stdio.McpServer": {
+      "kind": "class",
+      "signature": "(bridge, tools=None)"
+    },
+    "harness.mcp_stdio.RpcError": {
+      "kind": "class",
+      "signature": "(code, message, data=None)"
+    },
+    "ml.conductor.AgentEntry": {
+      "kind": "class",
+      "signature": "(agent_id, agent_type, branch, checkpoint_path, goal=None, character=None, parent_id=None)"
+    },
+    "ml.conductor.AgentTask": {
+      "kind": "class",
+      "signature": "(agent_id, env, policy_fn, max_steps=2000, step_timeout=None, policy_timeout=None, policy_executor=None, learn_hook=None, reward_hook=None, transcript_writer=None, episode_offset=0, step_offset=0, telemetry=None, fault_policy_fn=None)"
+    },
+    "ml.conductor.ChurnManager": {
+      "kind": "class",
+      "signature": "(registry, arrivals_per_minute=2.0, mean_lifetime_episodes=100, top_up_per_tick=1, replay=None, seed=None, trace=None)"
+    },
+    "ml.conductor.Conductor": {
+      "kind": "class",
+      "signature": "(base_dir, max_agents=50, arrivals_per_minute=2.0, mean_lifetime_episodes=100, floors=None, pbt=None, runner=None, runners=None, url='ws://localhost:8765', resume=True, reset='none', transcript_dir=None, telemetry=None, reload=None, structured_log=None, registry_backend=None, replay=None, seed=None, trace=None, retention=None)"
+    },
+    "ml.conductor.MetricsLogger": {
+      "kind": "class",
+      "signature": "(path, buffer_size=50, flush_every=60.0, rotate_mb=50, keep_files=5)"
+    },
+    "ml.conductor.Mixer": {
+      "kind": "class",
+      "signature": "(registry, floor_ids, min_per_floor=1, max_per_floor=10)"
+    },
+    "ml.conductor.PBTManager": {
+      "kind": "class",
+      "signature": "(registry, metrics=None, exploit_frac=0.2, min_episodes=10, min_delta=0.01, perturb=(0.8, 1.2), mutate_keys=None, bounds=None, session_id=None)"
+    },
+    "ml.conductor.Registry": {
+      "kind": "class",
+      "signature": "(base_dir, max_agents=50, allow_external_checkpoints=False)"
+    },
+    "ml.conductor.Supervisor": {
+      "kind": "class",
+      "signature": "(registry, max_concurrent=50, mixer=None, floor_fn=None, step_timeout=None, policy_timeout=None, metrics=None, episode_hook=None, transcript_dir=None, structured_log=None, lifecycle=None)"
+    },
+    "ml.conductor.geometric_lifetime": {
+      "kind": "callable",
+      "signature": "(mean_episodes, rng=None)"
+    },
+    "ml.conductor.poisson_interval": {
+      "kind": "callable",
+      "signature": "(rate_per_minute, rng=None)"
+    },
+    "ml.conductor.wave_startup": {
+      "kind": "callable",
+      "signature": "(count, wave_size, wave_delay_seconds, rng=None)"
+    },
+    "ml.ml_client.LinearQAgent": {
+      "kind": "class",
+      "signature": "(obs_size, n_actions, alpha=0.05, gamma=0.9)"
+    },
+    "ml.ml_env.TextMMOEnv": {
+      "kind": "class",
+      "signature": "(name, url='ws://localhost:8765', step_delay=0.15, max_steps=None, reward_mode='score', curriculum_stage=3, curriculum_auto=False, connect_timeout=10.0, close_timeout=5.0, connect_retries=3, goal=None, spawn_room=None, reward_formula=None, reward_fn=None, telemetry=None)"
+    },
+    "ml.ml_env.flatten_obs": {
+      "kind": "callable",
+      "signature": "(obs)"
+    },
+    "ml.ml_env.goal_reward": {
+      "kind": "callable",
+      "signature": "(vector, goal)"
+    },
+    "ml.ml_env.mutate_goal": {
+      "kind": "callable",
+      "signature": "(goal, scale=0.2, rng=None)"
+    },
+    "ml.ml_env.reward_vector": {
+      "kind": "callable",
+      "signature": "(score_gain=0.0, xp_gain=0.0, gold_delta=0.0, inv_delta=0.0, social=0.0, quest=0.0, novelty=0.0)"
+    },
+    "ml.ml_env.sample_goal": {
+      "kind": "callable",
+      "signature": "(rng=None)"
+    },
+    "ml.modes.BaseMode": {
+      "kind": "class",
+      "signature": "(**config)"
+    },
+    "ml.modes.MODE_API_VERSION": {
+      "kind": "constant",
+      "type": "int"
+    },
+    "ml.modes.ModeContext": {
+      "kind": "class",
+      "signature": "(world: collections.abc.Mapping = <factory>, mode_state: dict = <factory>, config: dict = <factory>) -> None"
+    },
+    "ml.modes.available": {
+      "kind": "callable",
+      "signature": "()"
+    },
+    "ml.modes.config_for": {
+      "kind": "callable",
+      "signature": "(name)"
+    },
+    "ml.modes.get": {
+      "kind": "callable",
+      "signature": "(name)"
+    },
+    "ml.modes.instantiate": {
+      "kind": "callable",
+      "signature": "(name, **config)"
+    },
+    "ml.modes.isolate": {
+      "kind": "callable",
+      "signature": "(store, name)"
+    },
+    "ml.modes.load_config": {
+      "kind": "callable",
+      "signature": "(path)"
+    },
+    "ml.modes.register": {
+      "kind": "callable",
+      "signature": "(mode_cls)"
+    },
+    "ml.modes.select": {
+      "kind": "callable",
+      "signature": "(name=None, config=None)"
+    },
+    "ml.plugins.AgentPlugin": {
+      "kind": "class",
+      "signature": "(**config)"
+    },
+    "ml.plugins.KNOWN_AGENT_TYPES": {
+      "kind": "constant",
+      "type": "tuple"
+    },
+    "ml.plugins.PLUGIN_API_VERSION": {
+      "kind": "constant",
+      "type": "int"
+    },
+    "ml.plugins.REGISTRY": {
+      "kind": "constant",
+      "type": "dict"
+    },
+    "ml.plugins.discover": {
+      "kind": "callable",
+      "signature": "(plugin_dir=None)"
+    },
+    "ml.plugins.get": {
+      "kind": "callable",
+      "signature": "(name)"
+    },
+    "ml.plugins.instantiate": {
+      "kind": "callable",
+      "signature": "(name, **config)"
+    },
+    "ml.plugins.load_plugins": {
+      "kind": "callable",
+      "signature": "(plugin_dir=None)"
+    },
+    "ml.plugins.manifest_problems": {
+      "kind": "callable",
+      "signature": "(plugin_cls)"
+    },
+    "ml.plugins.parse_slot": {
+      "kind": "callable",
+      "signature": "(spec)"
+    },
+    "ml.plugins.register": {
+      "kind": "callable",
+      "signature": "(plugin_cls)"
+    },
+    "ml.replay.load_transcript": {
+      "kind": "callable",
+      "signature": "(path, agent_id=None, episode=None, incarnation=None)"
+    },
+    "ml.replay.play": {
+      "kind": "callable",
+      "signature": "(steps, realtime=True, sleep=<built-in function sleep>, on_step=None)"
+    },
+    "ml.replay.replay_artifact": {
+      "kind": "callable",
+      "signature": "(steps, source=None)"
+    },
+    "ml.reward_dsl.RewardFormula": {
+      "kind": "class",
+      "signature": "(text, tree, signals_used)"
+    },
+    "ml.reward_dsl.RewardFormulaError": {
+      "kind": "class",
+      "signature": "(formula, position, message)"
+    },
+    "ml.reward_dsl.compile_formula": {
+      "kind": "callable",
+      "signature": "(text)"
+    },
+    "ml.reward_dsl.evaluate": {
+      "kind": "callable",
+      "signature": "(formula, signals)"
+    },
+    "ml.reward_dsl.reference": {
+      "kind": "callable",
+      "signature": "()"
+    },
+    "ml.runlog.Run": {
+      "kind": "class",
+      "signature": "(root, manifest)"
+    },
+    "ml.runlog.list_runs": {
+      "kind": "callable",
+      "signature": "(root=None)"
+    },
+    "ml.runlog.read_run": {
+      "kind": "callable",
+      "signature": "(root, run_id)"
+    },
+    "ml.runlog.start_run": {
+      "kind": "callable",
+      "signature": "(kind, root=None, label='', seed=None, hparams=None, session_id=None, **fields)"
+    },
+    "ml.structured_log.StructuredLog": {
+      "kind": "class",
+      "signature": "(path)"
+    },
+    "ml.telemetry.Telemetry": {
+      "kind": "class",
+      "signature": "(enabled, path=None)"
+    },
+    "ml.transcript.TranscriptWriter": {
+      "kind": "class",
+      "signature": "(path, incarnation=None, started=None)"
+    },
+    "ml.versioning.checkpoint_version": {
+      "kind": "callable",
+      "signature": "(obs_size, n_actions, root=None)"
+    },
+    "torch_agents.distributed.DistributedConfig": {
+      "kind": "class",
+      "signature": "(enabled: bool = False, rank: int = 0, world_size: int = 1, local_rank: int = 0, backend: str = 'gloo') -> None"
+    },
+    "torch_agents.distributed.DistributedContext": {
+      "kind": "class",
+      "signature": "(config, process_group=None)"
+    },
+    "torch_agents.distributed.build_context": {
+      "kind": "callable",
+      "signature": "(config=None, process_group=None)"
+    },
+    "torch_agents.dqn_agent.DQN": {
+      "kind": "class",
+      "signature": "(obs_size: int, n_actions: int, hidden: int = 128)"
+    },
+    "torch_agents.dqn_agent.TorchDQNAgent": {
+      "kind": "class",
+      "signature": "(name: str = 'TorchBot', url: str = 'ws://localhost:8765', hidden: int = 128, alpha: float = 0.001, gamma: float = 0.99, epsilon_start: float = 1.0, epsilon_end: float = 0.05, epsilon_decay_steps: int = 50000, replay_size: int = 10000, batch_size: int = 32, aux_lambda: float = 0.3, market_lambda: float = 0.1, quest_lambda: float = 0.3, intrinsic_lambda: float = 0.1, intrinsic_accept: float = 0.1, intrinsic_progress: float = 0.2, rnd_lambda: float = 0.1, rnd_lambda_min: float = 0.1, rnd_decay_steps: int = 100000, rnd_hidden: int = 128, rnd_dim: int = 32, rnd_lr: float = 0.001, rnd_ema: float = 0.01, td_norm: bool = False, td_clip: float = 5.0, noop_penalty: float = 0.0, spawn_room: str | None = None, her: bool = False, her_social: bool = False, goal=None, device: str | None = None, weights: str | None = None, best_weights: str | None = None)"
+    },
+    "torch_agents.eval.evaluate": {
+      "kind": "callable",
+      "signature": "(checkpoint, policy, url, seeds, steps, reward_mode, tag='', reward_formula=None, run_id=None, her=False)"
+    },
+    "tui.DEFAULT_TAB": {
+      "kind": "constant",
+      "type": "str"
+    },
+    "tui.SnapshotClient": {
+      "kind": "class",
+      "signature": "(host='127.0.0.1', port=8766, timeout=5.0)"
+    },
+    "tui.SnapshotError": {
+      "kind": "class",
+      "signature": "<no signature>"
+    },
+    "tui.SnapshotPoller": {
+      "kind": "class",
+      "signature": "(client=None, interval=2.0)"
+    },
+    "tui.TABS": {
+      "kind": "constant",
+      "type": "tuple"
+    },
+    "tui.TAB_IDS": {
+      "kind": "constant",
+      "type": "tuple"
+    },
+    "tui.TAB_LABELS": {
+      "kind": "constant",
+      "type": "dict"
+    },
+    "tui.label_for": {
+      "kind": "callable",
+      "signature": "(tab)"
+    },
+    "tui.next_tab": {
+      "kind": "callable",
+      "signature": "(tab)"
+    },
+    "tui.prev_tab": {
+      "kind": "callable",
+      "signature": "(tab)"
+    }
+  }
+}
