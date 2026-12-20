@@ -57,8 +57,9 @@ class Stub:
         self.calls.append(("error", code))
 
 
-def call_get(path):
+def call_get(path, headers=None):
     stub = Stub(path)
+    stub.headers = headers or {}
     handler_method("do_GET")(stub)
     assert len(stub.calls) == 1, stub.calls
     return stub.calls[0]
@@ -134,6 +135,70 @@ def routed_operations():
     return pairs
 
 
+def test_whoami_route():
+    kind, body, status = call_get("/api/whoami")
+    assert kind == "json" and status == 200, (kind, status)
+    client = body["client"]
+    assert client["peer"] == "127.0.0.1", client
+    assert client["loopback"] is True and client["writes_allowed"] is True, client
+    assert client["host"] == "" and client["user_agent"] == "", client
+    assert body["server"]["protocol_version"] == srv.PROTOCOL_VERSION
+    assert body["server"]["ws_port"] == srv.PORT
+    assert body["server"]["http_port"] == srv.HTTP_PORT
+    assert isinstance(body["server"]["uptime_s"], int)
+    session = body["session"]
+    assert session["connections"] == len(srv.players), session
+    assert session["peer_activity_streams"] == 0, session
+    assert body["limits"] == srv._limits_payload()["settings"]
+    assert json.dumps(body)
+    print("WHOAMI_ROUTE_OK")
+
+
+def test_whoami_identity_and_bounds():
+    kind, body, status = call_get(
+        "/api/whoami",
+        {"Host": "127.0.0.1:8766", "User-Agent": "probe"},
+    )
+    assert body["client"]["host"] == "127.0.0.1:8766", body["client"]
+    assert body["client"]["user_agent"] == "probe", body["client"]
+    # A remote peer is identified as such and may not write.
+    remote = srv._whoami_payload("10.0.0.5", "h" * 500, "u" * 500)
+    assert remote["client"]["loopback"] is False, remote["client"]
+    assert remote["client"]["writes_allowed"] is False, remote["client"]
+    assert len(remote["client"]["host"]) == 200, remote["client"]
+    assert len(remote["client"]["user_agent"]) == 200, remote["client"]
+    print("WHOAMI_IDENTITY_OK")
+
+
+def test_limits_route():
+    kind, body, status = call_get("/api/limits")
+    assert kind == "json" and status == 200, (kind, status)
+    assert set(body) == {"settings", "usage"}, body.keys()
+    settings = body["settings"]
+    assert settings["max_connections"] == srv.MAX_TOTAL_CONNECTIONS
+    assert settings["max_peer_connections"] == srv.MAX_PEER_CONNECTIONS
+    assert settings["max_room_players"] == srv.MAX_PLAYERS_PER_ROOM
+    assert settings["http_body_max"] == {
+        "config": srv._CONFIG_BODY_MAX,
+        "train": srv._TRAIN_BODY_MAX,
+        "agents": srv._AGENT_BODY_MAX,
+    }
+    stream = settings["activity_stream"]
+    assert stream["max_subscribers"] == srv.ACTIVITY_STREAM_MAX_SUBSCRIBERS
+    assert stream["max_per_client"] == srv.ACTIVITY_STREAM_MAX_PER_CLIENT
+    assert stream["max_seconds"] == srv.ACTIVITY_STREAM_MAX_SECONDS
+    assert settings["gm_command_cooldown_s"] == srv.GM_CMD_COOLDOWN_SECONDS
+    usage = body["usage"]
+    assert usage["connections"] == len(srv.players), usage
+    assert usage["activity_subscribers"] == len(srv.activity_subscribers), usage
+    assert usage["gm_streams"] == len(srv.GM_STREAMS), usage
+    assert usage["busiest_peer_connections"] >= 0, usage
+    # Counts only: no peer address or player name in the usage block.
+    text = json.dumps(usage)
+    assert "127.0.0.1" not in text, text
+    print("LIMITS_ROUTE_OK")
+
+
 def test_openapi_covers_routes():
     kind, doc, status = call_get("/api/openapi.json")
     assert kind == "json" and status == 200, (kind, status)
@@ -156,5 +221,8 @@ def test_openapi_covers_routes():
 if __name__ == "__main__":
     test_catalog_route()
     test_catalog_is_a_copy()
+    test_whoami_route()
+    test_whoami_identity_and_bounds()
+    test_limits_route()
     test_openapi_covers_routes()
     print("ALL_CATALOG_OPENAPI_OK")

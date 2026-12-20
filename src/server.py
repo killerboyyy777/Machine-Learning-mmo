@@ -19789,6 +19789,88 @@ def _market_metadata():
     }
 
 
+def _limit_settings():
+    """The caps and quotas this server runs with, as numbers (#2296)."""
+    return {
+        "max_connections": MAX_TOTAL_CONNECTIONS,
+        "max_peer_connections": MAX_PEER_CONNECTIONS,
+        "max_room_players": MAX_PLAYERS_PER_ROOM,
+        "outbound_queue": OUTBOUND_QUEUE_MAX,
+        "http_body_max": {
+            "config": _CONFIG_BODY_MAX,
+            "train": _TRAIN_BODY_MAX,
+            "agents": _AGENT_BODY_MAX,
+        },
+        "activity_stream": {
+            "size": ACTIVITY_STREAM_SIZE,
+            "max_subscribers": ACTIVITY_STREAM_MAX_SUBSCRIBERS,
+            "max_per_client": ACTIVITY_STREAM_MAX_PER_CLIENT,
+            "max_seconds": ACTIVITY_STREAM_MAX_SECONDS,
+        },
+        "gm_command_cooldown_s": GM_CMD_COOLDOWN_SECONDS,
+    }
+
+
+def _limits_payload():
+    """Read-only limits plus current usage (#2296).
+
+    Counts only: the dashboard can be exposed off-box, so no peer address
+    or player name leaves through this route.
+    """
+    with _activity_subscribers_lock:
+        subscribers = len(activity_subscribers)
+        activity_peers = len(_activity_peer_counts)
+    # dict() is one C-level copy: iterating the live table could see the
+    # connection handler add or drop a peer mid-read.
+    peer_counts = dict(_peer_connections)
+    return {
+        "settings": _limit_settings(),
+        "usage": {
+            "connections": len(players),
+            "connected_peers": len(peer_counts),
+            "busiest_peer_connections": max(peer_counts.values(), default=0),
+            "activity_subscribers": subscribers,
+            "activity_peers": activity_peers,
+            "gm_streams": len(GM_STREAMS),
+        },
+    }
+
+
+def _whoami_payload(peer, host, user_agent):
+    """What this client is to the server: identity, session and limits.
+
+    Read-only and bounded: Host and User-Agent are client input, so they
+    are truncated before they are echoed back (#2295).
+    """
+    loopback = _loopback_peer(peer)
+    with _activity_subscribers_lock:
+        peer_streams = _activity_peer_counts.get(peer, 0)
+    peer_connections = dict(_peer_connections).get(peer, 0)
+    return {
+        "client": {
+            "peer": peer,
+            "loopback": loopback,
+            "writes_allowed": loopback,
+            "host": str(host or "")[:200],
+            "user_agent": str(user_agent or "")[:200],
+        },
+        "server": {
+            "protocol_version": PROTOCOL_VERSION,
+            "ws_port": PORT,
+            "gm_port": GM_PORT,
+            "http_port": HTTP_PORT,
+            "uptime_s": int(time.time() - START_TIME),
+            "start_ts": START_TIME,
+        },
+        "session": {
+            "connections": len(players),
+            "peer_connections": peer_connections,
+            "peer_activity_streams": peer_streams,
+        },
+        "limits": _limit_settings(),
+    }
+
+
 def _catalog_payload():
     """Read-only catalog export: items, recipes, quests and market terms.
 
@@ -20089,6 +20171,18 @@ def _openapi_payload():
             "/api/catalog": {
                 "get": {
                     "summary": "Items, recipes, quests and market terms",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/whoami": {
+                "get": {
+                    "summary": "This client's identity, session and limits",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/limits": {
+                "get": {
+                    "summary": "Limit settings and current usage",
                     "responses": json_ok(),
                 }
             },
@@ -21625,6 +21719,18 @@ def start_dashboard():
             elif path == "/api/openapi.json":
                 # Machine-readable shape of this HTTP surface (#2297).
                 self._send_json(_openapi_payload())
+            elif path == "/api/whoami":
+                # Read-only: what the server sees this client as (#2295).
+                self._send_json(
+                    _whoami_payload(
+                        self.client_address[0] if self.client_address else "",
+                        self.headers.get("Host"),
+                        self.headers.get("User-Agent"),
+                    )
+                )
+            elif path == "/api/limits":
+                # Read-only settings and usage, counts only (#2296).
+                self._send_json(_limits_payload())
             elif path == "/api/activity/stream":
                 peer = self.client_address[0] if self.client_address else ""
                 origin = self.headers.get("Origin")
