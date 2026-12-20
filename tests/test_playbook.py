@@ -5,6 +5,7 @@ No server is started: the command table is imported, not dispatched.
 """
 
 import os
+import re
 import sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,6 +62,25 @@ def test_named_commands_exist():
     print("PLAYBOOK_COMMANDS_OK")
 
 
+def test_prose_commands_exist():
+    # Every backticked command in the prose, including sub-action forms like
+    # `quest accept`, names a real player command (#2291).
+    text = read_playbook()
+    named = []
+    for token in re.findall(r"`([^`]+)`", text):
+        parts = token.strip().split()
+        if not parts:
+            continue
+        word = parts[0]
+        named.append(word)
+        spec = srv.COMMANDS.get(word)
+        assert spec is not None, f"playbook names unknown command {word!r}"
+        assert spec.game is not None, f"playbook names non-player command {word!r}"
+        assert not word.startswith("gm_"), f"playbook names GM command {word!r}"
+    assert "quest" in named and "market_expand" in named, named
+    print("PLAYBOOK_PROSE_COMMANDS_OK")
+
+
 def test_no_protocol_claims():
     # Internal-only names would mean the playbook reads like source, not play.
     text = read_playbook()
@@ -72,5 +92,6 @@ def test_no_protocol_claims():
 if __name__ == "__main__":
     test_ascii_and_sections()
     test_named_commands_exist()
+    test_prose_commands_exist()
     test_no_protocol_claims()
     print("ALL_PLAYBOOK_OK")
