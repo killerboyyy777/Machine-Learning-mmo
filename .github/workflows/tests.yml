@@ -86,6 +86,7 @@ jobs:
       - run: python tests/test_dashboard.py
       - run: python tests/test_dashboard_exposure.py
       - run: python tests/test_playbook.py
+      - run: python tests/test_catalog_openapi.py
       - run: python tests/test_connection_limits.py
       - run: python tests/test_server_audit_hardening.py
       - run: python tests/test_dash_browser_smoke.py
