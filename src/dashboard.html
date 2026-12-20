@@ -339,6 +339,19 @@
       </div>
     </div>
   </div>
+  <div class="panel">
+    <h2>Combat log <span class="legend">read-only | recent deaths, newest first | time is seconds since server start</span></h2>
+    <div class="statrow">
+      <div class="stat"><div class="v" id="cb-playerDmg">-</div><div class="l">player damage dealt</div></div>
+      <div class="stat"><div class="v" id="cb-compDmg">-</div><div class="l">companion damage dealt</div></div>
+    </div>
+    <div class="tscroll"><table>
+      <thead><tr><th>#</th><th>at</th><th>player</th><th>lv</th><th>room</th>
+             <th>killer</th><th>hit</th><th>hp before</th></tr></thead>
+      <tbody id="deathLog"></tbody>
+    </table></div>
+    <p class="empty" id="noDeaths" style="display:none">No deaths recorded.</p>
+  </div>
 </div>
 
 <div id="view-market" class="tabview" role="tabpanel" aria-labelledby="tab-market">
@@ -348,6 +361,18 @@
       <div class="stat"><div class="v" id="m-treasury">-</div><div class="l">GM treasury</div></div>
       <div class="stat"><div class="v" id="m-lifetime">-</div><div class="l">tax collected (lifetime)</div></div>
       <div class="stat"><div class="v" id="m-trades">-</div><div class="l">completed trades</div></div>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Market terms <span class="legend">read-only | what a sale costs</span></h2>
+    <div class="statrow">
+      <div class="stat"><div class="v" id="mt-tax">-</div><div class="l">sale tax</div></div>
+      <div class="stat"><div class="v" id="mt-taxmin">-</div><div class="l">minimum tax</div></div>
+      <div class="stat"><div class="v" id="mt-taxeff">-</div><div class="l">realized tax</div></div>
+      <div class="stat"><div class="v" id="mt-reserve">-</div><div class="l">treasury reserve</div></div>
+      <div class="stat"><div class="v" id="mt-orders">-</div><div class="l">open asks</div></div>
+      <div class="stat"><div class="v" id="mt-bids">-</div><div class="l">open bids</div></div>
+      <div class="stat"><div class="v" id="mt-fills">-</div><div class="l">recorded fills</div></div>
     </div>
   </div>
   <div class="panel">
@@ -1753,6 +1778,41 @@ function median(xs) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
+// Read-only market terms (#2293): the charges a sale pays, from the same
+// snapshot fields the handlers report. No controls, no writes.
+function renderMarketTerms(market) {
+  const m = market || {};
+  const pct = v => (typeof v === "number" && isFinite(v))
+    ? (v * 100).toFixed(1).replace(/\.0$/, "") + "%" : "-";
+  $("mt-tax").textContent = pct(m.tax_rate);
+  $("mt-taxmin").textContent = m.tax_min == null ? "-" : m.tax_min + "g";
+  $("mt-taxeff").textContent = typeof m.tax_effective_pct === "number"
+    ? m.tax_effective_pct.toFixed(1) + "%" : "-";
+  $("mt-reserve").textContent = m.reserve == null ? "-" : m.reserve + "g";
+  $("mt-orders").textContent = (m.orders || []).length;
+  $("mt-bids").textContent = (m.bids || []).length;
+  $("mt-fills").textContent = (m.history || []).length;
+}
+
+// Read-only combat log (#2294): the bounded death log the server already
+// publishes, newest first, plus lifetime damage totals. The shown rows are
+// capped so a long-lived server does not repaint hundreds every tick.
+const DEATH_LOG_SHOWN = 50;
+function renderCombatLog(s) {
+  const c = (s || {}).combat || {};
+  $("cb-playerDmg").textContent = c.player_damage ?? 0;
+  $("cb-compDmg").textContent = c.companion_damage ?? 0;
+  const rows = ((s || {}).death_log || []).slice(-DEATH_LOG_SHOWN).reverse();
+  setHTML("deathLog", rows.map(d => {
+    const seq = String(d.id || "").split(":").pop();
+    return `<tr><td>${esc(seq)}</td><td>${esc(Math.round(d.t ?? 0))}s</td>` +
+      `<td>${esc(d.player)}</td><td>${esc(d.level ?? "-")}</td>` +
+      `<td>${esc(d.room)}</td><td>${esc(d.killer ?? "-")}</td>` +
+      `<td>${esc(d.dmg ?? "-")}</td><td>${esc(d.hp_before ?? "-")}</td></tr>`;
+  }).join(""));
+  $("noDeaths").style.display = rows.length ? "none" : "";
+}
+
 let steamItem = null;
 let steamItemKey = "";
 // Per-item market view (owner steam-market spec, adapted not copied):
@@ -2881,9 +2941,11 @@ const TAB_SECTIONS = {
     ["performance", s => renderPerf(s.players || [])],
     ["scores", s => renderScores(s.scores || [])],
     ["character tracker", s => renderTracker(s.players || [])],
+    ["combat log", s => renderCombatLog(s)],
   ],
   market: [
     ["market", s => renderMarket(s.market || {orders: [], history: []})],
+    ["market terms", s => renderMarketTerms(s.market || {})],
     ["bank", s => renderBank(s.bank || {})],
     ["steam", s => renderSteam(s.market || {orders: [], history: []})],
   ],

@@ -108,9 +108,17 @@ const live = {
   server: { players_online: 2, connections: 3, uptime: 99, gm_port: 8767, ws_port: 8765,
     start_ts: 1700000000 },
   market: { treasury: 100.5, collected_lifetime: 7, trade_count: 1, tax_rate: 0.1, tax_min: 1,
+    tax_effective_pct: 21.9, reserve: 500,
     orders: [{ id: 1, item: "Healing Herb", price: 9, seller: "A", ts: 1 },
       { id: 2, item: "Healing Herb", price: 12, seller: "B", ts: 2 }],
     history: [{ time: "t", buyer: "B", seller: "A", item: "Healing Herb", price: 9, tax: 1, payout: 8 }] },
+  combat: { player_damage: 123, companion_damage: 45 },
+  death_log: [
+    { id: "1:1", t: 12.5, player: "Older", level: 2, room: "forest_edge",
+      killer: "Wolf", killer_room: "forest_edge", dmg: 4, hp_before: 5 },
+    { id: "1:2", t: 30, player: "Newest <b>", level: 3, room: "town_square",
+      killer: null, killer_room: "town_square", dmg: 0, hp_before: 10 },
+  ],
   rooms: [{ id: "town_square", name: "Town Square", shelter: false,
     exits: [{ dir: "north", to: "x", to_name: "X" }],
     players: [{ name: "A", level: 2 }], npcs: [{ name: "N", alive: true, hp: 3, max_hp: 5 }],
@@ -331,6 +339,34 @@ for (const emptyArg of ["null", "{}"]) {
       els["noLineageDepth"].style.display !== "" ||
       els["noLineageParents"].style.display !== "") {
     failed++; console.error("FAIL missing-data lineage: " + emptyArg);
+  }
+}
+
+// Combat log (#2294): newest first, escaped names, and a missing killer is a
+// dash instead of a throw. Damage totals come from the combat block.
+vm.runInContext("renderCombatLog", sandbox)(live);
+const deathHtml = els["deathLog"]._html;
+if (!deathHtml.includes("Newest &lt;b&gt;") || deathHtml.includes("<b>")) {
+  failed++; console.error("FAIL death log escaping: " + deathHtml);
+}
+if (deathHtml.indexOf("Newest") > deathHtml.indexOf("Older")) {
+  failed++; console.error("FAIL death log not newest-first: " + deathHtml);
+}
+if (els["cb-playerDmg"]._text !== "123" || els["cb-compDmg"]._text !== "45") {
+  failed++; console.error("FAIL combat totals: " + els["cb-playerDmg"]._text +
+    "/" + els["cb-compDmg"]._text);
+}
+vm.runInContext("renderCombatLog", sandbox)({});
+if (els["noDeaths"].style.display !== "") {
+  failed++; console.error("FAIL empty combat log did not show its empty state");
+}
+// Market terms (#2293): percent readout and counts from the snapshot.
+vm.runInContext("renderMarketTerms", sandbox)(live.market);
+for (const [id, want] of [["mt-tax", "10%"], ["mt-taxmin", "1g"],
+  ["mt-taxeff", "21.9%"], ["mt-reserve", "500g"], ["mt-orders", "2"],
+  ["mt-bids", "0"], ["mt-fills", "1"]]) {
+  if (els[id]._text !== want) {
+    failed++; console.error(`FAIL market terms ${id}=${els[id]._text} want ${want}`);
   }
 }
 
