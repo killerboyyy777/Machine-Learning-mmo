@@ -81,8 +81,22 @@ need(
         "trade_count",
         "orders",
         "history",
+        "rules",
     },
     "market",
+)
+need(
+    s["market"]["rules"],
+    {
+        "order_ttl_s",
+        "time_skew_s",
+        "slots_base",
+        "slot_price_base",
+        "slots_max",
+        "price_max",
+        "history_size",
+    },
+    "market.rules",
 )
 for o in s["market"]["orders"]:
     need(o, {"id", "seller", "item", "price", "ts"}, "order")

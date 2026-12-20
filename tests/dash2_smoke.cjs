@@ -109,6 +109,8 @@ const live = {
     start_ts: 1700000000 },
   market: { treasury: 100.5, collected_lifetime: 7, trade_count: 1, tax_rate: 0.1, tax_min: 1,
     tax_effective_pct: 21.9, reserve: 500,
+    rules: { order_ttl_s: 86400, time_skew_s: 300, slots_base: 3, slot_price_base: 50,
+      slots_max: 64, price_max: 1000000000000, history_size: 50 },
     orders: [{ id: 1, item: "Healing Herb", price: 9, seller: "A", ts: 1 },
       { id: 2, item: "Healing Herb", price: 12, seller: "B", ts: 2 }],
     history: [{ time: "t", buyer: "B", seller: "A", item: "Healing Herb", price: 9, tax: 1, payout: 8 }] },
@@ -364,10 +366,18 @@ if (els["noDeaths"].style.display !== "") {
 vm.runInContext("renderMarketTerms", sandbox)(live.market);
 for (const [id, want] of [["mt-tax", "10%"], ["mt-taxmin", "1g"],
   ["mt-taxeff", "21.9%"], ["mt-reserve", "500g"], ["mt-orders", "2"],
-  ["mt-bids", "0"], ["mt-fills", "1"]]) {
+  ["mt-bids", "0"], ["mt-fills", "1"], ["mt-ttl", "24h"], ["mt-slots", "3"],
+  ["mt-slotprice", "50g"], ["mt-slotsmax", "64"],
+  ["mt-cap", "1,000,000,000,000g"], ["mt-hist", "50"]]) {
   if (els[id]._text !== want) {
     failed++; console.error(`FAIL market terms ${id}=${els[id]._text} want ${want}`);
   }
+}
+// A market block from an older server has no rules: the panel shows dashes,
+// never undefined or a throw.
+vm.runInContext("renderMarketTerms", sandbox)({});
+if (els["mt-ttl"]._text !== "-" || els["mt-slots"]._text !== "-") {
+  failed++; console.error("FAIL missing market rules: " + els["mt-ttl"]._text);
 }
 
 // Recipe spec: ingredients column last + result-asc default. Scoped to

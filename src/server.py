@@ -20395,6 +20395,17 @@ def world_snapshot():
             ],
             "spread": _market_spread(market_order_list, market_bid_list),
             "history": list(market_history),
+            # Static terms the market enforces, for the read-only dashboard
+            # panel (#2293). Additive: consumers ignore unknown keys.
+            "rules": {
+                "order_ttl_s": MARKET_ORDER_TTL_SECONDS,
+                "time_skew_s": MARKET_TIME_SKEW_SECONDS,
+                "slots_base": MARKET_ORDER_SLOTS_BASE,
+                "slot_price_base": MARKET_SLOT_PRICE_BASE,
+                "slots_max": MARKET_SLOTS_MAX,
+                "price_max": MARKET_PRICE_MAX,
+                "history_size": MARKET_HISTORY_SIZE,
+            },
         },
         "combat": {
             "player_damage": DAMAGE_STATS["player"],

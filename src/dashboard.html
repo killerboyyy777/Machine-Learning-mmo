@@ -374,6 +374,14 @@
       <div class="stat"><div class="v" id="mt-bids">-</div><div class="l">open bids</div></div>
       <div class="stat"><div class="v" id="mt-fills">-</div><div class="l">recorded fills</div></div>
     </div>
+    <div class="statrow">
+      <div class="stat"><div class="v" id="mt-ttl">-</div><div class="l">order lifetime</div></div>
+      <div class="stat"><div class="v" id="mt-slots">-</div><div class="l">base order slots</div></div>
+      <div class="stat"><div class="v" id="mt-slotprice">-</div><div class="l">first extra slot</div></div>
+      <div class="stat"><div class="v" id="mt-slotsmax">-</div><div class="l">max order slots</div></div>
+      <div class="stat"><div class="v" id="mt-cap">-</div><div class="l">price cap</div></div>
+      <div class="stat"><div class="v" id="mt-hist">-</div><div class="l">fills kept</div></div>
+    </div>
   </div>
   <div class="panel">
     <h2>Bank</h2>
@@ -1792,6 +1800,14 @@ function renderMarketTerms(market) {
   $("mt-orders").textContent = (m.orders || []).length;
   $("mt-bids").textContent = (m.bids || []).length;
   $("mt-fills").textContent = (m.history || []).length;
+  const r = m.rules || {};
+  $("mt-ttl").textContent = r.order_ttl_s == null ? "-" : (r.order_ttl_s / 3600) + "h";
+  $("mt-slots").textContent = r.slots_base ?? "-";
+  $("mt-slotprice").textContent = r.slot_price_base == null ? "-" : r.slot_price_base + "g";
+  $("mt-slotsmax").textContent = r.slots_max ?? "-";
+  $("mt-cap").textContent = r.price_max == null
+    ? "-" : Number(r.price_max).toLocaleString("en-US") + "g";
+  $("mt-hist").textContent = r.history_size ?? "-";
 }
 
 // Read-only combat log (#2294): the bounded death log the server already
