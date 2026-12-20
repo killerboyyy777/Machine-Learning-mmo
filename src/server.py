@@ -20019,6 +20019,7 @@ def _openapi_payload():
                     },
                     "responses": {
                         **write_responses(),
+                        **error(500, "The config write failed"),
                         **error(503, "The config editor is unavailable"),
                     },
                 },
@@ -20057,6 +20058,7 @@ def _openapi_payload():
                     "requestBody": {"required": True, "content": json_body},
                     "responses": {
                         **write_responses(),
+                        **error(409, "A training run is already going"),
                         **error(501, "A bundle cannot start a trainer"),
                         **error(500, "The trainer could not be started"),
                     },
@@ -20101,6 +20103,7 @@ def _openapi_payload():
                     },
                     "responses": {
                         **write_responses(),
+                        **error(409, "An agent run is already going"),
                         **error(501, "A bundle cannot start a conductor"),
                         **error(500, "The conductor could not be started"),
                     },

@@ -199,6 +199,41 @@ def test_limits_route():
     print("LIMITS_ROUTE_OK")
 
 
+def returned_statuses(name):
+    """Status codes a module-level function can return as (status, payload)."""
+    with open(SRC, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    codes = set()
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Tuple):
+            continue
+        first = node.value.elts[0] if node.value.elts else None
+        if isinstance(first, ast.Constant) and isinstance(first.value, int):
+            codes.add(first.value)
+    return codes
+
+
+def test_openapi_response_codes():
+    # Every refusal a POST helper can return is in the document, so a new
+    # 409/500 branch cannot ship undescribed (#2297).
+    handlers = {
+        "/api/config": "_config_apply",
+        "/api/train/start": "_train_start",
+        "/api/train/stop": "_train_stop",
+        "/api/agents/start": "_agents_start",
+        "/api/agents/stop": "_agents_stop",
+    }
+    doc = srv._openapi_payload()
+    for path, helper in handlers.items():
+        op = doc["paths"][path]["post"]
+        documented = {int(code) for code in op["responses"]}
+        source = returned_statuses(helper)
+        assert source, (path, helper)
+        assert source <= documented, (path, helper, sorted(source - documented))
+    print("OPENAPI_RESPONSE_CODES_OK")
+
+
 def test_openapi_covers_routes():
     kind, doc, status = call_get("/api/openapi.json")
     assert kind == "json" and status == 200, (kind, status)
@@ -225,4 +260,5 @@ if __name__ == "__main__":
     test_whoami_identity_and_bounds()
     test_limits_route()
     test_openapi_covers_routes()
+    test_openapi_response_codes()
     print("ALL_CATALOG_OPENAPI_OK")
