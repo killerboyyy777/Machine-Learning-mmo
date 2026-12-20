@@ -19769,6 +19769,436 @@ def _market_spread(orders, bids):
     return {"best_bid": best_bid["price"], "best_ask": best_ask["price"]}
 
 
+# ---------------------------------------------------------------------------
+# Read-only agent exports (#2292, #2297): the catalog and the HTTP API shape.
+# ---------------------------------------------------------------------------
+
+
+def _market_metadata():
+    """Market terms the handlers enforce, for the catalog export."""
+    return {
+        "tax_rate": TAX_RATE,
+        "tax_min": TAX_MINIMUM,
+        "order_ttl_s": MARKET_ORDER_TTL_SECONDS,
+        "time_skew_s": MARKET_TIME_SKEW_SECONDS,
+        "slots_base": MARKET_ORDER_SLOTS_BASE,
+        "slot_price_base": MARKET_SLOT_PRICE_BASE,
+        "slots_max": MARKET_SLOTS_MAX,
+        "price_max": MARKET_PRICE_MAX,
+        "history_size": MARKET_HISTORY_SIZE,
+    }
+
+
+def _limit_settings():
+    """The caps and quotas this server runs with, as numbers (#2296)."""
+    return {
+        "max_connections": MAX_TOTAL_CONNECTIONS,
+        "max_peer_connections": MAX_PEER_CONNECTIONS,
+        "max_room_players": MAX_PLAYERS_PER_ROOM,
+        "outbound_queue": OUTBOUND_QUEUE_MAX,
+        "http_body_max": {
+            "config": _CONFIG_BODY_MAX,
+            "train": _TRAIN_BODY_MAX,
+            "agents": _AGENT_BODY_MAX,
+        },
+        "activity_stream": {
+            "size": ACTIVITY_STREAM_SIZE,
+            "max_subscribers": ACTIVITY_STREAM_MAX_SUBSCRIBERS,
+            "max_per_client": ACTIVITY_STREAM_MAX_PER_CLIENT,
+            "max_seconds": ACTIVITY_STREAM_MAX_SECONDS,
+        },
+        "gm_command_cooldown_s": GM_CMD_COOLDOWN_SECONDS,
+    }
+
+
+def _limits_payload():
+    """Read-only limits plus current usage (#2296).
+
+    Counts only: the dashboard can be exposed off-box, so no peer address
+    or player name leaves through this route.
+    """
+    with _activity_subscribers_lock:
+        subscribers = len(activity_subscribers)
+        activity_peers = len(_activity_peer_counts)
+    # dict() is one C-level copy: iterating the live table could see the
+    # connection handler add or drop a peer mid-read.
+    peer_counts = dict(_peer_connections)
+    return {
+        "settings": _limit_settings(),
+        "usage": {
+            "connections": len(players),
+            "connected_peers": len(peer_counts),
+            "busiest_peer_connections": max(peer_counts.values(), default=0),
+            "activity_subscribers": subscribers,
+            "activity_peers": activity_peers,
+            "gm_streams": len(GM_STREAMS),
+        },
+    }
+
+
+def _whoami_payload(peer, host, user_agent):
+    """What this client is to the server: identity, session and limits.
+
+    Read-only and bounded: Host and User-Agent are client input, so they
+    are truncated before they are echoed back (#2295).
+    """
+    loopback = _loopback_peer(peer)
+    with _activity_subscribers_lock:
+        peer_streams = _activity_peer_counts.get(peer, 0)
+    peer_connections = dict(_peer_connections).get(peer, 0)
+    return {
+        "client": {
+            "peer": peer,
+            "loopback": loopback,
+            "writes_allowed": loopback,
+            "host": str(host or "")[:200],
+            "user_agent": str(user_agent or "")[:200],
+        },
+        "server": {
+            "protocol_version": PROTOCOL_VERSION,
+            "ws_port": PORT,
+            "gm_port": GM_PORT,
+            "http_port": HTTP_PORT,
+            "uptime_s": int(time.time() - START_TIME),
+            "start_ts": START_TIME,
+        },
+        "session": {
+            "connections": len(players),
+            "peer_connections": peer_connections,
+            "peer_activity_streams": peer_streams,
+        },
+        "limits": _limit_settings(),
+    }
+
+
+def _catalog_payload():
+    """Read-only catalog export: items, recipes, quests and market terms.
+
+    Copies each table so a request never iterates a live one while the game
+    thread mutates it. No player, order or score data is included.
+    """
+    return {
+        "items": copy.deepcopy(dict(sorted(ITEM_DEFS.items()))),
+        "recipes": copy.deepcopy(RECIPE_VIEWS),
+        "quests": copy.deepcopy(dict(sorted(QUESTS.items()))),
+        "market": _market_metadata(),
+    }
+
+
+def _openapi_payload():
+    """OpenAPI 3.1 description of the dashboard HTTP API (#2297).
+
+    The routes live in do_GET/do_POST; tests/test_catalog_openapi.py walks
+    those methods so this document cannot silently miss one.
+    """
+
+    def json_ok(description="JSON payload"):
+        return {
+            "200": {
+                "description": description,
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            }
+        }
+
+    def html_ok(description="The dashboard page"):
+        return {
+            "200": {
+                "description": description,
+                "content": {"text/html": {"schema": {"type": "string"}}},
+            }
+        }
+
+    def error(code, description):
+        return {str(code): {"description": description}}
+
+    def write_responses():
+        return {
+            **json_ok("The write was applied"),
+            **error(400, "The body is not a JSON object the endpoint accepts"),
+            **error(403, "The peer or Origin is not loopback"),
+            **error(415, "Content-Type is not application/json"),
+        }
+
+    json_body = {
+        "application/json": {"schema": {"type": "object", "additionalProperties": True}}
+    }
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Small text MMO dashboard API",
+            "version": "1.0.0",
+            "description": (
+                "The dashboard's HTTP surface. Every GET is read-only. "
+                "POST writes are loopback-only."
+            ),
+        },
+        "servers": [{"url": "/"}],
+        "paths": {
+            "/api/state": {
+                "get": {
+                    "summary": "World snapshot the dashboard polls",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/arena/{match_id}": {
+                "get": {
+                    "summary": "Live spectator view of one arena match",
+                    "parameters": [
+                        {
+                            "name": "match_id",
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "integer"},
+                        }
+                    ],
+                    "responses": {
+                        **json_ok("The match view"),
+                        **error(404, "No such live match"),
+                        **error(503, "The match changed while reading"),
+                    },
+                }
+            },
+            "/health": {
+                "get": {
+                    "summary": "Liveness probe with cached scalars",
+                    "responses": json_ok(),
+                }
+            },
+            "/": {
+                "get": {
+                    "summary": "The dashboard page",
+                    "responses": html_ok(),
+                }
+            },
+            "/dashboard.html": {
+                "get": {
+                    "summary": "The dashboard page",
+                    "responses": html_ok(),
+                }
+            },
+            "/v2": {
+                "get": {
+                    "summary": "Alias of the dashboard page",
+                    "responses": html_ok(),
+                }
+            },
+            "/uplot.min.js": {
+                "get": {
+                    "summary": "Vendored chart library",
+                    "responses": {
+                        "200": {
+                            "description": "JavaScript",
+                            "content": {
+                                "application/javascript": {"schema": {"type": "string"}}
+                            },
+                        }
+                    },
+                }
+            },
+            "/api/config": {
+                "get": {
+                    "summary": "Config editor schema and current values",
+                    "responses": json_ok(),
+                },
+                "post": {
+                    "summary": "Apply a batch of config edits",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file", "edits"],
+                                    "properties": {
+                                        "file": {"type": "string"},
+                                        "edits": {"type": "object"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        **write_responses(),
+                        **error(500, "The config write failed"),
+                        **error(503, "The config editor is unavailable"),
+                    },
+                },
+            },
+            "/api/runs": {
+                "get": {
+                    "summary": "Run index and per-run sample history",
+                    "parameters": [
+                        {
+                            "name": "runs",
+                            "in": "query",
+                            "description": (
+                                "Run ids to include, repeated or comma-separated"
+                            ),
+                            "schema": {"type": "string"},
+                        }
+                    ],
+                    "responses": json_ok(),
+                }
+            },
+            "/api/trainers": {
+                "get": {
+                    "summary": "Trainer launch schema",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/train/status": {
+                "get": {
+                    "summary": "The trainer this server started",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/train/start": {
+                "post": {
+                    "summary": "Start a trainer",
+                    "requestBody": {"required": True, "content": json_body},
+                    "responses": {
+                        **write_responses(),
+                        **error(409, "A training run is already going"),
+                        **error(501, "A bundle cannot start a trainer"),
+                        **error(500, "The trainer could not be started"),
+                    },
+                }
+            },
+            "/api/train/stop": {
+                "post": {
+                    "summary": "Stop the trainer this server started",
+                    "requestBody": {"required": True, "content": json_body},
+                    "responses": {
+                        **write_responses(),
+                        **error(409, "No training run to stop"),
+                        **error(500, "The trainer would not stop"),
+                    },
+                }
+            },
+            "/api/agents/status": {
+                "get": {
+                    "summary": "The conductor this server started",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/agents/start": {
+                "post": {
+                    "summary": "Start a conductor for one plugin slot",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["plugin"],
+                                    "properties": {
+                                        "plugin": {"type": "string"},
+                                        "agents": {"type": "integer"},
+                                        "duration": {"type": "number"},
+                                        "config": {"type": "object"},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        **write_responses(),
+                        **error(409, "An agent run is already going"),
+                        **error(501, "A bundle cannot start a conductor"),
+                        **error(500, "The conductor could not be started"),
+                    },
+                }
+            },
+            "/api/agents/stop": {
+                "post": {
+                    "summary": "Stop the conductor this server started",
+                    "requestBody": {"required": True, "content": json_body},
+                    "responses": {
+                        **write_responses(),
+                        **error(409, "No agent run to stop"),
+                        **error(500, "The conductor would not stop"),
+                    },
+                }
+            },
+            "/api/plugins": {
+                "get": {
+                    "summary": "Admitted plugins, refusals and schemas",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/activity/stream": {
+                "get": {
+                    "summary": "Server-sent activity events",
+                    "parameters": [
+                        {
+                            "name": "since",
+                            "in": "query",
+                            "schema": {"type": "integer"},
+                        },
+                        {
+                            "name": "probe",
+                            "in": "query",
+                            "description": "1 asks whether the stream is allowed",
+                            "schema": {"type": "integer", "enum": [1]},
+                        },
+                        {
+                            "name": "Last-Event-ID",
+                            "in": "header",
+                            "schema": {"type": "integer"},
+                        },
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "text/event-stream frames",
+                            "content": {
+                                "text/event-stream": {"schema": {"type": "string"}}
+                            },
+                        },
+                        **error(403, "Not a loopback peer or Origin"),
+                        **error(503, "The subscriber quota is full"),
+                    },
+                }
+            },
+            "/metrics": {
+                "get": {
+                    "summary": "Prometheus text metrics when --metrics is on",
+                    "responses": {
+                        "200": {
+                            "description": "Metrics text",
+                            "content": {"text/plain": {"schema": {"type": "string"}}},
+                        },
+                        **error(404, "Metrics are disabled"),
+                    },
+                }
+            },
+            "/api/catalog": {
+                "get": {
+                    "summary": "Items, recipes, quests and market terms",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/whoami": {
+                "get": {
+                    "summary": "This client's identity, session and limits",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/limits": {
+                "get": {
+                    "summary": "Limit settings and current usage",
+                    "responses": json_ok(),
+                }
+            },
+            "/api/openapi.json": {
+                "get": {
+                    "summary": "This document",
+                    "responses": json_ok(),
+                }
+            },
+        },
+    }
+
+
 def world_snapshot():
     rooms = []
     player_list = list(players.values())
@@ -21286,6 +21716,24 @@ def start_dashboard():
                 # Plugins tab (#177): what admission admitted, what it refused
                 # and why, plus each plugin's config schema.
                 self._send_json(_plugins_payload(self.client_address[0]))
+            elif path == "/api/catalog":
+                # Read-only agent export of the static catalog (#2292).
+                self._send_json(_catalog_payload())
+            elif path == "/api/openapi.json":
+                # Machine-readable shape of this HTTP surface (#2297).
+                self._send_json(_openapi_payload())
+            elif path == "/api/whoami":
+                # Read-only: what the server sees this client as (#2295).
+                self._send_json(
+                    _whoami_payload(
+                        self.client_address[0] if self.client_address else "",
+                        self.headers.get("Host"),
+                        self.headers.get("User-Agent"),
+                    )
+                )
+            elif path == "/api/limits":
+                # Read-only settings and usage, counts only (#2296).
+                self._send_json(_limits_payload())
             elif path == "/api/activity/stream":
                 peer = self.client_address[0] if self.client_address else ""
                 origin = self.headers.get("Origin")
@@ -21337,8 +21785,8 @@ def start_dashboard():
                 self.close_connection = True
                 self.send_error(404)
                 return
-            launching = path.startswith("/api/train")
-            agents = path.startswith("/api/agents")
+            launching = path in ("/api/train/start", "/api/train/stop")
+            agents = path in ("/api/agents/start", "/api/agents/stop")
             # Keep the #63 /api/config error strings byte-for-byte: external
             # clients match on them. Each launcher gets its own wording.
             # Every refusal before _read_body closes the connection, or the

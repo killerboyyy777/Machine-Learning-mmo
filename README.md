@@ -34,7 +34,7 @@ pip install small-text-mmo-engine
 small-text-mmo
 ```
 
-Or from a checkout, `pip install -r requirements.txt` then `python src/server.py`. The dashboard is at http://localhost:8766/, and clients connect to ws://localhost:8765.
+Or from a checkout, `pip install -r requirements.txt` then `python src/server.py`. The dashboard is at http://localhost:8766/, and clients connect to ws://localhost:8765. The dashboard's HTTP API is described by `GET /api/openapi.json`, with read-only exports such as `GET /api/catalog`, `GET /api/whoami` and `GET /api/limits`.
 
 ## Ammo
 

@@ -736,7 +736,7 @@ for tok in (
     "_agents_stop",
     "_agent_payload",
     "_agent_slot",
-    "agents = path.startswith",
+    'agents = path in ("/api/agents/start", "/api/agents/stop")',
 ):
     assert tok in _srv, f"server: plugins token {tok} missing"
 assert "_send_json(*_agent" not in _srv, "agent reply must not splat (status, payload)"
