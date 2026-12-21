@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -242,6 +243,66 @@ try:
 finally:
     server._agent_proc, server._agent_meta = saved_proc, saved_meta
 print("AGENT_PAYLOAD_OK")
+
+# --- every host root is redacted, in either separator spelling ------------
+# #2401 review: a nested root keeps the more specific label, a separator
+# variant still matches, sys.prefix, the repo root and a UNC host never
+# appear, and no absolute path survives in error or log_tail.
+pkg_root = os.path.dirname(os.path.abspath(server.__file__))
+repo_root = os.path.dirname(pkg_root)
+alt_sep = "/" if os.sep == "\\" else "\\"
+python_root = sys.prefix
+unc = "\\\\fileserver\\share\\proj\\mod.py"
+with (
+    tempfile.TemporaryDirectory() as data_dir,
+    tempfile.TemporaryDirectory() as err_dir,
+):
+    saved_data = server.DATA_DIR
+    server.DATA_DIR = data_dir
+    try:
+        lines = [
+            f'  File "{os.path.join(repo_root, "docs", "guide.md")}", line 1',
+            f'  File "{pkg_root.replace(os.sep, alt_sep)}", line 2',
+            f'  File "{os.path.join(plugin_inventory.PLUGIN_DIR, "nested", "p.py")}",'
+            " line 3",
+            f'  File "{os.path.join(python_root, "lib", "json", "__init__.py")}", line 4',
+            f'  File "{unc}", line 5',
+            f'  File "{os.path.join(data_dir, "soak.log")}", line 6',
+            "ValueError: boom",
+        ]
+        err_path = os.path.join(err_dir, "child.err")
+        with open(err_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        tail = server._stderr_tail(err_path, limit=10)
+    finally:
+        server.DATA_DIR = saved_data
+flat = "\n".join(tail)
+for root in (pkg_root, repo_root, python_root, sys.base_prefix, data_dir, "fileserver"):
+    assert root not in flat, (root, flat)
+for label in ("<server>", "<repo>", "<plugins>", "<python>", "<unc>", "<data>"):
+    assert label in flat, (label, flat)
+assert tail[-1] == "ValueError: boom", tail
+for line in tail:
+    assert not re.search(r"[A-Za-z]:[\\/]", line), line
+    assert not line.lstrip().startswith(("/", "\\")), line
+print("AGENT_PATH_REDACTION_OK")
+
+# --- a window that opens mid-path drops the partial line ------------------
+# #2401 review: a 4 KB window can start inside a root, leaving a suffix the
+# redaction cannot match. That line must not be served.
+pkg_root = os.path.dirname(os.path.abspath(server.__file__))
+path_line = pkg_root + os.sep + "leak" + os.sep + "marker.py"
+prefix = "p" * 4000 + "\n"
+suffix = "s" * (4078 - len(path_line) // 2)
+with tempfile.TemporaryDirectory() as err_dir:
+    err_path = os.path.join(err_dir, "truncated.err")
+    with open(err_path, "w", encoding="utf-8") as fh:
+        fh.write(prefix + path_line + "\nValueError: tail\n" + suffix)
+    tail = server._stderr_tail(err_path, limit=10)
+flat = "\n".join(tail)
+assert "marker.py" not in flat, flat
+assert "ValueError: tail" in flat, flat
+print("AGENT_TRUNCATED_WINDOW_OK")
 
 # --- stopping a live child signals it and records the exit code -----------
 saved_proc, saved_meta = server._agent_proc, server._agent_meta

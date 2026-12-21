@@ -22,6 +22,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -21845,24 +21846,73 @@ def _agent_slot(name, config):
     return f"{name}:{','.join(parts)}" if parts else name
 
 
+_UNC_PATH = re.compile(r"(?<![:\\/])(?:\\\\|//)[^\\/\s\"',;]+[\\/][^\\/\s\"',;]+")
+
+
+def _redaction_roots():
+    """(root, label) for every install root a child's stderr may name."""
+    package = dirname(abspath(__file__))
+    repo = dirname(package)
+    roots = [
+        (package, "<server>"),
+        (join(repo, "plugins"), "<plugins>"),
+        (DATA_DIR, "<data>"),
+        (repo, "<repo>"),
+        (sys.prefix, "<python>"),
+        (sys.base_prefix, "<python>"),
+        (tempfile.gettempdir(), "<tmp>"),
+        (os.path.expanduser("~"), "<home>"),
+    ]
+    override = os.environ.get("TEXTMMO_PLUGIN_DIR")
+    if override:
+        roots.append((abspath(override), "<plugins>"))
+    # plugin_dir() falls back to a writable folder under the data dir.
+    roots.append((join(DATA_DIR, "plugins"), "<plugins>"))
+    return roots
+
+
 def _redact_host_paths(line):
-    """Strip this install's roots from a child line before the dashboard sees it.
+    """Strip this host's roots from a child line before the dashboard sees it.
 
     A traceback names the file it died in, and the status route is readable
-    from the LAN, so raw stderr would leak the host layout the other payloads
-    keep out (#2401 review).
+    from the LAN, so raw stderr would leak the install layout the other
+    payloads keep out (#2401 review). Matching lowercases and flattens both
+    sides to forward slashes, so a separator variant still matches; the
+    output keeps the line's own spelling.
     """
-    roots = (
-        (dirname(abspath(__file__)), "<server>"),
-        (DATA_DIR, "<data>"),
-    )
-    # Longest first: a data dir inside the package must not leave half a path.
-    for root, label in sorted(roots, key=lambda item: len(item[0]), reverse=True):
+    flat = line.replace("\\", "/").lower()
+    hits = []
+    for order, (root, label) in enumerate(_redaction_roots()):
         if not root:
             continue
-        pattern = re.escape(root.rstrip("\\/"))
-        line = re.sub(pattern, label, line, flags=re.IGNORECASE)
-    return line
+        norm = root.replace("\\", "/").rstrip("/").lower()
+        if len(norm) < 2:
+            # A root like "/" would put the label between every character.
+            continue
+        at = flat.find(norm)
+        while at >= 0:
+            end = at + len(norm)
+            before = flat[at - 1] if at else "/"
+            after = flat[end] if end < len(flat) else "/"
+            # A root is a whole path prefix, never a fragment of a longer
+            # name (C:/Users/Jo must not match C:/Users/Joe).
+            if not before.isalnum() and not after.isalnum():
+                hits.append((at, end, order, label))
+            at = flat.find(norm, at + 1)
+    # Longest root wins where roots nest; the rest keep their order.
+    kept = []
+    for hit in sorted(hits, key=lambda h: (-(h[1] - h[0]), h[0], h[2])):
+        if all(hit[1] <= other[0] or hit[0] >= other[1] for other in kept):
+            kept.append(hit)
+    kept.sort()
+    parts, pos = [], 0
+    for at, end, _order, label in kept:
+        parts.append(line[pos:at])
+        parts.append(label)
+        pos = end
+    parts.append(line[pos:])
+    # Anything absolute no root covered is still a host path if it is UNC.
+    return _UNC_PATH.sub("<unc>", "".join(parts))
 
 
 def _stderr_tail(path, limit=5):
@@ -21872,10 +21922,19 @@ def _stderr_tail(path, limit=5):
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - 4096))
+            start = max(0, fh.tell() - 4096)
+            boundary = True
+            if start:
+                fh.seek(start - 1)
+                boundary = fh.read(1) in (b"\n", b"\r")
+            fh.seek(start)
             text = fh.read().decode("utf-8", "replace")
     except OSError:
         return []
+    if not boundary:
+        # The window opened mid-line, so that line is a path suffix the
+        # redaction cannot recognise: drop it rather than serve it.
+        text = text.split("\n", 1)[1] if "\n" in text else ""
     lines = [
         _redact_host_paths(line.strip()) for line in text.splitlines() if line.strip()
     ]
