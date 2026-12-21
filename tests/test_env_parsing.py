@@ -477,6 +477,80 @@ def test_death_accounting_reaches_reward_signals():
     print("DEATH_SIGNALS_OK")
 
 
+def test_social_shaping_needs_progress():
+    # #2410: a grouped agent idling on no-op commands earns no social reward.
+    e = TextMMOEnv("SocialNoop")
+    e._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 3})
+    e._apply_event(
+        {
+            "type": "room",
+            "id": "town_square",
+            "exits": {},
+            "npcs": [],
+            "items": [],
+            "players": ["SocialNoop", "Ally1", "Ally2"],
+        }
+    )
+    idle = e._mode_reward(0.0, 0.0, 0, 0.0, 0.0, party_before=3)
+    assert idle == 0.0, idle
+    # Progress in any direction keeps the shaping, and the social signal a
+    # formula sees matches what score mode pays.
+    moved = e._mode_reward(0.0, 0.0, 0, 0.0, 0.0, party_before=3, room_changed=True)
+    assert moved > 0.0, moved
+    scored = e._mode_reward(1.0, 0.0, 0, 0.0, 0.0, party_before=3)
+    assert scored > 1.0, scored
+    noop_signals = e._reward_signals(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, steps_since_death=0, party_before=3
+    )
+    assert noop_signals["social"] == 0.0, noop_signals
+    move_signals = e._reward_signals(
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        steps_since_death=0,
+        party_before=3,
+        room_changed=True,
+    )
+    assert move_signals["social"] > 0.0, move_signals
+
+    # The reward vector in step() feeds PBT fitness and GCRL goals, so it
+    # must be gated by the same rule instead of paying idle steps (#2410).
+    async def step_vector(change):
+        env = TextMMOEnv("SocialNoopStep")
+        env.step_delay = 0
+        env._state["room_id"] = "town_square"
+        env._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 3})
+        env._apply_event(
+            {
+                "type": "room",
+                "id": "town_square",
+                "exits": {"south": "cellar"},
+                "npcs": [],
+                "items": [],
+                "players": ["SocialNoopStep", "Ally1", "Ally2"],
+            }
+        )
+
+        async def send(cmd, **kwargs):
+            if change:
+                env._state["room_id"] = "cellar"
+
+        env._send = send
+        _obs, _reward, _done, info = await env.step(ACTIONS.index("look"))
+        await env.close()
+        return info["reward_vector"]["social"]
+
+    assert asyncio.run(step_vector(False)) == 0.0
+    assert asyncio.run(step_vector(True)) > 0.0
+    print("SOCIAL_SHAPING_PROGRESS_OK")
+
+
 def test_room_event_does_not_claim_other_party():
     # #1774: the room view carries one party size for the whole room; the
     # stats event owns the agent's own size.
@@ -1557,6 +1631,7 @@ test_dynamic_shard_valuation()
 test_goal_vector_and_dot()
 test_goal_sampling()
 test_env_goal_carriage()
+test_social_shaping_needs_progress()
 test_room_event_does_not_claim_other_party()
 test_level_up_updates_caps()
 test_market_cancel_picks_cheapest()

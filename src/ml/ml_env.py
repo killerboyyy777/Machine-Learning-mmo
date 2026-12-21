@@ -14,10 +14,11 @@ asynchronously. This means an RL agent trained against this env is directly
 optimizing the same score an anti-hardcoding curve already governs (see
 README.md "Scoring"): the agent inherits that pressure for free. On top of
 that, two small group-play shaping terms (reward only -- no behavior is
-scripted): a per-ally bonus while grouped and a one-time bonus on
-joining/forming a party (cooldown-gated so leave/rejoin cycling can't farm
-it). Both scale with `diminish_factor`, mirroring the server's difficulty
-curve, so they track the score signal instead of dwarfing it late in a run.
+scripted): a per-ally bonus while grouped, paid only on a step that changes
+state, and a one-time bonus on joining/forming a party (cooldown-gated so
+leave/rejoin cycling can't farm it). Both scale with `diminish_factor`,
+mirroring the server's difficulty curve, so they track the score signal
+instead of dwarfing it late in a run.
 
 Specialist reward modes (constructor flag `reward_mode`, same obs/actions):
 "xp" pays raw XP gained plus XP_LEVEL_BONUS per level-up (pure combat/quest
@@ -397,7 +398,8 @@ def _as_float(value):
 
 # Group-play shaping (reward only -- no behavior is scripted, so agents must
 # still discover *how* to group via invite/accept and staying together).
-SOCIAL_PER_ALLY = 0.05  # per-step, per ally beyond self, times diminish
+SOCIAL_PER_ALLY = 0.05  # per-step, per ally beyond self, times diminish;
+# paid only on a step that changes state (#2410)
 FORMATION_BONUS = 0.5  # one-time join/form bonus, times diminish ...
 FORMATION_COOLDOWN_STEPS = 500  # ... paid at most this often (env steps), so
 # leave/rejoin cycling can't farm it.
@@ -2257,6 +2259,7 @@ class TextMMOEnv:
         if cmd and cmd.get("cmd") == "market_cancel":
             self._last_cancel_id = cmd["id"]
         gold_before = self._state["gold"]
+        room_before = self._state.get("room_id")
         inv_before = list(self._state["inv_names"] or [])
         credits_before = dict(self._state.get("gathered_units") or {})
         inv_value_before = inventory_value(inv_before, credits_before)
@@ -2295,6 +2298,7 @@ class TextMMOEnv:
             - inv_value_before
         )
         signals = None
+        room_changed = self._state.get("room_id") != room_before
         if self._has_custom_reward:
             # Read before the bump, so a step carrying a death reports 0.
             steps_since_death = self._steps_since_death
@@ -2310,6 +2314,7 @@ class TextMMOEnv:
                 xp_lost=self._pending_xp_lost,
                 steps_since_death=steps_since_death,
                 party_before=party_before,
+                room_changed=room_changed,
             )
         reward = self._compute_reward(
             self._pending_reward,
@@ -2319,6 +2324,7 @@ class TextMMOEnv:
             inv_delta,
             party_before,
             signals,
+            room_changed=room_changed,
         )
         self._pending_reward = 0.0
         self._pending_xp = 0.0
@@ -2369,7 +2375,17 @@ class TextMMOEnv:
         _allies = self._state.get("party_size", 1) - 1
         _social = (
             SOCIAL_PER_ALLY * _allies * diminish_factor(self._state.get("score", 0.0))
-            if self._state.get("other_players", 0) > 0 and _allies > 0
+            if self._made_progress(
+                score_gain,
+                xp_gained,
+                levels_gained,
+                gold_delta,
+                inv_delta,
+                party_before,
+                room_changed,
+            )
+            and self._state.get("other_players", 0) > 0
+            and _allies > 0
             else 0.0
         )
         _quest_pts = sum(
@@ -2515,6 +2531,7 @@ class TextMMOEnv:
         inv_delta,
         party_before,
         signals=None,
+        room_changed=False,
     ):
         """Step reward for the configured `reward_mode`, from accumulated
         event pendings and state diffs (pure function of its arguments plus
@@ -2538,13 +2555,50 @@ class TextMMOEnv:
                 gold_delta,
                 inv_delta,
                 party_before,
+                room_changed,
             )
         return self._mode_reward(
-            score_gain, xp_gain, levels, gold_delta, inv_delta, party_before
+            score_gain,
+            xp_gain,
+            levels,
+            gold_delta,
+            inv_delta,
+            party_before,
+            room_changed,
+        )
+
+    def _made_progress(
+        self,
+        score_gain,
+        xp_gain,
+        levels,
+        gold_delta,
+        inv_delta,
+        party_before,
+        room_changed,
+    ):
+        """True when the step changed something worth shaping (#2410).
+
+        A party standing still and spamming status or menu commands changes
+        none of these, so the per-step social term used to pay for doing
+        nothing.
+        """
+        if score_gain or xp_gain or levels or gold_delta or inv_delta or room_changed:
+            return True
+        return (
+            party_before is not None
+            and self._state.get("party_size", 1) != party_before
         )
 
     def _mode_reward(
-        self, score_gain, xp_gain, levels, gold_delta, inv_delta, party_before
+        self,
+        score_gain,
+        xp_gain,
+        levels,
+        gold_delta,
+        inv_delta,
+        party_before,
+        room_changed=False,
     ):
         """The reward_mode computation on its own, so the custom-reward
         fallback below can reach it without re-entering the dispatch."""
@@ -2555,23 +2609,33 @@ class TextMMOEnv:
         reward = score_gain
         # Social reward: only when the agent is grouped with other connected
         # players (party members are physically close by design, and
-        # other_players > 0 means other bots/agents are in the world).
+        # other_players > 0 means other bots/agents are in the world) and the
+        # step actually changed something (#2410): standing in a party and
+        # spamming status commands used to pay per step.
         # Scaled by the server's difficulty curve so it tracks the score
         # signal instead of dwarfing it late in a run, and by group size so
         # bigger parties pay more than duos.
+        party_now = self._state.get("party_size", 1)
         if (
-            self._state.get("other_players", 0) > 0
-            and self._state.get("party_size", 1) > 1
+            self._made_progress(
+                score_gain,
+                xp_gain,
+                levels,
+                gold_delta,
+                inv_delta,
+                party_before,
+                room_changed,
+            )
+            and self._state.get("other_players", 0) > 0
+            and party_now > 1
         ):
-            allies = self._state.get("party_size", 1) - 1
             reward += (
                 SOCIAL_PER_ALLY
-                * allies
+                * (party_now - 1)
                 * diminish_factor(self._state.get("score", 0.0))
             )
         # Formation bonus: joining/forming a party pays once per cooldown so
         # the act of grouping is discoverable through the reward trace.
-        party_now = self._state.get("party_size", 1)
         if party_now > 1 and party_before <= 1:
             if self._step_count - self._last_formation_step >= FORMATION_COOLDOWN_STEPS:
                 reward += FORMATION_BONUS * diminish_factor(
@@ -2593,6 +2657,7 @@ class TextMMOEnv:
         xp_lost,
         steps_since_death,
         party_before=None,
+        room_changed=False,
     ):
         """The per-step signal dict a custom reward sees (#68).
 
@@ -2605,9 +2670,24 @@ class TextMMOEnv:
         """
         state = self._state
         social = 0.0
-        if state.get("other_players", 0) > 0 and state.get("party_size", 1) > 1:
-            allies = state.get("party_size", 1) - 1
-            social = SOCIAL_PER_ALLY * allies * diminish_factor(state.get("score", 0.0))
+        if (
+            self._made_progress(
+                score_gain,
+                xp_gain,
+                levels,
+                gold_delta,
+                inv_delta,
+                party_before,
+                room_changed,
+            )
+            and state.get("other_players", 0) > 0
+            and state.get("party_size", 1) > 1
+        ):
+            social = (
+                SOCIAL_PER_ALLY
+                * (state.get("party_size", 1) - 1)
+                * diminish_factor(state.get("score", 0.0))
+            )
         formation = 0.0
         if (
             party_before is not None
@@ -2640,7 +2720,15 @@ class TextMMOEnv:
         }
 
     def _resolve_custom_reward(
-        self, signals, score_gain, xp_gain, levels, gold_delta, inv_delta, party_before
+        self,
+        signals,
+        score_gain,
+        xp_gain,
+        levels,
+        gold_delta,
+        inv_delta,
+        party_before,
+        room_changed=False,
     ):
         """Resolve a custom reward (#68): plugin hook, then formula, then the
         mode reward.
@@ -2674,7 +2762,13 @@ class TextMMOEnv:
         if failures:
             self._note_custom_reward_error("; ".join(failures))
         return self._mode_reward(
-            score_gain, xp_gain, levels, gold_delta, inv_delta, party_before
+            score_gain,
+            xp_gain,
+            levels,
+            gold_delta,
+            inv_delta,
+            party_before,
+            room_changed,
         )
 
     def _consume_formation_pulse(self, signals):
