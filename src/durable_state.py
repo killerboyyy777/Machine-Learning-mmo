@@ -318,11 +318,14 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                     # Copy aside first: a torn copy over dst would destroy
                     # the last readable generation.
                     shutil.copyfile(src, backup_tmp)
-                    if os.name != "nt":
-                        shutil.copymode(src, backup_tmp)
                     # A rename can survive a power loss while the copied
                     # bytes do not, and recovery reads exactly this copy.
+                    # Flush before the mode is applied: fsync_file reopens
+                    # the copy for writing, which a read-only save refuses
+                    # (#2346).
                     fsync_file(backup_tmp)
+                    if os.name != "nt":
+                        shutil.copymode(src, backup_tmp)
                     os.replace(backup_tmp, dst)
                 except OSError:
                     try:
