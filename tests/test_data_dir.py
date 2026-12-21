@@ -670,6 +670,61 @@ def test_serve_rejects_out_of_range_ports():
     print("PORT_RANGE_OK")
 
 
+LOCK_HOLD = r"""
+import os
+import sys
+import time
+
+import server as srv
+
+assert srv._acquire_data_lock(), "first process could not lock"
+print("LOCKED", flush=True)
+time.sleep(float(os.environ.get("PROBE_HOLD", "60")))
+"""
+
+LOCK_PROBE = r"""
+import server as srv
+
+print("ACQUIRED" if srv._acquire_data_lock() else "REFUSED")
+"""
+
+
+def test_data_dir_lock():
+    """#2339: a second process on one data dir refuses to run."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ)
+        env["TEXTMMO_DATA_DIR"] = tmp
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        holder = subprocess.Popen(
+            [sys.executable, "-c", LOCK_HOLD],
+            cwd=str(ROOT.parent),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for line in holder.stdout:
+                if line.strip() == "LOCKED":
+                    break
+            else:
+                raise AssertionError(holder.stderr.read())
+            second = subprocess.run(
+                [sys.executable, "-c", LOCK_PROBE],
+                cwd=str(ROOT.parent),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert second.returncode == 0, second.stdout + second.stderr
+            assert "REFUSED" in second.stdout, second.stdout + second.stderr
+            assert "another server holds the lock" in second.stdout, second.stdout
+        finally:
+            holder.kill()
+            holder.wait(30)
+    print("DATA_DIR_LOCK_OK")
+
+
 if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
@@ -687,4 +742,5 @@ if __name__ == "__main__":
     test_tui_child_runs_from_src()
     test_serve_flags_survive_subcommand()
     test_serve_rejects_out_of_range_ports()
+    test_data_dir_lock()
     print("DATA_DIR_OK")
