@@ -255,6 +255,115 @@ def test_shared_policy_is_called_one_at_a_time():
     print("POLICY_BUDGET_SHARED_POLICY_OK")
 
 
+def test_hooks_share_the_act_worker():
+    """#2349: learn and reward never enter the shared plugin beside act."""
+    state = {"act": 0, "hook": 0, "overlap": 0, "hooks": 0}
+    lock = threading.Lock()
+
+    def enter(kind):
+        with lock:
+            state[kind] += 1
+            if kind == "hook":
+                state["hooks"] += 1
+            if state["act"] and state["hook"]:
+                state["overlap"] += 1
+
+    def leave(kind):
+        with lock:
+            state[kind] -= 1
+
+    def policy(obs, agent_id):
+        enter("act")
+        try:
+            time.sleep(0.01)
+            return 0
+        finally:
+            leave("act")
+
+    def learn(prev_obs, action, reward, next_obs, done):
+        enter("hook")
+        try:
+            time.sleep(0.005)
+        finally:
+            leave("hook")
+
+    def reward(signals):
+        enter("hook")
+        try:
+            time.sleep(0.005)
+            return 0.0
+        finally:
+            leave("hook")
+
+    class RewardEnv(FakeEnv):
+        def __init__(self):
+            super().__init__()
+            self.reward_fn = None
+
+        async def step(self, action):
+            if self.reward_fn is not None:
+                self.reward_fn({})
+            return await super().step(action)
+
+    async def main():
+        sup = Supervisor(FakeRegistry(), max_concurrent=2, policy_timeout=5.0)
+        for name in ("hook-a", "hook-b"):
+            assert await sup.start_agent(
+                name,
+                lambda aid: RewardEnv(),
+                policy,
+                learn_hook=learn,
+                reward_hook=reward,
+            )
+        await asyncio.sleep(0.5)
+        for name in list(sup._tasks):
+            await sup.stop_agent(name)
+        return dict(state)
+
+    state = asyncio.run(main())
+    assert state["hooks"] > 0, state
+    assert state["overlap"] == 0, state
+    print("POLICY_BUDGET_HOOK_SERIALIZATION_OK")
+
+
+def test_wedged_learn_hook_does_not_freeze_the_loop():
+    """#2349: a learn hook that blocks runs off the loop, on its budget."""
+
+    def wedged_learn(prev_obs, action, reward, next_obs, done):
+        time.sleep(0.5)
+
+    async def main():
+        task = AgentTask(
+            "learn-wedge",
+            FakeEnv(),
+            lambda obs, aid: 0,
+            max_steps=1,
+            policy_timeout=0.3,
+            learn_hook=wedged_learn,
+        )
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        ticking = asyncio.create_task(ticker())
+        try:
+            async for _ in task.run():
+                break
+        finally:
+            ticking.cancel()
+        return ticks
+
+    ticks = asyncio.run(main())
+    # An inline (or event-loop-blocking) learn hook would starve the ticker
+    # for the whole 0.5 s; the bounded worker leaves the loop free.
+    assert ticks >= 5, ticks
+    print("POLICY_BUDGET_LEARN_WEDGE_OK")
+
+
 def test_restart_retires_unused_policy_executors():
     """PBT restarts rebuild the closure, so its old worker must be retired.
 
@@ -619,6 +728,8 @@ test_raising_policy_still_reaches_the_supervisor()
 test_arity_dispatch_survives_the_thread_hop()
 test_supervisor_carries_the_budget_and_its_specs()
 test_shared_policy_is_called_one_at_a_time()
+test_hooks_share_the_act_worker()
+test_wedged_learn_hook_does_not_freeze_the_loop()
 test_restart_retires_unused_policy_executors()
 test_timed_out_worker_is_not_replaced()
 test_timed_out_worker_retires_after_return()

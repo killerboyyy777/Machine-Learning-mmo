@@ -284,6 +284,72 @@ class AgentTask:
             self._own_executor = _PolicyExecutor(f"policy-{self.agent_id}")
         return self._own_executor
 
+    def _plugin_hook(self, hook, *args):
+        """Run a plugin-owned hook on the worker that runs ``act`` (#2349).
+
+        A slot shares one plugin instance between act, learn and reward. With
+        a positive policy timeout act runs on the slot's single worker, so a
+        hook called inline on the loop would enter the same instance from a
+        second thread. Queued on that worker, the hooks stay serialized with
+        act; the wait is bounded like a policy call.
+
+        ``env.step()`` calls the reward hook synchronously, so that path has
+        to wait on the event loop; the budget keeps the wait finite.
+        """
+        if self.policy_timeout is None:
+            return hook(*args)
+        executor = self.policy_executor()
+
+        def call():
+            # The same bookkeeping act does, so a wedged hook is visible to
+            # queued policy calls and they give up instead of hanging (#1931).
+            executor.note_call_started(self.policy_timeout)
+            try:
+                return hook(*args)
+            finally:
+                executor.note_call_finished()
+
+        future = executor.submit(call)
+        try:
+            return future.result(timeout=self.policy_timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    async def _plugin_hook_async(self, hook, *args):
+        """``_plugin_hook`` for callers on the event loop that can await."""
+        if self.policy_timeout is None:
+            return hook(*args)
+        loop = asyncio.get_running_loop()
+        executor = self.policy_executor()
+
+        def call():
+            executor.note_call_started(self.policy_timeout)
+            try:
+                return hook(*args)
+            finally:
+                executor.note_call_finished()
+
+        future = loop.run_in_executor(executor, call)
+        done, _pending = await asyncio.wait({future}, timeout=self.policy_timeout)
+        if not done:
+            future.cancel()
+            raise TimeoutError("plugin hook timed out")
+        return future.result()
+
+    def reward_hook_callable(self):
+        """The env-facing reward hook, serialized with act when off the loop.
+
+        ``env.step()`` calls this synchronously, so the wait is bounded: a
+        reward hook that cannot get the worker in time raises, and the env
+        counts it like any other failing hook instead of stalling the loop.
+        """
+        if self.reward_hook is None:
+            return None
+        if self.policy_timeout is None:
+            return self.reward_hook
+        return lambda signals: self._plugin_hook(self.reward_hook, signals)
+
     async def run(self):
         """Run episodes until the task is cancelled or the agent dies."""
         try:
@@ -434,11 +500,19 @@ class AgentTask:
                                 pass
                         try:
                             if self._learn_takes_mask:
-                                self.learn_hook(
-                                    prev_obs, action, reward, obs, done, next_mask
+                                await self._plugin_hook_async(
+                                    self.learn_hook,
+                                    prev_obs,
+                                    action,
+                                    reward,
+                                    obs,
+                                    done,
+                                    next_mask,
                                 )
                             else:
-                                self.learn_hook(prev_obs, action, reward, obs, done)
+                                await self._plugin_hook_async(
+                                    self.learn_hook, prev_obs, action, reward, obs, done
+                                )
                         except Exception:
                             pass
                     if self.transcript_writer is not None:
@@ -747,13 +821,6 @@ class Supervisor:
                 entry = self.registry.get(agent_id)
                 if entry is not None and entry.goal:
                     env.goal = dict(entry.goal)
-                # Plugin reward hook (#68). Plain assignment, same contract
-                # as the goal: a slot can pair any plugin with any env, so
-                # only envs that accept reward_fn act on it. Must run before
-                # the task's first reset, or the first episode pays a
-                # different reward than the rest.
-                if reward_hook is not None:
-                    env.reward_fn = reward_hook
                 if telemetry is not None:
                     env.telemetry = telemetry
             except Exception:
@@ -787,6 +854,18 @@ class Supervisor:
                 telemetry=telemetry,
                 fault_policy_fn=fault_policy_fn,
             )
+            try:
+                # Plugin reward hook (#68). Plain assignment, same contract
+                # as the goal: a slot can pair any plugin with any env, so
+                # only envs that accept reward_fn act on it. Attached after
+                # the task exists so it can share the act worker (#2349),
+                # and before the first reset, or the first episode pays a
+                # different reward than the rest.
+                reward_callable = at.reward_hook_callable()
+                if reward_callable is not None:
+                    env.reward_fn = reward_callable
+            except Exception:
+                pass
             self._lifecycle.install(
                 agent_id,
                 LaunchSpec(
