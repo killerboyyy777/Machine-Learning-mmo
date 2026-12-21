@@ -668,6 +668,28 @@ def test_atomic_write_preserves_mode():
     print("ATOMIC_WRITE_MODE_OK")
 
 
+def test_atomic_write_rotates_read_only_save():
+    # copymode makes the backup read-only before fsync_file reopens it for
+    # writing, so the rotation used to be dropped while the save reported
+    # success (#2346).
+    if os.name == "nt":
+        print("ATOMIC_WRITE_READ_ONLY_SKIPPED_WINDOWS")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "scores.json")
+        _write(path, {"version": 1, "rows": []})
+        os.chmod(path, 0o400)
+        try:
+            assert ds.atomic_write(path, {"version": 1, "rows": [1]}, generations=1)
+            assert os.path.exists(path + ".1")
+            assert stat.S_IMODE(os.stat(path + ".1").st_mode) == 0o400
+        finally:
+            os.chmod(path, 0o600)
+            if os.path.exists(path + ".1"):
+                os.chmod(path + ".1", 0o600)
+    print("ATOMIC_WRITE_READ_ONLY_OK")
+
+
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
@@ -697,6 +719,7 @@ if __name__ == "__main__":
     test_failed_rotation_copy_keeps_backup()
     test_atomic_write_fsyncs_backups_and_directory()
     test_atomic_write_preserves_mode()
+    test_atomic_write_rotates_read_only_save()
     test_failed_backup_fsync_keeps_backup()
     test_on_saved_hook()
     test_save_failure_is_reported_once()
