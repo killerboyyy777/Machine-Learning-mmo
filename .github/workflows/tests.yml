@@ -170,6 +170,7 @@ jobs:
       - run: python tests/test_versioning.py
       - run: python tests/test_territory_substrate.py
       - run: python tests/test_source_policy.py
+      - run: python tests/test_deprecation_ledger.py
       - run: python tests/test_structured_log.py
       - run: python tests/test_wheel_assets.py
       - run: python tests/test_data_dir.py
