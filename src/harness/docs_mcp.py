@@ -16,6 +16,7 @@ from harness.mcp_stdio import (
     _LINE_TOO_LONG,
     _error,
     _feed_stdin,
+    _valid_request_id,
 )
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
@@ -145,12 +146,15 @@ class DocsServer:
         if not isinstance(request, dict):
             return _error(None, -32600, "invalid request")
         request_id = request.get("id")
+        has_id = "id" in request
+        if has_id and not _valid_request_id(request_id):
+            return _error(None, -32600, "invalid request")
         if request.get("jsonrpc") != "2.0":
             return _error(request_id, -32600, "invalid request")
         method = request.get("method")
         if not isinstance(method, str):
             return _error(request_id, -32600, "invalid request")
-        if "id" not in request:
+        if not has_id:
             return None
         try:
             params = request.get("params", {})
