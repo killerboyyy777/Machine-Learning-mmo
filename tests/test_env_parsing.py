@@ -1749,6 +1749,73 @@ def test_commission_rows_need_their_fields():
     print("COMMISSION_ROW_FIELDS_OK")
 
 
+def test_observation_book_work_is_one_pass():
+    """#2353: one book fold per observation, and the index keeps the old answers."""
+    names = [row["name"] for row in list(srv.ITEM_DEFS.values())[:20]]
+
+    def folds_at(order_count):
+        e = TextMMOEnv("BookPerf", step_delay=0)
+        e._state["inv_names"] = list(names)
+        e._state["market_state"] = {
+            "orders": [
+                {
+                    "id": i,
+                    "seller": f"Seller{i % 7}",
+                    "price": 5 + i,
+                    "item": names[i % len(names)],
+                }
+                for i in range(order_count)
+            ],
+            "bids": [
+                {
+                    "id": i,
+                    "buyer": f"Buyer{i % 5}",
+                    "price": 1 + i,
+                    "item": names[i % len(names)],
+                }
+                for i in range(order_count // 2)
+            ],
+        }
+        count = 0
+        original = e._is_me
+
+        def counting(name):
+            nonlocal count
+            count += 1
+            return original(name)
+
+        e._is_me = counting
+        e._build_obs()
+        return count
+
+    small, large = folds_at(100), folds_at(1000)
+    # One pass over orders + bids. The old code folded the whole book once
+    # per carried item and once per market action (about 21 scans at 20
+    # items), so it grew an order of magnitude past this bound.
+    assert large < 4000, large
+    assert small < 500, small
+
+    # The index answers what the per-call scan it replaced did.
+    e = TextMMOEnv("BookEq", step_delay=0)
+    e._state["inv_names"] = [names[0], names[1]]
+    e._state["market_state"] = {
+        "orders": [
+            {"id": 1, "seller": "Other", "item": names[0], "price": 12},
+            {"id": 2, "seller": "BookEq", "item": names[0], "price": 3},
+            {"id": 3, "seller": "Other", "item": names[1], "price": 8},
+        ],
+        "bids": [],
+    }
+    e._build_obs()
+    orders = e._state["market_state"]["orders"]
+    assert e._flip_table, "holdings were not priced"
+    for row in e._flip_table:
+        assert row["margin"] == flip_margin(
+            row["iid"], orders, exclude_seller=e.name
+        ), row
+    print("BOOK_INDEX_OK")
+
+
 def test_harness_token_is_keyed_on_a_secret():
     # #2422: the login credential must not be computable from the public
     # character name. The same name under different operator secrets gives
@@ -1798,4 +1865,5 @@ test_market_event_drops_non_finite_prices()
 test_commission_rows_need_their_fields()
 test_harness_token_is_keyed_on_a_secret()
 test_ml_auth_secret_fails_closed()
+test_observation_book_work_is_one_pass()
 print("ALL_ENV_PARSE_OK")
