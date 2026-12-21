@@ -480,10 +480,18 @@ def _counter_refusal(ckpt):
 
     Epsilon and RND decay divide the counter as a float: above MAX_COUNTER
     it stops being exact, and far above it the division overflows, crashing
-    every later use and save (#2039).
+    every later use and save (#2039). A bool or a fractional float is not a
+    step count either; int(True) is 1 and int(2.9) is 2, which would shift
+    the decay schedules silently (#2356).
     """
     for key in ("training_steps", "learn_step"):
         raw = ckpt.get(key, 0)
+        if isinstance(raw, bool):
+            return f"{key}={raw!r} is not an integer"
+        if isinstance(raw, str):
+            return f"{key}={raw!r} is not an integer"
+        if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+            return f"{key}={raw!r} is not an integer"
         try:
             value = int(raw)
         except (TypeError, ValueError, OverflowError, RuntimeError):
@@ -497,6 +505,10 @@ def _float_field(ckpt, key, path):
     """A numeric metadata field, or None (with a warning) when unusable."""
     raw = ckpt.get(key)
     if raw is None:
+        return None
+    if isinstance(raw, bool):
+        # bool is an int: float(True) is 1.0, but a flag is not a number (#2356).
+        print(f"Checkpoint {path} has a non-numeric {key}={raw!r}; ignoring it.")
         return None
     try:
         number = float(raw)

@@ -1117,6 +1117,8 @@ if HAVE_TORCH:
         cases = (
             ("td_clip", "not-a-number", True),
             ("noop_penalty", [1], True),
+            ("td_clip", True, True),
+            ("noop_penalty", True, True),
             ("rnd_opt_state_dict", [1], False),
             ("rnd_opt_state_dict", dict(full["rnd_opt_state_dict"], state=[]), False),
             ("version", torch.tensor([1, 2]), False),
@@ -1156,6 +1158,10 @@ if HAVE_TORCH:
             ("training_steps", 10**400),
             ("training_steps", -5),
             ("learn_step", float("inf")),
+            ("training_steps", True),
+            ("learn_step", 2.9),
+            ("training_steps", "5"),
+            ("learn_step", float("nan")),
         )
         for i, (field, bad) in enumerate(cases):
             path = _matrix_save(tmp, f"counter-{i}", dict(full, **{field: bad}))

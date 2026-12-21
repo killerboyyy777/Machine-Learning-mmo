@@ -57,7 +57,11 @@ class TorchPlugin(AgentPlugin):
                 "default": None,
                 "help": "weights file (fresh network if unset)",
             },
-            "epsilon": {"type": float, "default": 0.0, "help": "exploration rate"},
+            "epsilon": {
+                "type": float,
+                "default": None,
+                "help": "fixed exploration rate; unset uses the DQN schedule",
+            },
             "learn_every": {
                 "type": int,
                 "default": 4,
