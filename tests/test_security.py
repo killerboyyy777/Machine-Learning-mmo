@@ -549,6 +549,49 @@ async def test_login_throttle():
         drop_entry("ThrottleProbe")
 
 
+async def test_reclaim_waits_for_pending_connection():
+    """#2398 follow-up: no reclaim while the token-holding connection is live.
+
+    The welcome may still be in flight, so replacing the token would race it.
+    Once that connection is gone the token is truly lost and #1687 reclaims.
+    """
+    name = "PendingOwner"
+    drop_entry(name)
+    first = srv.Player(ws=WriterWS(), id=92331, name="", logged_in=False)
+    first.outbound_event = asyncio.Event()
+    srv.players[first.id] = first
+    try:
+        await srv.cmd_login(first, {"name": name})
+        entry = srv.get_score_entry(name)
+        assert entry.get("auth_token_unconfirmed") is True, entry
+        # disconnect_player drops the name_owners claim before it removes the
+        # connection, so reclaim must not race that window.
+        srv.name_owners.pop(name.lower(), None)
+        racer = srv.Player(ws=WriterWS(), id=92332, name="", logged_in=False)
+        racer.outbound = None
+        await srv.cmd_login(racer, {"name": name})
+        assert not racer.logged_in, "reclaim raced a live welcome"
+        assert any(
+            "protected by a token" in json.loads(frame).get("text", "")
+            for frame in racer.ws.sent
+        ), racer.ws.sent
+        unplayer(racer)
+        # The issuing connection closes: the token is lost, reclaim resumes.
+        unplayer(first)
+        srv.name_owners.pop(name.lower(), None)
+        retry = srv.Player(ws=WriterWS(), id=92333, name="", logged_in=False)
+        retry.outbound = None
+        await srv.cmd_login(retry, {"name": name})
+        assert retry.logged_in, "a lost welcome must stay recoverable"
+        unplayer(retry)
+    finally:
+        srv.players.pop(first.id, None)
+        srv.name_owners.pop(name.lower(), None)
+        getattr(srv, "_pending_token_pids", {}).pop(name.lower(), None)
+        drop_entry(name)
+
+
 asyncio.run(test_delivered_welcome_confirms_token())
+asyncio.run(test_reclaim_waits_for_pending_connection())
 asyncio.run(test_login_throttle())
 asyncio.run(main())
