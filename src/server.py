@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -610,6 +611,23 @@ STARTING_GOLD = 10
 # Login handle bound: longer (or control-char) names are rejected before
 # get_score_entry()/log_command can mint SCORES keys from client input.
 MAX_NAME_LEN = 24
+
+
+def name_key(name):
+    """Identity key for a player or guild name.
+
+    NFKC folds lookalike spellings onto one form (fullwidth vs ASCII,
+    decomposed vs composed, ligatures) and casefold folds case the way
+    Unicode compares (sharp s to ss, final sigma to sigma) where lower()
+    keeps them apart (#2343). The display name stays as typed.
+    """
+    return unicodedata.normalize("NFKC", str(name or "")).casefold()
+
+
+def display_name(name):
+    """The canonical spelling stored and shown for a name: NFC, stripped."""
+    return unicodedata.normalize("NFC", str(name or "")).strip()
+
 
 # Commission bounds (also overridable via server_config.json "commissions").
 # XP is minted, not escrowed: 500 ~= 10x the richest quest payout (guard,
@@ -2865,13 +2883,17 @@ def _decode_scores(data, source, path):
     loaded = {}
     for key, entry in entries.items():
         if not isinstance(key, str) or not key or not isinstance(entry, dict):
-            print(f"Warning: {os.path.basename(source)} skipped invalid entry {key!r}")
+            print(
+                f"Warning: {os.path.basename(source)} skipped invalid entry {ascii(key)}"
+            )
             continue
-        folded = key.lower()
+        folded = name_key(key)
         if folded in loaded:
+            # ascii(), not repr: a cp1252 console cannot encode every name
+            # character and a warning must never raise (#2343).
             print(
                 f"Warning: {os.path.basename(source)} duplicate score key "
-                f"{folded!r} from {key!r}; last entry wins"
+                f"{ascii(folded)} from {ascii(key)}; last entry wins"
             )
         if _torn_score_entry(entry, source, path):
             return durable_state.RETRY
@@ -3048,7 +3070,7 @@ def prune_score_entries(now=None):
     if now - _last_score_prune < 60:
         return 0
     _last_score_prune = now
-    online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
+    online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
     evicted = 0
     progress = [key for key in SCORES if not _identity_stub(SCORES[key])]
     for key in sorted(progress, key=lambda k: SCORES[k].get("last_seen", 0)):
@@ -3880,10 +3902,10 @@ def new_guild_record(guild_id, name, founder, created_ts=None):
     return {
         "id": int(guild_id),
         "name": name,
-        "name_key": name.lower(),
+        "name_key": name_key(name),
         "founder": founder,
         "created_ts": ts,
-        "members": {founder.lower(): {"rank": "leader", "joined_ts": ts}},
+        "members": {name_key(founder): {"rank": "leader", "joined_ts": ts}},
         "vault_gold": 0,
         "vault_items": [],
         "vault_gathered": {},
@@ -3934,7 +3956,7 @@ def _normalize_guild_record(guild_id, rec):
             joined_ts = _finite_number(row.get("joined_ts", 0) or 0)
             if joined_ts is None:
                 joined_ts = 0.0
-            members[str(key).lower()] = {"rank": rank, "joined_ts": joined_ts}
+            members[name_key(key)] = {"rank": rank, "joined_ts": joined_ts}
     vault_gold = _finite_int(
         rec.get("vault_gold", 0) or 0, minimum=0, maximum=COIN_FIELD_MAX
     )
@@ -3970,7 +3992,7 @@ def _normalize_guild_record(guild_id, rec):
     return {
         "id": int(guild_id),
         "name": name,
-        "name_key": name.lower(),
+        "name_key": name_key(name),
         "founder": str(rec.get("founder") or "").strip(),
         "created_ts": created_ts,
         "members": members,
@@ -3992,8 +4014,8 @@ def _rebuild_guild_index():
     # rebuilt from the records and never persisted on its own.
     GUILD_BY_MEMBER.clear()
     for guild_id in sorted(GUILDS):
-        for name_key in GUILDS[guild_id].get("members") or {}:
-            GUILD_BY_MEMBER.setdefault(name_key, guild_id)
+        for member_key in GUILDS[guild_id].get("members") or {}:
+            GUILD_BY_MEMBER.setdefault(member_key, guild_id)
 
 
 GUILDS_FILE_BLOCKED = False
@@ -4800,7 +4822,7 @@ _pending_guild_invites = {}
 
 def guild_telemetry():
     _guild_transfer_prune()
-    online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
+    online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
     members_total = 0
     online_members = 0
     largest = 0
@@ -5235,7 +5257,7 @@ async def intel_save_loop():
 
 
 def get_score_entry(name):
-    key = name.lower()
+    key = name_key(name)
     if key not in SCORES:
         SCORES[key] = {}
     entry = SCORES[key]
@@ -6091,7 +6113,7 @@ def _flee_odds_for_player(player):
         return None
     floor_no = floor_from_room(player.room)
     floor = d.floors.get(floor_no) if floor_no else None
-    level = SCORES.get((player.name or "").lower(), {}).get("level", 1)
+    level = SCORES.get(name_key(player.name), {}).get("level", 1)
     return _flee_success_pct(
         floor_no or 1,
         level,
@@ -6111,7 +6133,7 @@ async def _flee_dungeon(player, d):
     """
     floor_no = floor_from_room(player.room)
     floor = d.floors.get(floor_no) if floor_no else None
-    level = SCORES.get((player.name or "").lower(), {}).get("level", 1)
+    level = SCORES.get(name_key(player.name), {}).get("level", 1)
     cleared = bool(floor and floor.cleared)
     is_boss = bool(floor_no and floor_no >= DUNGEON_MAX_FLOOR)
     odds = _flee_success_pct(floor_no or 1, level, cleared, is_boss)
@@ -9626,7 +9648,7 @@ def _token_pending_clear(key):
 
 
 async def cmd_login(player, msg):
-    name = (msg.get("name") or "").strip()
+    name = display_name(msg.get("name"))
     if not name:
         await send(player, {"type": "error", "text": "login requires a 'name'"})
         return
@@ -9639,7 +9661,8 @@ async def cmd_login(player, msg):
             },
         )
         return
-    if name.lower() == GUILD_POSTER.lower():
+    key = name_key(name)
+    if key == name_key(GUILD_POSTER):
         # Reserved for world-posted standing bounties: a player behind
         # this name could cancel them and collect poster-side effects.
         await send(player, {"type": "error", "text": f"The name '{name}' is reserved."})
@@ -9664,7 +9687,7 @@ async def cmd_login(player, msg):
         )
         return
     token = msg.get("token")
-    if name_owners.get(name.lower()) not in (None, player.id):
+    if name_owners.get(key) not in (None, player.id):
         await send(
             player,
             {
@@ -9701,7 +9724,7 @@ async def cmd_login(player, msg):
     # the requested name. Rejected login attempts must not grow SCORES or
     # refresh last_seen, otherwise an attacker can force pruning of dormant
     # accounts once SCORE_ENTRY_MAX is exceeded.
-    entry = SCORES.get(name.lower(), {})
+    entry = SCORES.get(key, {})
     stored = entry.get("auth_token")
     has_progress = bool(entry.get("starting_purse_claimed"))
     if not stored and token and len(str(token)) < MIN_CLIENT_TOKEN_LEN:
@@ -9736,7 +9759,7 @@ async def cmd_login(player, msg):
             and not token
             and bool(entry.get("auth_token_unconfirmed"))
             and not AUTH_TOKEN_REQUIRED
-            and not _token_pending_on_connection(name.lower())
+            and not _token_pending_on_connection(name_key(name))
         )
         if not token_ok and not reclaim and not replay_authenticated:
             delay = _login_failed(player)
@@ -9798,9 +9821,21 @@ async def cmd_login(player, msg):
     # account record and claim a first-time token.
     _login_succeeded(player)
     entry = get_score_entry(name)
+    # One account, one spelling: every session uses the stored display name,
+    # so the lower()-keyed maps downstream (guild members, parties, market,
+    # companions, online sets) cannot split on a lookalike login (#2343).
+    # A stored name is persisted input, so it must pass the same bound as a
+    # typed one; a torn value falls back to what the client sent.
+    shown = entry.get("display_name")
+    if (
+        isinstance(shown, str)
+        and 0 < len(shown) <= MAX_NAME_LEN
+        and shown.isprintable()
+    ):
+        name = shown
     issued_token = None
     if stored and token_ok:
-        _token_pending_clear(name.lower())
+        _token_pending_clear(name_key(name))
         if entry.pop("auth_token_unconfirmed", None) is not None:
             mark_scores_dirty()
     elif stored and reclaim:
@@ -9809,7 +9844,7 @@ async def cmd_login(player, msg):
         issued_token = secrets.token_urlsafe(24)
         entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
         entry["auth_token_unconfirmed"] = True
-        _token_pending_set(name.lower(), player.id)
+        _token_pending_set(name_key(name), player.id)
         mark_scores_dirty()
     elif not stored and token:
         token_hash = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
@@ -9822,7 +9857,7 @@ async def cmd_login(player, msg):
         issued_token = secrets.token_urlsafe(24)
         entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
         entry["auth_token_unconfirmed"] = True
-        _token_pending_set(name.lower(), player.id)
+        _token_pending_set(name_key(name), player.id)
         mark_scores_dirty()
     banked = list(entry.get("item_bank") or [])
     if not entry.get("starting_purse_claimed"):
@@ -9875,7 +9910,7 @@ async def cmd_login(player, msg):
     if player.room not in entry["rooms_visited"]:
         entry["rooms_visited"].append(player.room)
     sync_player_level(player)
-    name_owners[name.lower()] = player.id
+    name_owners[key] = player.id
     add_member(player)
     lvl = entry["level"]
     # Only an authenticated name reaches this point, so the tracker keeps a
@@ -9913,7 +9948,7 @@ async def cmd_login(player, msg):
         # reaches the socket, so a bare tokenless relogin can replace this
         # token only while the welcome is undelivered (#2398, #1687).
         player.token_ack = (
-            name.lower(),
+            name_key(name),
             entry["auth_token"],
             json.dumps(welcome),
         )
@@ -12125,7 +12160,7 @@ def _guild_allows(guild, name, action):
         minimum = minimum or GUILD_PERMISSION_DEFAULTS["transfer"]
     if minimum is None:
         return False
-    row = (guild.get("members") or {}).get(str(name or "").lower())
+    row = (guild.get("members") or {}).get(name_key(name))
     if not isinstance(row, dict):
         return False
     actor = _guild_rank_order(row.get("rank"))
@@ -12144,25 +12179,25 @@ def _guild_by_name_key(name_key):
 
 
 def _guild_for_name(name):
-    key = str(name or "").strip().lower()
+    key = name_key(name)
     if not key:
         return None
     return _guild_by_name_key(key)
 
 
 def _guild_for_member(name):
-    gid = GUILD_BY_MEMBER.get(str(name or "").lower())
+    gid = GUILD_BY_MEMBER.get(name_key(name))
     return GUILDS.get(gid) if gid is not None else None
 
 
-def _guild_display_name(name_key):
+def _guild_display_name(key):
     # Reads SCORES directly: the read paths must never mint an entry.
-    entry = SCORES.get(str(name_key or "").lower())
+    entry = SCORES.get(name_key(key))
     if isinstance(entry, dict):
         shown = str(entry.get("display_name") or "").strip()
         if shown:
             return shown
-    return str(name_key or "")
+    return str(key or "")
 
 
 def _guild_known_character(raw):
@@ -12173,7 +12208,7 @@ def _guild_known_character(raw):
     online = _online_player(wanted)
     if online is not None:
         return online.name
-    entry = SCORES.get(wanted.lower())
+    entry = SCORES.get(name_key(wanted))
     if isinstance(entry, dict):
         shown = str(entry.get("display_name") or "").strip()
         if shown:
@@ -12182,19 +12217,19 @@ def _guild_known_character(raw):
 
 
 def _guild_reserved_keys():
-    keys = {GUILD_POSTER.lower(), "guild"}
+    keys = {name_key(GUILD_POSTER), "guild"}
     keys.update(record.get("name_key") for record in GUILDS.values())
     for entry in SCORES.values():
         if not isinstance(entry, dict):
             continue
-        shown = str(entry.get("display_name") or "").strip().lower()
+        shown = str(entry.get("display_name") or "").strip()
         if shown:
-            keys.add(shown)
+            keys.add(name_key(shown))
     return keys
 
 
 def _guild_name_error(raw):
-    name = str(raw or "").strip()
+    name = display_name(raw)
     if (
         len(name) < GUILD_NAME_MIN
         or len(name) > GUILD_NAME_MAX
@@ -12443,7 +12478,7 @@ def _guild_info_payload(player, record, online):
         "member_count": len(members),
         "online_members": sum(1 for key in members if key in online),
     }
-    if player.name.lower() not in members:
+    if name_key(player.name) not in members:
         return payload
     roster = sorted(
         members.items(),
@@ -12484,16 +12519,16 @@ async def _cmd_guild_create(player, msg):
     if error:
         await send(player, {"type": "error", "text": error})
         return
-    name_key = name.lower()
+    key = name_key(name)
     # A live guild is reported as taken, not reserved: the reserved table also
     # covers live names, and "taken" is the message that tells the player why.
-    if _guild_by_name_key(name_key) is not None:
+    if _guild_by_name_key(key) is not None:
         await send(
             player, {"type": "error", "text": f"The guild name '{name}' is taken."}
         )
         return
     now = time.time()
-    if _guild_tombstoned(name_key, now):
+    if _guild_tombstoned(key, now):
         await send(
             player,
             {
@@ -12505,7 +12540,7 @@ async def _cmd_guild_create(player, msg):
             },
         )
         return
-    if name_key in _guild_reserved_keys():
+    if key in _guild_reserved_keys():
         await send(
             player, {"type": "error", "text": f"The guild name '{name}' is reserved."}
         )
@@ -12525,7 +12560,7 @@ async def _cmd_guild_create(player, msg):
     gid = max(GUILDS) + 1 if GUILDS else 1
     record = new_guild_record(gid, name, player.name, now)
     GUILDS[gid] = record
-    GUILD_BY_MEMBER[player.name.lower()] = gid
+    GUILD_BY_MEMBER[name_key(player.name)] = gid
     _guild_audit(record, player.name, "create")
     mark_guilds_dirty()
     await send(
@@ -12552,7 +12587,7 @@ async def _cmd_guild_info(player, msg):
                 },
             )
         return
-    online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
+    online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
     await send(player, _guild_info_payload(player, record, online))
 
 
@@ -12561,7 +12596,7 @@ async def _cmd_guild_leave(player, msg):
     if record is None:
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
-    key = player.name.lower()
+    key = name_key(player.name)
     gid = record.get("id")
     name = record.get("name")
     members = record.setdefault("members", {})
@@ -12665,7 +12700,7 @@ async def _cmd_guild_invite(player, msg):
             },
         )
         return
-    target_key = target_name.lower()
+    target_key = name_key(target_name)
     shown = _guild_display_name(target_key)
     other = _guild_for_member(target_name)
     if other is not None:
@@ -12730,7 +12765,7 @@ async def _cmd_guild_invite(player, msg):
 
 
 async def _cmd_guild_join(player, msg):
-    key = player.name.lower()
+    key = name_key(player.name)
     current = _guild_for_member(player.name)
     if current is not None:
         await send(
@@ -12776,7 +12811,7 @@ async def _cmd_guild_join(player, msg):
             },
         )
         return
-    wanted = str(msg.get("name") or "").strip().lower()
+    wanted = name_key(msg.get("name"))
     if wanted and wanted != record.get("name_key"):
         await send(
             player,
@@ -12820,9 +12855,9 @@ async def _cmd_guild_kick(player, msg):
     if record is None:
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
-    key = player.name.lower()
+    key = name_key(player.name)
     raw = str(msg.get("target") or "").strip()
-    target_key = raw.lower()
+    target_key = name_key(raw)
     members = record.get("members") or {}
     row = members.get(target_key)
     if not isinstance(row, dict):
@@ -12883,7 +12918,7 @@ async def _cmd_guild_promote(player, msg):
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
     raw = str(msg.get("target") or "").strip()
-    target_key = raw.lower()
+    target_key = name_key(raw)
     row = (record.get("members") or {}).get(target_key)
     if not isinstance(row, dict):
         await send(
@@ -12925,7 +12960,7 @@ async def _cmd_guild_promote(player, msg):
             },
         )
         return
-    if target_key == player.name.lower():
+    if target_key == name_key(player.name):
         await send(
             player,
             {"type": "error", "text": "You cannot promote yourself."},
@@ -12957,7 +12992,7 @@ async def _cmd_guild_demote(player, msg):
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
     raw = str(msg.get("target") or "").strip()
-    target_key = raw.lower()
+    target_key = name_key(raw)
     row = (record.get("members") or {}).get(target_key)
     if not isinstance(row, dict):
         await send(
@@ -12999,7 +13034,7 @@ async def _cmd_guild_demote(player, msg):
             },
         )
         return
-    if target_key == player.name.lower():
+    if target_key == name_key(player.name):
         await send(
             player,
             {"type": "error", "text": "You cannot demote yourself."},
@@ -13047,7 +13082,7 @@ def _guild_gold_amount(raw):
 
 
 def _guild_member_rank(record, name):
-    row = (record.get("members") or {}).get(str(name or "").lower())
+    row = (record.get("members") or {}).get(name_key(name))
     return row.get("rank") if isinstance(row, dict) else None
 
 
@@ -13966,7 +14001,7 @@ def _intel_bucket(age_s, live):
 
 def _intel_room_has_guildmate(guild, room):
     return any(
-        GUILD_BY_MEMBER.get(p.name.lower()) == guild for p in players_in_room(room)
+        GUILD_BY_MEMBER.get(name_key(p.name)) == guild for p in players_in_room(room)
     )
 
 
@@ -19757,7 +19792,7 @@ def _track_action(name, entry_log):
     # Identity is case-insensitive everywhere else (SCORES, name_owners), so a
     # reconnect with different casing must land in the same bucket. The entry
     # keeps the display name.
-    per = track_log.setdefault(name.lower(), [])
+    per = track_log.setdefault(name_key(name), [])
     per.append(entry_log)
     while len(per) > TRACK_LOG_SIZE:
         del per[0]
@@ -19842,7 +19877,7 @@ def _activity_snapshot():
 
 
 def record_score_point(name, score):
-    hist = _score_history.setdefault(name.lower(), [])
+    hist = _score_history.setdefault(name_key(name), [])
     hist.append((time.time(), round(score, 2)))
     while len(hist) > SCORE_HISTORY_SIZE:
         del hist[0]
@@ -20672,7 +20707,9 @@ def world_snapshot():
                 "name": p.name,
                 "level": e["level"],
                 "score": round(e["score"], 2),
-                "score_history": [s for _, s in _score_history.get(p.name.lower(), [])],
+                "score_history": [
+                    s for _, s in _score_history.get(name_key(p.name), [])
+                ],
                 "kills": e.get("kills", 0),
                 "deaths": e.get("deaths", 0),
                 "wild_deaths": e.get("wild_deaths", 0),
@@ -20687,12 +20724,12 @@ def world_snapshot():
                 "variety": round(compute_variety(e), 2),
                 "room": p.room,
                 "last_action": (
-                    track_log.get(p.name.lower(), [{}])[-1].get("cmd", "")
-                    if track_log.get(p.name.lower())
+                    track_log.get(name_key(p.name), [{}])[-1].get("cmd", "")
+                    if track_log.get(name_key(p.name))
                     else ""
                 ),
                 "companion": _companion_view(p),
-                "recent_actions": list(track_log.get(p.name.lower(), [])),
+                "recent_actions": list(track_log.get(name_key(p.name), [])),
             }
         )
     scores = sorted(
@@ -23341,7 +23378,7 @@ def replay_snapshot():
     """
     rows = []
     for player in sorted(players.values(), key=lambda p: (p.name, p.id)):
-        entry = SCORES.get(player.name.lower()) if player.name else None
+        entry = SCORES.get(name_key(player.name)) if player.name else None
         entry = entry if isinstance(entry, dict) else {}
         rows.append(
             {
@@ -23638,8 +23675,8 @@ async def disconnect_player(player):
             await arena_on_disconnect(player)
             if dungeon_for_room(player.room):
                 player.room = DUNGEON_ENTRANCE_ROOM
-            if name_owners.get(player.name.lower()) == player.id:
-                del name_owners[player.name.lower()]
+            if name_owners.get(name_key(player.name)) == player.id:
+                del name_owners[name_key(player.name)]
             COMPANION_SUMMONED.discard(player.name.lower())
             COMPANION_TARGETS.pop(player.name.lower(), None)
             await _leave_party_on_disconnect(player)
