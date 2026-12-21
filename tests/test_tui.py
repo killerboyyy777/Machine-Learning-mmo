@@ -614,6 +614,40 @@ def test_client_extra_paths():
     print("CLIENT_EXTRA_OK")
 
 
+def test_client_brackets_ipv6_hosts():
+    """#2393: a bare IPv6 host must be bracketed in the request URL."""
+    from tui import snapshot as snapshot_mod
+
+    assert SnapshotClient("::1", 8766).url == "http://[::1]:8766/api/state"
+    assert SnapshotClient("[::1]", 8766).url == "http://[::1]:8766/api/state"
+    assert SnapshotClient("127.0.0.1", 8766).url == "http://127.0.0.1:8766/api/state"
+
+    seen = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    def fake_urlopen(url, timeout=None):
+        seen.append(url)
+        return _Resp()
+
+    original = snapshot_mod.urlopen
+    snapshot_mod.urlopen = fake_urlopen
+    try:
+        SnapshotClient("::1", 8766).fetch_config()
+    finally:
+        snapshot_mod.urlopen = original
+    assert seen == ["http://[::1]:8766/api/config"], seen
+    print("CLIENT_IPV6_OK")
+
+
 def test_package_docstring_names_every_endpoint():
     """#2059: the package docstring must not imply /api/state has everything."""
     import tui
@@ -1557,6 +1591,28 @@ def test_app_shell():
     print("APP_SHELL_OK")
 
 
+def test_paused_view_repaints_on_resize():
+    """#2394: a resize while paused must repaint at the new size."""
+    import shutil
+
+    poller = SnapshotPoller(None, interval=5.0)
+    app = TuiApp(poller, "overview", _recording_console(), _ScriptedKeys())
+    app.handle("p")
+    assert poller.paused()
+
+    sizes = [(90, 40), (90, 40), (120, 40), (120, 40), (120, 50)]
+    original = shutil.get_terminal_size
+    shutil.get_terminal_size = lambda: os.terminal_size(sizes.pop(0))
+    try:
+        live = _FakeLive()
+        for _ in range(5):
+            app._tick(live)
+    finally:
+        shutil.get_terminal_size = original
+    assert live.updates == 3, live.updates  # first frame, wider, taller
+    print("RESIZE_REPAINT_OK")
+
+
 def test_render_once_without_snapshot():
     """#1331: --once must not claim a 0.0s old snapshot that never arrived."""
     from rich.console import Console
@@ -1746,6 +1802,23 @@ def test_parser_positive_ranges():
     print("PARSER_RANGES_OK")
 
 
+def test_parser_width_positive():
+    """#2392: a width below 1 is rejected instead of printing nothing."""
+    parser = build_parser()
+    assert parser.parse_args(["--width", "1"]).width == 1
+    for value in ("0", "-5"):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                parser.parse_args(["--width", value])
+            except SystemExit as exc:
+                assert exc.code == 2, (value, exc.code)
+            else:
+                raise AssertionError(f"--width {value} must be rejected")
+        assert "integer >= 1" in err.getvalue(), (value, err.getvalue())
+    print("PARSER_WIDTH_OK")
+
+
 def test_runs_extra_repolls_while_active():
     """#1005: the Runs payload advances without leaving and re-entering."""
     client = _CountingRunsClient()
@@ -1914,6 +1987,7 @@ def main():
     test_tab_navigation()
     test_client_fetches_and_fails_cleanly()
     test_client_extra_paths()
+    test_client_brackets_ipv6_hosts()
     test_package_docstring_names_every_endpoint()
     test_client_survives_http_exceptions()
     test_poller_keeps_last_good_snapshot()
@@ -1943,12 +2017,14 @@ def main():
         test_panel_render_snapshots()
         test_unknown_tab_placeholder()
         test_app_shell()
+        test_paused_view_repaints_on_resize()
         test_interactive_needs_stdout_tty()
         test_render_once_without_snapshot()
         test_key_reader_stop_restores_termios()
         test_windows_console_keys()
         test_app_extras()
         test_parser_positive_ranges()
+        test_parser_width_positive()
         test_runs_extra_repolls_while_active()
         test_key_loop_never_blocks_on_http()
     else:
