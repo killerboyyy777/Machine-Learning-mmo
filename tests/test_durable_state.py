@@ -225,6 +225,114 @@ def test_duplicate_keys_try_backup():
     print("DUPLICATE_KEYS_OK")
 
 
+def test_version_marker_must_be_exact_int():
+    # True == 1 and 1.0 == 1, so a membership test alone accepts both as v1.
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, marker in enumerate((True, 1.0)):
+            demo = Demo(tmp, name=f"demo{index}")
+            store = ds.Durable().register(demo.adapter)
+            _write(demo.path, {"version": marker, "rows": [{"id": 1}]})
+            _write(demo.path + ".1", {"version": 1, "rows": [{"id": 9}]})
+            opened = store.open()
+            assert opened.state == {"rows": [{"id": 9}]}, (marker, opened)
+            assert opened.recovered is True, (marker, opened)
+    print("VERSION_MARKER_EXACT_OK")
+
+
+def test_bad_version_marker_falls_back_to_backup():
+    # A missing or non-integer marker is corruption, not a newer format: the
+    # readable .1 beside it must load instead of an empty blocked state.
+    payloads = (
+        {"version": "bad", "rows": []},
+        {"version": None, "rows": []},
+        {"rows": []},
+        {},
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, payload in enumerate(payloads):
+            demo = Demo(tmp, name=f"demo{index}")
+            store = ds.Durable().register(demo.adapter)
+            _write(demo.path, payload)
+            _write(demo.path + ".1", {"version": 1, "rows": [{"id": 9}]})
+            opened = store.open()
+            assert opened.state == {"rows": [{"id": 9}]}, (payload, opened)
+            assert opened.recovered is True, (payload, opened)
+            assert opened.blocked is False, (payload, opened)
+    print("BAD_VERSION_MARKER_FALLBACK_OK")
+
+
+def test_unversioned_payload_still_loads():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        demo.adapter.unversioned_version = 1
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"rows": [{"id": 5}]})
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 5}]}, opened
+    print("UNVERSIONED_PAYLOAD_OK")
+
+
+def test_newer_version_blocks_before_reading_backup():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp, version=2)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 2, "rows": []})
+        _write(demo.path + ".1", {"version": 1, "rows": [{"id": 9}]})
+        demo.adapter.versions = (1,)
+        opened = store.open()
+        assert opened.state == {"rows": []}, opened
+        assert opened.blocked is True
+        assert store.save() is False
+        assert _read(demo.path + ".1") == {"version": 1, "rows": [{"id": 9}]}
+    print("NEWER_VERSION_BLOCKS_OK")
+
+
+def test_unreadable_primary_blocks_saves():
+    # Nothing loaded means a save would replace the only copy with an empty
+    # state, so the store must refuse until the file is repaired.
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        with open(demo.path, "w") as handle:
+            handle.write("{torn")
+        opened = store.open()
+        assert opened.state == {"rows": []}, opened
+        assert opened.blocked is True
+        assert store.save() is False
+        with open(demo.path) as handle:
+            assert handle.read() == "{torn"
+    print("UNREADABLE_PRIMARY_BLOCKS_OK")
+
+
+def test_quiet_store_warns_on_corrupt_primary():
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        demo.adapter.quiet_read_errors = True
+        store = ds.Durable().register(demo.adapter)
+        with open(demo.path, "w") as handle:
+            handle.write("{torn")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            store.open()
+        assert "could not load" in output.getvalue(), output.getvalue()
+    print("QUIET_STORE_WARNS_OK")
+
+
+def test_retry_primary_blocks_without_backup():
+    # A parsed primary whose rows are torn is not a usable load: without a
+    # backup the empty fallback must not be saved over it.
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 1, "rows": 5})
+        opened = store.open()
+        assert opened.state == {"rows": []}, opened
+        assert opened.blocked is True
+        assert store.save() is False
+        assert _read(demo.path) == {"version": 1, "rows": 5}
+    print("RETRY_PRIMARY_BLOCKS_OK")
+
+
 def test_shape_falls_back_to_backup():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -569,6 +677,13 @@ if __name__ == "__main__":
     test_purge_backup_keeps_newer()
     test_recovery_from_backup()
     test_duplicate_keys_try_backup()
+    test_version_marker_must_be_exact_int()
+    test_bad_version_marker_falls_back_to_backup()
+    test_unversioned_payload_still_loads()
+    test_newer_version_blocks_before_reading_backup()
+    test_unreadable_primary_blocks_saves()
+    test_quiet_store_warns_on_corrupt_primary()
+    test_retry_primary_blocks_without_backup()
     test_shape_falls_back_to_backup()
     test_blocked_file()
     test_dirty_batching()

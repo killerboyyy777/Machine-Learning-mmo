@@ -119,7 +119,7 @@ LEDGER = {
             ("src/server.py", "unversioned_version=SCORES_VERSION"),
             (
                 "src/server.py",
-                'if data.get("version", SCORES_VERSION) != SCORES_VERSION:',
+                'data.get("version", SCORES_VERSION), (SCORES_VERSION,)',
             ),
             ("src/server.py", 'if entries is None and "version" not in data:'),
         ],
