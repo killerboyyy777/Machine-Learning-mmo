@@ -244,10 +244,14 @@ finally:
     server._agent_proc, server._agent_meta = saved_proc, saved_meta
 print("AGENT_PAYLOAD_OK")
 
-# --- every host root is redacted, in either separator spelling ------------
-# #2401 review: a nested root keeps the more specific label, a separator
-# variant still matches, sys.prefix, the repo root and a UNC host never
-# appear, and no absolute path survives in error or log_tail.
+# --- every host root is redacted, in every ordinary spelling --------------
+# #2401 review: a nested root keeps the more specific label, separator
+# variants (mixed, doubled, repr, JSON) still match, sys.prefix, the repo
+# root and a UNC host never appear, a protocol-relative URL is not a UNC
+# path, and no absolute path survives in error or log_tail.
+# Limit (documented on _redact_host_paths): an absolute path outside every
+# known root, such as D:\models\weights.pt or /opt/models/weights.pt, is not
+# redacted.
 pkg_root = os.path.dirname(os.path.abspath(server.__file__))
 repo_root = os.path.dirname(pkg_root)
 alt_sep = "/" if os.sep == "\\" else "\\"
@@ -268,12 +272,21 @@ with (
             f'  File "{os.path.join(python_root, "lib", "json", "__init__.py")}", line 4',
             f'  File "{unc}", line 5',
             f'  File "{os.path.join(data_dir, "soak.log")}", line 6',
+            # Doubled separators are how repr() and JSON escaping spell the
+            # same root, and OSError messages quote filenames that way.
+            f'  File "{pkg_root.replace(os.sep, os.sep * 2)}", line 7',
+            f"OSError: no such file: {pkg_root!r}",
+            f'  File {json.dumps(os.path.join(pkg_root, "x.py"))}, line 8',
+            # A protocol-relative URL is not a UNC share.
+            '  File "//cdn.example.com/lib.js", line 9',
+            # U+0130 lowercases to two code points; redaction must not shift.
+            f"\u0130 {os.path.join(pkg_root, 'x.py')}",
             "ValueError: boom",
         ]
         err_path = os.path.join(err_dir, "child.err")
         with open(err_path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
-        tail = server._stderr_tail(err_path, limit=10)
+        tail = server._stderr_tail(err_path, limit=20)
     finally:
         server.DATA_DIR = saved_data
 flat = "\n".join(tail)
@@ -281,6 +294,8 @@ for root in (pkg_root, repo_root, python_root, sys.base_prefix, data_dir, "files
     assert root not in flat, (root, flat)
 for label in ("<server>", "<repo>", "<plugins>", "<python>", "<unc>", "<data>"):
     assert label in flat, (label, flat)
+assert "//cdn.example.com/lib.js" in flat, flat
+assert "\u0130 <server>" in flat, flat
 assert tail[-1] == "ValueError: boom", tail
 for line in tail:
     assert not re.search(r"[A-Za-z]:[\\/]", line), line

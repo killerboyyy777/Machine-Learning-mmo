@@ -21847,6 +21847,7 @@ def _agent_slot(name, config):
 
 
 _UNC_PATH = re.compile(r"(?<![:\\/])(?:\\\\|//)[^\\/\s\"',;]+[\\/][^\\/\s\"',;]+")
+_ROOT_PATTERNS = {}
 
 
 def _redaction_roots():
@@ -21871,34 +21872,66 @@ def _redaction_roots():
     return roots
 
 
+def _root_pattern(root):
+    """Regex for one root: any separator run, any case, no index shifts.
+
+    Matching the original line (instead of a lowercased copy) keeps positions
+    valid even for characters whose lower() changes length, and [\\/]+ covers
+    the doubled separators repr() and JSON escaping produce.
+    """
+    key = root.rstrip("\\/")
+    if not key:
+        return None
+    pattern = _ROOT_PATTERNS.get(key)
+    if pattern is None:
+        parts = re.split(r"[\\/]+", key)
+        body = r"[\\/]+".join(re.escape(part) for part in parts)
+        pattern = re.compile(body, re.IGNORECASE)
+        _ROOT_PATTERNS[key] = pattern
+    return pattern
+
+
+def _redact_unc(text):
+    """Drop the host and share of a UNC path, but never a protocol URL."""
+
+    def replace(match):
+        found = match.group(0)
+        if found.startswith("//"):
+            host = found[2:].split("/", 1)[0]
+            # //cdn.example.com/lib.js is a protocol-relative URL, not a share.
+            if "." in host:
+                return found
+        return "<unc>"
+
+    return _UNC_PATH.sub(replace, text)
+
+
 def _redact_host_paths(line):
     """Strip this host's roots from a child line before the dashboard sees it.
 
     A traceback names the file it died in, and the status route is readable
     from the LAN, so raw stderr would leak the install layout the other
-    payloads keep out (#2401 review). Matching lowercases and flattens both
-    sides to forward slashes, so a separator variant still matches; the
-    output keeps the line's own spelling.
+    payloads keep out (#2401 review). Each root matches any separator run and
+    any case against the original line, so repr() and JSON-escaped spellings
+    redact too, without shifting indices.
+
+    Limit: an absolute path outside every root (D:\\models, /opt/models) is
+    not recognised and passes through. Only this host's roots and UNC hosts
+    are removed.
     """
-    flat = line.replace("\\", "/").lower()
     hits = []
     for order, (root, label) in enumerate(_redaction_roots()):
-        if not root:
+        pattern = _root_pattern(root) if root else None
+        if pattern is None:
             continue
-        norm = root.replace("\\", "/").rstrip("/").lower()
-        if len(norm) < 2:
-            # A root like "/" would put the label between every character.
-            continue
-        at = flat.find(norm)
-        while at >= 0:
-            end = at + len(norm)
-            before = flat[at - 1] if at else "/"
-            after = flat[end] if end < len(flat) else "/"
+        for match in pattern.finditer(line):
+            start, end = match.span()
             # A root is a whole path prefix, never a fragment of a longer
             # name (C:/Users/Jo must not match C:/Users/Joe).
-            if not before.isalnum() and not after.isalnum():
-                hits.append((at, end, order, label))
-            at = flat.find(norm, at + 1)
+            if (start == 0 or not line[start - 1].isalnum()) and (
+                end == len(line) or not line[end].isalnum()
+            ):
+                hits.append((start, end, order, label))
     # Longest root wins where roots nest; the rest keep their order.
     kept = []
     for hit in sorted(hits, key=lambda h: (-(h[1] - h[0]), h[0], h[2])):
@@ -21912,7 +21945,7 @@ def _redact_host_paths(line):
         pos = end
     parts.append(line[pos:])
     # Anything absolute no root covered is still a host path if it is UNC.
-    return _UNC_PATH.sub("<unc>", "".join(parts))
+    return _redact_unc("".join(parts))
 
 
 def _stderr_tail(path, limit=5):
