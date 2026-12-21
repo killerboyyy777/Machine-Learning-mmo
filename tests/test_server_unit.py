@@ -528,6 +528,27 @@ def config_editor_check(folder):
     assert status == 500 and not body["ok"], (status, body)
     assert "config write failed" in body["error"], body["error"]
 
+    # A file from a future build is reported by GET and refused by POST (#2388).
+    path = sandbox("server_config.json", "server_config.json")
+    data = json.loads(read_text(path))
+    data["version"] = config_schema.CONFIG_VERSION + 1
+    write_text(path, json.dumps(data, indent=2) + "\n")
+    digest = read_bytes(path)
+    srv._config_path = lambda _file_id: path
+    saved_file = srv.CONFIG_FILE
+    try:
+        current, error = srv._config_read(path, "server")
+        assert isinstance(current, dict) and "not supported" in error, error
+        srv.CONFIG_FILE = path
+        files = {f["id"]: f for f in srv._config_payload()["files"]}
+        assert "not supported" in files["server"]["error"], files["server"]["error"]
+        status, body = srv._config_apply("server", {"scoring.ACTION_WINDOW": 25})
+    finally:
+        srv.CONFIG_FILE = saved_file
+        srv._config_path = saved_path
+    assert status == 409 and not body["ok"], (status, body)
+    assert read_bytes(path) == digest, "future config was rewritten"
+
     # --- the loopback gates, one per direction -----------------------------
     for peer, want in (
         ("127.0.0.1", True),
