@@ -46,16 +46,23 @@ def test_jsonl_rotation_bounds_disk():
         collector.backups = 2
         for index in range(100):
             collector.record("agent_step_ms", float(index))
-        files = [path + f".{index}" for index in (1, 2)] + [path]
+        files = [path + f".{index}" for index in (2, 1)] + [path]
         sizes = [os.path.getsize(name) for name in files if os.path.exists(name)]
         assert len(sizes) == 3, sizes
         assert max(sizes) < 512 + 256, sizes
         rows = 0
+        values = []
         for name in files:
             if os.path.exists(name):
                 with open(name, encoding="utf-8") as fh:
-                    rows += sum(1 for line in fh if line.strip())
+                    for line in fh:
+                        if line.strip():
+                            rows += 1
+                            values.append(json.loads(line)["value_ms"])
         assert 0 < rows < 100, rows
+        # The retained rows are the newest suffix of the run, in order.
+        assert values == sorted(values), values
+        assert values[-1] == 99.0 and values[0] > 0, values
         out = os.path.join(d, "report.json")
         collector.write_report(out)
         with open(out, encoding="utf-8") as fh:

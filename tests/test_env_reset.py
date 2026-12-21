@@ -173,6 +173,81 @@ async def _zero_delay_waits_for_the_server():
 asyncio.run(_zero_delay_waits_for_the_server())
 print("ZERO_DELAY_DETERMINISM_OK")
 
+
+def _zero_delay_attributes_replies():
+    """#2387: a reply to the step lands in that step, whatever its delay."""
+    import json as _json
+
+    import websockets
+
+    def room_event(room):
+        return {
+            "type": "room",
+            "id": room,
+            "exits": {"north": "town_square", "south": "cellar"},
+            "npcs": [],
+            "items": [],
+            "players": [],
+            "gold": 0,
+        }
+
+    stats = {
+        "type": "stats",
+        "gold": 0,
+        "hp": 10,
+        "max_hp": 10,
+        "level": 1,
+        "xp": 0,
+        "xp_to_next": 10,
+        "score": 0,
+        "inv": [],
+    }
+    market = {"type": "market", "orders": [], "bids": []}
+
+    async def handler(ws, xp_delay):
+        async for raw in ws:
+            cmd = _json.loads(raw)["cmd"]
+            if cmd == "login":
+                await ws.send(_json.dumps({"type": "welcome", "protocol_version": 2}))
+                await ws.send(_json.dumps(room_event("town_square")))
+            elif cmd == "stats":
+                await ws.send(_json.dumps(stats))
+            elif cmd == "market_list":
+                await ws.send(_json.dumps(market))
+            elif cmd == "move":
+                await ws.send(_json.dumps(room_event("cellar")))
+                # The xp reply trails the room event by a timer, so a step
+                # that does not wait reads its counters before it lands.
+                await asyncio.sleep(xp_delay)
+                await ws.send(_json.dumps({"type": "xp", "gained": 1.0}))
+
+    async def one(xp_delay):
+        async with websockets.serve(
+            lambda ws: handler(ws, xp_delay), "127.0.0.1", 0
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            env = TextMMOEnv(
+                f"Det{int(xp_delay * 1000)}",
+                url=f"ws://127.0.0.1:{port}",
+                step_delay=0,
+                reward_mode="xp",
+            )
+            try:
+                await env.reset()
+                _obs, reward, _done, _info = await env.step(ACTIONS.index("move_south"))
+                return env._state["room_id"], round(reward, 6)
+            finally:
+                await env.close()
+
+    for delay in (0.005, 0.02):
+        room, reward = asyncio.run(one(delay))
+        assert room == "cellar", (delay, room)
+        assert reward == 1.0, (delay, reward)
+
+
+_zero_delay_attributes_replies()
+print("ZERO_DELAY_ATTRIBUTION_OK")
+
 # #1775: deaths_total is per episode ("0/0 means episode start").
 _death_env = TextMMOEnv("DeathCarry")
 _death_env._apply_event({"type": "death", "gold_lost": 5, "gold_dropped": 3})

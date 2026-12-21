@@ -125,7 +125,8 @@ class Telemetry:
 
     Each row goes to the file as it arrives, and memory keeps only a
     bounded prefix of them. The report reads the file back, so it still
-    covers the whole run.
+    covers every retained row; rotation drops the oldest segments to bound
+    disk (see write_report).
     """
 
     def __init__(self, enabled, path=None):
@@ -166,7 +167,14 @@ class Telemetry:
         The aggregate report still reads the retained segments, so rotation
         bounds disk without silently shrinking the report to the newest rows.
         """
-        if self.path is None or self.max_bytes <= 0 or self.backups <= 0:
+        if self.path is None or self.max_bytes <= 0:
+            return
+        if self.backups <= 0:
+            try:
+                with open(self.path, "w", encoding="utf-8"):
+                    pass
+            except OSError:
+                pass
             self._size = 0
             return
         try:
@@ -178,7 +186,9 @@ class Telemetry:
                 if os.path.exists(newer):
                     os.replace(newer, older)
         except OSError:
-            return
+            # A failed rotation leaves the file over the cap. Clearing the
+            # size anyway avoids retrying the same rename on every record.
+            pass
         self._size = 0
 
     def record(self, metric, value_ms, agent_id=None, episode=None, step=None):
@@ -246,6 +256,12 @@ class Telemetry:
         return self.write_jsonl()
 
     def write_report(self, path):
+        """The aggregate report over every retained row.
+
+        When rotation has run, the oldest segments were dropped to bound
+        disk, so the report covers the live file, the retained backups and
+        the unwritten tail, not the whole history of the run (#2389).
+        """
         if self.path is None:
             rows = self.samples
         else:

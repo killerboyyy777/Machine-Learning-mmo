@@ -1597,6 +1597,10 @@ class TextMMOEnv:
         self._login_settled = asyncio.Event()
         # Set by a market reply that answers a zero-delay step barrier (#2387).
         self._settle_waiter = None
+        # Market requests sent and market replies applied. The barrier waits
+        # for the reply to its own request, so a stale reply cannot settle it.
+        self._market_requests = 0
+        self._market_replies = 0
         self._pending_xp = 0.0  # accumulated "xp" event gains (for "xp" mode)
         self._pending_levels = 0  # accumulated "level_up" events (for "xp" mode)
         self._pending_market_list = (
@@ -1801,6 +1805,9 @@ class TextMMOEnv:
             self._pending_reward += event.get("gained", 0.0) or 0.0
             self._state["score"] = event.get("total", self._state["score"])
         elif t == "market":
+            self._market_replies += 1
+            if self._settle_waiter is not None:
+                self._settle_waiter.set()
             # Rows come off the wire: a malformed one must not reach the
             # observation build, which calls .get on every row (#2173). A
             # non-list container is just as malformed (#2217), and so is a
@@ -2013,26 +2020,45 @@ class TextMMOEnv:
             # the send itself, which reads like a bug in the caller.
             raise ConnectionError(f"{self.name}: no open socket for '{cmd}'")
         await self.ws.send(json.dumps({"cmd": cmd, **kwargs}))
+        if cmd == "market_list":
+            self._market_requests += 1
+
+    async def _wait_for_input(self, event, timeout):
+        """Wait for event or for the socket reader to end, at most timeout."""
+        waiter = asyncio.ensure_future(event.wait())
+        tasks = {waiter}
+        if self._reader_task is not None:
+            tasks.add(self._reader_task)
+        try:
+            await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            waiter.cancel()
 
     async def _settle_zero_delay(self):
         """Wait for the server to answer this step when step_delay is 0 (#2387).
 
-        The server handles one connection's commands in order, so the reply
-        to a market_list sent after the action arrives after every event the
-        action produced. The reader applies events in order, so once it sets
-        the waiter the step's counters and state are final.
+        A market_list reply is a barrier: the server handles one
+        connection's commands in order, so its reply arrives after every
+        event the action produced. Replies are counted by request ordinal,
+        so a stale reply from an earlier request cannot satisfy this wait.
         """
         waiter = asyncio.Event()
         self._settle_waiter = waiter
+        target = self._market_requests + 1
+        deadline = asyncio.get_running_loop().time() + self.connect_timeout
         try:
             await self._send("market_list")
         except CONNECTION_ERRORS:
-            self._settle_waiter = None
             return
         try:
-            await asyncio.wait_for(waiter.wait(), self.connect_timeout)
-        except TimeoutError:
-            pass
+            while self._market_replies < target and not self._socket_closed:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return
+                waiter.clear()
+                await self._wait_for_input(waiter, remaining)
         finally:
             self._settle_waiter = None
 
