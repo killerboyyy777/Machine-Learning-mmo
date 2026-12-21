@@ -326,6 +326,44 @@ def test_hooks_share_the_act_worker():
     print("POLICY_BUDGET_HOOK_SERIALIZATION_OK")
 
 
+def test_wedged_learn_hook_does_not_freeze_the_loop():
+    """#2349: a learn hook that blocks runs off the loop, on its budget."""
+
+    def wedged_learn(prev_obs, action, reward, next_obs, done):
+        time.sleep(0.5)
+
+    async def main():
+        task = AgentTask(
+            "learn-wedge",
+            FakeEnv(),
+            lambda obs, aid: 0,
+            max_steps=1,
+            policy_timeout=0.3,
+            learn_hook=wedged_learn,
+        )
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        ticking = asyncio.create_task(ticker())
+        try:
+            async for _ in task.run():
+                break
+        finally:
+            ticking.cancel()
+        return ticks
+
+    ticks = asyncio.run(main())
+    # An inline (or event-loop-blocking) learn hook would starve the ticker
+    # for the whole 0.5 s; the bounded worker leaves the loop free.
+    assert ticks >= 5, ticks
+    print("POLICY_BUDGET_LEARN_WEDGE_OK")
+
+
 def test_restart_retires_unused_policy_executors():
     """PBT restarts rebuild the closure, so its old worker must be retired.
 
@@ -691,6 +729,7 @@ test_arity_dispatch_survives_the_thread_hop()
 test_supervisor_carries_the_budget_and_its_specs()
 test_shared_policy_is_called_one_at_a_time()
 test_hooks_share_the_act_worker()
+test_wedged_learn_hook_does_not_freeze_the_loop()
 test_restart_retires_unused_policy_executors()
 test_timed_out_worker_is_not_replaced()
 test_timed_out_worker_retires_after_return()
