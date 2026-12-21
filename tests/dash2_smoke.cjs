@@ -919,6 +919,23 @@ async function configCase() {
     cfgFetches.push({ url, opts });
     return { ok: true, status: 200, json: async () => CFG_FIXTURE };
   };
+  // #2350: a later successful load clears the error the failed one showed.
+  await vm.runInContext("loadConfig()", sandbox);
+  if (els["cfgMsg"]._text !== "") {
+    failed++;
+    console.error("FAIL stale config load error survived a good reload: " + els["cfgMsg"]._text);
+  }
+  // #2351: a preset repaints even when it generates the same HTML as the last
+  // render, because typed text lives in the DOM, not in the change guard.
+  vm.runInContext("cfgDraft = {}; renderConfigEditor()", sandbox);
+  els["cfgForm"]._html = els["cfgForm"]._html.replace('value="0.1"', 'value="0.99"');
+  for (const fn of docHandlers["click"] || []) {
+    fn({ target: { closest: sel => (sel === "[data-cfgpreset]" ? { dataset: { cfgpreset: "0" } } : null) } });
+  }
+  if (els["cfgForm"]._html.includes('value="0.99"')) {
+    failed++;
+    console.error("FAIL preset left the typed value on screen");
+  }
 }
 
 async function dashboardDefectCase() {
@@ -1101,6 +1118,91 @@ async function arenaFollowStaleCase() {
   vm.runInContext("arenaFollowStop()", sandbox);
   pending[3].resolve(reply(viewing("D")));
   await new Promise(resolve => setTimeout(resolve, 0));
+}
+
+async function arenaFollowOverlapCase() {
+  // #2352: two ticks for the SAME match overlap; the older response must not
+  // overwrite the newer one.
+  const pending = [];
+  sandbox.fetch = url => new Promise(resolve => pending.push({ url, resolve }));
+  const reply = payload => ({ ok: true, status: 200, json: async () => payload });
+  const viewing = (round, hp) => ({
+    match_id: "77", state: "live", round, scores: { team1: 1, team2: 0 },
+    teams: { team1: [{ name: "A", hp, rating: 5 }], team2: [] }, events: [],
+  });
+  vm.runInContext('arenaFollowStart("77")', sandbox);
+  const timer = vm.runInContext("arenaFollowTimer", sandbox);
+  intervalTimers.get(timer).fn(); // the 2s tick lands while the first is open
+  if (pending.length !== 2) {
+    failed++; console.error("ARENA_FOLLOW_OVERLAP_FAIL: second tick did not start");
+  }
+  pending[1].resolve(reply(viewing(2, 8)));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  pending[0].resolve(reply(viewing(1, 10)));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (!els["arenaFollowStatus"]._text.includes("round 2") ||
+      els["arenaFollow"]._html.includes("A 10hp")) {
+    failed++; console.error("ARENA_FOLLOW_OVERLAP_FAIL: the older response won");
+  } else {
+    console.log("ARENA_FOLLOW_OVERLAP_OK");
+  }
+  vm.runInContext("arenaFollowStop()", sandbox);
+}
+
+async function pollOverlapCase() {
+  // #2352: a late status poll must not overwrite a newer one.
+  const pending = [];
+  sandbox.fetch = url => new Promise(resolve => pending.push({ url, resolve }));
+  vm.runInContext("pollTrainOnce()", sandbox);
+  vm.runInContext("pollTrainOnce()", sandbox);
+  pending[1].resolve({ ok: true, json: async () => ({ running: true, pid: 2 }) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  pending[0].resolve({ ok: true, json: async () => ({ running: false, pid: 1 }) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (vm.runInContext("trainStatusData.running", sandbox) !== true) {
+    failed++; console.error("TRAIN_POLL_OVERLAP_FAIL: the older response won");
+  } else {
+    console.log("TRAIN_POLL_OVERLAP_OK");
+  }
+  pending.length = 0;
+  vm.runInContext("pollAgentsOnce()", sandbox);
+  vm.runInContext("pollAgentsOnce()", sandbox);
+  pending[1].resolve({ ok: true, json: async () => ({ running: true, pid: 2 }) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  pending[0].resolve({ ok: true, json: async () => ({ running: false, pid: 1 }) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  if (vm.runInContext("agentStatusData.running", sandbox) !== true) {
+    failed++; console.error("AGENT_POLL_OVERLAP_FAIL: the older response won");
+  } else {
+    console.log("AGENT_POLL_OVERLAP_OK");
+  }
+}
+
+async function statusMessageCase() {
+  // #2350: a successful reload clears the previous failure message.
+  sandbox.fetch = async url => {
+    const path = String(url);
+    if (path === "/api/trainers") {
+      return { ok: true, status: 200, json: async () => (
+        { editable: true, fields: [], presets: [], ws_url: "ws://x", checkpoints: [] }) };
+    }
+    if (path === "/api/plugins") {
+      return { ok: true, status: 200, json: async () => (
+        { editable: true, plugins: [{ name: "p1", config_schema: {} }] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  vm.runInContext('trainMsg("could not load training options: boom", "bad")', sandbox);
+  await vm.runInContext("loadTrainers()", sandbox);
+  if (els["trainMsg"]._text !== "") {
+    failed++; console.error("FAIL stale trainers error survived: " + els["trainMsg"]._text);
+  }
+  vm.runInContext('pluginMsg("could not load plugins: boom", "bad")', sandbox);
+  await vm.runInContext("loadPlugins()", sandbox);
+  if (els["pluginMsg"]._text !== "") {
+    failed++; console.error("FAIL stale plugins error survived: " + els["pluginMsg"]._text);
+  }
+  console.log("STALE_LOAD_MESSAGE_OK");
 }
 
 function tabCase() {
@@ -1310,7 +1412,7 @@ function auditRenderCase() {
   console.log("AUDIT_RENDER_OK");
 }
 
-configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(tabCase).then(activityStreamRestartCase).then(auditRenderCase).then(() => {
+configCase().then(dashboardDefectCase).then(geoCase).then(arenaFollowLifecycleCase).then(arenaFollowRewatchCase).then(arenaFollowStaleCase).then(arenaFollowOverlapCase).then(pollOverlapCase).then(statusMessageCase).then(tabCase).then(activityStreamRestartCase).then(auditRenderCase).then(() => {
   if (failed) {
     console.error("PROVE_FAIL (" + failed + ")");
     process.exitCode = 1;
