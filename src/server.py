@@ -2373,10 +2373,32 @@ def _row_id(value):
     if isinstance(value, str):
         text = value.strip()
         if text.isdigit() or (text[:1] == "-" and text[1:].isdigit()):
-            number = int(text)
+            try:
+                number = int(text)
+            except ValueError:
+                # A digit string past Python's int conversion limit is not a
+                # row ID; converting it raises instead of addressing a row
+                # (#2404).
+                return None
             if str(number) == text:
                 return number
     return None
+
+
+def _client_int(value, minimum=None, maximum=None):
+    """A bounded int from a client field, never a bool or a truncated float.
+
+    _finite_int truncates 1.9 and accepts True, which is tolerable for a
+    stored row but not for a request that names an amount (#2338).
+    """
+    number = _row_id(value)
+    if number is None:
+        return None
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
 
 
 # No character reaches level 1000 on the XP curve, and xp_to_next overflows
@@ -10394,9 +10416,8 @@ async def cmd_take(player, msg):
         if pile <= 0:
             await send(player, {"type": "error", "text": "No loose gold here to take."})
             return
-        try:
-            want = int(msg.get("amount", pile))
-        except (TypeError, ValueError):
+        want = _client_int(msg.get("amount", pile), minimum=0)
+        if want is None:
             want = pile
         take = max(0, min(pile, want))
         if take <= 0:
@@ -10443,9 +10464,8 @@ async def cmd_drop(player, msg):
     if iid not in player.inventory:
         await send(player, {"type": "error", "text": "You don't have that."})
         return
-    try:
-        amount = int(msg.get("amount", 1))
-    except (TypeError, ValueError):
+    amount = _client_int(msg.get("amount", 1), minimum=1)
+    if amount is None:
         amount = 1
     amount = max(1, min(amount, player.inventory.count(iid)))
     dropped = 0
@@ -11450,9 +11470,8 @@ async def _cmd_craft_collect(player):
 
 async def _cmd_craft_cancel(player, msg):
     raw_id = msg.get("id", msg.get("job_id"))
-    try:
-        job_id = int(raw_id)
-    except (TypeError, ValueError):
+    job_id = _row_id(raw_id)
+    if job_id is None:
         await send(player, {"type": "error", "text": "craft cancel requires a job id."})
         return
     entry = get_score_entry(player.name)

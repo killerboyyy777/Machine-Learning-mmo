@@ -71,6 +71,9 @@ async def main():
         assert srv._row_id(" -3 ") == -3
         for bad in (1.9, 1.0, True, False, "1.9", "01", "", None, "x"):
             assert srv._row_id(bad) is None, bad
+        # A digit string past Python's int conversion limit is not a row (#2404).
+        assert srv._row_id("9" * 5000) is None
+        assert srv._row_id("-" + "9" * 5000) is None
 
         buyer = mkplayer("Buyer", 81001, gold=100)
         seller = mkplayer("Seller", 81002)
