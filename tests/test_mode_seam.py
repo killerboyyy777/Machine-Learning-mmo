@@ -146,6 +146,30 @@ async def main():
         unplayer(stray, "SeamStray")
         print("LOGIN_HOOK_OK")
 
+        # --- Login placement honours the per-room cap (#2372) ---------------
+        # A mode spawn room used to be assigned after the capacity check, so
+        # logins could stack past MAX_PLAYERS_PER_ROOM. Placement now spills
+        # like respawn instead of overfilling.
+        cap_mode = RecordingMode()
+        cap_mode.login_room = "guild_hall"
+        srv.DEFAULT_MODE = cap_mode
+        hall = "guild_hall"
+        fillers = [
+            mkplayer(f"HallFiller{i}", 61100 + i, room=hall)
+            for i in range(srv.MAX_PLAYERS_PER_ROOM)
+        ]
+        assert len(srv.players_in_room(hall)) == srv.MAX_PLAYERS_PER_ROOM
+        late = srv.Player(ws=FakeWS(), id=61199, logged_in=False)
+        await srv.cmd_login(late, {"name": "HallLate"})
+        assert late.logged_in, late
+        assert late.room != hall, late.room
+        assert len(srv.players_in_room(hall)) <= srv.MAX_PLAYERS_PER_ROOM
+        unplayer(late, "HallLate")
+        for filler in fillers:
+            unplayer(filler, filler.name)
+        srv.DEFAULT_MODE = rec
+        print("LOGIN_ROOM_CAP_OK")
+
         # --- Respawn: mode scores the same death, then places the body ----
         srv.DEFAULT_MODE = rec
         rec.respawn_room = "forge"

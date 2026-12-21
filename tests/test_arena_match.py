@@ -208,11 +208,19 @@ async def main():
             return b
 
         three.hp = 1
+        arena_mode = srv.select_mode("arena", {})
+        one.mode = arena_mode
         srv.random.randint = max_randint
         try:
             await srv.cmd_attack(one, {"target": "ArenaThree"})
         finally:
             srv.random.randint = real_randint
+        # A match kill credits the killer's mode ledger (#2377).
+        arena_ledger = srv.mode_context(one, arena_mode).mode_state
+        assert arena_ledger.get("kills") == 1, arena_ledger
+        assert arena_ledger.get("arena_score") == arena_mode.kill_points, arena_ledger
+        one.mode = None
+        one.mode_store.pop("arena", None)
         assert three.hp == 0, three.hp
         assert match.state == "pause" and match.scores[1] == 1
         round_line = f"ArenaThree is down. Score {match.scores[1]}-{match.scores[2]}."
