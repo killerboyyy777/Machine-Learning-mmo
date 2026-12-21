@@ -9892,7 +9892,10 @@ async def cmd_login(player, msg):
     # placement stays exactly the lobbyless world behaviour it had (#66).
     player.mode = DEFAULT_MODE
     spawn = mode_on_login(player)
-    player.room = spawn if mode_room_ok(spawn) else dest
+    # A mode may place the session outside the room the capacity check ran
+    # on, so the placement goes through the same spill rule as respawn:
+    # never overfill the mode's room (#2372).
+    player.room = _room_with_space(spawn if mode_room_ok(spawn) else dest)
     if banked:
         # The bank can hold more than one pack (fills while pack-full keep
         # landing there), so hand over what fits and leave the rest banked;
@@ -15843,6 +15846,25 @@ QUEST_TONIC_GOLD = 20
 QUEST_TONIC_POINTS = 12
 
 quest_turnin_times = []
+# A turn-in stamp only matters for the dashboard's last-minute count, so the
+# list keeps one window and is trimmed on append (#2348). A long headless run
+# used to grow it without bound and the first snapshot paid a quadratic trim.
+TURNIN_WINDOW_SECONDS = 60
+
+
+def _prune_turnin_times(now=None):
+    now = time.time() if now is None else now
+    cutoff = now - TURNIN_WINDOW_SECONDS
+    if quest_turnin_times and quest_turnin_times[0] < cutoff:
+        quest_turnin_times[:] = [t for t in quest_turnin_times if t >= cutoff]
+
+
+def _note_turnin_time(now=None):
+    now = time.time() if now is None else now
+    quest_turnin_times.append(now)
+    _prune_turnin_times(now)
+
+
 # Per-quest turn-in feed for the dashboard (who turned in what when).
 # Bounded deque discipline: newest last, trimmed on append.
 TURNIN_FEED_SIZE = 50
@@ -16230,7 +16252,7 @@ async def cmd_quest(player, msg):
         entry[qid_key(entry, qid, "completions")] = (
             entry.get(qid_key(entry, qid, "completions"), 0) + 1
         )
-        quest_turnin_times.append(time.time())
+        _note_turnin_time()
         quest_feed_seq += 1
         quest_turnin_feed.append(
             {
@@ -19075,6 +19097,10 @@ async def arena_attack(player, target_name):
     )
     await send(target, stats_view(target))
     if target.hp <= 0:
+        # A match kill is the arena's real scoring event: credit the
+        # killer's mode ledger. There is no engine award here to rescore,
+        # so the base row is zero.
+        mode_award_kill(player, target.name, 0.0, 0.0)
         await _arena_end_round(
             match, match.team_of(player.id), f"{target.name} is down."
         )
@@ -20106,8 +20132,7 @@ def _acquisition_snapshot():
 def _quest_snapshot():
     """Dashboard quest panel: catalog, live active counts, lifetime turn-ins."""
     now = time.time()
-    while quest_turnin_times and quest_turnin_times[0] < now - 60:
-        del quest_turnin_times[0]
+    _prune_turnin_times(now)
     active = {qid: 0 for qid in QUESTS}
     completions = {qid: 0 for qid in QUESTS}
     for e in list(SCORES.values()):

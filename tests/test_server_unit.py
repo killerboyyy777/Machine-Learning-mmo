@@ -4615,6 +4615,26 @@ async def main():
     srv.add_member(qtester)
     print("QUEST_GIVER_EXACT_OK")
 
+    # #2348: the turn-in window trims on append, so it stays bounded even
+    # when no dashboard polls, and a trim rebuilds the list once instead of
+    # deleting from the front in a loop.
+    _turnin_saved = list(srv.quest_turnin_times)
+    try:
+        _now = srv.time.time()
+        srv.quest_turnin_times[:] = [
+            _now - srv.TURNIN_WINDOW_SECONDS - 60,
+            _now - srv.TURNIN_WINDOW_SECONDS - 1,
+            _now - 30,
+        ]
+        srv._note_turnin_time(_now)
+        assert srv.quest_turnin_times == [_now - 30, _now], srv.quest_turnin_times
+        srv.quest_turnin_times[:] = [_now - 3600 - i for i in range(10000)]
+        srv._note_turnin_time(_now)
+        assert srv.quest_turnin_times == [_now], srv.quest_turnin_times
+    finally:
+        srv.quest_turnin_times[:] = _turnin_saved
+    print("TURNIN_WINDOW_BOUNDED_OK")
+
     # wash trade (#188): explicit-id self-buy rejected, listing survives,
     # legit buy pays score/XP exactly once per side
     srv.buffs["xp"] = 0
