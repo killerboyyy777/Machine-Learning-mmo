@@ -37,7 +37,7 @@ On startup each file is imported once in a child process first. The survivors ar
 
 - The name is a non-empty string of lowercase letters, digits, `-`, or `_`, and is not the reserved `base`. Duplicates are refused at import time.
 - `agent_type` is one of `linear`, `scripted`, `torch`, or `custom`. Per-type status and PBT read that label, so an invented family lands in a bucket nothing else shares.
-- `api_version` is the plugin API version this build implements (`PLUGIN_API_VERSION`, currently 1). A newer major is refused with a message naming the supported version. A plugin that declares no version is admitted as v1 with a warning for this cycle.
+- `api_version` is the plugin API version this build implements (`PLUGIN_API_VERSION`, currently 1). A newer major is refused with a message naming the supported version. A plugin that declares no version is admitted as v1 with a warning; that grace is removed in 2.0.0.
 - `config_schema()` returns a dict of `{name: {"type": ...}}` entries.
 - The plugin can be built from its own defaults.
 
