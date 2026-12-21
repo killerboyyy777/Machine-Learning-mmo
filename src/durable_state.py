@@ -340,6 +340,19 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
     return True
 
 
+def version_supported(version, versions):
+    """True for an exact integer version marker this build reads.
+
+    bool and float are int-equal to 1, so a plain membership test would accept
+    `true` or `1.0` as version 1 and rewrite the file as current state.
+    """
+    return (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version in versions
+    )
+
+
 def _newer_version(data, versions):
     """The version of a payload this build cannot write yet, or None."""
     if not isinstance(data, dict):
@@ -436,6 +449,7 @@ class Store:
         # A crash can leave temporaries and generations this read side never
         # touches; clear them before the read so a stale .tmp cannot linger.
         sweep_sidecars(path, generations)
+        primary_failed = False
         for index in range(generations + 1):
             candidate = path if index == 0 else f"{path}.{index}"
             try:
@@ -447,7 +461,9 @@ class Store:
             # digit limit and RecursionError for deep nesting; both are a failed
             # read like JSONDecodeError and must try the backup (#1690).
             except (ValueError, OSError, UnicodeDecodeError, RecursionError) as error:
-                if not adapter.quiet_read_errors:
+                if index == 0:
+                    primary_failed = True
+                if not adapter.quiet_read_errors or index == 0:
                     print(
                         f"Warning: could not load {os.path.basename(candidate)}: "
                         f"{error}"
@@ -459,11 +475,28 @@ class Store:
                         f"Warning: {os.path.basename(candidate)} is not a "
                         "versioned state object; trying backup"
                     )
+                    if index == 0:
+                        primary_failed = True
                     continue
                 version = None
             else:
                 version = data.get("version", adapter.unversioned_version)
-            if not isinstance(data, dict) or version not in adapter.versions:
+                if not version_supported(version, adapter.versions):
+                    if _newer_version(data, adapter.versions) is None:
+                        # A missing or non-integer marker is corruption, not a
+                        # newer format, so the backup beside it is the better
+                        # copy: try the next generation like a torn read (#2340).
+                        if index == 0:
+                            primary_failed = True
+                        if not adapter.quiet_read_errors or index == 0:
+                            print(
+                                f"Warning: {os.path.basename(candidate)} version is "
+                                f"not {adapter.versions}; trying backup"
+                            )
+                        continue
+            if not isinstance(data, dict) or not version_supported(
+                version, adapter.versions
+            ):
                 blocks = adapter.bad_version_blocks
                 if adapter.open_blocks_default_path_only and os.path.abspath(
                     path
@@ -513,7 +546,21 @@ class Store:
                 path=candidate,
                 recovery=recovery,
             )
-        return Opened(adapter.empty(), path=None)
+        if primary_failed:
+            # Nothing loaded and the primary exists: a save would replace the
+            # only copy with an empty state, so refuse until an operator
+            # repairs or removes the file (#2358).
+            if adapter.bad_version_blocks and not (
+                adapter.open_blocks_default_path_only
+                and os.path.abspath(path) != os.path.abspath(adapter.path())
+            ):
+                self._set_blocked(True)
+            print(
+                f"Warning: {os.path.basename(path)} could not be loaded and no "
+                "backup generation held state; saving is blocked until it is "
+                "repaired"
+            )
+        return Opened(adapter.empty(), blocked=self._blocked_flag(), path=None)
 
     def _settle(self, recovery):
         """Clean the file, then settle once. A failed clean defers both."""

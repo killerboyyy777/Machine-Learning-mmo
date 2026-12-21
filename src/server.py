@@ -2713,7 +2713,9 @@ def _score_backup_ready(path, after=0):
             continue
         if not isinstance(data, dict):
             return False
-        if data.get("version", SCORES_VERSION) != SCORES_VERSION:
+        if not durable_state.version_supported(
+            data.get("version", SCORES_VERSION), (SCORES_VERSION,)
+        ):
             return False
         entries = data.get("scores")
         if entries is None and "version" not in data:
@@ -2793,7 +2795,8 @@ def _backup_table(path, versions):
         return None
     if not isinstance(data, dict):
         return None
-    if data.get("version") not in versions:
+    version = data.get("version")
+    if not durable_state.version_supported(version, versions):
         return None
     return data
 
