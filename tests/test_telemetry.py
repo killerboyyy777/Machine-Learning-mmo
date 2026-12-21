@@ -41,7 +41,9 @@ def test_jsonl_rotation_bounds_disk():
     # the report still counts every retained row.
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "telemetry.jsonl")
-        collector = Telemetry(True, path, max_bytes=512, backups=2)
+        collector = Telemetry(True, path)
+        collector.max_bytes = 512
+        collector.backups = 2
         for index in range(100):
             collector.record("agent_step_ms", float(index))
         files = [path + f".{index}" for index in (1, 2)] + [path]

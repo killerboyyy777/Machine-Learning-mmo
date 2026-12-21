@@ -128,12 +128,14 @@ class Telemetry:
     covers the whole run.
     """
 
-    def __init__(self, enabled, path=None, max_bytes=None, backups=None):
+    def __init__(self, enabled, path=None):
         self.enabled = bool(enabled)
         self.path = path
         self.samples = []
-        self.max_bytes = JSONL_MAX_BYTES if max_bytes is None else int(max_bytes)
-        self.backups = JSONL_BACKUPS if backups is None else max(0, int(backups))
+        # Size cap and retained segments for the JSONL (#2389); a caller that
+        # needs a different bound sets them before the first record.
+        self.max_bytes = JSONL_MAX_BYTES
+        self.backups = JSONL_BACKUPS
         self._size = 0
         self._persisted = 0
         # Buffered rows whose append did not reach the file. The report sums
