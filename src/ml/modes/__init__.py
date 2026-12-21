@@ -28,6 +28,7 @@ never able to break the server into a restart loop either.
 """
 
 import json
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -152,13 +153,23 @@ class BaseMode:
                     f"bad config {key}=None for mode {self.name!r}: "
                     f"None not allowed when default is {default!r}"
                 )
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(
+                    f"bad config {key}={value!r} for mode {self.name!r}: "
+                    "must be a finite number"
+                )
             if coerce is not None and not (value is None and default is None):
                 try:
                     value = _apply_type(value, coerce)
-                except (TypeError, ValueError) as e:
+                except (TypeError, ValueError, OverflowError) as e:
                     raise ValueError(
                         f"bad config {key}={value!r} for mode {self.name!r}: {e}"
                     ) from e
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise ValueError(
+                        f"bad config {key}={value!r} for mode {self.name!r}: "
+                        "must be a finite number"
+                    )
             setattr(self, key, value)
 
     def initial_state(self):
