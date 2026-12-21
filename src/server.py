@@ -709,7 +709,10 @@ GUILD_POSTER = "Adventurers Guild"
 # expected death drain: each kill risks ~0.29 deaths (overnight measured)
 # at ~6g average penalty, so per-kill payouts default >= 2g.
 BOUNTY_OVERPOP_ENABLED = True
-BOUNTY_OVERPOP_THRESHOLD = 6
+# None derives the ceiling from MOB_EXTRA_SPAWNS: a hostile template holds at
+# most 1 + MOB_EXTRA_SPAWNS instances, so the old fixed 6 could never fire
+# under the shipped config (#2413). An explicit int still overrides.
+BOUNTY_OVERPOP_THRESHOLD = None
 BOUNTY_OVERPOP_KILLS = 3
 BOUNTY_OVERPOP_PAYOUT_GOLD = 8
 BOUNTY_OVERPOP_PAYOUT_XP = 10
@@ -22689,6 +22692,18 @@ def tick_standing_bounties(now):
     have = {c.get("standing") for c in live}
     # FAMILY 1: overpopulation - a hostile template with >= threshold alive.
     if BOUNTY_OVERPOP_ENABLED:
+        overpop_threshold = (
+            BOUNTY_OVERPOP_THRESHOLD
+            if BOUNTY_OVERPOP_THRESHOLD is not None
+            else 1 + max(0, int(MOB_EXTRA_SPAWNS))
+        )
+        # One open overpop bounty at a time. A reachable threshold matches
+        # every wild species at once, and a key per species would lock 15 x 24g
+        # of the shared treasury on the first tick, starving GM spending and
+        # every other treasury consumer.
+        overpop_open = any(
+            str(c.get("standing") or "").startswith("overpop:") for c in live
+        )
         counts = {}
         names = {}
         for npc in npcs.values():
@@ -22699,20 +22714,21 @@ def tick_standing_bounties(now):
         for tpl, count in counts.items():
             key = f"overpop:{tpl}"
             if key in have:
-                if count < BOUNTY_OVERPOP_THRESHOLD:
+                if count < overpop_threshold:
                     for c in live:
                         if c.get("standing") == key:
                             _standing_expire(c, now)
                 continue
-            if count >= BOUNTY_OVERPOP_THRESHOLD:
-                _standing_post(
+            if count >= overpop_threshold and not overpop_open:
+                if _standing_post(
                     key,
                     names[tpl],
                     BOUNTY_OVERPOP_KILLS,
                     BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_GOLD,
                     BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_XP,
                     now,
-                )
+                ):
+                    overpop_open = True
     # FAMILY 2: price spikes - a resting ask >= MULT x merchant price points
     # at its loot-source mob.
     if BOUNTY_PRICESPIKE_ENABLED:

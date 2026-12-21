@@ -4118,10 +4118,12 @@ async def main():
     assert srv.tax_treasury == 940.0 - _bx_refund
     for c in _s_new:
         srv._standing_expire(c, time.time())  # expire, keep rows tidy
-    assert srv.tax_treasury == srv.TREASURY_RESERVE  # refunds bank up to the reserve
+    # The capped overpop family leaves the treasury above the reserve, so this
+    # refund is sunk instead of banked; the reserve-refund path is #1057 below.
+    assert srv.tax_treasury == 940.0 - _bx_refund
     # A refund is principal, not income: the gross gauge must not grow (#1595).
     assert srv.tax_collected_lifetime == 0.0
-    assert srv.tax_sunk_lifetime == 940.0 - srv.TREASURY_RESERVE
+    assert srv.tax_sunk_lifetime == _bx_refund
     srv.tax_treasury = _t_saved
     srv.tax_collected_lifetime = _bx_coll_saved
     srv.tax_sunk_lifetime = _bx_sunk_saved
@@ -4130,6 +4132,54 @@ async def main():
     srv.BOUNTY_UNDELVED_ENABLED = _und_saved
     srv._last_standing_tick = _tick_saved
     print("GUILD_TICK_OK")
+
+    # #2413: under the shipped default config the overpopulation family can
+    # actually post. The threshold follows the spawn ceiling
+    # (1 + MOB_EXTRA_SPAWNS) instead of a fixed 6 no hostile template reaches.
+    assert srv.BOUNTY_OVERPOP_THRESHOLD is None
+    _npcs_saved = srv.npcs
+    _op_t_saved = srv.tax_treasury
+    _op_tick_saved = srv._last_standing_tick
+    _op_spike_saved = srv.BOUNTY_PRICESPIKE_ENABLED
+    _op_und_saved = srv.BOUNTY_UNDELVED_ENABLED
+    try:
+        srv.npcs = {
+            f"{probe}__x{i}": {
+                "id": f"{probe}__x{i}",
+                "name": name,
+                "hostile": True,
+                "alive": True,
+            }
+            for probe, name in (
+                ("overpop_probe", "Overpop Probe"),
+                ("overpop_shade", "Overpop Shade"),
+            )
+            for i in range(1, 1 + srv.MOB_EXTRA_SPAWNS + 1)
+        }
+        srv.tax_treasury = 100.0
+        srv.BOUNTY_PRICESPIKE_ENABLED = False
+        srv.BOUNTY_UNDELVED_ENABLED = False
+        srv._last_standing_tick = 0.0
+        _op_before = set(srv._commissions)
+        srv.tick_standing_bounties(time.time())
+        _op_posted = [
+            c
+            for cid, c in srv._commissions.items()
+            if cid not in _op_before
+            and str(c.get("standing") or "").startswith("overpop:")
+        ]
+        assert len(_op_posted) == 1, _op_posted
+        assert _op_posted[0]["target"] in {"Overpop Probe", "Overpop Shade"}
+        assert _op_posted[0]["escrow"] == 24
+        for c in _op_posted:
+            srv._standing_expire(c, time.time())
+    finally:
+        srv.npcs = _npcs_saved
+        srv.tax_treasury = _op_t_saved
+        srv._last_standing_tick = _op_tick_saved
+        srv.BOUNTY_PRICESPIKE_ENABLED = _op_spike_saved
+        srv.BOUNTY_UNDELVED_ENABLED = _op_und_saved
+    print("OVERPOP_DEFAULT_REACHABLE_OK")
 
     # --- Standing-bounty post/expiry route refunds through the reserve sink ---
     _t2_saved = srv.tax_treasury
