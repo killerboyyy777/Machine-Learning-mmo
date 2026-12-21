@@ -137,7 +137,7 @@ def specialisation_report(rows, throughput=None, window_s=DEFAULT_WINDOW_S):
     for idx in sorted(bins):
         entry = bins[idx]
         per_agent = {}
-        for agent_id in sorted(entry["agents"]):
+        for agent_id in sorted(entry["agents"], key=str):
             agent_rows = [r for r in entry["rows"] if r.get("agent_id") == agent_id]
             per_agent[agent_id] = round(normalized_entropy(agent_rows), 6)
         values = list(per_agent.values())

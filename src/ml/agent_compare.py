@@ -673,6 +673,8 @@ def add_policy_health(
         samples = runlog.read_samples(run_root or runlog.default_root(), run_id)
         bad, count = 0, 0
         for sample in samples:
+            if not isinstance(sample, dict):
+                continue
             for field in ("td_loss", "rnd_loss"):
                 if field not in sample or sample[field] is None:
                     continue

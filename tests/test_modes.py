@@ -139,6 +139,21 @@ state = arena.initial_state()
 assert state == {"arena_score": 0.0, "kills": 0, "deaths": 0, "streak": 0}
 print("ARENA_LOAD_OK")
 
+# --- config values must be finite numbers (#2304) ---
+for bad in ("nan", "inf", float("nan"), float("inf")):
+    rejects(
+        ValueError,
+        lambda bad=bad: instantiate("arena", kill_points=bad),
+        f"non-finite kill_points {bad!r} accepted",
+    )
+rejects(
+    ValueError,
+    lambda: instantiate("arena", kill_points=10**400),
+    "oversized kill_points escaped as OverflowError",
+)
+assert instantiate("arena", kill_points="2.5").kill_points == 2.5
+print("CONFIG_FINITE_OK")
+
 # --- arena scoring: ledger only, engine values untouched ---
 ledger_ctx = ModeContext(mode_state=arena.initial_state())
 engine_score_before = 100.0

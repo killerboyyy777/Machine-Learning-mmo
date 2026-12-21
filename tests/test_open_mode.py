@@ -205,6 +205,17 @@ def test_oversized_signals_are_bad_samples():
     print("OPEN_OVERSIZED_OK")
 
 
+def test_report_mixed_agent_ids():
+    report = specialisation_report(
+        [
+            {"agent_id": "a", "action": 1, "elapsed_s": 0},
+            {"agent_id": 2, "action": 1, "elapsed_s": 0},
+        ]
+    )
+    assert report["bins"][0]["n_agents"] == 2, report
+    print("OPEN_MIXED_IDS_OK")
+
+
 def main():
     test_shared_reward_is_equal_and_frame_scoped()
     test_shared_reward_per_capita_and_bad_values()
@@ -214,6 +225,7 @@ def main():
     test_verdict_requires_sustained_measured_throughput()
     test_verdict_entropy_alone_is_not_enough()
     test_report_edges_and_io()
+    test_report_mixed_agent_ids()
     print("ALL_OPEN_MODE_OK")
 
 

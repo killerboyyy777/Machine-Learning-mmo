@@ -693,6 +693,18 @@ def test_loss_finite_reads_runlog():
     print("LOSS_FINITE_OK")
 
 
+def test_loss_finite_skips_non_object_samples():
+    run_id = "20261128-120005"
+    with tempfile.TemporaryDirectory() as root:
+        _write_run(root, run_id, [["td_loss"], "td_loss", {"td_loss": 0.5}])
+        measurement = _measurement()
+        measurement["meta"]["policy"] = "linear"
+        ac.add_policy_health(measurement, "champ.json", run_id=run_id, run_root=root)
+        row = _rows(ac.evaluate(measurement))["policy_health.loss_finite"]
+        assert row["value"] == 0 and row["status"] == "pass", row
+    print("LOSS_FINITE_SKIPS_BAD_LINES_OK")
+
+
 def test_timing_skew_and_cap():
     skewed = ac.evaluate(_measurement(skew=40.0, over_cap=True))
     assert _rows(skewed)["timing.clock_skew"]["status"] == "fail"
@@ -1404,6 +1416,7 @@ if __name__ == "__main__":
     test_finite_weights_requires_core_torch_sections()
     test_non_dict_checkpoint_root_fails_closed()
     test_loss_finite_reads_runlog()
+    test_loss_finite_skips_non_object_samples()
     test_timing_skew_and_cap()
     test_report_shape_and_score_command()
     test_default_loader_refuses_unloaded_and_honors_her()
