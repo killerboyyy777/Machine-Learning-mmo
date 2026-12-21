@@ -353,12 +353,87 @@ def test_craft_ledger_counts_take_complete_cancel():
     print("CRAFT_LEDGER_SERVER_OK")
 
 
+def test_exact_craft_ids_and_amounts():
+    original_send = srv.send
+    original_points = srv.award_points_to_name
+    original_xp = srv.award_xp
+    original_pack_full = srv._pack_full
+    original_room_gold = dict(srv.room_gold)
+    inbox = []
+
+    async def capture(player, payload):
+        inbox.append(payload)
+
+    async def noop(*args, **kwargs):
+        return None
+
+    srv.send = capture
+    srv.award_points_to_name = noop
+    srv.award_xp = noop
+    player = mkplayer("ExactInputTester", 95003)
+    entry = fresh_entry(player.name)
+    recipe = srv.RECIPES["arrows"]
+    for iid, qty in recipe["inputs"].items():
+        player.inventory.extend([iid] * qty)
+    item = sorted(srv.ITEM_DEFS)[0]
+    try:
+        asyncio.run(srv._cmd_craft_start(player, {"recipe": "arrows"}))
+        job = entry["craft_jobs"][0]
+        # A truncated float, a bool or an infinite id used to cancel job 1 or
+        # raise OverflowError (#2338).
+        for bad in (1.9, True, float("inf"), "9" * 5000):
+            inbox.clear()
+            asyncio.run(srv._cmd_craft_cancel(player, {"id": bad}))
+            assert entry["craft_jobs"] == [job], bad
+            assert any(m.get("type") == "error" for m in inbox), bad
+        asyncio.run(srv._cmd_craft_cancel(player, {"id": job["id"]}))
+        assert entry["craft_jobs"] == []
+
+        for amount, taken in ((3, 3), ("3", 3)):
+            srv.room_gold[player.room] = 7
+            player.gold = 0
+            asyncio.run(srv.cmd_take(player, {"item": "gold", "amount": amount}))
+            assert player.gold == taken, (amount, player.gold)
+        # An explicit but unusable amount is refused: it must not fall back
+        # to taking the whole pile (#2459 review).
+        for bad in (-5, 1.9, True, float("inf")):
+            srv.room_gold[player.room] = 7
+            player.gold = 0
+            inbox.clear()
+            asyncio.run(srv.cmd_take(player, {"item": "gold", "amount": bad}))
+            assert player.gold == 0, (bad, player.gold)
+            assert srv.room_gold[player.room] == 7, bad
+            assert any(m.get("type") == "error" for m in inbox), bad
+        # An omitted amount keeps the documented "take the pile" default.
+        srv.room_gold[player.room] = 7
+        player.gold = 0
+        asyncio.run(srv.cmd_take(player, {"item": "gold"}))
+        assert player.gold == 7, player.gold
+
+        srv._pack_full = lambda p: True
+        for bad in (1.9, True, float("inf")):
+            player.inventory = [item] * 5
+            asyncio.run(srv.cmd_drop(player, {"item": srv._iname(item), "amount": bad}))
+            assert player.inventory.count(item) == 4, bad
+    finally:
+        srv.send = original_send
+        srv.award_points_to_name = original_points
+        srv.award_xp = original_xp
+        srv._pack_full = original_pack_full
+        srv.room_gold.clear()
+        srv.room_gold.update(original_room_gold)
+        unplayer(player)
+        srv.SCORES.pop(player.name.lower(), None)
+    print("CRAFT_EXACT_INPUTS_OK")
+
+
 def main():
     test_material_sources()
     test_safe_gather_and_fighter_guard()
     test_craft_mastery_and_tier_rewards()
     test_material_cost_and_profitability()
     test_craft_ledger_counts_take_complete_cancel()
+    test_exact_craft_ids_and_amounts()
 
 
 if __name__ == "__main__":
