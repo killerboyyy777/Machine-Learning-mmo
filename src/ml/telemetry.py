@@ -18,6 +18,12 @@ METRIC_NAMES = ("agent_step_ms", "env_reset_ms", "ws_rtt_ms")
 # Rows kept in memory. The JSONL file is the complete record, so a long
 # soak must not hold every sample it ever wrote (#1534).
 SAMPLE_BUFFER = 1000
+# The JSONL is the run's record, but nothing bounded it: 60 agents write
+# about 2.2 GB per day (#2389). Rotate at this size and keep this many older
+# segments, so one run's telemetry stays near (backups + 1) * cap. The
+# aggregate report reads every retained segment.
+JSONL_MAX_BYTES = 256 * 1024 * 1024
+JSONL_BACKUPS = 1
 
 
 def _utc_now():
@@ -119,13 +125,20 @@ class Telemetry:
 
     Each row goes to the file as it arrives, and memory keeps only a
     bounded prefix of them. The report reads the file back, so it still
-    covers the whole run.
+    covers every retained row; rotation drops the oldest segments to bound
+    disk (see write_report).
     """
 
     def __init__(self, enabled, path=None):
         self.enabled = bool(enabled)
         self.path = path
         self.samples = []
+        # Size cap and retained segments for the JSONL (#2389); a caller that
+        # needs a different bound sets them before the first record.
+        self.max_bytes = JSONL_MAX_BYTES
+        self.backups = JSONL_BACKUPS
+        self._size = 0
+        self._persisted = 0
         # Buffered rows whose append did not reach the file. The report sums
         # the file and exactly these, so a transient failure between two
         # successful appends is neither dropped nor counted twice (#2123).
@@ -141,6 +154,42 @@ class Telemetry:
                     pass
             except OSError:
                 pass
+
+    def _segments(self):
+        """Rotated JSONL segments, oldest first, then the live file."""
+        if self.path is None:
+            return []
+        return [self.path + f".{index}" for index in range(self.backups, 0, -1)]
+
+    def _rotate(self):
+        """Shift the JSONL to .1 (dropping the oldest) and start a fresh file.
+
+        The aggregate report still reads the retained segments, so rotation
+        bounds disk without silently shrinking the report to the newest rows.
+        """
+        if self.path is None or self.max_bytes <= 0:
+            return
+        if self.backups <= 0:
+            try:
+                with open(self.path, "w", encoding="utf-8"):
+                    pass
+            except OSError:
+                pass
+            self._size = 0
+            return
+        try:
+            for index in range(self.backups, 0, -1):
+                older = self.path + f".{index}"
+                newer = self.path if index == 1 else self.path + f".{index - 1}"
+                if index == self.backups and os.path.exists(older):
+                    os.remove(older)
+                if os.path.exists(newer):
+                    os.replace(newer, older)
+        except OSError:
+            # A failed rotation leaves the file over the cap. Clearing the
+            # size anyway avoids retrying the same rename on every record.
+            pass
+        self._size = 0
 
     def record(self, metric, value_ms, agent_id=None, episode=None, step=None):
         if not self.enabled:
@@ -165,8 +214,13 @@ class Telemetry:
                 self.samples.append(row)
             if self.path is not None:
                 try:
+                    line = json.dumps(row, sort_keys=True) + "\n"
                     with open(self.path, "a", encoding="utf-8") as handle:
-                        handle.write(json.dumps(row, sort_keys=True) + "\n")
+                        handle.write(line)
+                    self._size += len(line.encode("utf-8"))
+                    self._persisted += 1
+                    if self.max_bytes > 0 and self._size >= self.max_bytes:
+                        self._rotate()
                 except OSError:
                     if len(self._unwritten) < SAMPLE_BUFFER:
                         self._unwritten.append(row)
@@ -186,7 +240,9 @@ class Telemetry:
             folder = os.path.dirname(os.path.abspath(self.path))
             if folder:
                 os.makedirs(folder, exist_ok=True)
-            if not os.path.exists(self.path) or os.path.getsize(self.path) == 0:
+            if (
+                not os.path.exists(self.path) or os.path.getsize(self.path) == 0
+            ) and self._persisted == 0:
                 with open(self.path, "w", encoding="utf-8") as handle:
                     for row in self.samples:
                         handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -200,13 +256,23 @@ class Telemetry:
         return self.write_jsonl()
 
     def write_report(self, path):
+        """The aggregate report over every retained row.
+
+        When rotation has run, the oldest segments were dropped to bound
+        disk, so the report covers the live file, the retained backups and
+        the unwritten tail, not the whole history of the run (#2389).
+        """
         if self.path is None:
             rows = self.samples
         else:
-            # Stream the file, then the rows it never received, so nothing is
-            # lost, nothing is counted twice and the file is never loaded
-            # whole (#2123).
-            rows = chain(_read_samples(self.path), iter(self._unwritten))
+            # Stream every retained segment, then the live file, then the rows
+            # it never received, so nothing is lost, nothing is counted twice
+            # and no file is loaded whole (#2123, #2389).
+            rows = chain(
+                chain.from_iterable(_read_samples(seg) for seg in self._segments()),
+                _read_samples(self.path),
+                iter(self._unwritten),
+            )
         return _write_json(path, summarize(rows, enabled=self.enabled))
 
 
