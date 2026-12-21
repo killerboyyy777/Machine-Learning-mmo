@@ -423,6 +423,43 @@ def runlog_check(folder):
         fh.write("[" * 5000 + "]" * 5000 + "\n")
     assert len(runlog.runs_payload(root=root, ids=[rid])["series"][rid]) == 2
 
+    # An error carries the absolute path it failed on, and /api/runs is
+    # LAN-visible, so only the file name leaves the process (#2434).
+    failed = runlog.start_run("soak", root=root)
+    failed.finish(
+        "failed",
+        error="FileNotFoundError: [Errno 2] No such file or directory: "
+        "'/home/operator/secret/ckpt.pt'",
+    )
+
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+
+    for row in runlog.runs_payload(root=root)["runs"]:
+        assert row.get("error") is None or "/home/operator" not in row["error"], row
+        for text in strings(row):
+            assert not text.startswith("/"), text
+            assert not re.match(r"[A-Za-z]:[\\/]", text), text
+            assert "/home/" not in text and "C:\\Users" not in text, text
+
+    assert runlog.redact_paths("open /home/op/secret/ckpt.pt failed") == (
+        "open ckpt.pt failed"
+    )
+    assert (
+        runlog.redact_paths(r"open C:\Users\op\model.pt failed")
+        == "open model.pt failed"
+    )
+    assert runlog.redact_paths("see https://example.com/x and 3/4") == (
+        "see https://example.com/x and 3/4"
+    )
+
     # Retention: past the cap a finished run goes at once, a fresh "running"
     # one stays (it may be live), and a stale one goes (a kill leaves it
     # "running" forever).
