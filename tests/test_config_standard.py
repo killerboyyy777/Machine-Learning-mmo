@@ -451,6 +451,31 @@ def test_config_writes_fsync_before_replace():
     print("CONFIG_WRITE_FSYNC_OK")
 
 
+def test_writer_refuses_future_version():
+    """#2388: an older build never rewrites a file from a newer one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "server_config.json"
+        data = json.loads((SRC / "server_config.json").read_text(encoding="utf-8"))
+        data["version"] = config_schema.CONFIG_VERSION + 1
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        before = path.read_bytes()
+        ok, note, changed = config_write.write_edits(
+            str(path), "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 13}}
+        )
+        assert not ok and changed == [], (ok, note, changed)
+        assert "not supported" in note and "version" in note, note
+        assert path.read_bytes() == before, "future config was rewritten"
+        # A non-integer marker is refused the same way.
+        path.write_text('{\n  "version": true,\n  "economy": {}\n}\n', encoding="utf-8")
+        before = path.read_bytes()
+        ok, note, changed = config_write.write_edits(
+            str(path), "server", {"economy": {"TAX_RATE": 0.2}}
+        )
+        assert not ok and changed == [] and "version" in note, (ok, note, changed)
+        assert path.read_bytes() == before, "bool-version config was rewritten"
+    print("WRITER_FUTURE_VERSION_OK")
+
+
 def test_config_rewrites_preserve_mode():
     if os.name == "nt":
         print("CONFIG_MODE_PRESERVE_SKIPPED_WINDOWS")
@@ -497,6 +522,7 @@ if __name__ == "__main__":
     test_writer_handles_multiline_values()
     test_writer_reports_temp_failure()
     test_migration_is_byte_stable_and_once()
+    test_writer_refuses_future_version()
     test_config_writes_fsync_before_replace()
     test_config_rewrites_preserve_mode()
     test_config_temp_sweep_keeps_fresh_files()

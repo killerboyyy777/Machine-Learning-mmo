@@ -26,7 +26,14 @@ import stat
 import tempfile
 import time
 
-from config_schema import CONFIG_VERSION, FILES, format_value, knob
+from config_schema import (
+    CONFIG_VERSION,
+    FILES,
+    ConfigError,
+    check_version,
+    format_value,
+    knob,
+)
 
 # A killed writer cannot remove its own temp file. An hour is long past any
 # live write, so a later save may sweep it without racing a concurrent one.
@@ -386,6 +393,12 @@ def write_edits(path, file_id, edits):
             f"{FILES[file_id]['label']}: top-level value must be an object",
             [],
         )
+    try:
+        # An older build must never rewrite a file from a newer one: its
+        # unknown fields would be dropped or respelled (#2388).
+        check_version(file_id, before)
+    except ConfigError as exc:
+        return False, str(exc), []
 
     lines = original.splitlines()
     changed = []

@@ -20203,6 +20203,10 @@ def _openapi_payload():
                     },
                     "responses": {
                         **write_responses(),
+                        **error(
+                            409,
+                            "The config file is from a version this build does not read",
+                        ),
                         **error(500, "The config write failed"),
                         **error(503, "The config editor is unavailable"),
                     },
@@ -21036,7 +21040,7 @@ def _host_port(host_header, fallback):
     return 80 if port is None else port
 
 
-def _config_read(path):
+def _config_read(path, file_id=None):
     """(data, error). A file that does not parse is reported, not rewritten."""
     try:
         with open(path, encoding="utf-8", newline="") as handle:
@@ -21059,6 +21063,13 @@ def _config_read(path):
         return None, f"invalid JSON ({exc})"
     if not isinstance(data, dict):
         return None, f"top-level value must be an object, got {type(data).__name__}"
+    if file_id is not None:
+        try:
+            # A version this build does not read is reported and never
+            # rewritten by the editor (#2388).
+            config_schema.check_version(file_id, data)
+        except config_schema.ConfigError as exc:
+            return data, str(exc)
     return data, ""
 
 
@@ -21099,11 +21110,11 @@ def _config_payload():
     files = []
     for file_id in ("server", "ml"):
         meta = config_schema.FILES[file_id]
-        data, error = _config_read(_config_path(file_id))
+        data, error = _config_read(_config_path(file_id), file_id)
         base_path = _config_base_path(file_id)
         inherited = {}
         if base_path is not None:
-            base_data, _base_error = _config_read(base_path)
+            base_data, _base_error = _config_read(base_path, file_id)
             if isinstance(base_data, dict):
                 inherited = base_data
         sections = []
@@ -21237,6 +21248,14 @@ def _config_apply(file_id, edits):
         return 400, {"ok": False, "error": "; ".join(errors[:5])}
 
     path = _config_path(file_id)
+    current, _error = _config_read(path)
+    if isinstance(current, dict):
+        try:
+            config_schema.check_version(file_id, current)
+        except config_schema.ConfigError as exc:
+            # The writer refuses this too; answer the editor with a 4xx
+            # instead of rewriting a file from a newer build (#2388).
+            return 409, {"ok": False, "error": str(exc)}
     with _CONFIG_WRITE_LOCK:
         try:
             ok, message, changed = config_write.write_edits(path, file_id, resolved)
