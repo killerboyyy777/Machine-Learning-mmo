@@ -1592,6 +1592,11 @@ class TextMMOEnv:
         }
         self._pending_reward = 0.0
         self._login_error = None
+        # Set when the login snapshot arrives (or the login is rejected), so
+        # reset() can wait for it instead of a fixed sleep (#2387).
+        self._login_settled = asyncio.Event()
+        # Set by a market reply that answers a zero-delay step barrier (#2387).
+        self._settle_waiter = None
         self._pending_xp = 0.0  # accumulated "xp" event gains (for "xp" mode)
         self._pending_levels = 0  # accumulated "level_up" events (for "xp" mode)
         self._pending_market_list = (
@@ -1773,6 +1778,8 @@ class TextMMOEnv:
             self._state["buff_damage_reduction_amount"] = (
                 int(dr.get("amount", 0)) if dr.get("remaining", 0) > 0 else 0
             )
+            # The login snapshot is complete: reset() can stop waiting (#2387).
+            self._login_settled.set()
         elif t == "combat":
             # Trainer signal only: last combat text (hits, deaths).
             # Reward still flows through score/xp/gold events.
@@ -1826,6 +1833,8 @@ class TextMMOEnv:
                     if isinstance(row, dict) and row.get("id") is not None:
                         live.add(row["id"])
             self._cancelled_order_ids &= live
+            if self._settle_waiter is not None:
+                self._settle_waiter.set()
         elif t == "party":
             self._state["party_info"] = event
             members = event.get("members")
@@ -1974,6 +1983,7 @@ class TextMMOEnv:
                 self._last_cancel_id = None
             if "Login rejected" in text or "already in use" in text:
                 self._login_error = text
+                self._login_settled.set()
             elif "disbanded recently" in text:
                 # The server tombstones a disbanded name for thirty days, so
                 # the next founding attempt needs a different one.
@@ -2003,6 +2013,28 @@ class TextMMOEnv:
             # the send itself, which reads like a bug in the caller.
             raise ConnectionError(f"{self.name}: no open socket for '{cmd}'")
         await self.ws.send(json.dumps({"cmd": cmd, **kwargs}))
+
+    async def _settle_zero_delay(self):
+        """Wait for the server to answer this step when step_delay is 0 (#2387).
+
+        The server handles one connection's commands in order, so the reply
+        to a market_list sent after the action arrives after every event the
+        action produced. The reader applies events in order, so once it sets
+        the waiter the step's counters and state are final.
+        """
+        waiter = asyncio.Event()
+        self._settle_waiter = waiter
+        try:
+            await self._send("market_list")
+        except CONNECTION_ERRORS:
+            self._settle_waiter = None
+            return
+        try:
+            await asyncio.wait_for(waiter.wait(), self.connect_timeout)
+        except TimeoutError:
+            pass
+        finally:
+            self._settle_waiter = None
 
     async def _close_ws(self):
         """Drop the current socket, never hanging: cancel the reader, then
@@ -2123,6 +2155,7 @@ class TextMMOEnv:
         await record_ws_rtt(self.telemetry, self.ws, agent_id=self.name)
         if not self._auth_token:
             self._auth_token = harness_auth_token(self.name)
+        self._login_settled = asyncio.Event()
         await self._send(
             "login",
             name=self.name,
@@ -2131,7 +2164,14 @@ class TextMMOEnv:
         )
         await self._send("stats")
         await self._send("market_list")
-        await asyncio.sleep(self.step_delay * 2)  # let the initial snapshot land
+        # Wait for the initial snapshot instead of a fixed sleep: with
+        # step_delay=0 the old sleep yielded once and the first step could
+        # read state before the login frames landed (#2387). A rejected
+        # login settles the wait too, so it still raises promptly.
+        try:
+            await asyncio.wait_for(self._login_settled.wait(), self.connect_timeout)
+        except TimeoutError:
+            pass
         if self._login_error:
             raise ConnectionError(f"{self.name}: {self._login_error}")
 
@@ -2203,7 +2243,10 @@ class TextMMOEnv:
                 # of crashing the whole farm process -- a trainer's
                 # reset_with_retry picks it up from the done branch.
                 episode_done = True
-        await asyncio.sleep(self.step_delay)
+        if self.step_delay == 0 and self.ws is not None:
+            await self._settle_zero_delay()
+        else:
+            await asyncio.sleep(self.step_delay)
 
         xp_gained = self._pending_xp
         levels_gained = self._pending_levels

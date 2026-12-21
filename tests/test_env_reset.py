@@ -15,7 +15,7 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
-from ml.ml_env import TextMMOEnv, reset_backoff_delay, reset_with_retry
+from ml.ml_env import ACTIONS, TextMMOEnv, reset_backoff_delay, reset_with_retry
 
 
 class _HungSocket:
@@ -94,6 +94,84 @@ def _backoff_check():
 
 _backoff_check()
 print("RECONNECT_BACKOFF_OK")
+
+
+async def _zero_delay_waits_for_the_server():
+    """#2387: step_delay=0 still waits for the frames of the login and step."""
+    import json as _json
+
+    import websockets
+
+    async def handler(ws):
+        async for raw in ws:
+            cmd = _json.loads(raw)["cmd"]
+            if cmd == "login":
+                await ws.send(_json.dumps({"type": "welcome", "protocol_version": 2}))
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "room",
+                            "id": "town_square",
+                            "exits": {"south": "cellar"},
+                            "npcs": [],
+                            "items": [],
+                            "players": [],
+                            "gold": 0,
+                        }
+                    )
+                )
+            elif cmd == "stats":
+                # The login snapshot trails the sleep the old reset() used.
+                await asyncio.sleep(0.05)
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "stats",
+                            "gold": 7,
+                            "hp": 10,
+                            "max_hp": 10,
+                            "level": 1,
+                            "xp": 0,
+                            "xp_to_next": 10,
+                            "score": 0,
+                            "inv": [],
+                        }
+                    )
+                )
+            elif cmd == "market_list":
+                await ws.send(_json.dumps({"type": "market", "orders": [], "bids": []}))
+            elif cmd == "move":
+                # The room reply trails the zero step delay.
+                await asyncio.sleep(0.05)
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "room",
+                            "id": "cellar",
+                            "exits": {"north": "town_square"},
+                            "npcs": [],
+                            "items": [],
+                            "players": [],
+                            "gold": 0,
+                        }
+                    )
+                )
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        env = TextMMOEnv("ZeroDelay", url=f"ws://127.0.0.1:{port}", step_delay=0)
+        try:
+            await env.reset()
+            assert env._state["gold"] == 7, env._state
+            assert env._state["room_id"] == "town_square", env._state
+            await env.step(ACTIONS.index("move_south"))
+            assert env._state["room_id"] == "cellar", env._state
+        finally:
+            await env.close()
+
+
+asyncio.run(_zero_delay_waits_for_the_server())
+print("ZERO_DELAY_DETERMINISM_OK")
 
 # #1775: deaths_total is per episode ("0/0 means episode start").
 _death_env = TextMMOEnv("DeathCarry")

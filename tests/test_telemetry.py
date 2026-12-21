@@ -36,6 +36,32 @@ SOAK_SRC = os.path.join(ROOT, "ml", "conductor", "soak.py")
 WORKFLOW = os.path.join(os.path.dirname(ROOT), ".github", "workflows", "tests.yml")
 
 
+def test_jsonl_rotation_bounds_disk():
+    # #2389: the JSONL rotates at a size cap instead of growing forever, and
+    # the report still counts every retained row.
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "telemetry.jsonl")
+        collector = Telemetry(True, path, max_bytes=512, backups=2)
+        for index in range(100):
+            collector.record("agent_step_ms", float(index))
+        files = [path + f".{index}" for index in (1, 2)] + [path]
+        sizes = [os.path.getsize(name) for name in files if os.path.exists(name)]
+        assert len(sizes) == 3, sizes
+        assert max(sizes) < 512 + 256, sizes
+        rows = 0
+        for name in files:
+            if os.path.exists(name):
+                with open(name, encoding="utf-8") as fh:
+                    rows += sum(1 for line in fh if line.strip())
+        assert 0 < rows < 100, rows
+        out = os.path.join(d, "report.json")
+        collector.write_report(out)
+        with open(out, encoding="utf-8") as fh:
+            report = json.load(fh)
+        assert report["metrics"]["agent_step_ms"]["count"] == rows, (report, rows)
+    print("JSONL_ROTATION_OK")
+
+
 def test_default_off():
     saved = os.environ.pop("TEXTMMO_TELEMETRY", None)
     try:
@@ -520,6 +546,7 @@ def test_invalid_utf8_byte_is_skipped():
 
 
 if __name__ == "__main__":
+    test_jsonl_rotation_bounds_disk()
     test_default_off()
     test_on_records_json_safe()
     test_incomplete_rows_skipped()
