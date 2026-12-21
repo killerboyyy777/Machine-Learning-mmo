@@ -9892,7 +9892,10 @@ async def cmd_login(player, msg):
     # placement stays exactly the lobbyless world behaviour it had (#66).
     player.mode = DEFAULT_MODE
     spawn = mode_on_login(player)
-    player.room = spawn if mode_room_ok(spawn) else dest
+    # A mode may place the session outside the room the capacity check ran
+    # on, so the placement goes through the same spill rule as respawn:
+    # never overfill the mode's room (#2372).
+    player.room = _room_with_space(spawn if mode_room_ok(spawn) else dest)
     if banked:
         # The bank can hold more than one pack (fills while pack-full keep
         # landing there), so hand over what fits and leave the rest banked;
@@ -19075,6 +19078,10 @@ async def arena_attack(player, target_name):
     )
     await send(target, stats_view(target))
     if target.hp <= 0:
+        # A match kill is the arena's real scoring event: credit the
+        # killer's mode ledger. There is no engine award here to rescore,
+        # so the base row is zero.
+        mode_award_kill(player, target.name, 0.0, 0.0)
         await _arena_end_round(
             match, match.team_of(player.id), f"{target.name} is down."
         )

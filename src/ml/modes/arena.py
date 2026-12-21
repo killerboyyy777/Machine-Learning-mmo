@@ -2,9 +2,11 @@
 
 Ruleset: staged PvP bouts. Characters spawn at the staging room, kills
 pay flat arena points into the mode ledger, deaths respawn back at
-staging with the streak reset. Nothing here touches engine score, XP,
-or gold -- the ledger is the entire scoring surface, which is what
-proves the world-state separation rests on more than convention.
+staging with the streak reset. The mode never writes engine score, XP or
+gold: match kills are ledger-only, while open-world kills still pay the
+engine's ordinary rewards and add ledger points beside them. The ledger
+is a separate surface, which is what proves the world-state separation
+rests on more than convention.
 
 The staging room reuses an existing world room until instanced arena
 rooms land; swapping one constant then is the whole migration.
