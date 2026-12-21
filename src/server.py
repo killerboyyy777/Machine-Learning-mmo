@@ -15846,6 +15846,25 @@ QUEST_TONIC_GOLD = 20
 QUEST_TONIC_POINTS = 12
 
 quest_turnin_times = []
+# A turn-in stamp only matters for the dashboard's last-minute count, so the
+# list keeps one window and is trimmed on append (#2348). A long headless run
+# used to grow it without bound and the first snapshot paid a quadratic trim.
+TURNIN_WINDOW_SECONDS = 60
+
+
+def _prune_turnin_times(now=None):
+    now = time.time() if now is None else now
+    cutoff = now - TURNIN_WINDOW_SECONDS
+    if quest_turnin_times and quest_turnin_times[0] < cutoff:
+        quest_turnin_times[:] = [t for t in quest_turnin_times if t >= cutoff]
+
+
+def _note_turnin_time(now=None):
+    now = time.time() if now is None else now
+    quest_turnin_times.append(now)
+    _prune_turnin_times(now)
+
+
 # Per-quest turn-in feed for the dashboard (who turned in what when).
 # Bounded deque discipline: newest last, trimmed on append.
 TURNIN_FEED_SIZE = 50
@@ -16233,7 +16252,7 @@ async def cmd_quest(player, msg):
         entry[qid_key(entry, qid, "completions")] = (
             entry.get(qid_key(entry, qid, "completions"), 0) + 1
         )
-        quest_turnin_times.append(time.time())
+        _note_turnin_time()
         quest_feed_seq += 1
         quest_turnin_feed.append(
             {
@@ -20113,8 +20132,7 @@ def _acquisition_snapshot():
 def _quest_snapshot():
     """Dashboard quest panel: catalog, live active counts, lifetime turn-ins."""
     now = time.time()
-    while quest_turnin_times and quest_turnin_times[0] < now - 60:
-        del quest_turnin_times[0]
+    _prune_turnin_times(now)
     active = {qid: 0 for qid in QUESTS}
     completions = {qid: 0 for qid in QUESTS}
     for e in list(SCORES.values()):
