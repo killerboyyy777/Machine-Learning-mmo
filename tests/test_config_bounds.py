@@ -77,6 +77,24 @@ try:
         ), "a float-typed percentage must not change an int global's type"
         print("CONFIG_VALID_VALUES_APPLIED_OK")
 
+        # Paired knobs pass their own bounds but cannot be crossed (#2359).
+        before_min, before_max = srv.GUILD_NAME_MIN, srv.GUILD_NAME_MAX
+        _rejects(
+            path,
+            {"guilds": {"GUILD_NAME_MIN": 30, "GUILD_NAME_MAX": 5}},
+            "GUILD_NAME_MIN",
+            "GUILD_NAME_MAX",
+        )
+        assert (srv.GUILD_NAME_MIN, srv.GUILD_NAME_MAX) == (before_min, before_max)
+        _write(
+            path,
+            {"version": 1, "guilds": {"GUILD_NAME_MIN": 30, "GUILD_NAME_MAX": 30}},
+        )
+        srv._apply_config()
+        assert (srv.GUILD_NAME_MIN, srv.GUILD_NAME_MAX) == (30, 30)
+        srv.GUILD_NAME_MIN, srv.GUILD_NAME_MAX = before_min, before_max
+        print("CONFIG_PAIRED_BOUNDS_OK")
+
         # A version this build does not know is refused, not half-read.
         _rejects(path, {"version": 2}, "version 2", "not supported")
         _rejects(path, {"version": "1"}, "version must be an integer")

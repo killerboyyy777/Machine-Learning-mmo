@@ -907,6 +907,7 @@ def _apply_config(required=False):
     # Materialize first: a file that fails halfway must not leave the
     # process with half of its overrides applied.
     label = os.path.basename(CONFIG_FILE)
+    resolved = {}
     for entry, value in list(config_schema.entries("server", cfg, label)):
         if entry.name not in g:
             raise config_schema.ConfigError(
@@ -916,7 +917,18 @@ def _apply_config(required=False):
         # The knob's bounds are the loader's bounds too: an arbitrary
         # global used to accept any coercible value, so a hand-edited
         # zero room cap could lock out every login (#981).
-        g[entry.name] = entry.coerce(value, g[entry.name])
+        resolved[entry.name] = entry.coerce(value, g[entry.name])
+    # Each knob of a pair is in bounds alone, so only a cross check catches
+    # a pair that makes every value invalid (#2359).
+    name_min = resolved.get("GUILD_NAME_MIN", g["GUILD_NAME_MIN"])
+    name_max = resolved.get("GUILD_NAME_MAX", g["GUILD_NAME_MAX"])
+    if name_min > name_max:
+        raise config_schema.ConfigError(
+            f"{label}: GUILD_NAME_MIN ({name_min}) must not exceed "
+            f"GUILD_NAME_MAX ({name_max})"
+        )
+    for name, value in resolved.items():
+        g[name] = value
     print(f"Config loaded from {os.path.basename(CONFIG_FILE)}")
 
 
