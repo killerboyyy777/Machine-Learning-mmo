@@ -14,10 +14,11 @@ asynchronously. This means an RL agent trained against this env is directly
 optimizing the same score an anti-hardcoding curve already governs (see
 README.md "Scoring"): the agent inherits that pressure for free. On top of
 that, two small group-play shaping terms (reward only -- no behavior is
-scripted): a per-ally bonus while grouped and a one-time bonus on
-joining/forming a party (cooldown-gated so leave/rejoin cycling can't farm
-it). Both scale with `diminish_factor`, mirroring the server's difficulty
-curve, so they track the score signal instead of dwarfing it late in a run.
+scripted): a per-ally bonus while grouped, paid only on a step that changes
+state, and a one-time bonus on joining/forming a party (cooldown-gated so
+leave/rejoin cycling can't farm it). Both scale with `diminish_factor`,
+mirroring the server's difficulty curve, so they track the score signal
+instead of dwarfing it late in a run.
 
 Specialist reward modes (constructor flag `reward_mode`, same obs/actions):
 "xp" pays raw XP gained plus XP_LEVEL_BONUS per level-up (pure combat/quest
@@ -397,7 +398,8 @@ def _as_float(value):
 
 # Group-play shaping (reward only -- no behavior is scripted, so agents must
 # still discover *how* to group via invite/accept and staying together).
-SOCIAL_PER_ALLY = 0.05  # per-step, per ally beyond self, times diminish
+SOCIAL_PER_ALLY = 0.05  # per-step, per ally beyond self, times diminish;
+# paid only on a step that changes state (#2410)
 FORMATION_BONUS = 0.5  # one-time join/form bonus, times diminish ...
 FORMATION_COOLDOWN_STEPS = 500  # ... paid at most this often (env steps), so
 # leave/rejoin cycling can't farm it.
@@ -2373,7 +2375,17 @@ class TextMMOEnv:
         _allies = self._state.get("party_size", 1) - 1
         _social = (
             SOCIAL_PER_ALLY * _allies * diminish_factor(self._state.get("score", 0.0))
-            if self._state.get("other_players", 0) > 0 and _allies > 0
+            if self._made_progress(
+                score_gain,
+                xp_gained,
+                levels_gained,
+                gold_delta,
+                inv_delta,
+                party_before,
+                room_changed,
+            )
+            and self._state.get("other_players", 0) > 0
+            and _allies > 0
             else 0.0
         )
         _quest_pts = sum(

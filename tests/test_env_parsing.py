@@ -518,6 +518,36 @@ def test_social_shaping_needs_progress():
         room_changed=True,
     )
     assert move_signals["social"] > 0.0, move_signals
+
+    # The reward vector in step() feeds PBT fitness and GCRL goals, so it
+    # must be gated by the same rule instead of paying idle steps (#2410).
+    async def step_vector(change):
+        env = TextMMOEnv("SocialNoopStep")
+        env.step_delay = 0
+        env._state["room_id"] = "town_square"
+        env._apply_event({"type": "stats", "hp": 10, "max_hp": 10, "party_size": 3})
+        env._apply_event(
+            {
+                "type": "room",
+                "id": "town_square",
+                "exits": {"south": "cellar"},
+                "npcs": [],
+                "items": [],
+                "players": ["SocialNoopStep", "Ally1", "Ally2"],
+            }
+        )
+
+        async def send(cmd, **kwargs):
+            if change:
+                env._state["room_id"] = "cellar"
+
+        env._send = send
+        _obs, _reward, _done, info = await env.step(ACTIONS.index("look"))
+        await env.close()
+        return info["reward_vector"]["social"]
+
+    assert asyncio.run(step_vector(False)) == 0.0
+    assert asyncio.run(step_vector(True)) > 0.0
     print("SOCIAL_SHAPING_PROGRESS_OK")
 
 
