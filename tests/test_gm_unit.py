@@ -217,6 +217,10 @@ async def main():
         # --- gm_tables: staged state counted exactly ---
         cid = next(srv._commission_counter)
         srv._commissions[cid] = {"id": cid, "poster": "Paid1", "status": "open"}
+        # Expired standing rows are terminal too; they used to fall out of
+        # both counters while staying in the table (#2317).
+        ecid = next(srv._commission_counter)
+        srv._commissions[ecid] = {"id": ecid, "poster": "Paid1", "status": "expired"}
         srv.market_orders.append(
             {"id": 424242, "seller": "Paid1", "item": "arrow", "price": 3, "ts": 0.0}
         )
@@ -227,11 +231,16 @@ async def main():
             tab = inbox[-1]
             assert tab["type"] == "tables", tab
             assert tab["commissions_open"] >= 1 and tab["market_orders"] >= 1
+            assert tab["commissions_terminal"] >= 1
+            assert tab["commissions_open"] + tab["commissions_terminal"] == len(
+                srv._commissions
+            ), tab
             assert tab["pending_invites"] >= 1 and tab["dungeon_gold_keys"] >= 1
             assert "treasury" in tab and "treasury_lifetime" in tab
             assert tab["acquisition"]["sources"]["boss"]["attempts"] >= 0
         finally:
             srv._commissions.pop(cid, None)
+            srv._commissions.pop(ecid, None)
             srv.market_orders[:] = [o for o in srv.market_orders if o["id"] != 424242]
             srv._pending_party_invites.pop("ghosttest", None)
             srv.room_gold.pop("d_9_f9", None)

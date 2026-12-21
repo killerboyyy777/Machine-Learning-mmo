@@ -587,8 +587,9 @@ COMMISSION_MAX_OPEN_PER_POSTER = 5
 # least-frequent pairs first (count-1 pairs pay full rate either way, so
 # eviction is behavior-preserving where it matters).
 COMMISSION_COLLAB_CAP = 200
-# Terminal (completed/cancelled) commissions older than this are pruned.
-# Open bounties hold real escrow and are never pruned.
+# Terminal commissions older than this are pruned. Open bounties hold real
+# escrow and are never pruned.
+COMMISSION_TERMINAL_STATUSES = ("completed", "cancelled", "expired")
 COMMISSION_TTL_SECONDS = 3600
 # Freight contracts (#503): custody passes to the hauler at pickup, so the
 # sender is discharged and can log off. The package drops where the hauler
@@ -1659,7 +1660,7 @@ def prune_commissions(now=None):
     _last_commission_prune = now
     due = []
     for cid, c in list(_commissions.items()):
-        if c.get("status") not in ("completed", "cancelled", "expired"):
+        if c.get("status") not in COMMISSION_TERMINAL_STATUSES:
             continue
         latest = max(c.get("created_ts", now), c.get("filled_ts", 0) or 0)
         if now - latest > COMMISSION_TTL_SECONDS:
@@ -6706,7 +6707,7 @@ def _valid_commission_row(row, cid):
                 return False
             if not isinstance(count, int) or isinstance(count, bool) or count < 0:
                 return False
-    if row.get("status") not in ("open", "completed", "cancelled", "expired"):
+    if row.get("status") not in ("open", *COMMISSION_TERMINAL_STATUSES):
         return False
     if row["status"] == "open":
         if row["reward_gold"] <= 0 and row["reward_xp"] <= 0:
@@ -17501,6 +17502,10 @@ async def cmd_gm_slay(player, msg):
         return
     npc["alive"] = False
     npc["respawn_at"] = _npc_respawn_at(npc, default_seconds=60)
+    # A GM boss has respawn_seconds 0, so nothing would ever revive this row.
+    # The attack kill path drops boss entries too (#2318).
+    if str(npc["id"]).startswith("boss_") and npc["respawn_at"] is None:
+        npcs.pop(npc["id"], None)
     for loot_id in npc.get("loot", []):
         _add_ground(npc["room"], loot_id)
         _item_created(1, "loot")
@@ -17585,7 +17590,7 @@ def tables_payload():
     term_c = sum(
         1
         for c in _commissions.values()
-        if c.get("status") in ("completed", "cancelled")
+        if c.get("status") in COMMISSION_TERMINAL_STATUSES
     )
     dungeon_gold = sum(
         1 for rid in room_gold if isinstance(rid, str) and rid.startswith("d_")
