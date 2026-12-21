@@ -3026,6 +3026,36 @@ def test_gm_ledger_window_and_restart_segment():
     derived = bal.derive(make_samples(), bal._ledger(rows), TELEMETRY)
     assert derived["conservation"]["items_drift"] == 0
     assert derived["conservation"]["gold_drift"] == 0
+    # A present but incomplete craft block drops only the craft identity; the
+    # complete ledger blocks still measure (#2307).
+    partial = [
+        {
+            "t": 0,
+            "tables": {
+                "ledger": rows[0]["tables"]["ledger"],
+                "craft": {
+                    "taken": 1,
+                    "completed": 0,
+                    "burned": 0,
+                    "refunded": 0,
+                    "in_flight": 0,
+                },
+            },
+        },
+        {
+            "t": 60,
+            "tables": {
+                "ledger": rows[1]["tables"]["ledger"],
+                "craft": {"taken": 2},
+            },
+        },
+    ]
+    ledger = bal._ledger(partial)
+    assert ledger["items_drift"] == 0, ledger
+    assert ledger["gold_drift"] == 0, ledger
+    assert (
+        "craft_input_loss" not in ledger and "craft_escrowed_total" not in ledger
+    ), ledger
     # One sample is no window, and no ledger stays a skip.
     assert bal._ledger(rows[:1]) == {}
     assert bal._ledger([{"t": 0, "tables": {}}]) == {}
