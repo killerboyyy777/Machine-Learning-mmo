@@ -132,6 +132,35 @@ for body, expected in cases:
 assert server._agent_proc is None, "a validation case spawned a child"
 print("AGENT_START_VALIDATION_OK")
 
+
+# #2401: an unknown plugin config key is refused before a child is spawned,
+# instead of answering 200 and hiding the child's ValueError in a log file.
+def refuse_spawn(*args, **kwargs):
+    raise AssertionError("invalid config spawned a child")
+
+
+saved_inventory = server._inventory
+saved_popen = server.subprocess.Popen
+try:
+    server._inventory = lambda root: {
+        "plugins": [
+            {
+                "name": "linear",
+                "config_schema": {"checkpoint": {}, "epsilon": {}},
+            }
+        ]
+    }
+    server.subprocess.Popen = refuse_spawn
+    status, payload = server._agents_start(
+        {"plugin": "linear", "config": {"bogus_key": 1}}
+    )
+finally:
+    server._inventory = saved_inventory
+    server.subprocess.Popen = saved_popen
+assert status == 400 and "unknown config" in payload["error"], (status, payload)
+assert "checkpoint" in payload["error"], payload
+print("AGENT_START_CONFIG_OK")
+
 status, payload = server._agents_stop()
 assert status == 409 and payload["ok"] is False
 assert "no agent run" in payload["error"]
@@ -182,9 +211,18 @@ try:
     run = server._agent_payload()
     assert run["running"] is True and run["returncode"] is None
     assert run["elapsed_s"] >= 5 and run["pid"] == 4242
-    proc.code = 3
-    done = server._agent_payload()
+    # #2401: a dead child's stderr tail reaches the status payload, and the
+    # private path it came from does not.
+    with tempfile.TemporaryDirectory() as err_dir:
+        err_path = os.path.join(err_dir, "child.err")
+        with open(err_path, "w", encoding="utf-8") as fh:
+            fh.write("Traceback (most recent call last):\nValueError: bad config\n")
+        server._agent_meta["_stderr_path"] = err_path
+        proc.code = 3
+        done = server._agent_payload()
     assert done["running"] is False and done["returncode"] == 3
+    assert done["error"] == "ValueError: bad config", done
+    assert "_stderr_path" not in done, done
     assert server._agent_payload()["returncode"] == 3  # stable after reaping
     status, payload = server._agents_stop()
     assert status == 409, "a finished child must not be signalled"

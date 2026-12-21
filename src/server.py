@@ -21604,16 +21604,30 @@ _train_proc = None
 _train_meta = {}
 
 
-def _train_ws_url():
-    """The game server's own websocket URL, for agents to train against.
+def _ws_url(host, port):
+    """A dialable websocket URL for a listener on this process's port.
 
     0.0.0.0 is a bind address, not a destination an agent can dial, so a
     wildcard bind becomes loopback.
     """
-    host = HOST if HOST not in ("0.0.0.0", "") else "127.0.0.1"
+    host = host if host not in ("0.0.0.0", "") else "127.0.0.1"
     # An IPv6 literal is only a valid URL authority when bracketed.
     literal = f"[{host}]" if ":" in host else host
-    return f"ws://{literal}:{PORT}"
+    return f"ws://{literal}:{port}"
+
+
+def _train_ws_url():
+    """The game server's own websocket URL, for agents to train against."""
+    return _ws_url(HOST, PORT)
+
+
+def _gm_ws_url():
+    """The GM stream URL on this server's own port, for the soak tables gate.
+
+    soak.py defaults --gm-url to 8767, so a server on any other GM port made
+    every dashboard run fail its final tables snapshot (#2400).
+    """
+    return _ws_url(GM_HOST, GM_PORT)
 
 
 def _train_alive(proc):
@@ -21830,6 +21844,21 @@ def _agent_slot(name, config):
     return f"{name}:{','.join(parts)}" if parts else name
 
 
+def _stderr_tail(path, limit=5):
+    """The last non-empty stderr lines a child left behind, oldest first."""
+    if not path:
+        return []
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 4096))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-limit:]
+
+
 def _agent_payload():
     """What the dashboard polls: the child this server started, and its state."""
     with _agent_lock:
@@ -21837,7 +21866,14 @@ def _agent_payload():
         if proc is not None and not _agent_alive(proc):
             if _agent_meta.get("returncode") is None:
                 _agent_meta["returncode"] = proc.returncode
-        meta = dict(_agent_meta)
+                if proc.returncode:
+                    # The child's own words, or the panel shows a bare code
+                    # with no reason (#2401).
+                    tail = _stderr_tail(_agent_meta.get("_stderr_path"))
+                    if tail:
+                        _agent_meta["error"] = tail[-1]
+                        _agent_meta["log_tail"] = tail
+        meta = {k: v for k, v in _agent_meta.items() if not k.startswith("_")}
     started = meta.get("started_at")
     meta["elapsed_s"] = round(time.time() - started, 1) if started else 0.0
     meta["running"] = _agent_alive(_agent_proc)
@@ -21902,11 +21938,25 @@ def _agents_start(body):
         return 400, {"ok": False, "error": "config must be a JSON object"}
     root = dirname(abspath(__file__))
     try:
-        admitted = {row["name"] for row in _inventory(root)["plugins"]}
+        rows = _inventory(root)["plugins"]
     except Exception:  # noqa: BLE001 - same reason as the read route
         return 500, {"ok": False, "error": "plugin inventory unavailable"}
-    if name not in admitted:
+    if name not in {row["name"] for row in rows}:
         return 400, {"ok": False, "error": f"plugin {name!r} is not admitted"}
+    schema = next(
+        (row.get("config_schema") or {} for row in rows if row["name"] == name), {}
+    )
+    unknown = sorted(set(config) - set(schema))
+    if unknown:
+        # The child would raise this exact ValueError after we answered 200
+        # (#2401); refuse it here while the operator can still fix the form.
+        return 400, {
+            "ok": False,
+            "error": (
+                f"unknown config for plugin {name!r}: {unknown} "
+                f"(schema: {sorted(schema)})"
+            ),
+        }
     script = os.path.join(root, "ml", "conductor", "soak.py")
     if not os.path.exists(script):
         return 500, {"ok": False, "error": "conductor script not found"}
@@ -21918,6 +21968,10 @@ def _agents_start(body):
         script,
         "--url",
         _train_ws_url(),
+        # The tables gate dials the GM stream; soak.py's 8767 default only
+        # matches a server on the default port (#2400).
+        "--gm-url",
+        _gm_ws_url(),
         "--agents",
         str(agents),
         # soak.py defaults this to 40 and refuses min > agents, so every
@@ -21939,11 +21993,22 @@ def _agents_start(body):
                 "error": "an agent run is already going",
                 "status": _agent_payload(),
             }
+        stderr_path = os.path.join(base_dir, "dashboard_agents_stderr.log")
+        try:
+            os.makedirs(base_dir, exist_ok=True)
+            stderr_file = open(stderr_path, "wb")
+        except OSError as exc:
+            return 500, {
+                "ok": False,
+                "error": f"could not open conductor log ({exc})",
+            }
         kwargs = {
             "cwd": DATA_DIR,
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            # Kept, not discarded: the status payload reports why a run died
+            # (#2401).
+            "stderr": stderr_file,
         }
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -21953,6 +22018,8 @@ def _agents_start(body):
             proc = subprocess.Popen(argv, **kwargs)
         except OSError as exc:
             return 500, {"ok": False, "error": f"could not start conductor ({exc})"}
+        finally:
+            stderr_file.close()
         _agent_proc = proc
         _agent_meta = {
             "plugin": name,
@@ -21962,6 +22029,7 @@ def _agents_start(body):
             "label": f"{name} x{agents} for {duration:g}s",
             "started_at": time.time(),
             "returncode": None,
+            "_stderr_path": stderr_path,
         }
     return 200, {
         "ok": True,

@@ -1136,9 +1136,18 @@ def training_launch_check(folder):
                 srv._inventory = lambda root: {"plugins": [{"name": "linear"}]}
                 srv._agent_proc, srv._agent_meta = None, {}
                 seen.clear()
-                code, body = srv._agents_start({"plugin": "linear"})
+                saved_gm_port = srv.GM_PORT
+                try:
+                    # #2400: the soak tables gate dials the server's own GM
+                    # port, not soak.py's 8767 default.
+                    srv.GM_PORT = 19243
+                    code, body = srv._agents_start({"plugin": "linear"})
+                finally:
+                    srv.GM_PORT = saved_gm_port
                 assert code == 200, (code, body)
                 assert seen["kwargs"]["cwd"] == data, seen["kwargs"]
+                gm_url = seen["argv"][seen["argv"].index("--gm-url") + 1]
+                assert gm_url == "ws://127.0.0.1:19243", gm_url
                 base = seen["argv"][seen["argv"].index("--base-dir") + 1]
                 assert os.path.isabs(base), base
                 assert base == os.path.join(data, "soak_run", "dashboard"), base
