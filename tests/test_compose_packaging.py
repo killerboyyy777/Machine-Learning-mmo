@@ -164,6 +164,11 @@ print("DOCKER_LOCK_PLATFORMS_OK")
 # conductor and the botfarm entry point.
 assert "COPY src/ ./src/" in docker_lines, "Dockerfile lost COPY src/"
 assert "COPY plugins/ ./src/plugins/" in docker_lines, "Dockerfile lost COPY plugins/"
+# #2310: the shipped plugins are named explicitly, so a wheel's installed
+# plugins package in site-packages can never win.
+assert (
+    "ENV TEXTMMO_PLUGIN_DIR=/app/src/plugins" in docker_lines
+), "Dockerfile lost the plugin-dir override"
 assert (ROOT / "src" / "harness").is_dir(), "src/harness/ missing from repo"
 assert (ROOT / "plugins").is_dir(), "plugins/ missing from repo"
 

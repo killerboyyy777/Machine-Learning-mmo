@@ -46,10 +46,15 @@ def data_dir():
 def plugin_dir():
     """Where drop-in plugins live.
 
+    TEXTMMO_PLUGIN_DIR names one explicitly: the image ships plugins beside
+    the code and sets it, and an operator can point it at their own tree.
     A source checkout keeps plugins/ beside the code. An installed or frozen
-    tree has none (the wheel's copy lives inside site-packages and vanishes on
-    upgrade), so it uses a writable directory under data_dir() (#2106).
+    tree has none (the wheel's copy lives inside site-packages and vanishes
+    on upgrade), so it uses a writable directory under data_dir() (#2106).
     """
+    override = os.environ.get("TEXTMMO_PLUGIN_DIR")
+    if override:
+        return os.path.abspath(override)
     root = repo_root()
     here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     # A pyproject above the package is not enough: a venv or a temp dir inside
@@ -57,10 +62,4 @@ def plugin_dir():
     # package being the checkout's src/ml means the checkout owns the code.
     if here == os.path.realpath(os.path.join(root, "src", "ml")):
         return os.path.join(root, "plugins")
-    # An image can ship plugins beside the asset tree without a pyproject
-    # (the Dockerfile copies plugins/ to src/plugins), so the checkout test
-    # above misses it and the shipped tree would go unused (#2310).
-    shipped = os.path.join(asset_root(), "plugins")
-    if os.path.isdir(shipped):
-        return shipped
     return os.path.join(data_dir(), "plugins")
