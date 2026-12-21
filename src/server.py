@@ -331,6 +331,13 @@ WS_PING_TIMEOUT = 20
 WS_OPEN_TIMEOUT = 5
 MAX_PLAYERS_PER_ROOM = _env_int("TEXTMMO_MAX_ROOM_PLAYERS", 12)
 OUTBOUND_QUEUE_MAX = _env_int("TEXTMMO_OUTBOUND_QUEUE", 64)
+# The entry cap alone let one unread connection hold 64 near-1 MiB frames
+# (#2342). The queue is also bounded by total bytes, dropping its oldest
+# entries first, exactly like the entry cap.
+OUTBOUND_BYTES_MAX = max(4096, _env_int("TEXTMMO_OUTBOUND_BYTES", 1 << 20))
+# A command name is a short identifier; the longest registered one is under
+# 20 characters. Refusing a longer one keeps unknown-command replies small.
+MAX_CMD_LEN = 64
 AUTH_TOKEN_REQUIRED = str(
     os.environ.get("TEXTMMO_REQUIRE_TOKEN", "")
 ).strip().lower() in ("1", "true", "yes", "on")
@@ -5697,6 +5704,9 @@ class Player:
     token_ack: object = None
     # Bad-token attempts on this connection, feeding the login backoff (#2399).
     login_failures: int = 0
+    # Bytes currently queued in outbound, kept beside the deque so the
+    # byte cap in send() costs no scan (#2342).
+    outbound_bytes: int = 0
 
     def __post_init__(self):
         if self.outbound_event is None:
@@ -8224,6 +8234,16 @@ def _confirm_issued_token(player, sent):
             mark_scores_dirty()
 
 
+def _drop_outbound_head(player):
+    """Drop the oldest queued frame and its bytes (#2342)."""
+    dropped = player.outbound.popleft()
+    queued = getattr(player, "outbound_bytes", 0) - len(dropped)
+    try:
+        player.outbound_bytes = max(0, queued)
+    except AttributeError:
+        pass
+
+
 async def send(player, payload):
     if isinstance(payload, dict):
         cached_payload, cached_text = _wire_cache
@@ -8231,8 +8251,15 @@ async def send(player, payload):
     if hasattr(player, "outbound") and player.outbound is not None:
         try:
             if len(player.outbound) >= player.outbound.maxlen:
-                player.outbound.popleft()
+                _drop_outbound_head(player)
+            while (
+                player.outbound
+                and getattr(player, "outbound_bytes", 0) + len(payload)
+                > OUTBOUND_BYTES_MAX
+            ):
+                _drop_outbound_head(player)
             player.outbound.append(payload)
+            player.outbound_bytes = getattr(player, "outbound_bytes", 0) + len(payload)
             ev = getattr(player, "outbound_event", None)
             if ev is not None:
                 ev.set()
@@ -8267,6 +8294,9 @@ async def _outbound_writer(player):
             ev.clear()
             while player.outbound:
                 msg = player.outbound.popleft()
+                player.outbound_bytes = max(
+                    0, getattr(player, "outbound_bytes", 0) - len(msg)
+                )
                 try:
                     await player.ws.send(msg)
                 except Exception:
@@ -17702,13 +17732,14 @@ async def broadcast_gm(payload):
 class GMStream:
     """Minimal player-like object for the GM-only WebSocket stream."""
 
-    __slots__ = ("id", "name", "outbound", "outbound_event", "ws")
+    __slots__ = ("id", "name", "outbound", "outbound_bytes", "outbound_event", "ws")
 
     def __init__(self, ws):
         self.ws = ws
         self.id = next(_id_counter)
         self.name = "<gm-dashboard>"
         self.outbound = deque(maxlen=OUTBOUND_QUEUE_MAX)
+        self.outbound_bytes = 0
         self.outbound_event = asyncio.Event()
 
 
@@ -19296,6 +19327,12 @@ class CommandPort:
         if not isinstance(cmd, str):
             await self.error(self.bad_cmd_text)
             return False
+        if len(cmd) > MAX_CMD_LEN:
+            # A command name is a short identifier; anything longer is not
+            # one, and echoing a megabyte frame back pinned memory per
+            # connection (#2342).
+            await self.error("command name too long")
+            return False
         await self.dispatch(cmd, msg)
         return True
 
@@ -19349,7 +19386,7 @@ class GamePort(CommandPort):
         spec = COMMANDS.get(cmd)
         handler = self.handler_for(spec) if spec else None
         if not handler:
-            await self.error(f"Unknown command '{cmd}'.")
+            await self.error(f"Unknown command '{cmd[:MAX_CMD_LEN]}'.")
             return
         # A match owns what a session may do: world verbs would either crash
         # on an instanced room or move value in or out of the pit.
