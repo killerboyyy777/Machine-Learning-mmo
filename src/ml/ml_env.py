@@ -132,10 +132,12 @@ Usage (see the __main__ block at the bottom for a full random-agent demo):
 
 import asyncio
 import hashlib
+import hmac
 import json
 import math
 import os
 import random
+import secrets
 import sys
 import time
 
@@ -157,6 +159,64 @@ from ml.reward_dsl import RewardFormulaError, compile_formula
 from ml.telemetry import record_ws_rtt
 
 DEFAULT_URL = "ws://localhost:8765"
+
+# The ML login credential is keyed on an operator secret, never on the
+# character name alone: names are public (online players, /api/state, scores),
+# so a name-derived token is a published password (#2422). One secret per
+# user, shared by every ML client on the host, keeps a character's token
+# stable across restarts. A distributed run sets TEXTMMO_ML_AUTH_SECRET so
+# every host agrees.
+ML_AUTH_SECRET_ENV = "TEXTMMO_ML_AUTH_SECRET"
+_ML_AUTH_SECRET = None
+
+
+def _ml_auth_secret():
+    """Return the operator secret, creating the per-user file once."""
+    global _ML_AUTH_SECRET
+    if _ML_AUTH_SECRET is not None:
+        return _ML_AUTH_SECRET
+    from_env = os.environ.get(ML_AUTH_SECRET_ENV)
+    if from_env:
+        _ML_AUTH_SECRET = from_env
+        return _ML_AUTH_SECRET
+    path = os.path.join(os.path.expanduser("~"), ".textmmo", "ml_auth_secret")
+    secret = ""
+    try:
+        with open(path, encoding="ascii") as fh:
+            secret = fh.read().strip()
+    except OSError:
+        pass
+    if not secret:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        candidate = secrets.token_hex(32)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            # Another process won the race; read its secret once it lands.
+            for _ in range(50):
+                try:
+                    with open(path, encoding="ascii") as fh:
+                        secret = fh.read().strip()
+                except OSError:
+                    secret = ""
+                if secret:
+                    break
+                time.sleep(0.01)
+        else:
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fh.write(candidate + "\n")
+            secret = candidate
+    _ML_AUTH_SECRET = secret
+    return _ML_AUTH_SECRET
+
+
+def harness_auth_token(name, secret=None):
+    """Login token for one harness character, keyed on the operator secret."""
+    key = _ml_auth_secret() if secret is None else secret
+    return hmac.new(
+        key.encode("utf-8"), str(name).strip().encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:32]
+
 
 # --- Fixed vocab, built once from world.json --------------------------------
 # Room ids come straight from room events, but NPCs/items are reported by
@@ -1395,14 +1455,9 @@ class TextMMOEnv:
         if spawn_room is not None and spawn_room not in srv.ROOMS:
             raise ValueError(f"spawn_room {spawn_room!r} is not a room in world.json")
         self.name = str(name).strip()
-        # Stable per-character token so reconnects (after death/disconnect)
-        # are not rejected by the token-takeover protection added in #557.
-        # Harness names are not human accounts; determinism from the name is
-        # enough to keep the same character authenticated across episodes.
-        # The token follows the stripped name the server will store (#2050).
-        self._auth_token = hashlib.sha256(f"harness:{self.name}".encode()).hexdigest()[
-            :32
-        ]
+        # Never derive the login credential from the character name alone:
+        # the name is public, the secret is not (#2422). Filled on connect.
+        self._auth_token = None
         self.url = url
         self.step_delay = step_delay
         self.max_steps = max_steps
@@ -2051,6 +2106,8 @@ class TextMMOEnv:
         self._socket_closed = False
         self._reader_task = asyncio.create_task(self._reader())
         await record_ws_rtt(self.telemetry, self.ws, agent_id=self.name)
+        if not self._auth_token:
+            self._auth_token = harness_auth_token(self.name)
         await self._send(
             "login",
             name=self.name,

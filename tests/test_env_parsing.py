@@ -10,6 +10,7 @@ effect flags from the server's arrow pick (#986).
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -42,6 +43,7 @@ from ml_env import (
     flatten_obs,
     flip_margin,
     goal_reward,
+    harness_auth_token,
     inventory_value,
     merchant_value,
     mutate_goal,
@@ -1672,8 +1674,22 @@ def test_commission_rows_need_their_fields():
     print("COMMISSION_ROW_FIELDS_OK")
 
 
+def test_harness_token_is_keyed_on_a_secret():
+    # #2422: the login credential must not be computable from the public
+    # character name. The same name under different operator secrets gives
+    # different tokens, and one secret keeps a token stable across restarts.
+    a = harness_auth_token("role_0", secret="secret-a")
+    b = harness_auth_token("role_0", secret="secret-b")
+    assert a != b, (a, b)
+    assert a == harness_auth_token("role_0", secret="secret-a")
+    legacy = hashlib.sha256(b"harness:role_0").hexdigest()[:32]
+    assert a != legacy and b != legacy, (a, b, legacy)
+    print("HARNESS_TOKEN_SECRET_OK")
+
+
 test_market_buy_reply_sets_fill_cost()
 test_market_event_drops_non_dict_rows()
 test_market_event_drops_non_finite_prices()
 test_commission_rows_need_their_fields()
+test_harness_token_is_keyed_on_a_secret()
 print("ALL_ENV_PARSE_OK")

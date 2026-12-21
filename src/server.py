@@ -334,6 +334,15 @@ OUTBOUND_QUEUE_MAX = _env_int("TEXTMMO_OUTBOUND_QUEUE", 64)
 AUTH_TOKEN_REQUIRED = str(
     os.environ.get("TEXTMMO_REQUIRE_TOKEN", "")
 ).strip().lower() in ("1", "true", "yes", "on")
+# Client-chosen login tokens are passwords, so a bound one must not be a
+# one-character guess. Server-issued tokens are far longer (#2399).
+MIN_CLIENT_TOKEN_LEN = 16
+# Online guessing is throttled per connection and per peer: each bad token
+# backs off exponentially and a burst locks the peer out (#2399).
+LOGIN_FAILURE_DELAY = 0.25
+LOGIN_FAILURE_DELAY_MAX = 4.0
+LOGIN_FAILURE_BURST = 20
+LOGIN_LOCKOUT_SECONDS = 30.0
 # An account that predates token binding has progress but no stored hash, so an
 # offered token has nothing to be compared against and proves nothing. The
 # default refuses the login; a server that never issued tokens can restore the
@@ -5681,6 +5690,13 @@ class Player:
     # The disconnect bank records them even after the item was consumed, but
     # never one that was not handed over.
     pack_fill_claims: set = field(default_factory=set)
+    # A server-issued login token still waiting for its welcome frame to
+    # reach the socket (#2398): (scores key, token hash, welcome text). The
+    # writer clears it after a successful send, which is what makes a
+    # tokenless reclaim safe only when the welcome never arrived.
+    token_ack: object = None
+    # Bad-token attempts on this connection, feeding the login backoff (#2399).
+    login_failures: int = 0
 
     def __post_init__(self):
         if self.outbound_event is None:
@@ -8189,6 +8205,25 @@ def _best_bid_for_ask(iid, seller_name, min_price):
     )
 
 
+def _confirm_issued_token(player, sent):
+    """Clear the pending mark once the welcome carrying the token was sent.
+
+    A server-issued token is unconfirmed only because the client may never
+    have seen it (#2398). A successful socket send proves the frame left the
+    server, so a later tokenless login must not replace the stored token.
+    A failed send leaves the mark, keeping the lost-welcome reclaim (#1687).
+    """
+    ack = getattr(player, "token_ack", None)
+    if not ack or sent != ack[2]:
+        return
+    player.token_ack = None
+    key, token_hash = ack[0], ack[1]
+    entry = SCORES.get(key)
+    if entry is not None and entry.get("auth_token") == token_hash:
+        if entry.pop("auth_token_unconfirmed", None) is not None:
+            mark_scores_dirty()
+
+
 async def send(player, payload):
     if isinstance(payload, dict):
         cached_payload, cached_text = _wire_cache
@@ -8207,7 +8242,8 @@ async def send(player, payload):
     try:
         await player.ws.send(payload)
     except Exception:
-        pass
+        return
+    _confirm_issued_token(player, payload)
 
 
 # send() dumps a dict payload per recipient. A room fan-out hands the same
@@ -8242,6 +8278,7 @@ async def _outbound_writer(player):
                     except Exception:
                         pass
                     return
+                _confirm_issued_token(player, msg)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -9308,6 +9345,50 @@ async def _notify_party(party, text):
 # ---------------------------------------------------------------------------
 
 
+# Bad-token attempts by peer: [failures, locked_until]. Bounded because the
+# peer string comes from the connection, and cleared on any success.
+_login_failures = {}
+
+
+def _login_peer(player):
+    addr = getattr(getattr(player, "ws", None), "remote_address", None)
+    if isinstance(addr, (tuple, list)) and addr:
+        return str(addr[0])
+    return str(addr or "?")
+
+
+def _login_lockout(player):
+    """Seconds left on this peer's lockout, 0 when it may try."""
+    row = _login_failures.get(_login_peer(player))
+    if row is None:
+        return 0.0
+    left = row[1] - time.monotonic()
+    return left if left > 0 else 0.0
+
+
+def _login_failed(player):
+    """Charge one bad token; returns the backoff seconds, None on lockout."""
+    peer = _login_peer(player)
+    row = _login_failures.get(peer)
+    if row is None:
+        if len(_login_failures) >= MAX_PEER_CONNECTIONS:
+            _login_failures.clear()
+        row = _login_failures[peer] = [0, 0.0]
+    player.login_failures += 1
+    row[0] += 1
+    if max(row[0], player.login_failures) >= LOGIN_FAILURE_BURST:
+        row[0] = 0
+        row[1] = time.monotonic() + LOGIN_LOCKOUT_SECONDS
+        player.login_failures = 0
+        return None
+    return min(LOGIN_FAILURE_DELAY * (2 ** (row[0] - 1)), LOGIN_FAILURE_DELAY_MAX)
+
+
+def _login_succeeded(player):
+    player.login_failures = 0
+    _login_failures.pop(_login_peer(player), None)
+
+
 async def cmd_login(player, msg):
     name = (msg.get("name") or "").strip()
     if not name:
@@ -9333,6 +9414,16 @@ async def cmd_login(player, msg):
             {
                 "type": "error",
                 "text": f"Already logged in as {player.name}. Use a fresh connection to switch.",
+            },
+        )
+        return
+    locked = _login_lockout(player)
+    if locked:
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"Too many failed logins. Try again in {int(locked) + 1}s.",
             },
         )
         return
@@ -9377,6 +9468,20 @@ async def cmd_login(player, msg):
     entry = SCORES.get(name.lower(), {})
     stored = entry.get("auth_token")
     has_progress = bool(entry.get("starting_purse_claimed"))
+    if not stored and token and len(str(token)) < MIN_CLIENT_TOKEN_LEN:
+        # A client-chosen token becomes the account's whole protection, so
+        # refuse a guessable one before it is hashed or bound (#2399).
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": (
+                    f"Login tokens must be at least {MIN_CLIENT_TOKEN_LEN} "
+                    "characters."
+                ),
+            },
+        )
+        return
     # A replay session carries this non-secret marker when the recorded
     # login was accepted live. The credential itself never reaches the
     # trace, so the marker is what lets a gated replay authenticate at all.
@@ -9397,11 +9502,25 @@ async def cmd_login(player, msg):
             and not AUTH_TOKEN_REQUIRED
         )
         if not token_ok and not reclaim and not replay_authenticated:
+            delay = _login_failed(player)
+            if delay is None:
+                await send(
+                    player,
+                    {
+                        "type": "error",
+                        "text": "Too many failed logins. Try again later.",
+                    },
+                )
+                return
+            if delay:
+                # Holds only this connection's task: a guessing loop gets
+                # slower while everyone else is unaffected (#2399).
+                await asyncio.sleep(delay)
             await send(
                 player,
                 {
                     "type": "error",
-                    "text": f"The name '{name}' is protected by a token. Login rejected.",
+                    "text": "Login rejected: this name is protected by a token.",
                 },
             )
             return
@@ -9419,7 +9538,7 @@ async def cmd_login(player, msg):
                 player,
                 {
                     "type": "error",
-                    "text": f"The name '{name}' is protected by a token. Login rejected.",
+                    "text": "Login rejected: this name is protected by a token.",
                 },
             )
             return
@@ -9440,6 +9559,7 @@ async def cmd_login(player, msg):
             return
     # Authentication has succeeded. Only now create/update the persistent
     # account record and claim a first-time token.
+    _login_succeeded(player)
     entry = get_score_entry(name)
     issued_token = None
     if stored and token_ok:
@@ -9547,6 +9667,15 @@ async def cmd_login(player, msg):
         welcome["version_mismatch"] = (
             f"Server speaks protocol {PROTOCOL_VERSION}; "
             f"you sent {client_version}. Update your client."
+        )
+    if issued_token:
+        # Armed before the send: the writer confirms it only after the frame
+        # reaches the socket, so a bare tokenless relogin can replace this
+        # token only while the welcome is undelivered (#2398, #1687).
+        player.token_ack = (
+            name.lower(),
+            entry["auth_token"],
+            json.dumps(welcome),
         )
     await send(player, welcome)
     await send(player, room_view(player.room))
