@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
 
-from dqn_agent import TorchDQNAgent, epsilon_decay_for_steps
+from dqn_agent import TorchDQNAgent
 from ml_env import (
     CONNECTION_ERRORS,
     N_ACTIONS,
@@ -110,6 +110,11 @@ class TorchFarm:
         self.pending_best = float("-inf")
         decay = getattr(args, "epsilon_decay_steps", None)
         if decay is None:
+            # Imported here: tests stub the dqn_agent module to exercise the
+            # farm without torch, and a module-level import would bind the
+            # stub for the rest of the process.
+            from dqn_agent import epsilon_decay_for_steps
+
             decay = epsilon_decay_for_steps(getattr(args, "steps", 0))
         self.agent = TorchDQNAgent(
             name=self.dist.shared_name(args.name_prefix),
@@ -891,6 +896,8 @@ def parse_args():
     if args.epsilon_end > args.epsilon_start:
         parser.error("--epsilon-end must not exceed --epsilon-start")
     if args.epsilon_decay_steps is None:
+        from dqn_agent import epsilon_decay_for_steps
+
         args.epsilon_decay_steps = epsilon_decay_for_steps(args.steps)
     if args.epsilon_decay_steps < 1:
         parser.error("--epsilon-decay-steps must be >= 1")
