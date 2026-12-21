@@ -123,6 +123,11 @@ def _schema(plugin_cls):
     return fields
 
 
+def _display_name(folder):
+    """The folder's own name: the API is read by off-box LAN viewers (#2311)."""
+    return os.path.basename(os.path.normpath(folder)) or folder
+
+
 def _collect(folder):
     """Run admission in the child and build the JSON-safe reply."""
     from ml.plugins import KNOWN_AGENT_TYPES, REGISTRY, load_plugins
@@ -141,7 +146,7 @@ def _collect(folder):
             }
         )
     return {
-        "plugin_dir": folder,
+        "plugin_dir": _display_name(folder),
         "plugin_dir_present": os.path.isdir(folder),
         "known_agent_types": list(KNOWN_AGENT_TYPES),
         "plugins": plugins,
@@ -206,7 +211,7 @@ def inventory(plugin_dir=None, refresh=False):
         result = _failure(payload["error"])
         result.update(
             {
-                "plugin_dir": folder,
+                "plugin_dir": _display_name(folder),
                 "plugin_dir_present": os.path.isdir(folder),
                 "known_agent_types": [],
                 "plugins": [],
