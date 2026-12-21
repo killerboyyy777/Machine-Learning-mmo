@@ -113,6 +113,39 @@ try:
         srv.time.time = real_time
     print("GROUND_DUPLICATE_TTL_OK")
 
+    # #2335: an evicted or expired unit keeps its harvest provenance, so the
+    # floor is credited only the gather buyback, never full retail.
+    MARK_ITEM = "iron_ore"
+    MARK_VALUE = srv.ITEM_DEFS[MARK_ITEM]["value"]
+    MARK_DISCOUNT = srv.merchant_sell_value(MARK_ITEM, gathered=True)
+    assert MARK_DISCOUNT < MARK_VALUE, (MARK_DISCOUNT, MARK_VALUE)
+    MARK_SAVED = srv.ground_gathered.get(ROOM)
+    MARK_COPY = list(MARK_SAVED) if MARK_SAVED is not None else None
+    srv.GROUND_ITEM_CAP = 1
+    srv.room_items[ROOM] = []
+    srv.ground_added_at[ROOM] = {}
+    srv.ground_gathered[ROOM] = []
+    srv.room_gold[ROOM] = 0
+    srv._add_ground(ROOM, MARK_ITEM, gathered=True)
+    srv._add_ground(ROOM, MARK_ITEM)
+    assert srv.room_gold[ROOM] == MARK_DISCOUNT, srv.room_gold[ROOM]
+    srv.room_items[ROOM] = []
+    srv.ground_added_at[ROOM] = {}
+    srv.ground_gathered[ROOM] = []
+    srv.room_gold[ROOM] = 0
+    srv._add_ground(ROOM, MARK_ITEM, gathered=True)
+    srv.ground_added_at[ROOM][MARK_ITEM][0] = (
+        srv.time.time() - srv.GROUND_ITEM_TTL_SECONDS - 1
+    )
+    assert srv.prune_ground_items() == 1
+    assert srv.room_gold[ROOM] == MARK_DISCOUNT, srv.room_gold[ROOM]
+    if MARK_COPY is None:
+        srv.ground_gathered.pop(ROOM, None)
+    else:
+        srv.ground_gathered[ROOM] = MARK_COPY
+    srv.GROUND_ITEM_CAP = 8
+    print("GROUND_GATHERED_VALUE_OK")
+
     # Station freight lifts units without _remove_ground (#1061). Its stamp
     # must leave with the unit or the fresh copy expires on the old stamp.
     saved_freight = (
