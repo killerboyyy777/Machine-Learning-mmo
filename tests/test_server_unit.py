@@ -1031,6 +1031,10 @@ def training_launch_check(folder):
         ({"weights": "ml/ml_config.json"}, "weights/best .json"),
         ({"weights": "torch_agents/sub/a.json"}, "directly in"),
         ({"weights": "torch_agents/x.txt"}, "weights/best .json"),
+        # A NUL reaches realpath as ValueError, so it is refused up front and
+        # the path itself is not echoed (#2329).
+        ({"weights": "torch_agents/a.pt\x00x"}, "NUL bytes"),
+        ({"best_weights": "torch_agents/a.pt\x00x"}, "NUL bytes"),
     ):
         got, err = launcher.validate(bad, ROOT)
         assert got is None and fragment in err, (bad, err)

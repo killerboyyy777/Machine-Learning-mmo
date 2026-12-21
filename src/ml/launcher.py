@@ -174,6 +174,10 @@ def resolve_checkpoint(repo_root, path):
     if not isinstance(path, str) or not path.strip():
         return None, "checkpoint path must be a non-empty string"
     text = path.strip()
+    if "\x00" in text:
+        # realpath and exec both raise ValueError on a NUL: refuse it as a
+        # validation error instead of a dropped connection (#2329).
+        return None, "checkpoint path must not contain NUL bytes"
     # os.path.isabs only knows this host's flavour: on POSIX a "C:/..." drive
     # path reads as relative and would slip through, so test the Windows
     # flavour too and refuse a drive-relative "C:name". The server may run on
