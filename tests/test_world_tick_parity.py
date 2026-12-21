@@ -35,7 +35,11 @@ from ml.world_digest import simulation_tables  # noqa: E402
 NOW = 1000.0
 TICKS = 20
 SEED = 700
-GOLDEN = "92144fd7429c2f40"
+# #2413 made overpopulation standing bounties post under the shipped config,
+# so the default tick now opens one commission and moves treasury gold. With
+# BOUNTY_OVERPOP_ENABLED=False the replay still hashes to 92144fd7429c2f40,
+# which pins the drift to that one family.
+GOLDEN = "f8d4f8c0377f273a"
 
 
 def digest(payload):
