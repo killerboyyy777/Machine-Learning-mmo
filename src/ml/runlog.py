@@ -635,6 +635,22 @@ def root_name(root):
     return os.path.basename(str(root or "").rstrip("/\\"))
 
 
+# An absolute path in a run's error text names the operator's checkout, data
+# dir or checkpoint, and /api/runs is reachable from the LAN (#2434). The
+# reader keeps the file name and loses the location.
+_ABSOLUTE_PATH = re.compile(r"(?<![\w:/])(?:[A-Za-z]:[\\/]|/|\\\\)[^\s'\"]*")
+
+
+def _file_name(match):
+    parts = [part for part in re.split(r"[\\/]", match.group(0)) if part]
+    return parts[-1] if parts else match.group(0)
+
+
+def redact_paths(text):
+    """Replace each absolute path in text with its final component."""
+    return _ABSOLUTE_PATH.sub(_file_name, str(text))
+
+
 # What the Runs tab reads. Everything else a manifest holds -- hparams,
 # checkpoint paths -- is operator-local and stays on disk: /api/runs is
 # reachable from the LAN (#2373).
@@ -659,6 +675,8 @@ PUBLIC_RUN_FIELDS = (
 def public_run(run):
     """One manifest reduced to the fields a dashboard reader may see."""
     out = {key: run[key] for key in PUBLIC_RUN_FIELDS if key in run}
+    if isinstance(out.get("error"), str):
+        out["error"] = redact_paths(out["error"])
     metrics = run.get("metrics")
     out["metrics"] = dict(metrics) if isinstance(metrics, dict) else {}
     return out
