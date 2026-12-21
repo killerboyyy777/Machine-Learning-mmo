@@ -5670,13 +5670,18 @@ async def main():
     print("GM_HOST_FALLBACK_OK")
 
     # A failed bind exits 1, so a supervisor sees that nothing started
-    # (#2024).
+    # (#2024). The dashboard counts too: swallowing its bind error ran a
+    # server without /health and exited 0 (#2384).
     holder = socket.socket()
     holder.bind(("127.0.0.1", 0))
     holder.listen(1)
     held = str(holder.getsockname()[1])
     try:
-        for held_flag in (["--port", held], ["--gm-port", held]):
+        for held_flag in (
+            ["--port", held],
+            ["--gm-port", held],
+            ["--http-port", held],
+        ):
             with tempfile.TemporaryDirectory() as bind_data:
                 failed = srv.subprocess.run(
                     [

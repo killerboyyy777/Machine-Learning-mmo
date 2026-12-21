@@ -22572,8 +22572,10 @@ def start_dashboard():
         print(f"Live dashboard: http://{shown}:{HTTP_PORT}/")
         return httpd
     except OSError as e:
-        print(f"Warning: dashboard could not start on port {HTTP_PORT}: {e}")
-        return None
+        # Same contract as the game and GM binds: no listener means startup
+        # failed, never a healthy-looking server without /health (#2384).
+        print(f"Dashboard could not start on port {HTTP_PORT}: {e}")
+        raise
 
 
 # ---------------------------------------------------------------------------
