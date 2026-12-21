@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,35 @@ for body, expected in cases:
 assert server._agent_proc is None, "a validation case spawned a child"
 print("AGENT_START_VALIDATION_OK")
 
+
+# #2401: an unknown plugin config key is refused before a child is spawned,
+# instead of answering 200 and hiding the child's ValueError in a log file.
+def refuse_spawn(*args, **kwargs):
+    raise AssertionError("invalid config spawned a child")
+
+
+saved_inventory = server._inventory
+saved_popen = server.subprocess.Popen
+try:
+    server._inventory = lambda root: {
+        "plugins": [
+            {
+                "name": "linear",
+                "config_schema": {"checkpoint": {}, "epsilon": {}},
+            }
+        ]
+    }
+    server.subprocess.Popen = refuse_spawn
+    status, payload = server._agents_start(
+        {"plugin": "linear", "config": {"bogus_key": 1}}
+    )
+finally:
+    server._inventory = saved_inventory
+    server.subprocess.Popen = saved_popen
+assert status == 400 and "unknown config" in payload["error"], (status, payload)
+assert "checkpoint" in payload["error"], payload
+print("AGENT_START_CONFIG_OK")
+
 status, payload = server._agents_stop()
 assert status == 409 and payload["ok"] is False
 assert "no agent run" in payload["error"]
@@ -182,9 +212,30 @@ try:
     run = server._agent_payload()
     assert run["running"] is True and run["returncode"] is None
     assert run["elapsed_s"] >= 5 and run["pid"] == 4242
-    proc.code = 3
-    done = server._agent_payload()
+    # #2401: a dead child's stderr tail reaches the status payload, and the
+    # private path it came from does not. Host roots are redacted: the status
+    # route is LAN-readable (#2401 review).
+    pkg_root = os.path.dirname(os.path.abspath(server.__file__))
+    with tempfile.TemporaryDirectory() as err_dir:
+        err_path = os.path.join(err_dir, "child.err")
+        with open(err_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Traceback (most recent call last):\n"
+                f'  File "{os.path.join(pkg_root, "ml", "plugins", "__init__.py")}",'
+                " line 1\n"
+                f"ValueError: bad config at {os.path.join(server.DATA_DIR, 'soak.log')}\n"
+            )
+        server._agent_meta["_stderr_path"] = err_path
+        proc.code = 3
+        done = server._agent_payload()
     assert done["running"] is False and done["returncode"] == 3
+    assert done["error"].startswith("ValueError: bad config"), done
+    assert server.DATA_DIR not in done["error"], done
+    flat = "\n".join(done["log_tail"])
+    assert pkg_root not in flat, flat
+    assert server.DATA_DIR not in flat, flat
+    assert "<server>" in flat and "<data>" in flat, flat
+    assert "_stderr_path" not in done, done
     assert server._agent_payload()["returncode"] == 3  # stable after reaping
     status, payload = server._agents_stop()
     assert status == 409, "a finished child must not be signalled"
@@ -192,6 +243,81 @@ try:
 finally:
     server._agent_proc, server._agent_meta = saved_proc, saved_meta
 print("AGENT_PAYLOAD_OK")
+
+# --- every host root is redacted, in every ordinary spelling --------------
+# #2401 review: a nested root keeps the more specific label, separator
+# variants (mixed, doubled, repr, JSON) still match, sys.prefix, the repo
+# root and a UNC host never appear, a protocol-relative URL is not a UNC
+# path, and no absolute path survives in error or log_tail.
+# Limit (documented on _redact_host_paths): an absolute path outside every
+# known root, such as D:\models\weights.pt or /opt/models/weights.pt, is not
+# redacted.
+pkg_root = os.path.dirname(os.path.abspath(server.__file__))
+repo_root = os.path.dirname(pkg_root)
+alt_sep = "/" if os.sep == "\\" else "\\"
+python_root = sys.prefix
+unc = "\\\\fileserver\\share\\proj\\mod.py"
+with (
+    tempfile.TemporaryDirectory() as data_dir,
+    tempfile.TemporaryDirectory() as err_dir,
+):
+    saved_data = server.DATA_DIR
+    server.DATA_DIR = data_dir
+    try:
+        lines = [
+            f'  File "{os.path.join(repo_root, "docs", "guide.md")}", line 1',
+            f'  File "{pkg_root.replace(os.sep, alt_sep)}", line 2',
+            f'  File "{os.path.join(plugin_inventory.PLUGIN_DIR, "nested", "p.py")}",'
+            " line 3",
+            f'  File "{os.path.join(python_root, "lib", "json", "__init__.py")}", line 4',
+            f'  File "{unc}", line 5',
+            f'  File "{os.path.join(data_dir, "soak.log")}", line 6',
+            # Doubled separators are how repr() and JSON escaping spell the
+            # same root, and OSError messages quote filenames that way.
+            f'  File "{pkg_root.replace(os.sep, os.sep * 2)}", line 7',
+            f"OSError: no such file: {pkg_root!r}",
+            f'  File {json.dumps(os.path.join(pkg_root, "x.py"))}, line 8',
+            # A protocol-relative URL is not a UNC share.
+            '  File "//cdn.example.com/lib.js", line 9',
+            # U+0130 lowercases to two code points; redaction must not shift.
+            f"\u0130 {os.path.join(pkg_root, 'x.py')}",
+            "ValueError: boom",
+        ]
+        err_path = os.path.join(err_dir, "child.err")
+        with open(err_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        tail = server._stderr_tail(err_path, limit=20)
+    finally:
+        server.DATA_DIR = saved_data
+flat = "\n".join(tail)
+for root in (pkg_root, repo_root, python_root, sys.base_prefix, data_dir, "fileserver"):
+    assert root not in flat, (root, flat)
+for label in ("<server>", "<repo>", "<plugins>", "<python>", "<unc>", "<data>"):
+    assert label in flat, (label, flat)
+assert "//cdn.example.com/lib.js" in flat, flat
+assert "\u0130 <server>" in flat, flat
+assert tail[-1] == "ValueError: boom", tail
+for line in tail:
+    assert not re.search(r"[A-Za-z]:[\\/]", line), line
+    assert not line.lstrip().startswith(("/", "\\")), line
+print("AGENT_PATH_REDACTION_OK")
+
+# --- a window that opens mid-path drops the partial line ------------------
+# #2401 review: a 4 KB window can start inside a root, leaving a suffix the
+# redaction cannot match. That line must not be served.
+pkg_root = os.path.dirname(os.path.abspath(server.__file__))
+path_line = pkg_root + os.sep + "leak" + os.sep + "marker.py"
+prefix = "p" * 4000 + "\n"
+suffix = "s" * (4078 - len(path_line) // 2)
+with tempfile.TemporaryDirectory() as err_dir:
+    err_path = os.path.join(err_dir, "truncated.err")
+    with open(err_path, "w", encoding="utf-8") as fh:
+        fh.write(prefix + path_line + "\nValueError: tail\n" + suffix)
+    tail = server._stderr_tail(err_path, limit=10)
+flat = "\n".join(tail)
+assert "marker.py" not in flat, flat
+assert "ValueError: tail" in flat, flat
+print("AGENT_TRUNCATED_WINDOW_OK")
 
 # --- stopping a live child signals it and records the exit code -----------
 saved_proc, saved_meta = server._agent_proc, server._agent_meta

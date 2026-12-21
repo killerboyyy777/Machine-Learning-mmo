@@ -17,10 +17,12 @@ import math
 import os
 import queue
 import random
+import re
 import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -21604,16 +21606,30 @@ _train_proc = None
 _train_meta = {}
 
 
-def _train_ws_url():
-    """The game server's own websocket URL, for agents to train against.
+def _ws_url(host, port):
+    """A dialable websocket URL for a listener on this process's port.
 
     0.0.0.0 is a bind address, not a destination an agent can dial, so a
     wildcard bind becomes loopback.
     """
-    host = HOST if HOST not in ("0.0.0.0", "") else "127.0.0.1"
+    host = host if host not in ("0.0.0.0", "") else "127.0.0.1"
     # An IPv6 literal is only a valid URL authority when bracketed.
     literal = f"[{host}]" if ":" in host else host
-    return f"ws://{literal}:{PORT}"
+    return f"ws://{literal}:{port}"
+
+
+def _train_ws_url():
+    """The game server's own websocket URL, for agents to train against."""
+    return _ws_url(HOST, PORT)
+
+
+def _gm_ws_url():
+    """The GM stream URL on this server's own port, for the soak tables gate.
+
+    soak.py defaults --gm-url to 8767, so a server on any other GM port made
+    every dashboard run fail its final tables snapshot (#2400).
+    """
+    return _ws_url(GM_HOST, GM_PORT)
 
 
 def _train_alive(proc):
@@ -21830,6 +21846,134 @@ def _agent_slot(name, config):
     return f"{name}:{','.join(parts)}" if parts else name
 
 
+_UNC_PATH = re.compile(r"(?<![:\\/])(?:\\\\|//)[^\\/\s\"',;]+[\\/][^\\/\s\"',;]+")
+_ROOT_PATTERNS = {}
+
+
+def _redaction_roots():
+    """(root, label) for every install root a child's stderr may name."""
+    package = dirname(abspath(__file__))
+    repo = dirname(package)
+    roots = [
+        (package, "<server>"),
+        (join(repo, "plugins"), "<plugins>"),
+        (DATA_DIR, "<data>"),
+        (repo, "<repo>"),
+        (sys.prefix, "<python>"),
+        (sys.base_prefix, "<python>"),
+        (tempfile.gettempdir(), "<tmp>"),
+        (os.path.expanduser("~"), "<home>"),
+    ]
+    override = os.environ.get("TEXTMMO_PLUGIN_DIR")
+    if override:
+        roots.append((abspath(override), "<plugins>"))
+    # plugin_dir() falls back to a writable folder under the data dir.
+    roots.append((join(DATA_DIR, "plugins"), "<plugins>"))
+    return roots
+
+
+def _root_pattern(root):
+    """Regex for one root: any separator run, any case, no index shifts.
+
+    Matching the original line (instead of a lowercased copy) keeps positions
+    valid even for characters whose lower() changes length, and [\\/]+ covers
+    the doubled separators repr() and JSON escaping produce.
+    """
+    key = root.rstrip("\\/")
+    if not key:
+        return None
+    pattern = _ROOT_PATTERNS.get(key)
+    if pattern is None:
+        parts = re.split(r"[\\/]+", key)
+        body = r"[\\/]+".join(re.escape(part) for part in parts)
+        pattern = re.compile(body, re.IGNORECASE)
+        _ROOT_PATTERNS[key] = pattern
+    return pattern
+
+
+def _redact_unc(text):
+    """Drop the host and share of a UNC path, but never a protocol URL."""
+
+    def replace(match):
+        found = match.group(0)
+        if found.startswith("//"):
+            host = found[2:].split("/", 1)[0]
+            # //cdn.example.com/lib.js is a protocol-relative URL, not a share.
+            if "." in host:
+                return found
+        return "<unc>"
+
+    return _UNC_PATH.sub(replace, text)
+
+
+def _redact_host_paths(line):
+    """Strip this host's roots from a child line before the dashboard sees it.
+
+    A traceback names the file it died in, and the status route is readable
+    from the LAN, so raw stderr would leak the install layout the other
+    payloads keep out (#2401 review). Each root matches any separator run and
+    any case against the original line, so repr() and JSON-escaped spellings
+    redact too, without shifting indices.
+
+    Limit: an absolute path outside every root (D:\\models, /opt/models) is
+    not recognised and passes through. Only this host's roots and UNC hosts
+    are removed.
+    """
+    hits = []
+    for order, (root, label) in enumerate(_redaction_roots()):
+        pattern = _root_pattern(root) if root else None
+        if pattern is None:
+            continue
+        for match in pattern.finditer(line):
+            start, end = match.span()
+            # A root is a whole path prefix, never a fragment of a longer
+            # name (C:/Users/Jo must not match C:/Users/Joe).
+            if (start == 0 or not line[start - 1].isalnum()) and (
+                end == len(line) or not line[end].isalnum()
+            ):
+                hits.append((start, end, order, label))
+    # Longest root wins where roots nest; the rest keep their order.
+    kept = []
+    for hit in sorted(hits, key=lambda h: (-(h[1] - h[0]), h[0], h[2])):
+        if all(hit[1] <= other[0] or hit[0] >= other[1] for other in kept):
+            kept.append(hit)
+    kept.sort()
+    parts, pos = [], 0
+    for at, end, _order, label in kept:
+        parts.append(line[pos:at])
+        parts.append(label)
+        pos = end
+    parts.append(line[pos:])
+    # Anything absolute no root covered is still a host path if it is UNC.
+    return _redact_unc("".join(parts))
+
+
+def _stderr_tail(path, limit=5):
+    """The last non-empty stderr lines a child left behind, oldest first."""
+    if not path:
+        return []
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            start = max(0, fh.tell() - 4096)
+            boundary = True
+            if start:
+                fh.seek(start - 1)
+                boundary = fh.read(1) in (b"\n", b"\r")
+            fh.seek(start)
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    if not boundary:
+        # The window opened mid-line, so that line is a path suffix the
+        # redaction cannot recognise: drop it rather than serve it.
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+    lines = [
+        _redact_host_paths(line.strip()) for line in text.splitlines() if line.strip()
+    ]
+    return lines[-limit:]
+
+
 def _agent_payload():
     """What the dashboard polls: the child this server started, and its state."""
     with _agent_lock:
@@ -21837,7 +21981,14 @@ def _agent_payload():
         if proc is not None and not _agent_alive(proc):
             if _agent_meta.get("returncode") is None:
                 _agent_meta["returncode"] = proc.returncode
-        meta = dict(_agent_meta)
+                if proc.returncode:
+                    # The child's own words, or the panel shows a bare code
+                    # with no reason (#2401).
+                    tail = _stderr_tail(_agent_meta.get("_stderr_path"))
+                    if tail:
+                        _agent_meta["error"] = tail[-1]
+                        _agent_meta["log_tail"] = tail
+        meta = {k: v for k, v in _agent_meta.items() if not k.startswith("_")}
     started = meta.get("started_at")
     meta["elapsed_s"] = round(time.time() - started, 1) if started else 0.0
     meta["running"] = _agent_alive(_agent_proc)
@@ -21902,11 +22053,25 @@ def _agents_start(body):
         return 400, {"ok": False, "error": "config must be a JSON object"}
     root = dirname(abspath(__file__))
     try:
-        admitted = {row["name"] for row in _inventory(root)["plugins"]}
+        rows = _inventory(root)["plugins"]
     except Exception:  # noqa: BLE001 - same reason as the read route
         return 500, {"ok": False, "error": "plugin inventory unavailable"}
-    if name not in admitted:
+    if name not in {row["name"] for row in rows}:
         return 400, {"ok": False, "error": f"plugin {name!r} is not admitted"}
+    schema = next(
+        (row.get("config_schema") or {} for row in rows if row["name"] == name), {}
+    )
+    unknown = sorted(set(config) - set(schema))
+    if unknown:
+        # The child would raise this exact ValueError after we answered 200
+        # (#2401); refuse it here while the operator can still fix the form.
+        return 400, {
+            "ok": False,
+            "error": (
+                f"unknown config for plugin {name!r}: {unknown} "
+                f"(schema: {sorted(schema)})"
+            ),
+        }
     script = os.path.join(root, "ml", "conductor", "soak.py")
     if not os.path.exists(script):
         return 500, {"ok": False, "error": "conductor script not found"}
@@ -21918,6 +22083,10 @@ def _agents_start(body):
         script,
         "--url",
         _train_ws_url(),
+        # The tables gate dials the GM stream; soak.py's 8767 default only
+        # matches a server on the default port (#2400).
+        "--gm-url",
+        _gm_ws_url(),
         "--agents",
         str(agents),
         # soak.py defaults this to 40 and refuses min > agents, so every
@@ -21939,11 +22108,22 @@ def _agents_start(body):
                 "error": "an agent run is already going",
                 "status": _agent_payload(),
             }
+        stderr_path = os.path.join(base_dir, "dashboard_agents_stderr.log")
+        try:
+            os.makedirs(base_dir, exist_ok=True)
+            stderr_file = open(stderr_path, "wb")
+        except OSError as exc:
+            return 500, {
+                "ok": False,
+                "error": f"could not open conductor log ({exc})",
+            }
         kwargs = {
             "cwd": DATA_DIR,
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            # Kept, not discarded: the status payload reports why a run died
+            # (#2401).
+            "stderr": stderr_file,
         }
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -21953,6 +22133,8 @@ def _agents_start(body):
             proc = subprocess.Popen(argv, **kwargs)
         except OSError as exc:
             return 500, {"ok": False, "error": f"could not start conductor ({exc})"}
+        finally:
+            stderr_file.close()
         _agent_proc = proc
         _agent_meta = {
             "plugin": name,
@@ -21962,6 +22144,7 @@ def _agents_start(body):
             "label": f"{name} x{agents} for {duration:g}s",
             "started_at": time.time(),
             "returncode": None,
+            "_stderr_path": stderr_path,
         }
     return 200, {
         "ok": True,
