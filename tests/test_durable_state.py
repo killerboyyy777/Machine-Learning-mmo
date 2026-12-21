@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 
@@ -523,6 +524,20 @@ def test_save_failure_is_reported_once():
     print("SAVE_FAILURE_REPORTED_OK")
 
 
+def test_atomic_write_preserves_mode():
+    if os.name == "nt":
+        print("ATOMIC_WRITE_MODE_SKIPPED_WINDOWS")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "scores.json")
+        _write(path, {"version": 1, "rows": []})
+        os.chmod(path, 0o600)
+        assert ds.atomic_write(path, {"version": 1, "rows": []}, generations=1)
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(path + ".1").st_mode) == 0o600
+    print("ATOMIC_WRITE_MODE_OK")
+
+
 if __name__ == "__main__":
     test_round_trip()
     test_rotation()
@@ -543,6 +558,7 @@ if __name__ == "__main__":
     test_atomic_write_returns_false_on_too_deep_payload()
     test_failed_rotation_copy_keeps_backup()
     test_atomic_write_fsyncs_backups_and_directory()
+    test_atomic_write_preserves_mode()
     test_failed_backup_fsync_keeps_backup()
     test_on_saved_hook()
     test_save_failure_is_reported_once()

@@ -11,6 +11,7 @@ config_hash hashes the raw config bytes into every checkpoint.
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -450,6 +451,28 @@ def test_config_writes_fsync_before_replace():
     print("CONFIG_WRITE_FSYNC_OK")
 
 
+def test_config_rewrites_preserve_mode():
+    if os.name == "nt":
+        print("CONFIG_MODE_PRESERVE_SKIPPED_WINDOWS")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "server_config.json"
+        path.write_text(
+            '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o664)
+        ok, note, changed = config_write.write_edits(
+            str(path), "server", {"economy": {"TAX_RATE": 0.2}}
+        )
+        assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o664
+        state, message = config_write.migrate_file(str(path), "server")
+        assert state == "migrated", (state, message)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o664
+    print("CONFIG_MODE_PRESERVE_OK")
+
+
 def test_config_temp_sweep_keeps_fresh_files():
     with tempfile.TemporaryDirectory() as tmp:
         old = Path(tmp) / ".config-old.tmp"
@@ -475,6 +498,7 @@ if __name__ == "__main__":
     test_writer_reports_temp_failure()
     test_migration_is_byte_stable_and_once()
     test_config_writes_fsync_before_replace()
+    test_config_rewrites_preserve_mode()
     test_config_temp_sweep_keeps_fresh_files()
     test_migrate_config_cli()
     test_shipped_files_declare_version()
