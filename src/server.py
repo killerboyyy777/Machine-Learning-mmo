@@ -20203,6 +20203,10 @@ def _openapi_payload():
                     },
                     "responses": {
                         **write_responses(),
+                        **error(
+                            409,
+                            "The config file is from a version this build does not read",
+                        ),
                         **error(500, "The config write failed"),
                         **error(503, "The config editor is unavailable"),
                     },
