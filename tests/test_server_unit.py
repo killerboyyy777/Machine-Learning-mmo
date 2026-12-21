@@ -7863,6 +7863,38 @@ async def main():
         # No index at all is an empty tab, never a 500.
         empty = srv._runs_payload("", root=os.path.join(folder, "absent"))
         assert empty["runs"] == [] and empty["fields"] == [] and not empty.get("error")
+        # #2373: a LAN reader gets the run table, never operator paths.
+        # hparams and checkpoint fields are operator-local and stay on disk.
+        c = runlog.start_run(
+            "dqn",
+            root=runs_root,
+            hparams={
+                "weights": "/home/operator/private/model.pt",
+                "config": "/home/operator/secret/server_config.json",
+            },
+            checkpoint="/home/operator/private/best.pt",
+        )
+        c.finish()
+        payload = srv._runs_payload("", root=runs_root)
+        row = next(r for r in payload["runs"] if r["run_id"] == c.run_id)
+        assert "hparams" not in row and "checkpoint" not in row, row
+
+        def _leaves(value):
+            if isinstance(value, dict):
+                for child in value.values():
+                    yield from _leaves(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from _leaves(child)
+            else:
+                yield value
+
+        for leaf in _leaves(payload):
+            if not isinstance(leaf, str):
+                continue
+            assert not leaf.startswith(("/", "\\")), leaf
+            assert not (len(leaf) > 2 and leaf[1] == ":" and leaf[2] in "/\\"), leaf
+        assert "operator" not in json.dumps(payload), payload
     print("RUNS_INDEX_OK")
 
     # --- Acquisition counters (#589): each source moves by an exact delta ---

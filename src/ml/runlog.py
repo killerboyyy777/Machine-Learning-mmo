@@ -635,12 +635,41 @@ def root_name(root):
     return os.path.basename(str(root or "").rstrip("/\\"))
 
 
+# What the Runs tab reads. Everything else a manifest holds -- hparams,
+# checkpoint paths -- is operator-local and stays on disk: /api/runs is
+# reachable from the LAN (#2373).
+PUBLIC_RUN_FIELDS = (
+    "run_id",
+    "session_id",
+    "kind",
+    "label",
+    "status",
+    "seed",
+    "started",
+    "started_at",
+    "ended",
+    "ended_at",
+    "elapsed",
+    "error",
+    "git_sha",
+    "config_hash",
+)
+
+
+def public_run(run):
+    """One manifest reduced to the fields a dashboard reader may see."""
+    out = {key: run[key] for key in PUBLIC_RUN_FIELDS if key in run}
+    metrics = run.get("metrics")
+    out["metrics"] = dict(metrics) if isinstance(metrics, dict) else {}
+    return out
+
+
 def runs_payload(root=None, ids=None):
     """Everything the Runs tab needs in one read.  `series` (the per-sample
     history behind the comparison chart) is only included for the runs the
     client asked about, so a long history of cheap runs stays cheap."""
     root = root or default_root()
-    runs = list_runs(root)
+    runs = [public_run(run) for run in list_runs(root)]
     payload = {
         "root_name": root_name(root),
         "generated": round(time.time(), 3),
