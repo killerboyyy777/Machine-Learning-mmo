@@ -145,6 +145,38 @@ def stop(proc):
             proc.wait()
 
 
+def _install_stop_signals():
+    """Route SIGTERM/SIGHUP through the Ctrl+C path (#2411).
+
+    serve's cleanup runs from the KeyboardInterrupt handler, so a service
+    manager's SIGTERM must raise it too, or the server and farm are orphaned.
+    Returns the handlers to restore.
+    """
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    saved = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            saved[sig] = signal.signal(sig, interrupt)
+        except (OSError, ValueError, RuntimeError):
+            # Not the main thread, or the platform refuses this signal.
+            continue
+    return saved
+
+
+def _restore_stop_signals(saved):
+    for sig, handler in saved.items():
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+
 def run_child(script, args, env_extra=None, banner_lines=(), cwd=None):
     """Run a repo script once, echoing its exit code (bat parity)."""
     for line in banner_lines:
@@ -217,6 +249,7 @@ def cmd_serve(args):
         cwd=os.getcwd(),
     )
     farm = None
+    saved_signals = _install_stop_signals()
     try:
         if not wait_healthy(args.http_port, server):
             stop(server)
@@ -238,10 +271,24 @@ def cmd_serve(args):
             env["PYTHONUNBUFFERED"] = "1"
             farm = subprocess.Popen(farm_cmd, cwd=os.getcwd(), env=env)
             print(f"bot farm starting (roles={args.roles})")
-        server.wait()
+        farm_reported = False
+        while True:
+            code = server.poll()
+            if code is not None:
+                break
+            # A dead farm would otherwise sit as a zombie until the server
+            # stops, and the launcher would never say it died (#2412).
+            if farm is not None and not farm_reported and farm.poll() is not None:
+                farm_reported = True
+                print(
+                    f"bot farm exited with code {farm.returncode};"
+                    " the server keeps running.",
+                    flush=True,
+                )
+            time.sleep(0.5)
         print()
         print("Server stopped (it may have crashed, or the port is in use).")
-        return server.returncode or 0
+        return code or 0
     except KeyboardInterrupt:
         print()
         print("Stopping...")
@@ -249,6 +296,7 @@ def cmd_serve(args):
     finally:
         stop(farm)
         stop(server)
+        _restore_stop_signals(saved_signals)
 
 
 def cmd_client(args):
