@@ -2259,6 +2259,25 @@ def _finite_int(value, minimum=None, maximum=None):
     return number
 
 
+def _row_id(value):
+    """A table row ID: a real int or its canonical decimal string, else None.
+
+    bool is an int subclass and a float truncates, so int() would silently
+    address a different row than the caller named (#2316).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit() or (text[:1] == "-" and text[1:].isdigit()):
+            number = int(text)
+            if str(number) == text:
+                return number
+    return None
+
+
 # No character reaches level 1000 on the XP curve, and xp_to_next overflows
 # a float not long after it, so a higher stored level is corrupt data (#1130).
 SCORE_LEVEL_MAX = 1000
@@ -13251,7 +13270,7 @@ async def _cmd_guild_transfer(player, msg):
 async def _cmd_guild_accept(player, msg):
     global GUILD_TRANSFERS_COMPLETED, GUILD_GOLD_TRANSFERRED
     _guild_transfer_prune()
-    tid = _guild_int(msg.get("id") or msg.get("transfer"))
+    tid = _row_id(msg.get("id") or msg.get("transfer"))
     row = GUILD_TRANSFERS.get(tid)
     if row is None:
         await send(
@@ -13351,7 +13370,7 @@ async def _cmd_guild_decline(player, msg):
     a stranger can fill.
     """
     _guild_transfer_prune()
-    tid = _guild_int(msg.get("id") or msg.get("transfer"))
+    tid = _row_id(msg.get("id") or msg.get("transfer"))
     row = GUILD_TRANSFERS.get(tid)
     if row is None:
         await send(
@@ -13411,7 +13430,7 @@ async def _cmd_guild_decline(player, msg):
 async def _cmd_guild_cancel(player, msg):
     """The sending side takes its own offer back out of a target's queue."""
     _guild_transfer_prune()
-    tid = _guild_int(msg.get("id") or msg.get("transfer"))
+    tid = _row_id(msg.get("id") or msg.get("transfer"))
     row = GUILD_TRANSFERS.get(tid)
     if row is None:
         await send(
@@ -14021,9 +14040,8 @@ async def cmd_claim(player, msg):
 
 
 def _freight_find(raw_id):
-    try:
-        cid = int(raw_id)
-    except (TypeError, ValueError):
+    cid = _row_id(raw_id)
+    if cid is None:
         return None
     return FREIGHT.get(cid)
 
@@ -16407,9 +16425,8 @@ async def cmd_market_post(player, msg):
 
 
 async def cmd_market_cancel(player, msg):
-    try:
-        oid = int(msg.get("id", 0))
-    except (TypeError, ValueError):
+    oid = _row_id(msg.get("id"))
+    if oid is None:
         await send(player, {"type": "error", "text": "market_cancel needs an 'id'."})
         return
     for o in list(market_orders):
@@ -16888,9 +16905,8 @@ async def cmd_market_buy(player, msg):
     oid = msg.get("id", None)
     choice = None
     if oid is not None:
-        try:
-            oid = int(oid)
-        except (TypeError, ValueError):
+        oid = _row_id(oid)
+        if oid is None:
             await send(player, {"type": "error", "text": f"No order #{msg.get('id')}."})
             return
         for o in market_orders:
@@ -17069,10 +17085,7 @@ async def cmd_market_buy_modify(player, msg):
             player, {"type": "error", "text": "Bids are managed from the market room."}
         )
         return
-    try:
-        oid = int(msg.get("id", 0) or 0)
-    except (TypeError, ValueError):
-        oid = 0
+    oid = _row_id(msg.get("id"))
     bid = None
     for b in market_bids:
         if b["id"] == oid and b["buyer"].lower() == player.name.lower():
