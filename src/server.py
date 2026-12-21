@@ -1931,10 +1931,13 @@ def _add_floor_gold(room_id, amount):
         _treasury_credit(pile - GROUND_GOLD_CAP)
 
 
-def _ground_value_to_floor(room_id, iid):
+def _ground_value_to_floor(room_id, iid, gathered=False):
     """Leave an evicted item's value in the room's gold pile, never delete it."""
     try:
-        value = max(0, int(ITEM_DEFS.get(iid, {}).get("value", 0) or 0))
+        if gathered:
+            value = merchant_sell_value(iid, gathered=True)
+        else:
+            value = max(0, int(ITEM_DEFS.get(iid, {}).get("value", 0) or 0))
     except (TypeError, ValueError, OverflowError):
         value = 0
     _item_destroyed(1, "ground_expired")
@@ -1979,18 +1982,18 @@ def _mark_ground_gathered(room_id, iid):
             return
 
 
-def _add_ground(room_id, iid):
+def _add_ground(room_id, iid, gathered=False):
     d = dungeon_for_room(room_id)
     ground = d.floor(floor_from_room(room_id)).items if d else room_items[room_id]
     marks = _ground_marks(room_id, ground)
     if len(ground) >= GROUND_ITEM_CAP:
         evicted = ground.pop(0)
-        _ground_value_to_floor(room_id, evicted)
-        marks.pop(0)
+        evicted_gathered = marks.pop(0)
+        _ground_value_to_floor(room_id, evicted, evicted_gathered)
         if d is None:
             _pop_ground_stamp(room_id, evicted)
     ground.append(iid)
-    marks.append(False)
+    marks.append(bool(gathered))
     if d is None:
         ground_added_at.setdefault(room_id, {}).setdefault(iid, []).append(time.time())
 
@@ -2019,8 +2022,8 @@ def prune_ground_items(now=None):
                 if iid in ground:
                     index = ground.index(iid)
                     ground.pop(index)
-                    _pop_ground_mark(room_id, index, ground)
-                    _ground_value_to_floor(room_id, iid)
+                    gathered = _pop_ground_mark(room_id, index, ground)
+                    _ground_value_to_floor(room_id, iid, gathered)
                     expired += 1
             if not times:
                 del stamps[iid]
@@ -5761,6 +5764,14 @@ def _spend_gathered(player, iid, qty=1):
         mark_scores_dirty()
 
 
+def _shed_to_ground(player, room_id, iid):
+    """Move one pack unit to the floor, carrying its harvest credit with it."""
+    gathered = int(_gather_credits(player.name).get(iid, 0) or 0) > 0
+    player.inventory.remove(iid)
+    _spend_gathered(player, iid)
+    _add_ground(room_id, iid, gathered)
+
+
 def _inventory_cap(player):
     """Pack capacity with the active companion's mule bonus (#533)."""
     cap = INVENTORY_CAP
@@ -9004,9 +9015,7 @@ async def respawn_player(player):
         n = max(0, len(unequipped) * DEATH_ITEM_DROP_PCT // 100)
         dropped_items = unequipped[:n]
         for iid in dropped_items:
-            player.inventory.remove(iid)
-            _spend_gathered(player, iid)
-            _add_ground(death_room, iid)
+            _shed_to_ground(player, death_room, iid)
 
     item_value = sum(ITEM_DEFS.get(iid, {}).get("value", 0) for iid in dropped_items)
 
@@ -10421,8 +10430,7 @@ async def cmd_drop(player, msg):
     amount = max(1, min(amount, player.inventory.count(iid)))
     dropped = 0
     for _ in range(amount):
-        player.inventory.remove(iid)
-        _spend_gathered(player, iid)
+        _shed_to_ground(player, player.room, iid)
         dropped += 1
     if player.equipped == iid and iid not in player.inventory:
         player.equipped = None
@@ -10430,8 +10438,6 @@ async def cmd_drop(player, msg):
         player.armor = None
     if player.offhand == iid and iid not in player.inventory:
         player.offhand = None
-    for _ in range(dropped):
-        _add_ground(player.room, iid)
     await send(
         player, {"type": "message", "text": f"You drop {dropped}x {_iname(iid)}."}
     )
@@ -17295,15 +17301,18 @@ async def _settle_market_fill(
     # sides earn price-scaled score. Wash-proof: self-deals are refused at
     # every entry (#188), circular wash burns 10% tax per leg, and
     # award_points still runs every award through variety x diminish.
-    if buyer is not None:
-        await award_points(buyer, 1 + price // 20, "made a market purchase")
-    else:
-        await award_points_to_name(
-            buyer_name, 1 + price // 20, "made a market purchase"
-        )
-    await award_xp(buyer_name, 3, "made a market purchase")
-    await award_points_to_name(seller_name, 1 + tax // 2, "made a market sale")
-    await award_xp(seller_name, 3, "made a market sale")
+    # A 1g fill pays no tax, so it earns nothing: paying it turned a
+    # two-account wash at price 1 into a free XP and score farm (#2381).
+    if tax > 0:
+        if buyer is not None:
+            await award_points(buyer, 1 + price // 20, "made a market purchase")
+        else:
+            await award_points_to_name(
+                buyer_name, 1 + price // 20, "made a market purchase"
+            )
+        await award_xp(buyer_name, 3, "made a market purchase")
+        await award_points_to_name(seller_name, 1 + tax // 2, "made a market sale")
+        await award_xp(seller_name, 3, "made a market sale")
 
 
 async def cmd_market_buy(player, msg):

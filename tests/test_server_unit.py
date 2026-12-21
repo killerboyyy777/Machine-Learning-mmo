@@ -4646,6 +4646,41 @@ async def main():
     unplayer(patsy)
     print("WASH_TRADE_OK")
 
+    # #2381: a 1g fill pays no tax, so it must pay no trade XP or score.
+    # Otherwise two accounts wash one item at price 1 for free rewards.
+    penny_seller = mkplayer("PennySeller", 50003, room="market")
+    penny_buyer = mkplayer("PennyBuyer", 50004, room="market")
+    penny_seller.gold = 0
+    penny_buyer.gold = 10
+    penny_seller.inventory.append("healing_herb")
+    try:
+
+        def _trade_rewards(name):
+            entry = srv.get_score_entry(name)
+            return entry["xp"], entry["score"]
+
+        penny_before = {
+            name: _trade_rewards(name) for name in ("PennySeller", "PennyBuyer")
+        }
+        for _ in range(3):
+            await srv.cmd_market_post(penny_seller, {"item": herb_name, "price": 1})
+            penny_oid = max(
+                o["id"] for o in srv.market_orders if o["seller"] == "PennySeller"
+            )
+            await srv.cmd_market_buy(penny_buyer, {"id": penny_oid})
+            penny_buyer.inventory.remove("healing_herb")
+            penny_seller.inventory.append("healing_herb")
+        penny_after = {
+            name: _trade_rewards(name) for name in ("PennySeller", "PennyBuyer")
+        }
+        assert penny_after == penny_before, (penny_before, penny_after)
+    finally:
+        for _penny in (penny_seller, penny_buyer):
+            unplayer(_penny)
+        srv.SCORES.pop("pennyseller", None)
+        srv.SCORES.pop("pennybuyer", None)
+    print("PENNY_TRADE_NO_REWARD_OK")
+
     # buy orders #158: escrowed bid fills vs cheapest sell at ask price
     bbuyer = mkplayer("Bidder", 50010, room="market")
     bbuyer.gold = 200
@@ -7762,6 +7797,43 @@ async def main():
         srv.get_score_entry(ga_cheap.name).pop("gathered_units", None)
         unplayer(ga_cheap)
     print("GATHER_BUYBACK_CAP_OK")
+
+    # #2335: dropping a gathered unit to make room must not launder it into
+    # full merchant value. The credit follows the unit to the floor and back,
+    # so the recovered copy still sells at the gather buyback.
+    ga_drop = mkplayer("GatherDropLoop", 67015, room="smithy")
+    ga_drop.gold = 0
+    ga_drop.inventory = []
+    ga_node["min_yield"] = ga_node["max_yield"] = 1
+    ga_node["available"] = True
+    ga_node["respawn_at"] = None
+    try:
+        await srv.cmd_gather(ga_drop, {"node": "iron_ore"})
+        assert srv.get_score_entry(ga_drop.name)["gathered_units"].get(ga_iid) == 1
+        filler = srv._inventory_cap(ga_drop) - srv._inventory_units(ga_drop)
+        ga_drop.inventory.extend(["reed_fiber"] * filler)
+        assert srv._pack_full(ga_drop)
+        await srv.cmd_drop(ga_drop, {"item": ga_iid})
+        assert ga_drop.inventory.count(ga_iid) == 0, ga_drop.inventory
+        await srv.cmd_take(ga_drop, {"item": ga_iid})
+        assert ga_drop.inventory.count(ga_iid) == 1, ga_drop.inventory
+        assert srv.get_score_entry(ga_drop.name)["gathered_units"].get(ga_iid) == 1
+        ga_drop.room = "market"
+        await srv.cmd_sell(ga_drop, {"item": ga_iid})
+        assert ga_drop.gold == ga_payout, (ga_drop.gold, ga_payout, ga_value)
+    finally:
+        for _id in list(srv._ground_items("smithy")):
+            if _id == ga_iid:
+                srv._remove_ground("smithy", _id)
+        (
+            ga_node["min_yield"],
+            ga_node["max_yield"],
+            ga_node["available"],
+            ga_node["respawn_at"],
+        ) = (ga_saved[2], ga_saved[3], ga_saved[0], ga_saved[1])
+        srv.get_score_entry(ga_drop.name).pop("gathered_units", None)
+        unplayer(ga_drop)
+    print("GATHER_DROP_TAKE_BUYBACK_OK")
 
     # gather-by-name matches the _iname() display name, never KeyError:
     # registered display names resolve, ghost ids fall back to the raw id
