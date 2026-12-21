@@ -8239,6 +8239,7 @@ def _confirm_issued_token(player, sent):
         return
     player.token_ack = None
     key, token_hash = ack[0], ack[1]
+    _token_pending_clear(key)
     entry = SCORES.get(key)
     if entry is not None and entry.get("auth_token") == token_hash:
         if entry.pop("auth_token_unconfirmed", None) is not None:
@@ -9430,6 +9431,27 @@ def _login_succeeded(player):
     _login_failures.pop(_login_peer(player), None)
 
 
+# Scores key -> connection id that holds the only copy of an unconfirmed
+# token. A tokenless reclaim is refused while that connection is still open:
+# its welcome may still arrive, so the token is not lost yet (#2398).
+_pending_token_pids = {}
+
+
+def _token_pending_on_connection(key):
+    pid = _pending_token_pids.get(key)
+    return pid is not None and pid in players
+
+
+def _token_pending_set(key, pid):
+    if len(_pending_token_pids) >= SCORE_ENTRY_MAX:
+        _pending_token_pids.clear()
+    _pending_token_pids[key] = pid
+
+
+def _token_pending_clear(key):
+    _pending_token_pids.pop(key, None)
+
+
 async def cmd_login(player, msg):
     name = (msg.get("name") or "").strip()
     if not name:
@@ -9541,6 +9563,7 @@ async def cmd_login(player, msg):
             and not token
             and bool(entry.get("auth_token_unconfirmed"))
             and not AUTH_TOKEN_REQUIRED
+            and not _token_pending_on_connection(name.lower())
         )
         if not token_ok and not reclaim and not replay_authenticated:
             delay = _login_failed(player)
@@ -9604,6 +9627,7 @@ async def cmd_login(player, msg):
     entry = get_score_entry(name)
     issued_token = None
     if stored and token_ok:
+        _token_pending_clear(name.lower())
         if entry.pop("auth_token_unconfirmed", None) is not None:
             mark_scores_dirty()
     elif stored and reclaim:
@@ -9612,6 +9636,7 @@ async def cmd_login(player, msg):
         issued_token = secrets.token_urlsafe(24)
         entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
         entry["auth_token_unconfirmed"] = True
+        _token_pending_set(name.lower(), player.id)
         mark_scores_dirty()
     elif not stored and token:
         token_hash = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
@@ -9624,6 +9649,7 @@ async def cmd_login(player, msg):
         issued_token = secrets.token_urlsafe(24)
         entry["auth_token"] = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
         entry["auth_token_unconfirmed"] = True
+        _token_pending_set(name.lower(), player.id)
         mark_scores_dirty()
     banked = list(entry.get("item_bank") or [])
     if not entry.get("starting_purse_claimed"):

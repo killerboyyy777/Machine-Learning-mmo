@@ -1687,9 +1687,40 @@ def test_harness_token_is_keyed_on_a_secret():
     print("HARNESS_TOKEN_SECRET_OK")
 
 
+def test_ml_auth_secret_fails_closed():
+    # #2422 follow-up: an empty or unreadable secret must raise, never key
+    # every harness token on an empty HMAC key that anyone can reproduce.
+    with tempfile.TemporaryDirectory() as tmp:
+        empty = os.path.join(tmp, "ml_auth_secret")
+        with open(empty, "w", encoding="ascii") as fh:
+            fh.write("   \n")
+        saved = ml_env._ML_AUTH_SECRET
+        ml_env._ML_AUTH_SECRET = None
+        try:
+            try:
+                ml_env._ml_auth_secret(empty)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("an empty secret file must fail closed")
+        finally:
+            ml_env._ML_AUTH_SECRET = saved
+        fresh = os.path.join(tmp, "fresh", "ml_auth_secret")
+        ml_env._ML_AUTH_SECRET = None
+        try:
+            created = ml_env._ml_auth_secret(fresh)
+            assert created, "a fresh secret must be generated"
+            ml_env._ML_AUTH_SECRET = None
+            assert ml_env._ml_auth_secret(fresh) == created, "secret must persist"
+        finally:
+            ml_env._ML_AUTH_SECRET = saved
+    print("ML_AUTH_SECRET_FAIL_CLOSED_OK")
+
+
 test_market_buy_reply_sets_fill_cost()
 test_market_event_drops_non_dict_rows()
 test_market_event_drops_non_finite_prices()
 test_commission_rows_need_their_fields()
 test_harness_token_is_keyed_on_a_secret()
+test_ml_auth_secret_fails_closed()
 print("ALL_ENV_PARSE_OK")

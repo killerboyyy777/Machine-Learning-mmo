@@ -170,8 +170,12 @@ ML_AUTH_SECRET_ENV = "TEXTMMO_ML_AUTH_SECRET"
 _ML_AUTH_SECRET = None
 
 
-def _ml_auth_secret():
-    """Return the operator secret, creating the per-user file once."""
+def _ml_auth_secret(path=None):
+    """Return the operator secret, creating the per-user file once.
+
+    Fails closed: an unreadable or empty secret source raises instead of
+    keying every token on an empty HMAC key, which anyone could reproduce.
+    """
     global _ML_AUTH_SECRET
     if _ML_AUTH_SECRET is not None:
         return _ML_AUTH_SECRET
@@ -179,7 +183,8 @@ def _ml_auth_secret():
     if from_env:
         _ML_AUTH_SECRET = from_env
         return _ML_AUTH_SECRET
-    path = os.path.join(os.path.expanduser("~"), ".textmmo", "ml_auth_secret")
+    if path is None:
+        path = os.path.join(os.path.expanduser("~"), ".textmmo", "ml_auth_secret")
     secret = ""
     try:
         with open(path, encoding="ascii") as fh:
@@ -187,9 +192,8 @@ def _ml_auth_secret():
     except OSError:
         pass
     if not secret:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        candidate = secrets.token_hex(32)
         try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             # Another process won the race; read its secret once it lands.
@@ -202,10 +206,21 @@ def _ml_auth_secret():
                 if secret:
                     break
                 time.sleep(0.01)
+        except OSError as exc:
+            raise RuntimeError(
+                f"ML auth secret at {path} is unreadable ({exc}); "
+                f"set {ML_AUTH_SECRET_ENV}"
+            ) from exc
         else:
+            candidate = secrets.token_hex(32)
             with os.fdopen(fd, "w", encoding="ascii") as fh:
                 fh.write(candidate + "\n")
             secret = candidate
+    if not secret:
+        raise RuntimeError(
+            f"ML auth secret at {path} is empty; set {ML_AUTH_SECRET_ENV} "
+            "or remove the file"
+        )
     _ML_AUTH_SECRET = secret
     return _ML_AUTH_SECRET
 
