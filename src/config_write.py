@@ -22,6 +22,7 @@ untouched (the write is a single os.replace of a temp file).
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 
@@ -30,6 +31,19 @@ from config_schema import CONFIG_VERSION, FILES, format_value, knob
 # A killed writer cannot remove its own temp file. An hour is long past any
 # live write, so a later save may sweep it without racing a concurrent one.
 CONFIG_TEMP_AGE_SECONDS = 3600
+
+
+def _target_mode(path):
+    """The mode a rewrite keeps: the file's own, or 0644 for a new one.
+
+    mkstemp creates its temp file 0600, so a replace without this would
+    silently narrow a shared config (or widen a restricted one).
+    """
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        return 0o644
+
 
 # One scalar per line: "KEY": value, with the value running to the line end.
 # Anchored on the full line so a key whose name is a prefix of another
@@ -420,6 +434,7 @@ def write_edits(path, file_id, edits):
 
     directory = os.path.dirname(os.path.abspath(path)) or "."
     _sweep_config_temps(directory)
+    mode = _target_mode(path)
     try:
         handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
     except OSError as exc:
@@ -429,6 +444,8 @@ def write_edits(path, file_id, edits):
             out.write(updated)
             out.flush()
             os.fsync(out.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except OSError as exc:
         try:
@@ -548,6 +565,7 @@ def migrate_file(path, file_id):
 
     directory = os.path.dirname(os.path.abspath(path)) or "."
     _sweep_config_temps(directory)
+    mode = _target_mode(path)
     try:
         handle, tmp = tempfile.mkstemp(dir=directory, prefix=".config-", suffix=".tmp")
     except OSError as exc:
@@ -570,6 +588,8 @@ def migrate_file(path, file_id):
             out.write(updated)
             out.flush()
             os.fsync(out.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except OSError as exc:
         try:

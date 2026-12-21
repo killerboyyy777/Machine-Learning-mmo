@@ -19,6 +19,7 @@ import errno
 import json
 import os
 import shutil
+import stat
 import time
 from dataclasses import dataclass, field
 
@@ -277,10 +278,16 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
     """
     tmp = path + ".tmp"
     try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode = None
+    try:
         with open(tmp, "w") as handle:
             json.dump(payload, handle, **(json_kwargs or {}))
             handle.flush()
             os.fsync(handle.fileno())
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp, mode)
         for index in range(generations, 0, -1):
             src = path if index == 1 else f"{path}.{index - 1}"
             dst = f"{path}.{index}"
@@ -290,6 +297,8 @@ def atomic_write(path, payload, generations=0, json_kwargs=None):
                     # Copy aside first: a torn copy over dst would destroy
                     # the last readable generation.
                     shutil.copyfile(src, backup_tmp)
+                    if os.name != "nt":
+                        shutil.copymode(src, backup_tmp)
                     # A rename can survive a power loss while the copied
                     # bytes do not, and recovery reads exactly this copy.
                     fsync_file(backup_tmp)
