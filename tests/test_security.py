@@ -496,6 +496,27 @@ async def main():
         srv.name_owners.pop(srv.name_key("TornDisplay"), None)
         drop_entry("TornDisplay")
 
+        # The pending gate keys by the same fold: a lookalike spelling of the
+        # connection that holds an unconfirmed token must not slip past it.
+        pending_name = "Stra\u00dfe"
+        holder = srv.Player(ws=WriterWS(), id=92430, name="", logged_in=False)
+        holder.outbound_event = asyncio.Event()
+        srv.players[holder.id] = holder
+        try:
+            await srv.cmd_login(holder, {"name": pending_name})
+            srv.name_owners.pop(srv.name_key(pending_name), None)
+            lookalike = srv.Player(ws=WriterWS(), id=92431, name="", logged_in=False)
+            lookalike.outbound = None
+            await srv.cmd_login(lookalike, {"name": "STRASSE"})
+            assert not lookalike.logged_in, "lookalike spelling bypassed the gate"
+        finally:
+            unplayer(holder)
+            srv.name_owners.pop(srv.name_key(pending_name), None)
+            getattr(srv, "_pending_token_pids", {}).pop(
+                srv.name_key(pending_name), None
+            )
+            srv.SCORES.pop(srv.name_key(pending_name), None)
+
         # A legacy scores file keyed by lower() re-folds on load. When two
         # keys fold together the last entry in file order wins, like any
         # duplicate key.
