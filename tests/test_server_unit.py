@@ -1149,6 +1149,33 @@ def training_launch_check(folder):
             srv._train_proc, srv._train_meta = saved_train
     print("TRAIN_STATE_ROOT_OK")
 
+    # --- #2406: the defaults' parent folder is created on a fresh data dir --
+    # The dashboard defaults live under DATA_DIR/torch_agents; nothing created
+    # it, so the trainer's first save raised "Parent directory ... does not
+    # exist" on every fresh data dir.
+    with tempfile.TemporaryDirectory() as fresh:
+        saved_state = (
+            srv.DATA_DIR,
+            srv.subprocess.Popen,
+            srv._train_proc,
+            srv._train_meta,
+        )
+        try:
+            srv.DATA_DIR = fresh
+            srv.subprocess.Popen = fake_root_popen
+            srv._train_proc, srv._train_meta = None, {}
+            code, body = srv._train_start({})
+            assert code == 200, (code, body)
+            assert os.path.isdir(os.path.join(fresh, "torch_agents")), os.listdir(fresh)
+        finally:
+            (
+                srv.DATA_DIR,
+                srv.subprocess.Popen,
+                srv._train_proc,
+                srv._train_meta,
+            ) = saved_state
+    print("TRAIN_DEFAULT_PARENT_OK")
+
     # --- the process lifecycle, against a mocked Popen ----------------------
     # Real spawn/exit is proven live; here we pin the state machine and the two
     # safety properties the review measured: the child must not share the
