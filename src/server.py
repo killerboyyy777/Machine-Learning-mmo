@@ -2883,13 +2883,17 @@ def _decode_scores(data, source, path):
     loaded = {}
     for key, entry in entries.items():
         if not isinstance(key, str) or not key or not isinstance(entry, dict):
-            print(f"Warning: {os.path.basename(source)} skipped invalid entry {key!r}")
+            print(
+                f"Warning: {os.path.basename(source)} skipped invalid entry {ascii(key)}"
+            )
             continue
         folded = name_key(key)
         if folded in loaded:
+            # ascii(), not repr: a cp1252 console cannot encode every name
+            # character and a warning must never raise (#2343).
             print(
                 f"Warning: {os.path.basename(source)} duplicate score key "
-                f"{folded!r} from {key!r}; last entry wins"
+                f"{ascii(folded)} from {ascii(key)}; last entry wins"
             )
         if _torn_score_entry(entry, source, path):
             return durable_state.RETRY
@@ -3066,7 +3070,7 @@ def prune_score_entries(now=None):
     if now - _last_score_prune < 60:
         return 0
     _last_score_prune = now
-    online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
+    online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
     evicted = 0
     progress = [key for key in SCORES if not _identity_stub(SCORES[key])]
     for key in sorted(progress, key=lambda k: SCORES[k].get("last_seen", 0)):
@@ -3952,7 +3956,7 @@ def _normalize_guild_record(guild_id, rec):
             joined_ts = _finite_number(row.get("joined_ts", 0) or 0)
             if joined_ts is None:
                 joined_ts = 0.0
-            members[str(key).lower()] = {"rank": rank, "joined_ts": joined_ts}
+            members[name_key(key)] = {"rank": rank, "joined_ts": joined_ts}
     vault_gold = _finite_int(
         rec.get("vault_gold", 0) or 0, minimum=0, maximum=COIN_FIELD_MAX
     )
@@ -4010,8 +4014,8 @@ def _rebuild_guild_index():
     # rebuilt from the records and never persisted on its own.
     GUILD_BY_MEMBER.clear()
     for guild_id in sorted(GUILDS):
-        for name_key in GUILDS[guild_id].get("members") or {}:
-            GUILD_BY_MEMBER.setdefault(name_key, guild_id)
+        for member_key in GUILDS[guild_id].get("members") or {}:
+            GUILD_BY_MEMBER.setdefault(member_key, guild_id)
 
 
 GUILDS_FILE_BLOCKED = False
@@ -4818,7 +4822,7 @@ _pending_guild_invites = {}
 
 def guild_telemetry():
     _guild_transfer_prune()
-    online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
+    online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
     members_total = 0
     online_members = 0
     largest = 0
@@ -9817,6 +9821,10 @@ async def cmd_login(player, msg):
     # account record and claim a first-time token.
     _login_succeeded(player)
     entry = get_score_entry(name)
+    # One account, one spelling: every session uses the stored display name,
+    # so the lower()-keyed maps downstream (guild members, parties, market,
+    # companions, online sets) cannot split on a lookalike login (#2343).
+    name = str(entry.get("display_name") or name)
     issued_token = None
     if stored and token_ok:
         _token_pending_clear(name.lower())
@@ -9932,7 +9940,7 @@ async def cmd_login(player, msg):
         # reaches the socket, so a bare tokenless relogin can replace this
         # token only while the welcome is undelivered (#2398, #1687).
         player.token_ack = (
-            name.lower(),
+            name_key(name),
             entry["auth_token"],
             json.dumps(welcome),
         )
@@ -12144,7 +12152,7 @@ def _guild_allows(guild, name, action):
         minimum = minimum or GUILD_PERMISSION_DEFAULTS["transfer"]
     if minimum is None:
         return False
-    row = (guild.get("members") or {}).get(str(name or "").lower())
+    row = (guild.get("members") or {}).get(name_key(name))
     if not isinstance(row, dict):
         return False
     actor = _guild_rank_order(row.get("rank"))
@@ -12170,7 +12178,7 @@ def _guild_for_name(name):
 
 
 def _guild_for_member(name):
-    gid = GUILD_BY_MEMBER.get(str(name or "").lower())
+    gid = GUILD_BY_MEMBER.get(name_key(name))
     return GUILDS.get(gid) if gid is not None else None
 
 
@@ -12462,7 +12470,7 @@ def _guild_info_payload(player, record, online):
         "member_count": len(members),
         "online_members": sum(1 for key in members if key in online),
     }
-    if player.name.lower() not in members:
+    if name_key(player.name) not in members:
         return payload
     roster = sorted(
         members.items(),
@@ -12544,7 +12552,7 @@ async def _cmd_guild_create(player, msg):
     gid = max(GUILDS) + 1 if GUILDS else 1
     record = new_guild_record(gid, name, player.name, now)
     GUILDS[gid] = record
-    GUILD_BY_MEMBER[player.name.lower()] = gid
+    GUILD_BY_MEMBER[name_key(player.name)] = gid
     _guild_audit(record, player.name, "create")
     mark_guilds_dirty()
     await send(
@@ -12571,7 +12579,7 @@ async def _cmd_guild_info(player, msg):
                 },
             )
         return
-    online = {p.name.lower() for p in players.values() if p.logged_in and p.name}
+    online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
     await send(player, _guild_info_payload(player, record, online))
 
 
@@ -12580,7 +12588,7 @@ async def _cmd_guild_leave(player, msg):
     if record is None:
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
-    key = player.name.lower()
+    key = name_key(player.name)
     gid = record.get("id")
     name = record.get("name")
     members = record.setdefault("members", {})
@@ -12684,7 +12692,7 @@ async def _cmd_guild_invite(player, msg):
             },
         )
         return
-    target_key = target_name.lower()
+    target_key = name_key(target_name)
     shown = _guild_display_name(target_key)
     other = _guild_for_member(target_name)
     if other is not None:
@@ -12749,7 +12757,7 @@ async def _cmd_guild_invite(player, msg):
 
 
 async def _cmd_guild_join(player, msg):
-    key = player.name.lower()
+    key = name_key(player.name)
     current = _guild_for_member(player.name)
     if current is not None:
         await send(
@@ -12795,7 +12803,7 @@ async def _cmd_guild_join(player, msg):
             },
         )
         return
-    wanted = str(msg.get("name") or "").strip().lower()
+    wanted = name_key(msg.get("name"))
     if wanted and wanted != record.get("name_key"):
         await send(
             player,
@@ -12839,9 +12847,9 @@ async def _cmd_guild_kick(player, msg):
     if record is None:
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
-    key = player.name.lower()
+    key = name_key(player.name)
     raw = str(msg.get("target") or "").strip()
-    target_key = raw.lower()
+    target_key = name_key(raw)
     members = record.get("members") or {}
     row = members.get(target_key)
     if not isinstance(row, dict):
@@ -12902,7 +12910,7 @@ async def _cmd_guild_promote(player, msg):
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
     raw = str(msg.get("target") or "").strip()
-    target_key = raw.lower()
+    target_key = name_key(raw)
     row = (record.get("members") or {}).get(target_key)
     if not isinstance(row, dict):
         await send(
@@ -12944,7 +12952,7 @@ async def _cmd_guild_promote(player, msg):
             },
         )
         return
-    if target_key == player.name.lower():
+    if target_key == name_key(player.name):
         await send(
             player,
             {"type": "error", "text": "You cannot promote yourself."},
@@ -12976,7 +12984,7 @@ async def _cmd_guild_demote(player, msg):
         await send(player, {"type": "error", "text": "You are not in a guild."})
         return
     raw = str(msg.get("target") or "").strip()
-    target_key = raw.lower()
+    target_key = name_key(raw)
     row = (record.get("members") or {}).get(target_key)
     if not isinstance(row, dict):
         await send(
@@ -13018,7 +13026,7 @@ async def _cmd_guild_demote(player, msg):
             },
         )
         return
-    if target_key == player.name.lower():
+    if target_key == name_key(player.name):
         await send(
             player,
             {"type": "error", "text": "You cannot demote yourself."},
@@ -13066,7 +13074,7 @@ def _guild_gold_amount(raw):
 
 
 def _guild_member_rank(record, name):
-    row = (record.get("members") or {}).get(str(name or "").lower())
+    row = (record.get("members") or {}).get(name_key(name))
     return row.get("rank") if isinstance(row, dict) else None
 
 
@@ -13985,7 +13993,7 @@ def _intel_bucket(age_s, live):
 
 def _intel_room_has_guildmate(guild, room):
     return any(
-        GUILD_BY_MEMBER.get(p.name.lower()) == guild for p in players_in_room(room)
+        GUILD_BY_MEMBER.get(name_key(p.name)) == guild for p in players_in_room(room)
     )
 
 

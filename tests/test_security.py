@@ -15,6 +15,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -445,6 +446,7 @@ async def main():
             INBOX.clear()
             await srv.cmd_login(owner, {"name": first})
             assert owner.logged_in, (first, texts())
+            canonical = owner.name
             unplayer(owner)
             srv.name_owners.pop(srv.name_key(first), None)
             lookalike = srv.Player(
@@ -455,7 +457,7 @@ async def main():
             assert lookalike.logged_in, (first, second, texts())
             keys = [k for k in srv.SCORES if srv.name_key(k) == srv.name_key(first)]
             assert len(keys) == 1, (first, second, keys)
-            assert lookalike.name == srv.display_name(second), lookalike.name
+            assert lookalike.name == canonical, lookalike.name
             unplayer(lookalike)
             srv.name_owners.pop(srv.name_key(second), None)
             drop_entry(first)
@@ -473,6 +475,27 @@ async def main():
             assert srv._guild_for_name("STRASSE GUILD") is probe_guild
         finally:
             del srv.GUILDS[990001]
+
+        # A legacy scores file keyed by lower() re-folds on load. When two
+        # keys fold together the last entry in file order wins, like any
+        # duplicate key.
+        seeded = srv.get_score_entry("Stra\u00dfe")
+        try:
+            legacy_a = dict(seeded, level=3)
+            legacy_b = dict(seeded, level=7)
+            decoded, error = srv._decode_scores(
+                {
+                    "version": 1,
+                    "scores": {"stra\u00dfe": legacy_a, "strasse": legacy_b},
+                },
+                "scores.json",
+                os.path.join(tempfile.gettempdir(), "scores.json"),
+            )
+            assert error is None, error
+            assert list(decoded) == ["strasse"], decoded
+            assert decoded["strasse"]["level"] == 7, decoded
+        finally:
+            srv.SCORES.pop("strasse", None)
 
         await test_non_string_args()
         await test_json_hardening()
