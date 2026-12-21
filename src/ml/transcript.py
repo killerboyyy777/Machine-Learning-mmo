@@ -16,6 +16,8 @@ import math
 import os
 import time
 
+from .logrotate import rotate
+
 # Fields a recorded step can carry. Every row the writer emits has at least
 # incarnation and elapsed_s, so any payload it accepts is still a row; a
 # parsed object with none of these is not one. The shape has to be checked
@@ -41,6 +43,13 @@ STEP_FIELDS = frozenset(
 def _is_step_row(row):
     """Whether a parsed JSON line has the shape of a transcript row."""
     return isinstance(row, dict) and not STEP_FIELDS.isdisjoint(row)
+
+
+# A transcript is one line per step (about 2.4 KB with a 228-float
+# observation), so an unbounded file reached tens of GB in a day of soak.
+# Rotate at 64 MB and keep two older segments: at most 192 MB per agent.
+TRANSCRIPT_MAX_BYTES = 64 * 1024 * 1024
+TRANSCRIPT_KEEP = 2
 
 
 def _json_line(obj):
@@ -89,8 +98,21 @@ class TranscriptWriter:
     was otherwise healthy. The parent directory is created on first write.
     """
 
-    def __init__(self, path, incarnation=None, started=None):
+    def __init__(
+        self,
+        path,
+        incarnation=None,
+        started=None,
+        max_bytes=TRANSCRIPT_MAX_BYTES,
+        keep=TRANSCRIPT_KEEP,
+    ):
         self.path = os.path.abspath(path)
+        self.max_bytes = max_bytes
+        self.keep = keep
+        try:
+            self._bytes = os.path.getsize(self.path)
+        except (OSError, ValueError):
+            self._bytes = 0
         # A PBT restart reuses the agent's file. The incarnation marks each
         # generation and the carried start keeps elapsed_s monotonic, so a
         # consumer can key on (incarnation, episode, step) and read one
@@ -124,8 +146,14 @@ class TranscriptWriter:
             row = dict(fields)
             row["incarnation"] = self.incarnation
             row["elapsed_s"] = round(time.time() - self.started, 6)
+            line = _json_line(row)
+            size = len(line.encode("utf-8"))
+            if self._bytes and self._bytes + size > self.max_bytes:
+                if rotate(self.path, self.max_bytes, self.keep):
+                    self._bytes = 0
             with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(_json_line(row))
+                fh.write(line)
+            self._bytes += size
         except Exception:
             pass
 

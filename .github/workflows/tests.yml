@@ -194,6 +194,7 @@ jobs:
       - run: python tests/test_equal_cost.py
       - run: python tests/test_claim_regret.py
       - run: python tests/test_transcript.py
+      - run: python tests/test_log_rotation.py
       - run: python tests/test_json_encoding.py
       - run: python tests/test_config_bounds.py
       - run: python tests/test_config_standard.py

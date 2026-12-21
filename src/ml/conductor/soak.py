@@ -261,7 +261,8 @@ def parse_args():
         "--transcript-dir",
         default=None,
         help="directory for per-agent action-level transcripts (#624); "
-        "off by default so a normal run (and the gate) writes nothing",
+        "off by default so a normal run (and the gate) writes nothing. "
+        "Each file rotates at 64 MB keeping two older segments (#2374)",
     )
     p.add_argument(
         "--telemetry-dir",
