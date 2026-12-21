@@ -1462,9 +1462,9 @@ def _ledger(samples):
     refunded = delta("refunded")
     overdraw = delta("negative_inventory")
     if None in (taken, completed, burned, refunded, overdraw):
-        return {}
+        return result
     if base.get("in_flight") is None or end.get("in_flight") is None:
-        return {}
+        return result
     in_flight_start = int(base["in_flight"])
     in_flight = int(end["in_flight"]) - in_flight_start
     result.update(
