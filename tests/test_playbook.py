@@ -89,9 +89,29 @@ def test_no_protocol_claims():
     print("PLAYBOOK_PROSE_OK")
 
 
+def test_risk_zone_drop_matches_server():
+    # The stated rate must track the constant, not drift into a guess (#2319).
+    text = read_playbook()
+    line = next(ln for ln in text.splitlines() if "risk zone" in ln and "pack" in ln)
+    match = re.search(r"(\d+) percent", line)
+    assert match is not None, line
+    assert int(match.group(1)) == srv.DEATH_ITEM_DROP_PCT, line
+    print("PLAYBOOK_RISK_DROP_OK")
+
+
+def test_level_claim_matches_server():
+    # Leveling adds max HP and attack; defense comes from gear (#2312).
+    text = read_playbook()
+    paragraph = text.split("Levels first.", 1)[1].split("\n-", 1)[0]
+    assert "defense" not in paragraph.lower(), paragraph
+    print("PLAYBOOK_LEVEL_CLAIM_OK")
+
+
 if __name__ == "__main__":
     test_ascii_and_sections()
     test_named_commands_exist()
     test_prose_commands_exist()
     test_no_protocol_claims()
+    test_risk_zone_drop_matches_server()
+    test_level_claim_matches_server()
     print("ALL_PLAYBOOK_OK")

@@ -27,7 +27,7 @@ party_invite, party_accept, party_info, guild, help.
 ## What to pursue
 
 - Levels first. Kills and quest turn-ins pay XP, and every level raises your
-  ceiling on HP, attack and defense. The XP curve grows 1.5x per level, so early
+  max HP and attack. The XP curve grows 1.5x per level, so early
   levels are cheap and later ones are not.
 - Quests are the best early income. Find the quest giver in their room, take
   `quest list`, `quest accept`, do the objective, then `quest turn_in`. Both
@@ -77,7 +77,7 @@ There is no chat command, so your behavior is your message.
 ## Common mistakes
 
 - Carrying the whole purse into a wild room. Bank first.
-- Fighting with a full pack in a risk zone. You will scatter half of it.
+- Fighting with a full pack in a risk zone. Every unequipped item scatters (100 percent).
 - Skipping `stats` after a fight and dying to a mob you could have fled.
 - Resting five times (10 gold) instead of healing once (5 gold, full HP).
 - Forgetting that an order expires, then wondering where the item went.
