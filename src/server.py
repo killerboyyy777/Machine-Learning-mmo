@@ -8484,11 +8484,14 @@ def _confirm_issued_token(player, sent):
         return
     player.token_ack = None
     key, token_hash = ack[0], ack[1]
-    _token_pending_clear(key)
     entry = SCORES.get(key)
-    if entry is not None and entry.get("auth_token") == token_hash:
-        if entry.pop("auth_token_unconfirmed", None) is not None:
-            mark_scores_dirty()
+    if entry is None or entry.get("auth_token") != token_hash:
+        # A newer connection owns the pending gate now: this welcome is
+        # stale and must not clear it (#2435).
+        return
+    _token_pending_clear(key)
+    if entry.pop("auth_token_unconfirmed", None) is not None:
+        mark_scores_dirty()
 
 
 def _drop_outbound_head(player):

@@ -702,7 +702,42 @@ async def test_reclaim_waits_for_pending_connection():
         drop_entry(name)
 
 
+async def test_stale_welcome_keeps_newer_gate():
+    """#2435: an old connection's late welcome must not clear a newer gate.
+
+    The pending map belongs to the connection holding the newest unconfirmed
+    token, so a confirmation carrying an older hash leaves it alone.
+    """
+    name = "StaleWelcome"
+    drop_entry(name)
+    entry = srv.get_score_entry(name)
+    newer_hash = srv.hashlib.sha256(b"newer-token-0123456").hexdigest()
+    older_hash = srv.hashlib.sha256(b"older-token-0123456").hexdigest()
+    entry["auth_token"] = newer_hash
+    entry["auth_token_unconfirmed"] = True
+    holder = srv.Player(ws=WriterWS(), id=92341, name="", logged_in=False)
+    srv.players[holder.id] = holder
+    srv._token_pending_set(name.lower(), holder.id)
+    try:
+        stale = srv.Player(ws=WriterWS(), id=92342, name="", logged_in=False)
+        stale.token_ack = (name.lower(), older_hash, "welcome-old")
+        srv._confirm_issued_token(stale, "welcome-old")
+        assert (
+            srv._pending_token_pids.get(name.lower()) == holder.id
+        ), "a stale welcome cleared the newer connection's gate"
+        assert entry.get("auth_token_unconfirmed") is True, entry
+        holder.token_ack = (name.lower(), newer_hash, "welcome-new")
+        srv._confirm_issued_token(holder, "welcome-new")
+        assert name.lower() not in srv._pending_token_pids
+        assert not entry.get("auth_token_unconfirmed"), entry
+    finally:
+        srv.players.pop(holder.id, None)
+        srv._pending_token_pids.pop(name.lower(), None)
+        drop_entry(name)
+
+
 asyncio.run(test_delivered_welcome_confirms_token())
 asyncio.run(test_reclaim_waits_for_pending_connection())
 asyncio.run(test_login_throttle())
+asyncio.run(test_stale_welcome_keeps_newer_gate())
 asyncio.run(main())
