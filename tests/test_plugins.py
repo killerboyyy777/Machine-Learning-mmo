@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -1229,6 +1230,23 @@ def _api_version_inherited_2355():
     assert "api_version" not in CurrentChild2355.__dict__
     assert check_api_version(CurrentChild2355, warn=False) == PLUGIN_API_VERSION
     assert manifest_problems(CurrentChild2355) == []
+
+    class FloatParent2355(AgentPlugin):
+        name = "float_parent_2355"
+        agent_type = "custom"
+        api_version = float(PLUGIN_API_VERSION)
+
+    class FloatChild2355(FloatParent2355):
+        name = "float_child_2355"
+
+    # 1.0 == 1, but a float is not a valid declaration and must not be
+    # laundered into the grace cycle.
+    try:
+        check_api_version(FloatChild2355, warn=False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("inherited float api_version admitted")
     print("PLUGIN_API_VERSION_INHERITED_OK")
 
 
@@ -1250,9 +1268,23 @@ def _exit_at_import_2415():
         "    def act(self, obs, agent_id, mask=None):\n"
         "        return 0\n"
     )
+    partial = (
+        "import sys\n"
+        "sys.stdout.write('no trailing newline')\n"
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class Partial2415(AgentPlugin):\n"
+        "    name = 'partial2415'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
     with tempfile.TemporaryDirectory() as tmp:
         for fname, text in (
             ("good_2415.py", good),
+            ("partial_2415.py", partial),
             ("exit0_2415.py", "raise SystemExit(0)\n"),
             ("osexit0_2415.py", "import os\n\nos._exit(0)\n"),
         ):
@@ -1264,10 +1296,13 @@ def _exit_at_import_2415():
             raise AssertionError(f"drop-in exited the conductor: {exc!r}") from None
         reasons = dict(rejected)
         assert "exitgood2415" in admitted, (admitted, rejected)
+        # A print without a newline must not hide the probe's marker.
+        assert "partial2415" in admitted, (admitted, rejected)
         for name in ("exit0_2415", "osexit0_2415"):
             assert name in reasons, (name, reasons)
             assert "PROBE_OK" in reasons[name], reasons[name]
         REGISTRY.pop("exitgood2415", None)
+        REGISTRY.pop("partial2415", None)
     print("PLUGIN_EXIT_AT_IMPORT_OK")
 
 
@@ -1304,8 +1339,17 @@ def _blocking_admission_2416():
         "    def config_schema(cls):\n"
         "        import time\n"
         "\n"
-        "        time.sleep(5)\n"
+        "        time.sleep(1)\n"
         "        return {}\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    schema_exit = head.format(cls="SchemaExit2416", name="schemaexit2416") + (
+        "\n"
+        "    @classmethod\n"
+        "    def config_schema(cls):\n"
+        "        raise SystemExit(0)\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
         "        return 0\n"
@@ -1315,7 +1359,7 @@ def _blocking_admission_2416():
         "    def __init__(self, **config):\n"
         "        import time\n"
         "\n"
-        "        time.sleep(5)\n"
+        "        time.sleep(1)\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
         "        return 0\n"
@@ -1326,7 +1370,7 @@ def _blocking_admission_2416():
         "\n"
         "_marker = os.path.join(os.path.dirname(__file__), 'second_2416.marker')\n"
         "if os.path.exists(_marker):\n"
-        "    time.sleep(5)\n"
+        "    time.sleep(1)\n"
         "else:\n"
         "    open(_marker, 'w').close()\n"
         "\n"
@@ -1345,6 +1389,7 @@ def _blocking_admission_2416():
     try:
         for fname, text, key in (
             ("block_schema_2416.py", schema, "blockschema2416"),
+            ("schema_exit_2416.py", schema_exit, "schemaexit2416"),
             ("block_init_2416.py", init, "blockinit2416"),
             ("second_hang_2416.py", second, "second_hang_2416"),
         ):
@@ -1355,12 +1400,30 @@ def _blocking_admission_2416():
                     fh.write(good)
                 with open(os.path.join(tmp, fname), "w", encoding="utf-8") as fh:
                     fh.write(text)
-                admitted, rejected = load_plugins(tmp)
+                try:
+                    admitted, rejected = load_plugins(tmp)
+                except SystemExit as exc:
+                    raise AssertionError(
+                        f"{fname} exited the conductor: {exc!r}"
+                    ) from None
                 reasons = dict(rejected)
                 assert "blockgood2416" in admitted, (fname, admitted, rejected)
                 assert key in reasons, (fname, reasons)
-                assert "did not finish within" in reasons[key], (fname, reasons[key])
+                if key != "schemaexit2416":
+                    assert "did not finish within" in reasons[key], (
+                        fname,
+                        reasons[key],
+                    )
                 REGISTRY.pop("blockgood2416", None)
+        # Let every abandoned worker wake up: a rejected import must not
+        # publish itself after the fact.
+        time.sleep(1.5)
+        for name in ("blockschema2416", "blockinit2416", "secondimport2416"):
+            assert name not in REGISTRY, name
+        assert not any(
+            key.startswith("_ml_dropin_") and "second_hang_2416" in key
+            for key in sys.modules
+        ), sorted(k for k in sys.modules if "second_hang_2416" in k)
     finally:
         if saved is None:
             del plugins_mod.ADMISSION_TIMEOUT_S

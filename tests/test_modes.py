@@ -369,6 +369,24 @@ class CurrentChild2355(CurrentParent2355):
 # A parent that declares the supported version keeps the grace cycle.
 assert "version" not in CurrentChild2355.__dict__
 assert check_version(CurrentChild2355) == MODE_API_VERSION
+
+
+class FloatParent2355(BaseMode):
+    name = "float_parent_2355"
+    version = float(MODE_API_VERSION)
+
+
+class FloatChild2355(FloatParent2355):
+    name = "float_child_2355"
+
+
+# 1.0 == 1, but a float is not a valid declaration and must not be
+# laundered into the grace cycle.
+rejects(
+    ValueError,
+    lambda: check_version(FloatChild2355),
+    "mode inheriting float version admitted",
+)
 print("MODE_VERSION_GATE_OK")
 
 print("ALL_MODES_OK")

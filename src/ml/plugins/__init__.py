@@ -56,6 +56,11 @@ except ImportError:  # flat import as the plugins package
 
 REGISTRY = {}  # plugin name -> AgentPlugin subclass
 
+# Drop-in module names whose admission was abandoned on a timeout. The worker
+# thread cannot be stopped, so a late import may still reach register(); this
+# set keeps it from re-entering the registry after its plugin was rejected.
+_ABANDONED_MODULES = set()
+
 _BUILTINS = ("linear", "torch_plugin", "scripted")
 
 # The plugin API version this build implements. A plugin declares its own
@@ -214,6 +219,12 @@ class DuplicatePluginError(ValueError):
 
 def register(plugin_cls):
     """Class decorator enrolling a plugin under its ``name``."""
+    if plugin_cls.__module__ in _ABANDONED_MODULES:
+        # A timed-out admission left this import running on a daemon thread;
+        # it must not publish itself after load_plugins reported it rejected.
+        raise ValueError(
+            f"plugin {plugin_cls.name!r} was abandoned after an admission timeout"
+        )
     if not plugin_cls.name or plugin_cls.name == "base":
         raise ValueError(f"plugin {plugin_cls} needs a unique name")
     if plugin_cls.name in REGISTRY:
@@ -338,7 +349,7 @@ import importlib.util
 import os
 import sys
 
-root, plugin_dir, path, name, is_pkg = sys.argv[1:6]
+root, plugin_dir, path, name, is_pkg, token = sys.argv[1:7]
 sys.path.insert(0, root)
 sys.path.insert(0, plugin_dir)
 spec = importlib.util.spec_from_file_location(
@@ -349,7 +360,10 @@ spec = importlib.util.spec_from_file_location(
 module = importlib.util.module_from_spec(spec)
 sys.modules[name] = module
 spec.loader.exec_module(module)
-print("PROBE_OK")
+# The token makes the marker unforgeable by a plugin that prints on import,
+# and the parent matches it at the end of stdout, so a print without a
+# trailing newline before it does not hide it.
+print("PROBE_OK " + token)
 """
 
 
@@ -366,6 +380,7 @@ def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
     # Same module name the real loader uses, so a file that introspects itself
     # is probed under the name it will actually have.
     name = _dropin_module_name(plugin_dir, os.path.splitext(os.path.basename(path))[0])
+    token = os.urandom(8).hex()
     try:
         proc = subprocess.run(
             code_argv(
@@ -375,6 +390,7 @@ def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
                 path,
                 name,
                 "1" if is_pkg else "0",
+                token,
             ),
             capture_output=True,
             text=True,
@@ -385,10 +401,11 @@ def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
         return f"did not import within {budget:g}s"
     if proc.returncode == 0:
         # A drop-in that exits at import (SystemExit(0), os._exit(0)) also
-        # returns 0, but it never printed PROBE_OK. Only a completed import
-        # is admitted (#2415).
-        lines = (proc.stdout or "").strip().splitlines()
-        if lines and lines[-1].strip() == "PROBE_OK":
+        # returns 0, but it never printed the completion marker. Only a
+        # completed import is admitted (#2415). Matching the end of stdout
+        # keeps a plugin's own print without a trailing newline from hiding
+        # the marker.
+        if (proc.stdout or "").rstrip().endswith(f"PROBE_OK {token}"):
             return None
         return "failed to import: exited with status 0 before PROBE_OK"
     tail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -420,23 +437,29 @@ def _name_problem(plugin_cls):
 def check_api_version(plugin_cls, warn=True):
     """Validate one plugin class against PLUGIN_API_VERSION.
 
-    Only a version declared on the class itself counts: a subclass that
+    Only a version declared on the class itself counts, and so does one
+    inherited from a parent other than the base class: a subclass that
     inherits the base default is a plugin written before the field existed,
     and it is admitted as the current version with a warning for this cycle
     instead of silently becoming a future major with the next bump. A
     different declared major is refused, including one inherited from a
-    parent that is not the base class (#2355).
+    non-base parent (#2355).
     """
     name = getattr(plugin_cls, "name", "?")
     declared = plugin_cls.__dict__.get("api_version")
     if declared is None:
         # A subclass may inherit from a parent other than the base class.
         # Treating a v2 parent as the pre-versioning default would launder it
-        # into v1 and run it under v1 hooks (#2355).
+        # into v1 and run it under v1 hooks (#2355). A non-int inherited value
+        # is declared too, so it is refused below like a direct declaration.
         for parent in plugin_cls.__mro__[1:]:
             inherited = parent.__dict__.get("api_version")
             if inherited is not None:
-                if inherited != PLUGIN_API_VERSION or isinstance(inherited, bool):
+                if (
+                    isinstance(inherited, bool)
+                    or not isinstance(inherited, int)
+                    or inherited != PLUGIN_API_VERSION
+                ):
                     declared = inherited
                 break
     if declared is None:
@@ -528,6 +551,14 @@ def _bounded_call(fn, timeout, what):
     return outcome.get("value")
 
 
+def _forget_dropin(probe_dir, mod, seen):
+    """Drop a rejected drop-in's half-made registry and module entries."""
+    for added in list(REGISTRY):
+        if added not in seen:
+            REGISTRY.pop(added, None)
+    sys.modules.pop(_dropin_module_name(probe_dir, mod.name), None)
+
+
 def load_plugins(plugin_dir=None):
     """Discover ``plugin_dir`` and admit only plugins with a sound manifest.
 
@@ -572,27 +603,39 @@ def load_plugins(plugin_dir=None):
                     "import",
                 )
             except DuplicatePluginError as exc:
-                for added in [n for n in REGISTRY if n not in seen]:
-                    REGISTRY.pop(added, None)
+                _forget_dropin(probe_dir, mod, seen)
                 rejected.append((mod.name, str(exc)))
-            except (_AdmissionTimeout, SystemExit) as exc:
-                # An import that exits or blocks after the probe passed is a
-                # broken drop-in, not a reason to end the conductor (#2415,
-                # #2416).
-                for added in [n for n in REGISTRY if n not in seen]:
-                    REGISTRY.pop(added, None)
-                sys.modules.pop(_dropin_module_name(probe_dir, mod.name), None)
+            except _AdmissionTimeout as exc:
+                # The worker cannot be stopped, so keep it from registering
+                # later, then drop what it has made so far (#2416).
+                _ABANDONED_MODULES.add(_dropin_module_name(probe_dir, mod.name))
+                _forget_dropin(probe_dir, mod, seen)
                 rejected.append((mod.name, f"failed to import: {exc}"))
+            except SystemExit as exc:
+                # An import that exits after the probe passed is a broken
+                # drop-in, not a reason to end the conductor (#2415).
+                _forget_dropin(probe_dir, mod, seen)
+                rejected.append((mod.name, f"failed to import: {exc!r}"))
     admitted = []
     for name in [n for n in REGISTRY if n not in before]:
+        entry = REGISTRY[name]
         try:
             problems = _bounded_call(
-                lambda entry=REGISTRY[name]: manifest_problems(entry),
+                lambda entry=entry: manifest_problems(entry),
                 ADMISSION_TIMEOUT_S,
                 "manifest",
             )
         except _AdmissionTimeout as exc:
+            _ABANDONED_MODULES.add(getattr(entry, "__module__", ""))
             rejected.append((name, str(exc)))
+            REGISTRY.pop(name, None)
+            continue
+        except BaseException as exc:
+            # config_schema() or __init__() can exit the interpreter too; the
+            # conductor must survive that like any other manifest refusal.
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            rejected.append((name, f"manifest exited: {exc!r}"))
             REGISTRY.pop(name, None)
             continue
         if problems:
