@@ -125,6 +125,10 @@ cases = (
     ({"plugin": "linear", "duration": 10**400}, "must be numbers"),
     ({"plugin": "linear", "agents": float("inf")}, "must be numbers"),
     ({"plugin": "linear", "config": [1, 2]}, "config must be a JSON object"),
+    # A NUL in argv makes Popen raise ValueError, so it is refused first and
+    # the value is not echoed (#2329).
+    ({"plugin": "linear", "config": {"\x00": 1}}, "NUL bytes"),
+    ({"plugin": "linear", "config": {"key": "bad\x00value"}}, "NUL bytes"),
     ({"plugin": "not-a-plugin"}, "is not admitted"),
 )
 for body, expected in cases:

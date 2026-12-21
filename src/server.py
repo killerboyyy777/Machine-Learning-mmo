@@ -21786,6 +21786,12 @@ def _train_start(body):
             popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen([sys.executable] + argv, **popen_kwargs)
+        except ValueError:
+            # A NUL or another invalid argv value is the caller's, not a 500.
+            return 400, {
+                "ok": False,
+                "error": "the trainer launch arguments are not valid",
+            }
         except OSError as exc:
             return 500, {"ok": False, "error": f"could not start trainer ({exc})"}
         _train_proc = proc
@@ -22082,6 +22088,14 @@ def _agents_start(body):
     config = body.get("config") or {}
     if not isinstance(config, dict):
         return 400, {"ok": False, "error": "config must be a JSON object"}
+    for key, value in config.items():
+        if "\x00" in str(key) or "\x00" in str(value):
+            # The slot string goes into argv, and Popen raises ValueError on
+            # an embedded NUL (#2329).
+            return 400, {
+                "ok": False,
+                "error": "config keys and values must not contain NUL bytes",
+            }
     root = dirname(abspath(__file__))
     try:
         rows = _inventory(root)["plugins"]
@@ -22162,6 +22176,11 @@ def _agents_start(body):
             kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(argv, **kwargs)
+        except ValueError:
+            return 400, {
+                "ok": False,
+                "error": "the conductor launch arguments are not valid",
+            }
         except OSError as exc:
             return 500, {"ok": False, "error": f"could not start conductor ({exc})"}
         finally:
