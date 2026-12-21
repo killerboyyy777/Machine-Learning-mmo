@@ -230,6 +230,16 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("[" * 200000 + "]" * 200000)
     assert t.load_state(path) == t.new_state(), "deeply nested file was trusted"
+    with open(path, "w", encoding="utf-8") as handle:
+        # Past the integer digit limit json.load raises plain ValueError, not
+        # JSONDecodeError (#2369).
+        handle.write(
+            '{"version": %d, "league": {"season": %s}}' % (t.STATE_VERSION, "9" * 5000)
+        )
+    assert t.load_state(path) == t.new_state(), "oversized integer was trusted"
+    # The save path reads the same file and must survive it too.
+    assert t.save_state(t.new_state(), path) is True, "oversized integer stopped save"
+    assert t.load_state(path) == t.new_state()
     assert t.load_state(os.path.join(tmp, "absent.json")) == t.new_state()
 print("STATE_FILE_VERSION_OK")
 

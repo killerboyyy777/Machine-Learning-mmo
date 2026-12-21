@@ -521,6 +521,29 @@ def test_failed_claim_save_leaves_no_drift():
     unplayer(player)
 
 
+def test_oversized_gold_does_not_crash():
+    """#2337: a huge saved coin field must not stop startup in _held_gold."""
+    name = "LedgerHugeGold"
+    entry = srv.get_score_entry(name)
+    gid = max(srv.GUILDS, default=0) + 1
+    record = srv.new_guild_record(gid, "HugeVault", "Founder", 1.0)
+    record["vault_gold"] = 10**400
+    srv.GUILDS[gid] = record
+    entry["gold_bank"] = 10**400
+    try:
+        held = srv._held_gold()
+        assert isinstance(held, float) and held > 0, held
+        snap = srv._ledger_snapshot()
+        assert isinstance(snap["gold"]["drift"], float), snap["gold"]
+    finally:
+        srv.GUILDS.pop(gid, None)
+        srv.SCORES.pop(name.lower(), None)
+    # The loaders bound the same fields, so the value never reaches the sum.
+    assert "gold_bank" not in srv._normalize_score_entry({"gold_bank": 10**400})
+    assert srv._normalize_guild_record(gid, record)["vault_gold"] == 0
+    print("LEDGER_OVERSIZED_GOLD_OK")
+
+
 def main():
     setup()
     test_gather()
@@ -542,6 +565,7 @@ def main():
     test_gm_item_reward()
     test_companion_deed()
     test_guild_vault_round_trip()
+    test_oversized_gold_does_not_crash()
     test_freight_round_trip()
     test_treasury_sink()
     test_disconnect_banks()

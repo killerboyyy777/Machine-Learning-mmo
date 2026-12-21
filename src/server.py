@@ -556,6 +556,11 @@ MARKET_TIME_SKEW_SECONDS = 300
 # The broker fee and the sale tax are priced in floating point, so an
 # unbounded price overflows before the gold check. Far above any real price.
 MARKET_PRICE_MAX = 10**12
+# Every coin store is an integer, but the ledger sums them into a float for its
+# drift report. A persisted field past this bound is not a real balance (#2337),
+# and the summed ledger saturates far below float range.
+COIN_FIELD_MAX = 10**15
+COIN_TOTAL_MAX = 10**30
 
 # Starting purse for brand-new characters (#258): 0 starting gold plus
 # unprovoked attrition forms a circular poverty trap (nothing affordable
@@ -2318,7 +2323,7 @@ CRAFT_SAVE_DEFAULT_TICKS = 5
 SCORE_INT_FIELDS = {
     "level": (1, SCORE_LEVEL_MAX),
     "gold": (0, None),
-    "gold_bank": (0, None),
+    "gold_bank": (0, COIN_FIELD_MAX),
     "breeding_gold_spent": (0, None),
     "kills": (0, None),
     "deaths": (0, None),
@@ -3815,7 +3820,9 @@ def _normalize_guild_record(guild_id, rec):
             if joined_ts is None:
                 joined_ts = 0.0
             members[str(key).lower()] = {"rank": rank, "joined_ts": joined_ts}
-    vault_gold = _finite_int(rec.get("vault_gold", 0) or 0, minimum=0)
+    vault_gold = _finite_int(
+        rec.get("vault_gold", 0) or 0, minimum=0, maximum=COIN_FIELD_MAX
+    )
     if vault_gold is None:
         vault_gold = 0
     raw_items = rec.get("vault_items")
@@ -19769,7 +19776,6 @@ def _held_gold():
     for entry in SCORES.values():
         if isinstance(entry, dict):
             total += _ledger_int(entry.get("gold_bank"))
-    total += float(tax_treasury or 0)
     total += sum(_ledger_int(value) for value in room_gold.values())
     for record in GUILDS.values():
         if isinstance(record, dict):
@@ -19783,7 +19789,10 @@ def _held_gold():
     for rec in FREIGHT.values():
         if isinstance(rec, dict):
             total += _freight_held_gold(rec)
-    return round(total, 6)
+    # One numeric type at the end: an oversized stored coin is clamped into
+    # float range before the float tax is added, so startup cannot raise here
+    # (#2337). A real total stays far below the clamp.
+    return round(min(total, COIN_TOTAL_MAX) + float(tax_treasury or 0), 6)
 
 
 def _ledger_rebase():
