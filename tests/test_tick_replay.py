@@ -408,7 +408,7 @@ async def _record_session(port, token=None):
     await asyncio.gather(drive("Recorder", "north"), drive("Second", "east"))
 
 
-async def _record_relogin(port, name="Repeat", token="live-secret"):
+async def _record_relogin(port, name="Repeat", token="live-secret-012345"):
     """Two connections with the same name: the second meets the first token."""
     for _ in range(2):
         async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
@@ -555,7 +555,7 @@ def test_token_gated_trace_replays_under_the_gate():
             }
         )
         try:
-            asyncio.run(_record_session(ports["port"], token="live-secret"))
+            asyncio.run(_record_session(ports["port"], token="live-secret-012345"))
             time.sleep(0.5)
         finally:
             _stop(proc)

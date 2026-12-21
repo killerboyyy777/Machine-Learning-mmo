@@ -179,7 +179,9 @@ async def main():
         # went away. Attacker relogs with the same name and no token: the login
         # must be rejected, not treated as unowned.
         victim = srv.Player(ws=FakeWS(), id=92001, name="", logged_in=False)
-        await srv.cmd_login(victim, {"name": "TakeoverVictim", "token": "owner-secret"})
+        await srv.cmd_login(
+            victim, {"name": "TakeoverVictim", "token": "owner-secret-012345"}
+        )
         assert (
             srv.get_score_entry("TakeoverVictim").get("starting_purse_claimed") is True
         )
@@ -240,7 +242,7 @@ async def main():
         try:
             keeper = srv.Player(ws=FakeWS(), id=92105, name="", logged_in=False)
             await srv.cmd_login(
-                keeper, {"name": "DormantKept", "token": "dormant-secret"}
+                keeper, {"name": "DormantKept", "token": "dormant-secret-01"}
             )
             unplayer(keeper)
             srv.name_owners.pop("dormantkept", None)
@@ -264,7 +266,7 @@ async def main():
 
             owner = srv.Player(ws=FakeWS(), id=92107, name="", logged_in=False)
             await srv.cmd_login(
-                owner, {"name": "DormantKept", "token": "dormant-secret"}
+                owner, {"name": "DormantKept", "token": "dormant-secret-01"}
             )
             assert owner.logged_in, "the owner's token must survive eviction"
             unplayer(owner)
@@ -274,14 +276,16 @@ async def main():
 
         # --- 2. tokened owner relog and wrong-token probe -------------------
         owner = srv.Player(ws=FakeWS(), id=92003, name="", logged_in=False)
-        await srv.cmd_login(owner, {"name": "Tokened", "token": "owner-secret"})
+        await srv.cmd_login(owner, {"name": "Tokened", "token": "owner-secret-012345"})
         assert owner.gold == srv.STARTING_GOLD
         srv.remove_member(owner)
         srv.players.pop(92003, None)
         srv.name_owners.pop("tokened", None)
 
         relogin = srv.Player(ws=FakeWS(), id=92004, name="", logged_in=False)
-        await srv.cmd_login(relogin, {"name": "Tokened", "token": "owner-secret"})
+        await srv.cmd_login(
+            relogin, {"name": "Tokened", "token": "owner-secret-012345"}
+        )
         assert relogin.logged_in, "tokened relogin must stay valid"
         assert relogin.gold == 0, relogin.gold
         srv.remove_member(relogin)
@@ -430,4 +434,121 @@ async def main():
         srv.send = real_send
 
 
+class WriterWS:
+    remote_address = ("127.0.0.1", 1234)
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, payload):
+        self.sent.append(payload)
+
+
+async def test_delivered_welcome_confirms_token():
+    """#2398: a welcome that reached the socket confirms its token.
+
+    Before the fix the unconfirmed mark survived delivery, so anyone who
+    knew the name could log in tokenless and replace the owner's token.
+    """
+    name = "DeliveredVictim"
+    drop_entry(name)
+    victim = srv.Player(ws=WriterWS(), id=92301, name="", logged_in=False)
+    victim.outbound_event = asyncio.Event()
+    srv.players[victim.id] = victim
+    try:
+        await srv.cmd_login(victim, {"name": name})
+        entry = srv.get_score_entry(name)
+        assert entry.get("auth_token_unconfirmed") is True, entry
+        writer = asyncio.create_task(srv._outbound_writer(victim))
+        try:
+            for _ in range(200):
+                if not victim.outbound and not entry.get("auth_token_unconfirmed"):
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+        assert not entry.get("auth_token_unconfirmed"), entry
+        assert any('"welcome"' in frame for frame in victim.ws.sent), victim.ws.sent
+        unplayer(victim)
+        srv.name_owners.pop(name.lower(), None)
+
+        attacker = srv.Player(ws=WriterWS(), id=92302, name="", logged_in=False)
+        attacker.outbound = None
+        await srv.cmd_login(attacker, {"name": name})
+        assert not attacker.logged_in, "a delivered welcome must confirm the token"
+        assert any(
+            m.get("type") == "error" and "protected by a token" in m.get("text", "")
+            for m in (json.loads(frame) for frame in attacker.ws.sent)
+        ), attacker.ws.sent
+        unplayer(attacker)
+    finally:
+        drop_entry(name)
+
+
+async def test_login_throttle():
+    """#2399: a weak client token is refused and guessing is throttled.
+
+    Before the fix a one-character token was bound as the account password
+    and wrong-token attempts had no delay, counter or lockout.
+    """
+    old = (
+        getattr(srv, "LOGIN_FAILURE_DELAY", 0.25),
+        getattr(srv, "LOGIN_FAILURE_BURST", 20),
+        getattr(srv, "LOGIN_LOCKOUT_SECONDS", 30.0),
+    )
+    failures = getattr(srv, "_login_failures", None)
+    if failures is not None:
+        failures.clear()
+    drop_entry("WeakTokenProbe")
+    drop_entry("ThrottleProbe")
+    try:
+        weak = srv.Player(ws=WriterWS(), id=92310, name="", logged_in=False)
+        weak.outbound = None
+        await srv.cmd_login(weak, {"name": "WeakTokenProbe", "token": "a"})
+        assert not weak.logged_in, "a one-character token was accepted"
+        assert "weaktokenprobe" not in srv.SCORES, "a weak token minted an account"
+        assert any(
+            "at least" in json.loads(frame).get("text", "") for frame in weak.ws.sent
+        ), weak.ws.sent
+        unplayer(weak)
+
+        owner = srv.get_score_entry("ThrottleProbe")
+        owner["auth_token"] = srv.hashlib.sha256(b"right-token-012345").hexdigest()
+        owner["starting_purse_claimed"] = True
+        srv.LOGIN_FAILURE_DELAY = 0.01
+        srv.LOGIN_FAILURE_BURST = 3
+        for attempt in range(3):
+            guess = srv.Player(
+                ws=WriterWS(), id=92311 + attempt, name="", logged_in=False
+            )
+            guess.outbound = None
+            await srv.cmd_login(
+                guess, {"name": "ThrottleProbe", "token": f"wrong-token-{attempt}"}
+            )
+            assert not guess.logged_in
+            unplayer(guess)
+        locked = srv.Player(ws=WriterWS(), id=92320, name="", logged_in=False)
+        locked.outbound = None
+        await srv.cmd_login(
+            locked, {"name": "ThrottleProbe", "token": "right-token-012345"}
+        )
+        assert not locked.logged_in, "the correct token bypassed the lockout"
+        assert any(
+            "Too many failed logins" in json.loads(frame).get("text", "")
+            for frame in locked.ws.sent
+        ), locked.ws.sent
+        unplayer(locked)
+    finally:
+        srv.LOGIN_FAILURE_DELAY, srv.LOGIN_FAILURE_BURST, srv.LOGIN_LOCKOUT_SECONDS = (
+            old
+        )
+        if failures is not None:
+            failures.clear()
+        drop_entry("WeakTokenProbe")
+        drop_entry("ThrottleProbe")
+
+
+asyncio.run(test_delivered_welcome_confirms_token())
+asyncio.run(test_login_throttle())
 asyncio.run(main())
