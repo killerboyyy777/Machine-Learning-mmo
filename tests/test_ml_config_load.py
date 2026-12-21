@@ -138,8 +138,31 @@ def test_wrong_section_and_version_are_refused():
     print("ML_CONFIG_SECTION_VERSION_OK")
 
 
+def test_unparseable_text_fails_as_config_error():
+    # A huge integer literal and deep nesting are ValueError and
+    # RecursionError out of json.load, not JSONDecodeError, so they used to
+    # escape as a traceback instead of the documented refusal (#2370).
+    texts = (
+        '{"version": 1, "reward_shaping": {"SOCIAL_PER_ALLY": ' + "9" * 5000 + "}}",
+        "[" * 100000 + "]" * 100000,
+    )
+    for text in texts:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ml_config.json"
+            path.write_text(text, encoding="utf-8")
+            with mock.patch.object(ml_env, "_ML_CONFIG_FILE", str(path)):
+                try:
+                    ml_env._apply_ml_config()
+                except config_schema.ConfigError as exc:
+                    assert "could not load" in str(exc), exc
+                else:
+                    raise AssertionError("accepted unparseable ml config")
+    print("ML_CONFIG_UNPARSEABLE_OK")
+
+
 if __name__ == "__main__":
     test_valid_entries_are_applied()
     test_invalid_entries_fail_with_location()
     test_wrong_section_and_version_are_refused()
+    test_unparseable_text_fails_as_config_error()
     print("ALL_ML_CONFIG_LOAD_OK")

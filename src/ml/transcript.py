@@ -45,7 +45,9 @@ def _last_row(path, chunk=65536):
                         continue
                     try:
                         row = json.loads(line.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
+                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        # A deeply nested row is as unreadable as a torn one:
+                        # the writer only needs the clock, not the row (#2333).
                         continue
                     if isinstance(row, dict):
                         return row

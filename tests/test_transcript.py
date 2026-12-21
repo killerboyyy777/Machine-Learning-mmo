@@ -272,6 +272,20 @@ def test_transcript_is_off_by_default():
     print("TRANSCRIPT_DEFAULT_OFF_OK")
 
 
+def test_deeply_nested_last_line_does_not_break_the_writer():
+    # A corrupt tail row must not stop a reused transcript directory from
+    # opening: the writer only needs the clock, not the row (#2333).
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "agent.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"a":' * 100000 + "1" + "}" * 100000 + "\n")
+        assert read_transcript(path) == []
+        writer = TranscriptWriter(path)
+        writer.record(step=1)
+        assert read_transcript(path)[-1]["step"] == 1
+    print("TRANSCRIPT_DEEP_NESTING_OK")
+
+
 if __name__ == "__main__":
     test_writer_reader_round_trip()
     test_reader_skips_torn_records()
@@ -282,4 +296,5 @@ if __name__ == "__main__":
     test_supervisor_builds_writer_from_transcript_dir()
     test_restart_keeps_one_transcript_timeline()
     test_transcript_is_off_by_default()
+    test_deeply_nested_last_line_does_not_break_the_writer()
     print("ALL_TRANSCRIPT_OK")

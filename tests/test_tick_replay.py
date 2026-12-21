@@ -33,6 +33,7 @@ from ml.tick_trace import (  # noqa: E402
     LogicalClock,
     TraceError,
     TraceWriter,
+    append_event,
     events_by_tick,
     events_of_kind,
     last_tick,
@@ -91,6 +92,24 @@ def test_trace_rejects_junk():
             json.dumps({"schema": 1, "tick_seconds": 0}) + "\n",
             json.dumps({"schema": 1, "tick_seconds": -1.0}) + "\n",
             json.dumps({"schema": 1, "start_time": "soon"}) + "\n",
+            # An unknown kind is a silent no-op in replay and an unhashable
+            # session crashes it, so both are refused at load (#2334).
+            json.dumps({"schema": 1})
+            + "\n"
+            + json.dumps({"tick": 0, "kind": "commmand", "session": 1})
+            + "\n",
+            json.dumps({"schema": 1})
+            + "\n"
+            + json.dumps({"tick": 0, "kind": "connect", "session": []})
+            + "\n",
+            json.dumps({"schema": 1})
+            + "\n"
+            + json.dumps({"tick": 0, "kind": "command", "session": True})
+            + "\n",
+            json.dumps({"schema": 1})
+            + "\n"
+            + json.dumps({"tick": 0, "kind": "disconnect", "session": "1"})
+            + "\n",
         ]
         for text in cases:
             with open(path, "w", encoding="utf-8") as handle:
@@ -116,6 +135,22 @@ def test_trace_rejects_junk():
         else:
             raise AssertionError("missing trace must raise")
     print("TRACE_REJECTS_JUNK_OK")
+
+
+def test_append_event_rejects_coerced_ticks():
+    # int() turned True into 1 and 1.9 into 1, so a malformed tick was
+    # recorded as a different one (#2334).
+    for tick in (True, False, 1.0, 1.9, float("inf"), "3"):
+        trace = new_trace()
+        try:
+            append_event(trace, tick, "command", session=1)
+        except TraceError:
+            pass
+        else:
+            raise AssertionError(f"append_event accepted tick {tick!r}")
+        assert trace["events"] == []
+    assert append_event(new_trace(), 3, "command", session=1)["tick"] == 3
+    print("APPEND_EVENT_TICK_OK")
 
 
 def test_replay_cli_reports_bad_traces_cleanly():
@@ -691,6 +726,7 @@ def test_record_then_replay_is_exact():
 def main():
     test_trace_round_trip()
     test_trace_rejects_junk()
+    test_append_event_rejects_coerced_ticks()
     test_replay_cli_reports_bad_traces_cleanly()
     test_logical_clock_is_a_function_of_the_tick()
     test_default_churn_path_is_unchanged()
