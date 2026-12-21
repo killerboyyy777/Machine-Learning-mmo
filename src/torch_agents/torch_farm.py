@@ -108,9 +108,20 @@ class TorchFarm:
         self._checkpoint_write_lock = asyncio.Lock()
         self.last_best_score = float("-inf")
         self.pending_best = float("-inf")
+        decay = getattr(args, "epsilon_decay_steps", None)
+        if decay is None:
+            # Imported here: tests stub the dqn_agent module to exercise the
+            # farm without torch, and a module-level import would bind the
+            # stub for the rest of the process.
+            from dqn_agent import epsilon_decay_for_steps
+
+            decay = epsilon_decay_for_steps(getattr(args, "steps", 0))
         self.agent = TorchDQNAgent(
             name=self.dist.shared_name(args.name_prefix),
             url=args.url,
+            epsilon_start=getattr(args, "epsilon_start", 1.0),
+            epsilon_end=getattr(args, "epsilon_end", 0.05),
+            epsilon_decay_steps=decay,
             rnd_lambda=args.rnd_lambda,
             rnd_lambda_min=args.rnd_lambda_min,
             rnd_decay_steps=args.rnd_decay_steps,
@@ -749,6 +760,25 @@ def parse_args():
         help="shared checkpoint interval in steps",
     )
     parser.add_argument(
+        "--epsilon-start",
+        type=float,
+        default=1.0,
+        help="exploration rate at step 0",
+    )
+    parser.add_argument(
+        "--epsilon-end",
+        type=float,
+        default=0.05,
+        help="exploration floor the schedule decays to",
+    )
+    parser.add_argument(
+        "--epsilon-decay-steps",
+        type=int,
+        default=None,
+        help="shared steps from --epsilon-start to --epsilon-end "
+        "(default: fits --steps, never more than 50000)",
+    )
+    parser.add_argument(
         "--weights", default=None, help="shared current checkpoint path"
     )
     parser.add_argument("--best-weights", default=None, help="best checkpoint path")
@@ -861,6 +891,16 @@ def parse_args():
         parser.error("--agents must be >= 1")
     if args.steps < 0 or args.save_every < 1:
         parser.error("--steps must be >= 0 and --save-every must be >= 1")
+    if not (0.0 <= args.epsilon_start <= 1.0 and 0.0 <= args.epsilon_end <= 1.0):
+        parser.error("--epsilon-start and --epsilon-end must be in [0, 1]")
+    if args.epsilon_end > args.epsilon_start:
+        parser.error("--epsilon-end must not exceed --epsilon-start")
+    if args.epsilon_decay_steps is None:
+        from dqn_agent import epsilon_decay_for_steps
+
+        args.epsilon_decay_steps = epsilon_decay_for_steps(args.steps)
+    if args.epsilon_decay_steps < 1:
+        parser.error("--epsilon-decay-steps must be >= 1")
     dist_cfg = config_from_env(args.distributed, args.dist_backend)
     if dist_cfg.is_distributed and 0 < args.steps < dist_cfg.world_size:
         parser.error(

@@ -100,6 +100,24 @@ def test_learn_advances_t_step():
     print("TORCH_PLUGIN_T_STEP_OK")
 
 
+def test_default_epsilon_uses_the_schedule():
+    # #2409: epsilon=0.0 disabled the DQN schedule on the plugin path; unset
+    # must mean the agent's own schedule, while an explicit value still wins.
+    seen = []
+
+    class Recording(_FakeDQNAgent):
+        def act(self, features, epsilon, mask=None):
+            seen.append(epsilon)
+            return 0
+
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module(Recording)}):
+        with patch.object(torch_plugin, "flatten_obs", side_effect=lambda obs: obs):
+            torch_plugin.TorchPlugin().act({}, "a")
+            torch_plugin.TorchPlugin(epsilon=0.2).act({}, "a")
+    assert seen == [None, 0.2], seen
+    print("TORCH_PLUGIN_EPSILON_SCHEDULE_OK")
+
+
 def test_checkpoint_refusal_fails_closed():
     class Refusing(_FakeDQNAgent):
         load_ok = False
@@ -503,6 +521,7 @@ def test_busy_reset_retries_instead_of_reusing_state():
 def main():
     test_independent_slot_cadences()
     test_learn_advances_t_step()
+    test_default_epsilon_uses_the_schedule()
     test_checkpoint_refusal_fails_closed()
     test_each_episode_gets_a_fresh_goal()
     test_closing_envs_releases_per_env_state()

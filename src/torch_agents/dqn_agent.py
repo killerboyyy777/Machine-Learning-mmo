@@ -1131,6 +1131,20 @@ async def _demo():
     await env.close()
 
 
+# The epsilon schedule is tuned for long runs: 50k steps to decay. A default
+# 2k-step run is almost fully random for its whole life (#2414), so a CLI that
+# knows its step budget decays over the run instead, never longer than the
+# historical horizon.
+EPSILON_DECAY_MAX = 50000
+
+
+def epsilon_decay_for_steps(steps):
+    """Epsilon decay horizon for a run of ``steps`` (0 = run until stopped)."""
+    if steps and steps > 0:
+        return min(int(steps), EPSILON_DECAY_MAX)
+    return EPSILON_DECAY_MAX
+
+
 def main():
     import argparse
 
@@ -1151,6 +1165,25 @@ def main():
     )
     parser.add_argument(
         "--save-every", type=int, default=500, help="checkpoint weights every N steps"
+    )
+    parser.add_argument(
+        "--epsilon-start",
+        type=float,
+        default=1.0,
+        help="exploration rate at step 0",
+    )
+    parser.add_argument(
+        "--epsilon-end",
+        type=float,
+        default=0.05,
+        help="exploration floor the schedule decays to",
+    )
+    parser.add_argument(
+        "--epsilon-decay-steps",
+        type=int,
+        default=None,
+        help="steps from --epsilon-start to --epsilon-end "
+        f"(default: fits --steps, never more than {EPSILON_DECAY_MAX})",
     )
     parser.add_argument(
         "--rnd-lambda",
@@ -1225,6 +1258,14 @@ def main():
         parser.error("--steps must be >= 0")
     if args.save_every < 1:
         parser.error("--save-every must be >= 1")
+    if not (0.0 <= args.epsilon_start <= 1.0 and 0.0 <= args.epsilon_end <= 1.0):
+        parser.error("--epsilon-start and --epsilon-end must be in [0, 1]")
+    if args.epsilon_end > args.epsilon_start:
+        parser.error("--epsilon-end must not exceed --epsilon-start")
+    if args.epsilon_decay_steps is None:
+        args.epsilon_decay_steps = epsilon_decay_for_steps(args.steps)
+    if args.epsilon_decay_steps < 1:
+        parser.error("--epsilon-decay-steps must be >= 1")
     for name in ("rnd_lambda", "rnd_lambda_min"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
@@ -1238,6 +1279,9 @@ def main():
     agent = TorchDQNAgent(
         name=args.name,
         url=args.url,
+        epsilon_start=args.epsilon_start,
+        epsilon_end=args.epsilon_end,
+        epsilon_decay_steps=args.epsilon_decay_steps,
         rnd_lambda=args.rnd_lambda,
         rnd_lambda_min=args.rnd_lambda_min,
         rnd_decay_steps=args.rnd_decay_steps,

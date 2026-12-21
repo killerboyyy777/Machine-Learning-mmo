@@ -176,6 +176,61 @@ if HAVE_TORCH:
         _fb = TorchFarm(_farm_args(_fw))
         assert (_fb.steps, _fb.last_save_step) == (42, -1), _bad
     print("SIDECAR_OK")
+
+    # --- #2414: the torch CLIs expose the epsilon schedule and fit the run ---
+    import dqn_agent as _dqn_mod
+    import torch_farm as _farm_cli_mod
+    from unittest.mock import patch as _patch
+
+    assert _dqn_mod.epsilon_decay_for_steps(2000) == 2000
+    assert _dqn_mod.epsilon_decay_for_steps(10**6) == 50000
+    assert _dqn_mod.epsilon_decay_for_steps(0) == 50000
+
+    def _farm_parse(argv):
+        with _patch.object(sys, "argv", ["torch_farm.py"] + argv):
+            return _farm_cli_mod.parse_args()
+
+    _parsed = _farm_parse(["--steps", "2000"])
+    assert _parsed.epsilon_decay_steps == 2000, _parsed.epsilon_decay_steps
+    assert (_parsed.epsilon_start, _parsed.epsilon_end) == (1.0, 0.05), _parsed
+    assert _farm_parse(["--steps", "0"]).epsilon_decay_steps == 50000
+    assert (
+        _farm_parse(
+            [
+                "--epsilon-start",
+                "0.9",
+                "--epsilon-end",
+                "0.1",
+                "--epsilon-decay-steps",
+                "123",
+            ]
+        ).epsilon_decay_steps
+        == 123
+    )
+
+    _cli = {}
+
+    class _CliAgent:
+        def __init__(self, **kwargs):
+            _cli.update(kwargs)
+            self.weights = None
+            self.run = None
+
+        async def train(self, **kwargs):
+            pass
+
+    with (
+        _patch.object(_dqn_mod, "TorchDQNAgent", _CliAgent),
+        _patch.object(_dqn_mod, "load_startup_weights", lambda agent: None),
+        _patch.object(_dqn_mod.asyncio, "run", lambda coro: coro.close()),
+        _patch.object(
+            sys, "argv", ["dqn_agent.py", "--steps", "2000", "--no-run-record"]
+        ),
+    ):
+        _dqn_mod.main()
+    assert _cli["epsilon_decay_steps"] == 2000, _cli
+    assert (_cli["epsilon_start"], _cli["epsilon_end"]) == (1.0, 0.05), _cli
+    print("EPSILON_SCHEDULE_CLI_OK")
     tagent = TorchDQNAgent(replay_size=64, batch_size=8)
     assert 0 <= tagent.act([0.0] * OBS_SIZE, 0.0, None) < N_ACTIONS
     assert tagent.rnd_bonus([0.0] * OBS_SIZE) >= 0.0
