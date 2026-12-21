@@ -20,6 +20,21 @@ BATCH_PROTOCOL_VERSION = "2024-11-05"
 # cannot grow the reader buffer without bound (#1625).
 MAX_LINE_BYTES = 4 * 1024 * 1024
 _LINE_TOO_LONG = object()
+
+
+def _valid_request_id(value):
+    """A JSON-RPC id is a string, number or null; never a bool or a non-finite float.
+
+    json.dumps writes Infinity back out, which no strict client can parse, and
+    a boolean is not a JSON-RPC id at all (#2305).
+    """
+    if isinstance(value, bool):
+        return False
+    if not isinstance(value, (str, int, float, type(None))):
+        return False
+    return not (isinstance(value, float) and not math.isfinite(value))
+
+
 MINIMAL = {"type": "object", "properties": {}, "additionalProperties": False}
 # A successful no-op (rest, heal or use at full HP) answers with only a
 # message frame, so these commands must also settle on one (#1340).
@@ -493,13 +508,7 @@ class McpServer:
             return _error(None, -32600, "invalid request")
         request_id = request.get("id")
         has_id = "id" in request
-        if has_id and (
-            isinstance(request_id, bool)
-            or not isinstance(request_id, (str, int, float, type(None)))
-            # A float id that overflowed to infinity is echoed verbatim and
-            # is not JSON, so a strict client cannot parse the response.
-            or (isinstance(request_id, float) and not math.isfinite(request_id))
-        ):
+        if has_id and not _valid_request_id(request_id):
             return _error(None, -32600, "invalid request")
         # A message that cannot be parsed as a Request object gets the
         # Invalid Request error even without an id, with id null; only a

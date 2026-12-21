@@ -117,6 +117,18 @@ async def test_docs_stdio():
     print("DOCS_STDIO_OK")
 
 
+async def test_docs_stdio_rejects_bad_ids():
+    # A boolean or an infinite id is echoed verbatim into invalid JSON (#2305).
+    requests = [
+        {"jsonrpc": "2.0", "id": True, "method": "ping"},
+        {"jsonrpc": "2.0", "id": float("inf"), "method": "ping"},
+    ]
+    replies = await _replies(requests)
+    assert [reply["error"]["code"] for reply in replies] == [-32600, -32600], replies
+    assert all(reply["id"] is None for reply in replies), replies
+    print("DOCS_BAD_IDS_OK")
+
+
 def test_docs_cli():
     parser = _parser()
     args = parser.parse_args(["--docs"])
@@ -139,5 +151,6 @@ if __name__ == "__main__":
     test_docs_resources()
     test_wiki_snapshot_is_optional()
     asyncio.run(test_docs_stdio())
+    asyncio.run(test_docs_stdio_rejects_bad_ids())
     test_docs_cli()
     print("DOCS_MCP_OK")
