@@ -10416,8 +10416,17 @@ async def cmd_take(player, msg):
         if pile <= 0:
             await send(player, {"type": "error", "text": "No loose gold here to take."})
             return
-        want = _client_int(msg.get("amount", pile), minimum=0)
-        if want is None:
+        if "amount" in msg:
+            # An explicit amount is a request: a malformed one must not
+            # silently become "take everything" (#2459 review).
+            want = _client_int(msg["amount"], minimum=0)
+            if want is None:
+                await send(
+                    player,
+                    {"type": "error", "text": "Amount must be a whole number of gold."},
+                )
+                return
+        else:
             want = pile
         take = max(0, min(pile, want))
         if take <= 0:

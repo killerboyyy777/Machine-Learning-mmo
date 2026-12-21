@@ -389,11 +389,26 @@ def test_exact_craft_ids_and_amounts():
         asyncio.run(srv._cmd_craft_cancel(player, {"id": job["id"]}))
         assert entry["craft_jobs"] == []
 
-        for amount, taken in ((3, 3), ("3", 3), (1.9, 7), (True, 7), (float("inf"), 7)):
+        for amount, taken in ((3, 3), ("3", 3)):
             srv.room_gold[player.room] = 7
             player.gold = 0
             asyncio.run(srv.cmd_take(player, {"item": "gold", "amount": amount}))
             assert player.gold == taken, (amount, player.gold)
+        # An explicit but unusable amount is refused: it must not fall back
+        # to taking the whole pile (#2459 review).
+        for bad in (-5, 1.9, True, float("inf")):
+            srv.room_gold[player.room] = 7
+            player.gold = 0
+            inbox.clear()
+            asyncio.run(srv.cmd_take(player, {"item": "gold", "amount": bad}))
+            assert player.gold == 0, (bad, player.gold)
+            assert srv.room_gold[player.room] == 7, bad
+            assert any(m.get("type") == "error" for m in inbox), bad
+        # An omitted amount keeps the documented "take the pile" default.
+        srv.room_gold[player.room] = 7
+        player.gold = 0
+        asyncio.run(srv.cmd_take(player, {"item": "gold"}))
+        assert player.gold == 7, player.gold
 
         srv._pack_full = lambda p: True
         for bad in (1.9, True, float("inf")):
