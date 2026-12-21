@@ -780,12 +780,39 @@ def test_dashboard_slow_request_timeout():
     print("DASHBOARD_SLOW_REQUEST_OK")
 
 
+def test_state_activity_is_loopback_only():
+    # #2421: the activity command log is loopback-only on its stream, so the
+    # unauthenticated /api/state must not hand it to an off-box reader. The
+    # Host header is client-claimed; the peer address decides.
+    saved_json, saved_at = srv.world_snapshot_json, srv.last_snapshot_at
+    saved_lan = (srv._lan_snapshot_json, srv._lan_snapshot_version)
+    srv.world_snapshot_json = json.dumps(
+        {
+            "players": [{"name": "Alice"}],
+            "activity": [{"name": "Alice", "cmd": "login"}],
+        }
+    )
+    srv.last_snapshot_at = time.time()
+    srv._lan_snapshot_json, srv._lan_snapshot_version = None, -1
+    try:
+        loopback = json.loads(srv.state_payload("127.0.0.1"))
+        assert loopback["activity"], loopback
+        lan = json.loads(srv.state_payload("10.0.0.5"))
+        assert "activity" not in lan, lan
+        assert lan["players"] == [{"name": "Alice"}], lan
+    finally:
+        srv.world_snapshot_json, srv.last_snapshot_at = saved_json, saved_at
+        srv._lan_snapshot_json, srv._lan_snapshot_version = saved_lan
+    print("STATE_ACTIVITY_LOOPBACK_OK")
+
+
 if __name__ == "__main__":
     test_bind_defaults()
     test_activity_stream_per_client_quota()
     test_responses_refuse_framing()
     test_exposure_wiring()
     test_gate_helpers()
+    test_state_activity_is_loopback_only()
     test_dashboard_framing_host_origin()
     test_dashboard_unread_body_closes()
     test_dashboard_header_spacing()

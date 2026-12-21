@@ -20674,6 +20674,40 @@ def snapshot_for_response(timeout=2.5):
     return world_snapshot_json
 
 
+# The activity command log is loopback-only on its own stream, so the
+# off-box copy of the snapshot is built once per refresh with it removed
+# (#2421), instead of a parse per request.
+_lan_snapshot_json = None
+_lan_snapshot_version = -1
+
+
+def _lan_snapshot(state):
+    global _lan_snapshot_json, _lan_snapshot_version
+    version = _snapshot_version_now()
+    if _lan_snapshot_json is not None and _lan_snapshot_version == version:
+        return _lan_snapshot_json
+    try:
+        body = json.loads(state) if state else {}
+    except (TypeError, ValueError):
+        body = {}
+    body.pop("activity", None)
+    _lan_snapshot_json = json.dumps(body)
+    _lan_snapshot_version = version
+    return _lan_snapshot_json
+
+
+def state_payload(peer):
+    """The /api/state body for one peer.
+
+    The Host header only says what the client claims, so the activity log is
+    filtered on the real peer address, the same one the stream checks.
+    """
+    state = snapshot_for_response()
+    if _loopback_peer(peer):
+        return state if state is not None else "{}"
+    return _lan_snapshot(state)
+
+
 # Parsing the full snapshot on every /health probe cost ms (#759). The
 # refresh loop builds these scalars beside the JSON string, so a probe is a
 # dict lookup; a cold cache still reads the JSON cache exactly once.
@@ -21831,10 +21865,8 @@ def start_dashboard():
                 self.close_connection = True
             path = self.path.split("?")[0]
             if path == "/api/state":
-                state = snapshot_for_response()
-                self._send(
-                    (state if state is not None else "{}").encode(), "application/json"
-                )
+                peer = self.client_address[0] if self.client_address else ""
+                self._send(state_payload(peer).encode(), "application/json")
             elif path.startswith("/api/arena/"):
                 # Following one match reads the live match, not the cached
                 # snapshot: a fight mutates every second. Built by the same
