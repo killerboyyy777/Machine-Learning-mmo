@@ -2251,6 +2251,9 @@ def _recovery_mark_applied(claim, sidecar, satisfied):
 
 def _finite_number(value):
     """Oversized integers and non-finite doubles are not usable persisted numbers."""
+    if isinstance(value, bool):
+        # bool is an int subclass: True would pass as 1.0 and grant progress.
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -2314,6 +2317,7 @@ CRAFT_SAVE_MAX_TICKS = 100
 CRAFT_SAVE_DEFAULT_TICKS = 5
 SCORE_INT_FIELDS = {
     "level": (1, SCORE_LEVEL_MAX),
+    "gold": (0, None),
     "gold_bank": (0, None),
     "breeding_gold_spent": (0, None),
     "kills": (0, None),

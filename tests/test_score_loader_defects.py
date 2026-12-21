@@ -313,6 +313,46 @@ def test_invalid_job_view(tmp):
     print("SCORE_INVALID_JOB_VIEW_OK")
 
 
+def test_numeric_fields_normalized(tmp):
+    # bool passes float() as 1.0, and gold had no normalizer at all, so both
+    # survived a load and were rewritten (#2345, #2420).
+    _load(
+        tmp,
+        {
+            "alice": {
+                "xp": True,
+                "score": True,
+                "tax_paid": False,
+                "dungeon_reenter_delay": True,
+                "gold": -1,
+                "gold_bank": 5,
+            },
+            "bob": {"gold": INF, "gold_bank": 1},
+            "carol": {"gold": float("nan"), "gold_bank": 0},
+            "dave": {"gold": 12.9, "gold_bank": 0},
+        },
+    )
+    for name in ("Alice", "Bob", "Carol", "Dave"):
+        entry = srv.get_score_entry(name)
+        for key in srv.SCORE_FLOAT_FIELDS:
+            value = entry.get(key)
+            assert not isinstance(value, bool), (name, key, entry)
+            assert value is None or (
+                isinstance(value, (int, float))
+                and value == value
+                and abs(value) != float("inf")
+            ), (name, key, entry)
+        gold = entry.get("gold")
+        assert gold is None or (isinstance(gold, int) and gold >= 0), (name, gold)
+    assert srv.get_score_entry("Alice")["gold_bank"] == 5
+    assert srv.get_score_entry("Bob")["gold_bank"] == 1
+    assert srv.get_score_entry("Dave")["gold"] == 12
+    text = json.dumps({"version": srv.SCORES_VERSION, "scores": srv.SCORES})
+    for token in ("NaN", "Infinity"):
+        assert token not in text, text
+    print("SCORE_NUMERIC_FIELDS_OK")
+
+
 def test_non_object_primary_falls_back(tmp):
     path = os.path.join(tmp, "scores.json")
     srv.SCORES_FILE = path
@@ -376,6 +416,7 @@ def main():
             test_pending_recipe_cap(tmp)
             test_pending_result_type(tmp)
             test_invalid_job_view(tmp)
+            test_numeric_fields_normalized(tmp)
             test_non_object_primary_falls_back(tmp)
             test_history_keeps_newest(tmp)
             test_record_action_bounds_strings()
