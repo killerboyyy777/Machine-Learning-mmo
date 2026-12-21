@@ -17,6 +17,7 @@ import math
 import os
 import queue
 import random
+import re
 import secrets
 import signal
 import subprocess
@@ -21844,6 +21845,26 @@ def _agent_slot(name, config):
     return f"{name}:{','.join(parts)}" if parts else name
 
 
+def _redact_host_paths(line):
+    """Strip this install's roots from a child line before the dashboard sees it.
+
+    A traceback names the file it died in, and the status route is readable
+    from the LAN, so raw stderr would leak the host layout the other payloads
+    keep out (#2401 review).
+    """
+    roots = (
+        (dirname(abspath(__file__)), "<server>"),
+        (DATA_DIR, "<data>"),
+    )
+    # Longest first: a data dir inside the package must not leave half a path.
+    for root, label in sorted(roots, key=lambda item: len(item[0]), reverse=True):
+        if not root:
+            continue
+        pattern = re.escape(root.rstrip("\\/"))
+        line = re.sub(pattern, label, line, flags=re.IGNORECASE)
+    return line
+
+
 def _stderr_tail(path, limit=5):
     """The last non-empty stderr lines a child left behind, oldest first."""
     if not path:
@@ -21855,7 +21876,9 @@ def _stderr_tail(path, limit=5):
             text = fh.read().decode("utf-8", "replace")
     except OSError:
         return []
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [
+        _redact_host_paths(line.strip()) for line in text.splitlines() if line.strip()
+    ]
     return lines[-limit:]
 
 

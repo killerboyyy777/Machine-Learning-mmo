@@ -212,16 +212,28 @@ try:
     assert run["running"] is True and run["returncode"] is None
     assert run["elapsed_s"] >= 5 and run["pid"] == 4242
     # #2401: a dead child's stderr tail reaches the status payload, and the
-    # private path it came from does not.
+    # private path it came from does not. Host roots are redacted: the status
+    # route is LAN-readable (#2401 review).
+    pkg_root = os.path.dirname(os.path.abspath(server.__file__))
     with tempfile.TemporaryDirectory() as err_dir:
         err_path = os.path.join(err_dir, "child.err")
         with open(err_path, "w", encoding="utf-8") as fh:
-            fh.write("Traceback (most recent call last):\nValueError: bad config\n")
+            fh.write(
+                "Traceback (most recent call last):\n"
+                f'  File "{os.path.join(pkg_root, "ml", "plugins", "__init__.py")}",'
+                " line 1\n"
+                f"ValueError: bad config at {os.path.join(server.DATA_DIR, 'soak.log')}\n"
+            )
         server._agent_meta["_stderr_path"] = err_path
         proc.code = 3
         done = server._agent_payload()
     assert done["running"] is False and done["returncode"] == 3
-    assert done["error"] == "ValueError: bad config", done
+    assert done["error"].startswith("ValueError: bad config"), done
+    assert server.DATA_DIR not in done["error"], done
+    flat = "\n".join(done["log_tail"])
+    assert pkg_root not in flat, flat
+    assert server.DATA_DIR not in flat, flat
+    assert "<server>" in flat and "<data>" in flat, flat
     assert "_stderr_path" not in done, done
     assert server._agent_payload()["returncode"] == 3  # stable after reaping
     status, payload = server._agents_stop()
