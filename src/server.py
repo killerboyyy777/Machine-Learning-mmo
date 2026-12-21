@@ -60,6 +60,44 @@ from ml.world_digest import fingerprint, simulation_tables
 # Mutable state must not land in site-packages for a wheel install.
 DATA_DIR = abspath(os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd())
 
+# The open handle is the lock; the OS releases it when the process exits.
+_DATA_LOCK = None
+
+
+def _acquire_data_lock():
+    """Hold an exclusive lock on the data dir for this process's lifetime.
+
+    Two servers on one dir each keep their own copy of the state in memory
+    and the later save replaces the other's files (#2339). A non-blocking
+    lock makes the second process refuse instead.
+    """
+    global _DATA_LOCK
+    if _DATA_LOCK is not None:
+        # One process, one lock: a restart inside the same process keeps it.
+        return True
+    try:
+        handle = open(join(DATA_DIR, ".server.lock"), "a+b")
+    except OSError as exc:
+        print(f"Could not start server: cannot open data dir lock ({exc})")
+        return False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        print(f"Could not start server: another server holds the lock on {DATA_DIR}")
+        return False
+    _DATA_LOCK = handle
+    return True
+
+
 # Every persisted state file goes through this registry: one dirty set, one
 # read/normalize/write/rotate policy, and one settlement step at open.
 DURABLE = durable_state.Durable()
@@ -23838,6 +23876,10 @@ async def main():
         _start_replay_recording(REPLAY_RECORD_PATH)
     # Atomic writes do not create parents, and an override dir may be new.
     os.makedirs(DATA_DIR, exist_ok=True)
+    if not _acquire_data_lock():
+        # Another server owns this dir: binding would split players across two
+        # processes whose saves overwrite each other (#2339).
+        return 1
     start_season()
     log_file = os.environ.get("TEXTMMO_LOG_FILE")
     if log_file:
