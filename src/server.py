@@ -2760,6 +2760,56 @@ def _backup_table(path, versions):
     return data
 
 
+def _is_number(value):
+    return _finite_number(value) is not None
+
+
+def _is_int(value):
+    return _finite_int(value) is not None
+
+
+def _is_text(value):
+    return isinstance(value, str)
+
+
+def _is_optional_text(value):
+    return value is None or isinstance(value, str)
+
+
+def _wrong_typed(row, checks):
+    """The first field whose persisted value the loader cannot use, or None.
+
+    checks pairs a field name with the predicate the decoder applies. A value
+    that fails it is silently dropped or defaulted today, and the next save
+    persists that loss.
+    """
+    if not isinstance(row, dict):
+        return None
+    for key, usable in checks:
+        if key in row and not usable(row[key]):
+            return key
+    return None
+
+
+def _torn_row(source, path, field, versions, label=""):
+    """Warn about a wrong-typed field and say whether to retry the backup.
+
+    Decoding it to a default returns a healthy state that the next save
+    writes over the readable backup, so retry when the primary is the source
+    and a later generation can be read (#2418). Otherwise the caller drops
+    the field or row and the warning says so.
+    """
+    retry = os.path.abspath(source) == os.path.abspath(path) and (
+        _backup_table(path, versions) is not None
+    )
+    where = f"{label} {field}".strip()
+    print(
+        f"Warning: {os.path.basename(source)} {where} has the wrong type; "
+        f"{'trying backup' if retry else 'dropping it'}"
+    )
+    return retry
+
+
 def _decode_scores(data, source, path):
     entries = data.get("scores")
     if entries is None and "version" not in data:
@@ -3071,6 +3121,20 @@ def _normalize_companion_record(rec):
 COMPANION_FILE_BLOCKED = False
 _COMPANIONS_RECOVERED_FROM_BACKUP = False
 
+# Persisted row scalars: a value that fails its predicate is dropped or
+# defaulted by the decoder, which the next save would then persist.
+_COMPANION_RECORD_SCALARS = (
+    ("level", _is_int),
+    ("xp", _is_number),
+    ("hp", _is_number),
+    ("downed_until", _is_number),
+    ("acquired_at", _is_number),
+)
+_COMPANION_ROW_SCALARS = (
+    ("active", _is_int),
+    ("updated_at", _is_number),
+)
+
 
 def _decode_companions(data, source, path):
     raw_players = data.get("players")
@@ -3104,11 +3168,21 @@ def _decode_companions(data, source, path):
             continue
         records = []
         for rec in raw_companions[:COMPANION_MAX_PER_PLAYER]:
+            torn = _wrong_typed(rec, _COMPANION_RECORD_SCALARS)
+            if torn is not None and _torn_row(
+                source, path, torn, COMPANION_LOADABLE_VERSIONS, "companion"
+            ):
+                return durable_state.RETRY
             norm = _normalize_companion_record(rec)
             if norm is not None:
                 records.append(norm)
         if not records:
             continue
+        torn = _wrong_typed(row, _COMPANION_ROW_SCALARS)
+        if torn is not None and _torn_row(
+            source, path, torn, COMPANION_LOADABLE_VERSIONS, f"player {key!r}"
+        ):
+            return durable_state.RETRY
         try:
             active = int(row.get("active", 0) or 0)
         except (TypeError, ValueError, OverflowError):
@@ -4985,6 +5059,22 @@ def _intel_snapshot():
 INTEL_FILE_BLOCKED = False
 _INTEL_RECOVERED_FROM_BACKUP = False
 
+# A stored row's persisted scalars. _normalize_intel_row drops or defaults a
+# value that fails here, and the next save would persist that.
+_INTEL_ROW_SCALARS = (
+    ("seq", _is_int),
+    ("ts", _is_number),
+    ("guild", _is_int),
+    ("confidence", _is_int),
+    ("repeats", _is_int),
+    ("first_ts", _is_number),
+    ("room", _is_text),
+    ("kind", _is_text),
+    ("observer", _is_text),
+    ("source", _is_text),
+    ("value", _is_optional_text),
+)
+
 
 def _decode_intel(data, source, path):
     """(rows, seq) normalized from intel.json.
@@ -5000,6 +5090,11 @@ def _decode_intel(data, source, path):
     raw_rows = data.get("observations")
     if isinstance(raw_rows, list):
         for rec in raw_rows:
+            torn = _wrong_typed(rec, _INTEL_ROW_SCALARS)
+            if torn is not None and _torn_row(
+                source, path, torn, (INTEL_VERSION,), "intel row"
+            ):
+                return durable_state.RETRY
             row = _normalize_intel_row(rec)
             if row is None or row["seq"] in seen:
                 continue
@@ -6151,6 +6246,24 @@ def _valid_claim_row(row, seen):
     return True
 
 
+def _claim_torn(row):
+    """The first scalar field a claim row cannot load, or None."""
+    return _wrong_typed(
+        row,
+        (
+            ("id", lambda value: _finite_int(value, minimum=1) is not None),
+            ("sender", _is_text),
+            ("room", _is_text),
+            ("kind", _is_text),
+            ("value", _is_text),
+            ("subject", _is_optional_text),
+            ("ts", _is_number),
+            ("cost", lambda value: _finite_int(value, minimum=1) is not None),
+            ("nonce", lambda value: _finite_int(value, minimum=0) is not None),
+        ),
+    )
+
+
 def _decode_claims(data, source, path):
     rows = []
     seen = set()
@@ -6159,6 +6272,11 @@ def _decode_claims(data, source, path):
         return durable_state.RETRY
     if isinstance(raw, list):
         for row in raw:
+            torn = _claim_torn(row)
+            if torn is not None and _torn_row(
+                source, path, torn, (CLAIM_VERSION,), "claim"
+            ):
+                return durable_state.RETRY
             if not _valid_claim_row(row, seen):
                 continue
             seen.add(row["id"])
@@ -6322,6 +6440,16 @@ def _decode_trust(data, source, path):
         return {}, None
     loaded = {}
     for receiver, record in raw.items():
+        torn = None
+        if isinstance(record, dict):
+            for row in record.values():
+                torn = _wrong_typed(row, (("honest", _is_int), ("total", _is_int)))
+                if torn is not None:
+                    break
+        if torn is not None and _torn_row(
+            source, path, torn, (TRUST_VERSION,), f"receiver {receiver!r}"
+        ):
+            return durable_state.RETRY
         if not _valid_trust_receiver(receiver, record):
             continue
         key = str(receiver).strip().lower()
@@ -7046,7 +7174,11 @@ def _set_bank_dirty(value):
 
 
 def _decode_bank(data, source, path):
-    saved = _finite_number(data.get("last_interest_ts"))
+    raw = data.get("last_interest_ts")
+    saved = _finite_number(raw)
+    if "last_interest_ts" in data and saved is None:
+        if _torn_row(source, path, "last_interest_ts", (BANK_VERSION,)):
+            return durable_state.RETRY
     return (saved if saved is not None and saved > 0 else 0.0), None
 
 
@@ -17957,6 +18089,13 @@ ARENA_FILE_BLOCKED = False
 _arena_dirty = False
 _ARENA_RECOVERED_FROM_BACKUP = False
 
+# A rating row's persisted scalars. _arena_num defaults each one, so a
+# wrong-typed value silently rewrites as the default on the next save.
+_ARENA_ROW_SCALARS = tuple(
+    (key, _is_number)
+    for key in ("rating", "peak", "wins", "losses", "draws", "matches", "last_played")
+)
+
 
 def mark_arena_dirty():
     DURABLE.mark_dirty("arena")
@@ -18011,6 +18150,11 @@ def _decode_arena(data, source, path):
         return durable_state.RETRY
     if isinstance(raw_ratings, dict):
         for key, rec in raw_ratings.items():
+            torn = _wrong_typed(rec, _ARENA_ROW_SCALARS)
+            if torn is not None and _torn_row(
+                source, path, torn, (ARENA_VERSION,), f"arena row {key!r}"
+            ):
+                return durable_state.RETRY
             row = _normalize_rating_row(key, rec)
             if row is None:
                 continue

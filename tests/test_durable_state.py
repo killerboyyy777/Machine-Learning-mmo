@@ -203,6 +203,28 @@ def test_recovery_from_backup():
     print("RECOVERY_FROM_BACKUP_OK")
 
 
+def test_duplicate_keys_try_backup():
+    # json keeps only the last duplicate, so the decoder never sees the first
+    # row and the next save would rotate the file over the readable backup.
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        with open(demo.path, "w") as handle:
+            handle.write('{"version": 1, "rows": [{"id": 1}], "rows": [{"id": 2}]}')
+        _write(demo.path + ".1", {"version": 1, "rows": [{"id": 9}]})
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 9}]}, opened
+        assert opened.recovered is True
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        with open(demo.path, "w") as handle:
+            handle.write('{"version": 1, "rows": [], "rows": []}')
+        opened = store.open()
+        assert opened.state == {"rows": []}, opened
+    print("DUPLICATE_KEYS_OK")
+
+
 def test_shape_falls_back_to_backup():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -546,6 +568,7 @@ if __name__ == "__main__":
     test_newer_backup_survives_rotation()
     test_purge_backup_keeps_newer()
     test_recovery_from_backup()
+    test_duplicate_keys_try_backup()
     test_shape_falls_back_to_backup()
     test_blocked_file()
     test_dirty_batching()

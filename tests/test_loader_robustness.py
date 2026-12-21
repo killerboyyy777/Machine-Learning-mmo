@@ -211,6 +211,12 @@ def test_oversized_numbers(tmp):
     assert guilds[3]["created_ts"] == 0.0, guilds[3]
     print("GUILD_OVERSIZE_OK")
 
+    # The market recovery above left its own .1 beside this shared path, and
+    # every store uses version 1: intel must not read another store's backup.
+    try:
+        os.remove(path + ".1")
+    except OSError:
+        pass
     _write(
         path,
         {
@@ -355,10 +361,10 @@ def test_parser_level_errors(tmp):
     # scanner tolerates depends on the platform stack, so raise it directly.
     real_load = srv.durable_state.json.load
 
-    def deep_load(handle):
+    def deep_load(handle, **kwargs):
         if handle.name == scores_path:
             raise RecursionError("deeply nested")
-        return real_load(handle)
+        return real_load(handle, **kwargs)
 
     srv.durable_state.json.load = deep_load
     try:

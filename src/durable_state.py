@@ -103,6 +103,27 @@ class Recovery:
 RETRY = object()
 
 
+class _DuplicateKey(ValueError):
+    """A JSON object repeats a key: the parser would keep only the last one."""
+
+
+def _unique_pairs(pairs):
+    """object_pairs_hook that rejects a duplicate key instead of dropping one.
+
+    A hand-edited or concatenated state file can carry two rows under one key.
+    json keeps the last silently, so the decoder never sees the earlier row
+    and the next save rotates the file over the readable backup (#2419).
+    """
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        seen = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise _DuplicateKey(f"duplicate key {key!r}")
+            seen.add(key)
+    return result
+
+
 def _empty_dict():
     return {}
 
@@ -419,7 +440,7 @@ class Store:
             candidate = path if index == 0 else f"{path}.{index}"
             try:
                 with open(candidate, encoding="utf-8") as handle:
-                    data = json.load(handle)
+                    data = json.load(handle, object_pairs_hook=_unique_pairs)
             except FileNotFoundError:
                 continue
             # json.load raises plain ValueError for an integer literal past the

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -27,6 +28,139 @@ def _read(path):
 def _corrupt(path):
     with open(path, "w", encoding="utf-8") as f:
         f.write("{corrupt primary")
+
+
+def _check_torn_scalar(store, decode, payload, corrupt):
+    """A wrong-typed scalar retries with a backup and drops without one."""
+    primary = json.loads(json.dumps(payload))
+    corrupt(primary)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, store)
+        _write(path + ".1", payload)
+        assert decode(primary, path, path) is srv.durable_state.RETRY, corrupt
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, store)
+        result = decode(primary, path, path)
+        assert result is not srv.durable_state.RETRY, corrupt
+
+
+def test_wrong_typed_scalars_retry_backup():
+    # A cleaned or defaulted row is a healthy load, so the next save rotates the
+    # corrupt primary over the readable .1 (#2418). A wrong-typed scalar now
+    # asks for the backup first.
+    arena = {
+        "version": srv.ARENA_VERSION,
+        "ratings": {"Alice": {"name": "Alice", "rating": 1200.0}},
+        "history": [],
+        "clamps": 0,
+    }
+    _check_torn_scalar(
+        "arena.json",
+        srv._decode_arena,
+        arena,
+        lambda data: data["ratings"]["Alice"].update(rating="x"),
+    )
+    bank = {"version": srv.BANK_VERSION, "last_interest_ts": 1234.5}
+    _check_torn_scalar(
+        "bank.json",
+        srv._decode_bank,
+        bank,
+        lambda data: data.update(last_interest_ts="abc"),
+    )
+    claims = {
+        "version": srv.CLAIM_VERSION,
+        "seq": 3,
+        "claims": [
+            {
+                "id": 3,
+                "sender": "alice",
+                "room": "market",
+                "kind": "loot",
+                "value": "sword",
+                "subject": None,
+                "ts": 1000.0,
+                "cost": 2,
+                "nonce": 7,
+            }
+        ],
+    }
+    for field, value in (("cost", "x"), ("id", "x"), ("sender", 5)):
+        _check_torn_scalar(
+            "claims.json",
+            srv._decode_claims,
+            claims,
+            lambda data, field=field, value=value: data["claims"][0].update(
+                {field: value}
+            ),
+        )
+    trust = {
+        "version": srv.TRUST_VERSION,
+        "receivers": {"Alice": {"Bob": {"honest": 3, "total": 4}}},
+        "reported": [],
+    }
+    _check_torn_scalar(
+        "trust.json",
+        srv._decode_trust,
+        trust,
+        lambda data: data["receivers"]["Alice"]["Bob"].update(honest="x"),
+    )
+    now = time.time()
+    intel = {
+        "version": srv.INTEL_VERSION,
+        "seq": 1,
+        "observations": [
+            {
+                "seq": 1,
+                "ts": now,
+                "guild": 7,
+                "observer": "alice",
+                "room": "market",
+                "kind": "hostile",
+                "subject": "rat",
+                "value": "alive",
+                "confidence": 80,
+                "source": "sensor",
+                "repeats": 2,
+                "first_ts": now,
+            }
+        ],
+    }
+    for field, value in (("confidence", "x"), ("observer", 5)):
+        _check_torn_scalar(
+            "intel.json",
+            srv._decode_intel,
+            intel,
+            lambda data, field=field, value=value: data["observations"][0].update(
+                {field: value}
+            ),
+        )
+    companions = {
+        "version": srv.COMPANION_VERSION,
+        "players": {
+            "Alice": {
+                "active": 0,
+                "updated_at": 100.0,
+                "companions": [
+                    {
+                        "species": "mule",
+                        "level": 2,
+                        "xp": 10.5,
+                        "hp": 10,
+                        "acquired_at": 100.0,
+                    }
+                ],
+            }
+        },
+    }
+    for corrupt in (
+        lambda data: data["players"]["Alice"]["companions"][0].update(xp="x"),
+        lambda data: data["players"]["Alice"]["companions"][0].update(level="x"),
+        lambda data: data["players"]["Alice"].update(updated_at="y"),
+    ):
+        _check_torn_scalar(
+            "companions.json", srv._decode_companions, companions, corrupt
+        )
+    print("PERSIST_TORN_SCALARS_OK")
 
 
 def test_freight_backup_survives_save_after_recovery():
@@ -846,6 +980,7 @@ def test_lineage_summary_name_maps_stay_bounded():
 
 
 def main():
+    test_wrong_typed_scalars_retry_backup()
     test_freight_backup_survives_save_after_recovery()
     test_guild_backup_survives_save_after_recovery()
     test_intel_backup_survives_save_after_recovery()
