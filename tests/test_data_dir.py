@@ -269,6 +269,43 @@ def test_plugin_dir_ignores_an_enclosing_checkout():
     print("NESTED_WHEEL_PLUGIN_DIR_OK")
 
 
+def _temp_outside_checkout():
+    """A temp dir with no checkout above it, so repo_root() sees the copy."""
+    base = Path(tempfile.gettempdir()).resolve()
+    checkout = ROOT.resolve().parent
+    if base.is_relative_to(checkout):
+        base = checkout.parent
+    return tempfile.TemporaryDirectory(dir=base)
+
+
+def test_plugin_dir_finds_plugins_shipped_beside_ml():
+    # #2310: the Docker image has no pyproject and copies plugins/ next to
+    # ml/, so plugin_dir must use the shipped tree, not an empty data dir.
+    with _temp_outside_checkout() as tmp:
+        app = os.path.join(tmp, "app")
+        src = os.path.join(app, "src")
+        shutil.copytree(ROOT, src, ignore=shutil.ignore_patterns("__pycache__"))
+        os.makedirs(os.path.join(src, "plugins"))
+        data = os.path.join(app, "data")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+        env["TEXTMMO_DATA_DIR"] = data
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from ml.root_paths import plugin_dir; print(plugin_dir())",
+            ],
+            cwd=app,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout.strip() == os.path.join(src, "plugins"), proc.stdout
+    print("IMAGE_PLUGIN_DIR_OK")
+
+
 def test_frozen_config_lives_in_data_dir():
     with tempfile.TemporaryDirectory() as data:
         env = dict(os.environ)
@@ -616,6 +653,7 @@ if __name__ == "__main__":
     test_override_moves_state_not_inputs()
     test_wheel_config_lives_in_data_dir()
     test_plugin_dir_ignores_an_enclosing_checkout()
+    test_plugin_dir_finds_plugins_shipped_beside_ml()
     test_frozen_config_lives_in_data_dir()
     test_wait_healthy_probes_the_bound_host()
     test_console_launcher_uses_caller_cwd()

@@ -57,4 +57,10 @@ def plugin_dir():
     # package being the checkout's src/ml means the checkout owns the code.
     if here == os.path.realpath(os.path.join(root, "src", "ml")):
         return os.path.join(root, "plugins")
+    # An image can ship plugins beside the asset tree without a pyproject
+    # (the Dockerfile copies plugins/ to src/plugins), so the checkout test
+    # above misses it and the shipped tree would go unused (#2310).
+    shipped = os.path.join(asset_root(), "plugins")
+    if os.path.isdir(shipped):
+        return shipped
     return os.path.join(data_dir(), "plugins")
