@@ -15,6 +15,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -42,8 +43,8 @@ def unplayer(p):
 
 
 def drop_entry(name):
-    srv.SCORES.pop(name.lower(), None)
-    srv.name_owners.pop(name.lower(), None)
+    srv.SCORES.pop(srv.name_key(name), None)
+    srv.name_owners.pop(srv.name_key(name), None)
 
 
 async def test_json_hardening():
@@ -426,6 +427,116 @@ async def main():
             srv.ALLOW_LEGACY_TOKEN_CLAIM = old_claim
             srv.name_owners.pop("legacyowner", None)
             drop_entry("LegacyOwner")
+
+        # --- 7. names that render alike are one identity (#2343) -----------
+        # NFC/NFD, fullwidth/ASCII and sharp-s/SS pairs must land on one
+        # account instead of letting a lookalike register beside the owner.
+        for index, (first, second) in enumerate(
+            (
+                ("\u00e9clair", "e\u0301clair"),
+                ("\uff21lice", "Alice"),
+                ("Stra\u00dfe", "STRASSE"),
+            )
+        ):
+            drop_entry(first)
+            drop_entry(second)
+            owner = srv.Player(
+                ws=FakeWS(), id=92401 + 2 * index, name="", logged_in=False
+            )
+            INBOX.clear()
+            await srv.cmd_login(owner, {"name": first})
+            assert owner.logged_in, (first, texts())
+            canonical = owner.name
+            unplayer(owner)
+            srv.name_owners.pop(srv.name_key(first), None)
+            lookalike = srv.Player(
+                ws=FakeWS(), id=92402 + 2 * index, name="", logged_in=False
+            )
+            INBOX.clear()
+            await srv.cmd_login(lookalike, {"name": second})
+            assert lookalike.logged_in, (first, second, texts())
+            keys = [k for k in srv.SCORES if srv.name_key(k) == srv.name_key(first)]
+            assert len(keys) == 1, (first, second, keys)
+            assert lookalike.name == canonical, lookalike.name
+            unplayer(lookalike)
+            srv.name_owners.pop(srv.name_key(second), None)
+            drop_entry(first)
+            drop_entry(second)
+
+        # Guild names fold the same way, and the normalized spelling is what
+        # gets stored and echoed.
+        guild_name, guild_error = srv._guild_name_error("e\u0301clair Guild")
+        assert guild_error is None, guild_error
+        assert guild_name == "\u00e9clair Guild", guild_name
+        probe_guild = srv.new_guild_record(990001, "Stra\u00dfe Guild", "Founder")
+        srv.GUILDS[990001] = probe_guild
+        try:
+            assert probe_guild["name_key"] == srv.name_key("STRASSE GUILD")
+            assert srv._guild_for_name("STRASSE GUILD") is probe_guild
+        finally:
+            del srv.GUILDS[990001]
+
+        # The founder row must be keyed like every later member lookup, or
+        # the leader has no rank until a reload and leave orphans the row.
+        founder_guild = srv.new_guild_record(990002, "Fold Guild", "Stra\u00dfe")
+        assert (
+            founder_guild["members"][srv.name_key("Stra\u00dfe")]["rank"] == "leader"
+        ), founder_guild["members"]
+        assert srv._guild_allows(founder_guild, "STRASSE", "invite"), founder_guild
+
+        # A torn stored display name is not adopted at login.
+        torn = srv.get_score_entry("TornDisplay")
+        torn["display_name"] = "x" * (srv.MAX_NAME_LEN + 5)
+        torn_player = srv.Player(ws=FakeWS(), id=92420, name="", logged_in=False)
+        INBOX.clear()
+        await srv.cmd_login(torn_player, {"name": "TornDisplay"})
+        assert torn_player.logged_in, texts()
+        assert torn_player.name == "TornDisplay", torn_player.name
+        unplayer(torn_player)
+        srv.name_owners.pop(srv.name_key("TornDisplay"), None)
+        drop_entry("TornDisplay")
+
+        # The pending gate keys by the same fold: a lookalike spelling of the
+        # connection that holds an unconfirmed token must not slip past it.
+        pending_name = "Stra\u00dfe"
+        holder = srv.Player(ws=WriterWS(), id=92430, name="", logged_in=False)
+        holder.outbound_event = asyncio.Event()
+        srv.players[holder.id] = holder
+        try:
+            await srv.cmd_login(holder, {"name": pending_name})
+            srv.name_owners.pop(srv.name_key(pending_name), None)
+            lookalike = srv.Player(ws=WriterWS(), id=92431, name="", logged_in=False)
+            lookalike.outbound = None
+            await srv.cmd_login(lookalike, {"name": "STRASSE"})
+            assert not lookalike.logged_in, "lookalike spelling bypassed the gate"
+        finally:
+            unplayer(holder)
+            srv.name_owners.pop(srv.name_key(pending_name), None)
+            getattr(srv, "_pending_token_pids", {}).pop(
+                srv.name_key(pending_name), None
+            )
+            srv.SCORES.pop(srv.name_key(pending_name), None)
+
+        # A legacy scores file keyed by lower() re-folds on load. When two
+        # keys fold together the last entry in file order wins, like any
+        # duplicate key.
+        seeded = srv.get_score_entry("Stra\u00dfe")
+        try:
+            legacy_a = dict(seeded, level=3)
+            legacy_b = dict(seeded, level=7)
+            decoded, error = srv._decode_scores(
+                {
+                    "version": 1,
+                    "scores": {"stra\u00dfe": legacy_a, "strasse": legacy_b},
+                },
+                "scores.json",
+                os.path.join(tempfile.gettempdir(), "scores.json"),
+            )
+            assert error is None, error
+            assert list(decoded) == ["strasse"], decoded
+            assert decoded["strasse"]["level"] == 7, decoded
+        finally:
+            srv.SCORES.pop("strasse", None)
 
         await test_non_string_args()
         await test_json_hardening()
