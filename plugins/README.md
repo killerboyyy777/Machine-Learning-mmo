@@ -37,13 +37,13 @@ On startup each file is imported once in a child process first. The survivors ar
 
 - The name is a non-empty string of lowercase letters, digits, `-`, or `_`, and is not the reserved `base`. Duplicates are refused at import time.
 - `agent_type` is one of `linear`, `scripted`, `torch`, or `custom`. Per-type status and PBT read that label, so an invented family lands in a bucket nothing else shares.
-- `api_version` is the plugin API version this build implements (`PLUGIN_API_VERSION`, currently 1). A newer major is refused with a message naming the supported version. A plugin that declares no version is admitted as v1 with a warning; that grace is removed in 2.0.0.
+- `api_version` is the plugin API version this build implements (`PLUGIN_API_VERSION`, currently 1). A newer major is refused with a message naming the supported version, including one a subclass inherits from a non-base parent. A plugin that declares no version is admitted as v1 with a warning; that grace is removed in 2.0.0.
 - `config_schema()` returns a dict of `{name: {"type": ...}}` entries.
 - The plugin can be built from its own defaults.
 
 The v1 plugin surface is the members of `AgentPlugin` documented here: `config_schema`, `act` or `select`, the reserved `goal_dim`, and the optional `on_episode_end`, `reward`, `learn`, `save` and `load` hooks. Changing one of their signatures or return contracts is a v2 change.
 
-A file that crashes or hangs on import is caught by the child probe and named as rejected. A broken drop-in costs its own slot, not the whole run.
+A file that crashes or hangs on import is caught by the child probe and named as rejected. The probe must finish the import and print its completion marker, so a drop-in that exits the interpreter at import is rejected too. The real import, `config_schema()` and default construction after the probe are bounded, so a plugin that blocks in one of them is rejected instead of hanging admission. A broken drop-in costs its own slot, not the whole run.
 
 ## What this does not do yet
 

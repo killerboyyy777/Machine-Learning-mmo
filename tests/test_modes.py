@@ -337,6 +337,56 @@ for bad in (True, 1.5, "1", 0, -1, MODE_API_VERSION + 1):
         lambda entry=BadVersion1487: check_version(entry),
         f"mode version {bad!r} accepted",
     )
+
+
+class FutureParent2355(BaseMode):
+    name = "future_parent_2355"
+    version = MODE_API_VERSION + 1
+
+
+class FutureChild2355(FutureParent2355):
+    name = "future_child_2355"
+
+
+# #2355: a subclass must not launder an unsupported parent version as v1.
+assert "version" not in FutureChild2355.__dict__
+rejects(
+    ValueError,
+    lambda: check_version(FutureChild2355),
+    "mode inheriting version 2 admitted as v1",
+)
+
+
+class CurrentParent2355(BaseMode):
+    name = "current_parent_2355"
+    version = MODE_API_VERSION
+
+
+class CurrentChild2355(CurrentParent2355):
+    name = "current_child_2355"
+
+
+# A parent that declares the supported version keeps the grace cycle.
+assert "version" not in CurrentChild2355.__dict__
+assert check_version(CurrentChild2355) == MODE_API_VERSION
+
+
+class FloatParent2355(BaseMode):
+    name = "float_parent_2355"
+    version = float(MODE_API_VERSION)
+
+
+class FloatChild2355(FloatParent2355):
+    name = "float_child_2355"
+
+
+# 1.0 == 1, but a float is not a valid declaration and must not be
+# laundered into the grace cycle.
+rejects(
+    ValueError,
+    lambda: check_version(FloatChild2355),
+    "mode inheriting float version admitted",
+)
 print("MODE_VERSION_GATE_OK")
 
 print("ALL_MODES_OK")
