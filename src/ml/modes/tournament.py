@@ -121,9 +121,10 @@ def _read_state_file(path):
             return json.load(handle), None
     except FileNotFoundError:
         return None, None
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
-        # json.load overflows the stack on deeply nested input, and the server
-        # reads this file on every snapshot: a crash here would freeze the
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:
+        # A huge integer raises plain ValueError, not JSONDecodeError, and
+        # json.load overflows the stack on deeply nested input. The server
+        # reads this file on every snapshot, so a crash here would freeze the
         # whole dashboard, not just the arena panel.
         return None, e
 
@@ -276,10 +277,12 @@ def save_state(state, path=None):
     except (
         FileNotFoundError,
         OSError,
-        json.JSONDecodeError,
+        ValueError,
         UnicodeDecodeError,
         RecursionError,
     ):
+        # A huge integer literal raises plain ValueError, not JSONDecodeError,
+        # so the corrupt primary is skipped instead of stopping the save.
         existing = None
     if isinstance(existing, dict):
         version = _future_version(existing)
