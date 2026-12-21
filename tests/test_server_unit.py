@@ -3936,6 +3936,13 @@ async def main():
     srv.room_items["town_square"].remove("healing_herb")
     await srv.cmd_gm_slay(p_gm, {"target": "unit test"})
     assert inbox[-1]["type"] == "error"  # already dead
+    # A GM boss has respawn_seconds 0: the slay must drop the row instead of
+    # leaving a dead entry that never respawns (#2318).
+    srv.tax_treasury = 1000.0
+    await srv.cmd_gm_boss(p_gm, {"room": "graveyard", "strength": 1})
+    boss_id = [nid for nid in srv.npcs if str(nid).startswith("boss_")][-1]
+    await srv.cmd_gm_slay(p_gm, {"target": boss_id})
+    assert boss_id not in srv.npcs, boss_id
     del srv.npcs[dummy_id]
     print("GM_SLAY_OK")
 
