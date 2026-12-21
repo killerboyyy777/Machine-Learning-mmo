@@ -21645,6 +21645,21 @@ def _train_start(body):
     if error:
         return 400, {"ok": False, "error": error}
 
+    # The dashboard defaults live under DATA_DIR/torch_agents, and a fresh
+    # data dir has no such folder: the trainer's first save would die with
+    # "Parent directory ... does not exist" (#2406).
+    for key in ("weights", "best_weights"):
+        parent = os.path.dirname(values[key])
+        if not parent:
+            continue
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            return 500, {
+                "ok": False,
+                "error": f"could not create checkpoint directory ({exc})",
+            }
+
     argv = launcher.build_argv(values, package_root, _train_ws_url())
     script = argv[0]
     if not os.path.exists(script):
