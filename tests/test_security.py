@@ -476,6 +476,26 @@ async def main():
         finally:
             del srv.GUILDS[990001]
 
+        # The founder row must be keyed like every later member lookup, or
+        # the leader has no rank until a reload and leave orphans the row.
+        founder_guild = srv.new_guild_record(990002, "Fold Guild", "Stra\u00dfe")
+        assert (
+            founder_guild["members"][srv.name_key("Stra\u00dfe")]["rank"] == "leader"
+        ), founder_guild["members"]
+        assert srv._guild_allows(founder_guild, "STRASSE", "invite"), founder_guild
+
+        # A torn stored display name is not adopted at login.
+        torn = srv.get_score_entry("TornDisplay")
+        torn["display_name"] = "x" * (srv.MAX_NAME_LEN + 5)
+        torn_player = srv.Player(ws=FakeWS(), id=92420, name="", logged_in=False)
+        INBOX.clear()
+        await srv.cmd_login(torn_player, {"name": "TornDisplay"})
+        assert torn_player.logged_in, texts()
+        assert torn_player.name == "TornDisplay", torn_player.name
+        unplayer(torn_player)
+        srv.name_owners.pop(srv.name_key("TornDisplay"), None)
+        drop_entry("TornDisplay")
+
         # A legacy scores file keyed by lower() re-folds on load. When two
         # keys fold together the last entry in file order wins, like any
         # duplicate key.

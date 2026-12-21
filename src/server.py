@@ -3905,7 +3905,7 @@ def new_guild_record(guild_id, name, founder, created_ts=None):
         "name_key": name_key(name),
         "founder": founder,
         "created_ts": ts,
-        "members": {founder.lower(): {"rank": "leader", "joined_ts": ts}},
+        "members": {name_key(founder): {"rank": "leader", "joined_ts": ts}},
         "vault_gold": 0,
         "vault_items": [],
         "vault_gathered": {},
@@ -9824,7 +9824,15 @@ async def cmd_login(player, msg):
     # One account, one spelling: every session uses the stored display name,
     # so the lower()-keyed maps downstream (guild members, parties, market,
     # companions, online sets) cannot split on a lookalike login (#2343).
-    name = str(entry.get("display_name") or name)
+    # A stored name is persisted input, so it must pass the same bound as a
+    # typed one; a torn value falls back to what the client sent.
+    shown = entry.get("display_name")
+    if (
+        isinstance(shown, str)
+        and 0 < len(shown) <= MAX_NAME_LEN
+        and shown.isprintable()
+    ):
+        name = shown
     issued_token = None
     if stored and token_ok:
         _token_pending_clear(name.lower())
