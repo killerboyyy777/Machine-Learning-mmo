@@ -456,7 +456,8 @@ with tempfile.TemporaryDirectory() as tmp:
             argv = spawned[0].argv
             assert argv[-1] == "freshdropin1088", argv
             # soak.py defaults --min-agents to 40 and refuses min > agents, so
-            # the dashboard must pass a value the parser accepts (#2314).
+            # the dashboard must pass a value the parser accepts (#2314)
+            # without switching the liveness gate off (#2357).
             from ml.conductor import soak
 
             assert "--min-agents" in argv, argv
@@ -464,9 +465,11 @@ with tempfile.TemporaryDirectory() as tmp:
             sys.argv = ["soak.py", *argv[2:]]
             try:
                 with mock.patch.object(soak, "seed_everything"):
-                    assert soak.parse_args().min_agents == 0
+                    parsed = soak.parse_args()
             finally:
                 sys.argv = old_argv
+            assert parsed.min_agents == min(40, parsed.agents), parsed.min_agents
+            assert parsed.min_agents > 0, "the liveness gate is vacuous"
         finally:
             server.subprocess.Popen = real_popen
             server._agent_proc, server._agent_meta = saved_proc, saved_meta
