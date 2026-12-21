@@ -325,8 +325,8 @@ def test_worker_owns_dqn_child():
     print("WORKER_CHILD_OK")
 
 
-def test_log_root_is_stable_across_runs():
-    """#1622: a run reuses one wiped log root instead of leaking a temp dir."""
+def test_log_root_is_per_run_under_a_stable_parent():
+    """#1622/#2331: runs share one parent but never one directory."""
 
     def on_sleep(created, seconds):
         for _name, proc, done, _log in created:
@@ -344,10 +344,12 @@ def test_log_root_is_stable_across_runs():
 
     first = log_root(_run_loop(1, on_sleep)[3])
     second = log_root(_run_loop(1, on_sleep)[3])
-    assert first == second, (first, second)
-    assert os.path.dirname(first) == tempfile.gettempdir(), first
-    assert os.path.isdir(first), first
-    print("STABLE_LOG_ROOT_OK")
+    assert first != second, (first, second)
+    parent = os.path.join(tempfile.gettempdir(), "textmmo_torch_batch")
+    assert os.path.dirname(first) == parent, first
+    assert os.path.dirname(second) == parent, second
+    assert not os.path.exists(first), "a clean run left its log dir behind"
+    print("PER_RUN_LOG_ROOT_OK")
 
 
 def _wait_for_pid(path, timeout=5.0):
@@ -433,6 +435,6 @@ if __name__ == "__main__":
     test_each_batch_worker_gets_its_own_checkpoints()
     test_dqn_child_receives_checkpoint_flags()
     test_worker_owns_dqn_child()
-    test_log_root_is_stable_across_runs()
+    test_log_root_is_per_run_under_a_stable_parent()
     test_kill_process_tree_reaps_descendant()
     print("ALL_TORCH_BATCH_LOOP_OK")

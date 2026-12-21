@@ -654,6 +654,38 @@ def test_a_raising_policy_is_retired_after_the_fault_limit():
     print("POLICY_FAULT_LIMIT_OK")
 
 
+def test_a_non_int_action_is_a_policy_fault():
+    """A policy returning a non-int must count faults like a raise (#2417)."""
+
+    def bad_action(obs, agent_id):
+        return "not-an-int"
+
+    async def wait_for_death(sup, name):
+        for _ in range(100):
+            if name not in sup._tasks:
+                return True
+            await asyncio.sleep(0.02)
+        return False
+
+    async def main():
+        registry = FakeRegistry()
+        metrics = FakeMetrics()
+        sup = Supervisor(registry, max_concurrent=2, metrics=metrics)
+        started = 0
+        for i in range(POLICY_FAULT_LIMIT):
+            name = f"bad-{i}"
+            started += await sup.start_agent(name, lambda aid: FakeEnv(), bad_action)
+            assert await wait_for_death(sup, name)
+        return started, sup.policy_disabled(bad_action), metrics
+
+    started, disabled, metrics = asyncio.run(main())
+    assert started == POLICY_FAULT_LIMIT, started
+    assert disabled is not None and "not an int" in disabled, disabled
+    assert [e for e, _ in metrics.events if e == "plugin_disabled"], metrics.events
+    assert len(metrics.deaths) == POLICY_FAULT_LIMIT, metrics.deaths
+    print("POLICY_NON_INT_ACTION_OK")
+
+
 def test_aclose_retires_plugin_state_for_its_env():
     """A shared plugin learns about a retired env even when close is bare."""
 
@@ -872,4 +904,5 @@ def test_restart_refuses_a_retired_fault_policy():
 
 
 test_restart_refuses_a_retired_fault_policy()
+test_a_non_int_action_is_a_policy_fault()
 print("ALL_POLICY_BUDGET_OK")

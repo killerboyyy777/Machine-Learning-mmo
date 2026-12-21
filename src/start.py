@@ -35,6 +35,9 @@ HTTP_PORT = 8766
 GM_PORT = 8767
 DEFAULT_URL = "ws://localhost:8765"
 _TORCH_BATCH_POLL_SECONDS = 5.0
+# An abandoned batch-loop directory is pruned after this age. A live loop
+# keeps writing to its directory, so its mtime stays fresh (#2331).
+_TORCH_BATCH_STALE_SECONDS = 24 * 3600
 
 SERVICES = (
     ("game server", "--port"),
@@ -190,7 +193,9 @@ def run_child(script, args, env_extra=None, banner_lines=(), cwd=None):
     except KeyboardInterrupt:
         print()
         stop(proc)
-        return 0
+        # None marks an interruption, so a caller that restarts on a clean
+        # exit (the bot farm) can tell the two apart (#2341).
+        return None
     print()
     print(f"exited with code {code}.")
     return code or 0
@@ -343,6 +348,9 @@ def cmd_botfarm(args):
     base = ["--url", args.url] + args.extra
     while True:
         code = run_child(os.path.join(HERE, "ml", "ml_botfarm.py"), base)
+        if code is None:
+            print("Bot farm stopped.")
+            return 0
         if code != 0:
             print("Bot farm stopped.")
             return code
@@ -592,11 +600,25 @@ def _torch_done_code(path):
 def cmd_torch_batch_loop(args):
     steps = args.steps if args.steps >= 1 else 2000
     rounds = max(args.rounds, 0)
-    # One stable root, wiped per run: mkdtemp left a directory behind after
-    # every run, including a clean one (#1622).
-    run_dir = os.path.join(tempfile.gettempdir(), "textmmo_torch_batch")
-    shutil.rmtree(run_dir, ignore_errors=True)
-    os.makedirs(run_dir, exist_ok=True)
+    # One stable root, one subdirectory per loop: a fixed run dir let a second
+    # concurrent loop wipe the first loop's live logs and done markers
+    # (#2331). A live run keeps touching its directory, so only an abandoned
+    # one older than a day is pruned, and only one per new run.
+    root_dir = os.path.join(tempfile.gettempdir(), "textmmo_torch_batch")
+    os.makedirs(root_dir, exist_ok=True)
+    now = time.time()
+    stale = []
+    for name in os.listdir(root_dir):
+        path = os.path.join(root_dir, name)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if now - mtime >= _TORCH_BATCH_STALE_SECONDS:
+            stale.append((mtime, path))
+    if stale:
+        shutil.rmtree(min(stale)[1], ignore_errors=True)
+    run_dir = tempfile.mkdtemp(prefix="run_", dir=root_dir)
     print("=" * 60)
     print(" Torch Agent Batch Loop")
     print("=" * 60)
@@ -612,6 +634,7 @@ def cmd_torch_batch_loop(args):
     print("=" * 60)
     print()
     procs = []
+    failed = False
     try:
         rnd = 0
         while rounds <= 0 or rnd < rounds:
@@ -664,6 +687,7 @@ def cmd_torch_batch_loop(args):
                         break
                 if failure is not None:
                     rec, why = failure
+                    failed = True
                     print(
                         f"Batch {rnd} failed: worker {rec['name']} {why}; "
                         f"log: {rec['log']}",
@@ -679,6 +703,10 @@ def cmd_torch_batch_loop(args):
     finally:
         for rec in procs:
             _kill_process_tree(rec["proc"], rec["done"] + ".pid")
+        # A failed batch keeps its logs for the message above; the next run
+        # prunes that directory as its stale sibling.
+        if not failed:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def parse_args(argv=None):

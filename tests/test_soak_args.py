@@ -348,6 +348,48 @@ def test_resumed_soak_reports_only_its_own_episodes():
     print("SOAK_RESUME_ATTRIBUTION_OK")
 
 
+def test_status_log_write_failure_keeps_running():
+    """#2330: an unwritable status log must not end the soak or skip its report."""
+
+    class _Cond:
+        def __init__(self):
+            self.calls = 0
+
+        def status(self):
+            self.calls += 1
+            return {
+                "running": self.calls <= 2,
+                "uptime": 0.0,
+                "registry": {"alive": 0, "total": 0, "agents": []},
+                "supervisor": {"running": 0},
+                "mixer": {},
+            }
+
+        def resume_baseline(self):
+            return {}
+
+    class _Run:
+        def __init__(self):
+            self.calls = 0
+
+        def record(self, **metrics):
+            self.calls += 1
+            raise OSError("disk full")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "missing", "status.jsonl")
+        run = _Run()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            asyncio.run(soak.status_logger(_Cond(), path, 0.01, run=run))
+        assert run.calls == 2, run.calls  # periodic and final, both survived
+        assert not os.path.exists(path)
+        message = out.getvalue().strip()
+        assert "status log" in message and "unwritable" in message, message
+        assert len(message.splitlines()) == 1, message
+    print("STATUS_LOG_FAILURE_OK")
+
+
 def test_attribution_keeps_a_negative_delta():
     """A run that lost reward reports the loss instead of zero (#1948)."""
     st = {
@@ -463,6 +505,7 @@ if __name__ == "__main__":
     test_gate_reads_the_report_evidence()
     test_refused_port_exits_nonzero()
     test_resumed_soak_reports_only_its_own_episodes()
+    test_status_log_write_failure_keeps_running()
     test_attribution_keeps_a_negative_delta()
     test_attribution_resets_a_re_registered_row()
     test_attribution_resets_a_reused_id_after_it_passes_the_old_count()

@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from contextlib import nullcontext, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -143,6 +144,51 @@ def test_interrupt_saves_weights_and_exits_nonzero():
         assert "Farm summary" in out, out[-500:]
         assert os.path.isfile(os.path.join(tmp, "weights.json"))
     print("BOTFARM_INTERRUPT_SAVES_OK")
+
+
+def test_start_wrapper_stops_after_interrupt():
+    """#2341: one Ctrl+C during the child run must not restart the farm."""
+    sys.path.insert(0, ROOT)
+    import start
+
+    class InterruptProc:
+        def __init__(self):
+            self.waits = 0
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.waits == 1:
+                raise KeyboardInterrupt
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    old_popen = start.subprocess.Popen
+    start.subprocess.Popen = lambda *a, **k: InterruptProc()
+    try:
+        assert start.run_child("probe.py", []) is None
+    finally:
+        start.subprocess.Popen = old_popen
+
+    calls = []
+    old_run = start.run_child
+    start.run_child = lambda *a, **k: calls.append(1) or None
+    try:
+        with redirect_stdout(io.StringIO()) as out:
+            code = start.cmd_botfarm(SimpleNamespace(url="ws://127.0.0.1:1", extra=[]))
+    finally:
+        start.run_child = old_run
+    assert code == 0, code
+    assert len(calls) == 1, calls
+    assert "Restarting" not in out.getvalue(), out.getvalue()
+    print("BOTFARM_CTRL_C_OK")
 
 
 def test_evaluator_crash_exits_nonzero():
