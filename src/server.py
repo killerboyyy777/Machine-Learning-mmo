@@ -21371,6 +21371,10 @@ def _agents_start(body):
         _train_ws_url(),
         "--agents",
         str(agents),
+        # soak.py defaults this to 40 and refuses min > agents, so every
+        # dashboard run below 41 used to exit 2 before starting (#2314).
+        "--min-agents",
+        "0",
         "--duration",
         str(duration),
         "--base-dir",

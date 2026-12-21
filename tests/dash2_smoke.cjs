@@ -373,6 +373,14 @@ for (const [id, want] of [["mt-tax", "10%"], ["mt-taxmin", "1g"],
     failed++; console.error(`FAIL market terms ${id}=${els[id]._text} want ${want}`);
   }
 }
+// A TTL that is not a whole number of hours picks a readable unit instead of
+// printing a raw fraction (#2313).
+for (const [ttl, want] of [[45, "45s"], [300, "5m"], [5400, "1.5h"]]) {
+  vm.runInContext("renderMarketTerms", sandbox)({ rules: { order_ttl_s: ttl } });
+  if (els["mt-ttl"]._text !== want) {
+    failed++; console.error(`FAIL ttl ${ttl}=${els["mt-ttl"]._text} want ${want}`);
+  }
+}
 // A market block from an older server has no rules: the panel shows dashes,
 // never undefined or a throw.
 vm.runInContext("renderMarketTerms", sandbox)({});

@@ -28,8 +28,11 @@ empty_dir = empty_tmp.name
 plugin_inventory.reset_cache()
 data = plugin_inventory.inventory(empty_dir)
 by_name = {row["name"]: row for row in data["plugins"]}
-assert data["plugin_dir"] == os.path.abspath(empty_dir)
+# The API is read by off-box LAN viewers, so it names the folder and never
+# carries the absolute path (#2311).
+assert data["plugin_dir"] == os.path.basename(os.path.normpath(empty_dir))
 assert data["plugin_dir_present"] is True
+assert os.path.abspath(empty_dir) not in json.dumps(data)
 assert {"linear", "torch", "gather", "arena"} <= set(by_name), "built-ins missing"
 assert by_name["linear"]["source"] == "built-in"
 assert by_name["linear"]["agent_type"] == "linear"
@@ -320,7 +323,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 {"plugin": "freshdropin1088", "agents": 1, "duration": 2}
             )
             assert status == 200 and payload["ok"] is True, (status, payload)
-            assert spawned and spawned[0].argv[-1] == "freshdropin1088", spawned
+            argv = spawned[0].argv
+            assert argv[-1] == "freshdropin1088", argv
+            # soak.py defaults --min-agents to 40 and refuses min > agents, so
+            # the dashboard must pass a value the parser accepts (#2314).
+            from ml.conductor import soak
+
+            assert "--min-agents" in argv, argv
+            old_argv = sys.argv
+            sys.argv = ["soak.py", *argv[2:]]
+            try:
+                with mock.patch.object(soak, "seed_everything"):
+                    assert soak.parse_args().min_agents == 0
+            finally:
+                sys.argv = old_argv
         finally:
             server.subprocess.Popen = real_popen
             server._agent_proc, server._agent_meta = saved_proc, saved_meta

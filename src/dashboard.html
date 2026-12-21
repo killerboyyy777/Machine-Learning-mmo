@@ -1786,6 +1786,16 @@ function median(xs) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
+// One readable unit and at most one decimal: a 300s TTL is "5m", not
+// "0.08333333333333333h" (#2313).
+function ttlLabel(seconds) {
+  if (typeof seconds !== "number" || !isFinite(seconds) || seconds < 0) return "-";
+  const scaled = (v, unit) => (Math.round(v * 10) / 10) + unit;
+  if (seconds < 60) return Math.round(seconds) + "s";
+  if (seconds < 3600) return scaled(seconds / 60, "m");
+  return scaled(seconds / 3600, "h");
+}
+
 // Read-only market terms (#2293): the charges a sale pays, from the same
 // snapshot fields the handlers report. No controls, no writes.
 function renderMarketTerms(market) {
@@ -1801,7 +1811,7 @@ function renderMarketTerms(market) {
   $("mt-bids").textContent = (m.bids || []).length;
   $("mt-fills").textContent = (m.history || []).length;
   const r = m.rules || {};
-  $("mt-ttl").textContent = r.order_ttl_s == null ? "-" : (r.order_ttl_s / 3600) + "h";
+  $("mt-ttl").textContent = ttlLabel(r.order_ttl_s);
   $("mt-slots").textContent = r.slots_base ?? "-";
   $("mt-slotprice").textContent = r.slot_price_base == null ? "-" : r.slot_price_base + "g";
   $("mt-slotsmax").textContent = r.slots_max ?? "-";
