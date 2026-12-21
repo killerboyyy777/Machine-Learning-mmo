@@ -151,6 +151,28 @@ with tempfile.TemporaryDirectory() as tmp:
         assert salvaged["other"]["gold_bank"] == 7, salvaged
         print("TORN_ENTRY_WITHOUT_BACKUP_SALVAGES_OK")
 
+        # A backup whose version marker is not an exact integer is not a retry
+        # target: open() rejects it, so promising it would end with an empty
+        # table and the next save overwriting both copies (#2332, #2340).
+        for name in os.listdir(os.path.dirname(db)):
+            if name.startswith(os.path.basename(db) + "."):
+                os.remove(os.path.join(os.path.dirname(db), name))
+        with open(db, "w") as f:
+            json.dump(
+                {
+                    "version": srv.SCORES_VERSION,
+                    "scores": {"keeper": {"gold_bank": 500, "item_bank": None}},
+                },
+                f,
+            )
+        with open(db + ".1", "w") as f:
+            json.dump({"version": True, "scores": {"stale": {"gold_bank": 1}}}, f)
+        loaded = srv.load_scores()
+        assert loaded["keeper"]["gold_bank"] == 500, loaded
+        assert "stale" not in loaded, loaded
+        assert srv.SCORES_FILE_BLOCKED is False, srv.SCORES_FILE_BLOCKED
+        print("BOOL_VERSION_BACKUP_NOT_RETRIED_OK")
+
         # A torn backup generation keeps retrying while a later one parses:
         # .2 is loaded instead of dropping .1's fields (#2146).
         for name in os.listdir(os.path.dirname(db)):

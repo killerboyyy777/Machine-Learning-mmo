@@ -529,6 +529,11 @@ class Store:
                     adapter.recovered.set(True)
             decoded = adapter.decode(data, candidate, path)
             if decoded is RETRY:
+                if index == 0:
+                    # The primary parsed but its rows are torn. Without a
+                    # backup this is the same as an unreadable primary: the
+                    # fallback must not save an empty state over it.
+                    primary_failed = True
                 continue
             state, recovery = decoded
             if recovery is not None:
@@ -555,10 +560,14 @@ class Store:
                 and os.path.abspath(path) != os.path.abspath(adapter.path())
             ):
                 self._set_blocked(True)
+            outcome = (
+                "saving is blocked until it is repaired"
+                if self._blocked_flag()
+                else "a save will replace it"
+            )
             print(
-                f"Warning: {os.path.basename(path)} could not be loaded and no "
-                "backup generation held state; saving is blocked until it is "
-                "repaired"
+                f"Warning: {os.path.basename(path)} loaded no usable state and "
+                f"no backup generation did; {outcome}"
             )
         return Opened(adapter.empty(), blocked=self._blocked_flag(), path=None)
 

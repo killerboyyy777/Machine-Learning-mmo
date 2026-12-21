@@ -318,6 +318,21 @@ def test_quiet_store_warns_on_corrupt_primary():
     print("QUIET_STORE_WARNS_OK")
 
 
+def test_retry_primary_blocks_without_backup():
+    # A parsed primary whose rows are torn is not a usable load: without a
+    # backup the empty fallback must not be saved over it.
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 1, "rows": 5})
+        opened = store.open()
+        assert opened.state == {"rows": []}, opened
+        assert opened.blocked is True
+        assert store.save() is False
+        assert _read(demo.path) == {"version": 1, "rows": 5}
+    print("RETRY_PRIMARY_BLOCKS_OK")
+
+
 def test_shape_falls_back_to_backup():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
@@ -668,6 +683,7 @@ if __name__ == "__main__":
     test_newer_version_blocks_before_reading_backup()
     test_unreadable_primary_blocks_saves()
     test_quiet_store_warns_on_corrupt_primary()
+    test_retry_primary_blocks_without_backup()
     test_shape_falls_back_to_backup()
     test_blocked_file()
     test_dirty_batching()
