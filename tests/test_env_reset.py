@@ -248,6 +248,80 @@ def _zero_delay_attributes_replies():
 _zero_delay_attributes_replies()
 print("ZERO_DELAY_ATTRIBUTION_OK")
 
+
+def _zero_delay_survives_a_lost_reply():
+    """#2387: a reply lost with the socket does not stall the next connection."""
+    import json as _json
+
+    import websockets
+
+    market = {"type": "market", "orders": [], "bids": []}
+    stats = {
+        "type": "stats",
+        "gold": 0,
+        "hp": 10,
+        "max_hp": 10,
+        "level": 1,
+        "xp": 0,
+        "xp_to_next": 10,
+        "score": 0,
+        "inv": [],
+    }
+    state = {"market_lists": 0}
+
+    async def handler(ws):
+        async for raw in ws:
+            cmd = _json.loads(raw)["cmd"]
+            if cmd == "login":
+                await ws.send(_json.dumps({"type": "welcome", "protocol_version": 2}))
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "room",
+                            "id": "town_square",
+                            "exits": {},
+                            "npcs": [],
+                            "items": [],
+                            "players": [],
+                        }
+                    )
+                )
+            elif cmd == "stats":
+                await ws.send(_json.dumps(stats))
+            elif cmd == "market_list":
+                state["market_lists"] += 1
+                if state["market_lists"] == 2:
+                    # The step barrier's reply dies with the connection.
+                    await ws.close()
+                    return
+                await ws.send(_json.dumps(market))
+
+    async def run():
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            env = TextMMOEnv(
+                "LostReply",
+                url=f"ws://127.0.0.1:{port}",
+                step_delay=0,
+                connect_timeout=0.5,
+            )
+            try:
+                await env.reset()
+                await env.step(ACTIONS.index("look"))
+                await env.reset()
+                started = time.monotonic()
+                await env.step(ACTIONS.index("look"))
+                return time.monotonic() - started
+            finally:
+                await env.close()
+
+    elapsed = asyncio.run(run())
+    assert elapsed < 0.4, elapsed
+
+
+_zero_delay_survives_a_lost_reply()
+print("ZERO_DELAY_RECONNECT_OK")
+
 # #1775: deaths_total is per episode ("0/0 means episode start").
 _death_env = TextMMOEnv("DeathCarry")
 _death_env._apply_event({"type": "death", "gold_lost": 5, "gold_dropped": 3})

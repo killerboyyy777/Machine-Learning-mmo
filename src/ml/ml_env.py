@@ -2027,14 +2027,20 @@ class TextMMOEnv:
         """Wait for event or for the socket reader to end, at most timeout."""
         waiter = asyncio.ensure_future(event.wait())
         tasks = {waiter}
-        if self._reader_task is not None:
-            tasks.add(self._reader_task)
+        reader = self._reader_task
+        if reader is not None and not reader.done():
+            tasks.add(reader)
         try:
             await asyncio.wait(
                 tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
             )
         finally:
             waiter.cancel()
+
+    def _reader_ended(self):
+        return self._socket_closed or (
+            self._reader_task is not None and self._reader_task.done()
+        )
 
     async def _settle_zero_delay(self):
         """Wait for the server to answer this step when step_delay is 0 (#2387).
@@ -2049,11 +2055,11 @@ class TextMMOEnv:
         target = self._market_requests + 1
         deadline = asyncio.get_running_loop().time() + self.connect_timeout
         try:
-            await self._send("market_list")
-        except CONNECTION_ERRORS:
-            return
-        try:
-            while self._market_replies < target and not self._socket_closed:
+            try:
+                await self._send("market_list")
+            except CONNECTION_ERRORS:
+                return
+            while self._market_replies < target and not self._reader_ended():
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     return
@@ -2177,6 +2183,12 @@ class TextMMOEnv:
             )
 
         self._socket_closed = False
+        # A fresh connection starts with fresh barrier ordinals: a reply lost
+        # with the old socket would otherwise leave every later zero-delay
+        # step waiting for an ordinal that can never arrive (#2387 review).
+        self._market_requests = 0
+        self._market_replies = 0
+        self._settle_waiter = None
         self._reader_task = asyncio.create_task(self._reader())
         await record_ws_rtt(self.telemetry, self.ws, agent_id=self.name)
         if not self._auth_token:
