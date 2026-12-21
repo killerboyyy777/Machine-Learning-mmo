@@ -7,8 +7,10 @@ main() uses, with the constants lowered so the test lasts a second.
 
 import asyncio
 import base64
+import json
 import os
 import sys
+from collections import deque
 
 import websockets
 
@@ -59,7 +61,49 @@ async def _silent_client(port):
     return reader, writer
 
 
+async def _outbound_bounds():
+    """#2342: oversized command names and the outbound byte cap."""
+
+    class Recorder:
+        remote_address = ("127.0.0.1", 1)
+
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, payload):
+            self.sent.append(payload)
+
+    ws = Recorder()
+    player = srv.Player(ws=ws, id=990001, name="", logged_in=False)
+    player.outbound = None
+    player.logged_in = True
+    player.name = "BoundsProbe"
+    port = srv.GamePort(player)
+    await port.receive(json.dumps({"cmd": "x" * 900000}))
+    text = json.loads(ws.sent[-1])["text"]
+    assert text == "command name too long", text
+    assert len(text) < 100, len(text)
+
+    # A direct dispatch still truncates instead of echoing the whole value.
+    await port.dispatch("q" * 200, {"cmd": "q" * 200})
+    echoed = json.loads(ws.sent[-1])["text"]
+    assert echoed.startswith("Unknown command '"), echoed
+    assert len(echoed) <= srv.MAX_CMD_LEN + 25, len(echoed)
+
+    # The entry cap alone held 64 large frames; bytes are bounded too.
+    player.outbound = deque(maxlen=srv.OUTBOUND_QUEUE_MAX)
+    player.outbound_event = asyncio.Event()
+    player.outbound_bytes = 0
+    for _ in range(50):
+        await srv.send(player, "z" * 100000)
+    assert len(player.outbound) <= srv.OUTBOUND_QUEUE_MAX
+    assert sum(len(m) for m in player.outbound) <= srv.OUTBOUND_BYTES_MAX
+    assert player.outbound_bytes == sum(len(m) for m in player.outbound)
+    print("OUTBOUND_BOUNDS_OK")
+
+
 async def main():
+    await _outbound_bounds()
     with open(os.path.join(BASE, "src", "server.py"), encoding="utf-8") as fh:
         assert "handle_connection, HOST, PORT, **ws_serve_options()" in fh.read()
     saved = (srv.WS_PING_INTERVAL, srv.WS_PING_TIMEOUT, srv.WS_OPEN_TIMEOUT)
