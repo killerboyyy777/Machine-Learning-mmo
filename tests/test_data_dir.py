@@ -269,6 +269,65 @@ def test_plugin_dir_ignores_an_enclosing_checkout():
     print("NESTED_WHEEL_PLUGIN_DIR_OK")
 
 
+def _temp_outside_checkout():
+    """A temp dir with no checkout above it, so repo_root() sees the copy."""
+    base = Path(tempfile.gettempdir()).resolve()
+    checkout = ROOT.resolve().parent
+    if base.is_relative_to(checkout):
+        base = checkout.parent
+    return tempfile.TemporaryDirectory(dir=base)
+
+
+def _plugin_dir_in(cwd, pythonpath, **extra):
+    env = dict(os.environ)
+    env.pop("TEXTMMO_PLUGIN_DIR", None)
+    env["PYTHONPATH"] = str(pythonpath) + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(extra)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from ml.root_paths import plugin_dir; print(plugin_dir())",
+        ],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return proc.stdout.strip()
+
+
+def test_plugin_dir_override_names_the_image_tree():
+    # #2310: the image ships plugins beside the code and names that tree
+    # instead of relying on a guess from the file layout.
+    with _temp_outside_checkout() as tmp:
+        app = os.path.join(tmp, "app")
+        src = os.path.join(app, "src")
+        shutil.copytree(ROOT, src, ignore=shutil.ignore_patterns("__pycache__"))
+        shipped = os.path.join(src, "plugins")
+        os.makedirs(shipped)
+        data = os.path.join(app, "data")
+        got = _plugin_dir_in(
+            app, src, TEXTMMO_DATA_DIR=data, TEXTMMO_PLUGIN_DIR=shipped
+        )
+        assert got == shipped, got
+    print("IMAGE_PLUGIN_DIR_OK")
+
+
+def test_plugin_dir_ignores_installed_plugins_package():
+    # #2106/#2326: a real wheel has ml/ and plugins/ side by side in
+    # site-packages. That read-only copy must not win over the data dir.
+    with _temp_outside_checkout() as tmp:
+        site = os.path.join(tmp, "site-packages")
+        shutil.copytree(ROOT, site, ignore=shutil.ignore_patterns("__pycache__"))
+        os.makedirs(os.path.join(site, "plugins"))
+        data = os.path.join(tmp, "data")
+        got = _plugin_dir_in(tmp, site, TEXTMMO_DATA_DIR=data)
+        assert got == os.path.join(data, "plugins"), got
+    print("WHEEL_PLUGIN_DIR_OK")
+
+
 def test_frozen_config_lives_in_data_dir():
     with tempfile.TemporaryDirectory() as data:
         env = dict(os.environ)
@@ -616,6 +675,8 @@ if __name__ == "__main__":
     test_override_moves_state_not_inputs()
     test_wheel_config_lives_in_data_dir()
     test_plugin_dir_ignores_an_enclosing_checkout()
+    test_plugin_dir_override_names_the_image_tree()
+    test_plugin_dir_ignores_installed_plugins_package()
     test_frozen_config_lives_in_data_dir()
     test_wait_healthy_probes_the_bound_host()
     test_console_launcher_uses_caller_cwd()

@@ -46,10 +46,15 @@ def data_dir():
 def plugin_dir():
     """Where drop-in plugins live.
 
+    TEXTMMO_PLUGIN_DIR names one explicitly: the image ships plugins beside
+    the code and sets it, and an operator can point it at their own tree.
     A source checkout keeps plugins/ beside the code. An installed or frozen
-    tree has none (the wheel's copy lives inside site-packages and vanishes on
-    upgrade), so it uses a writable directory under data_dir() (#2106).
+    tree has none (the wheel's copy lives inside site-packages and vanishes
+    on upgrade), so it uses a writable directory under data_dir() (#2106).
     """
+    override = os.environ.get("TEXTMMO_PLUGIN_DIR")
+    if override:
+        return os.path.abspath(override)
     root = repo_root()
     here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     # A pyproject above the package is not enough: a venv or a temp dir inside

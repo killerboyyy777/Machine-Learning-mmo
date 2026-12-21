@@ -25,6 +25,10 @@ RUN if [ "$INSTALL_TORCH" = "1" ]; then \
 # launcher, ML env + botfarm + conductor, torch agents, harness).
 COPY src/ ./src/
 COPY plugins/ ./src/plugins/
+# The shipped plugins sit beside the code, not in the data dir. Name that
+# tree so an installed plugins package in site-packages is never picked, and
+# so an operator can override it with their own directory (#2310, #2106).
+ENV TEXTMMO_PLUGIN_DIR=/app/src/plugins
 
 # The compose volume (and TEXTMMO_DATA_DIR) points at /app/data. Docker
 # creates a missing volume target as root, so the runtime user must own it
