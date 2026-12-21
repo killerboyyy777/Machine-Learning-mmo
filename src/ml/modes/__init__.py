@@ -418,11 +418,22 @@ def check_version(mode_cls, warn=True):
     inherits the base default is an extension written before the field
     existed, and it is admitted as the current version with a warning for
     this cycle instead of silently becoming a future major with the next
-    bump. A different declared major is refused: the hooks it expects are
-    not this build's hooks.
+    bump. A different declared major is refused, including one inherited
+    from a parent that is not the base class (#2355): the hooks it expects
+    are not this build's hooks.
     """
     name = getattr(mode_cls, "name", "?")
     declared = mode_cls.__dict__.get("version")
+    if declared is None:
+        # A subclass may inherit from a parent other than the base class.
+        # Treating a v2 parent as the pre-versioning default would launder it
+        # into v1 and run it under v1 hooks (#2355).
+        for parent in mode_cls.__mro__[1:]:
+            inherited = parent.__dict__.get("version")
+            if inherited is not None:
+                if inherited != MODE_API_VERSION or isinstance(inherited, bool):
+                    declared = inherited
+                break
     if declared is None:
         if warn:
             print(

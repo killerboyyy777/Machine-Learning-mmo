@@ -1189,5 +1189,186 @@ def _dropin_namespace_and_duplicates():
 
 
 _api_version_1487()
+
+
+def _api_version_inherited_2355():
+    """#2355: a subclass cannot launder an unsupported parent version as v1."""
+    from ml.plugins import (
+        PLUGIN_API_VERSION,
+        AgentPlugin,
+        check_api_version,
+        manifest_problems,
+    )
+
+    class FutureParent2355(AgentPlugin):
+        name = "future_parent_2355"
+        agent_type = "custom"
+        api_version = PLUGIN_API_VERSION + 1
+
+    class FutureChild2355(FutureParent2355):
+        name = "future_child_2355"
+
+    assert "api_version" not in FutureChild2355.__dict__
+    try:
+        check_api_version(FutureChild2355, warn=False)
+    except ValueError as exc:
+        assert "api_version" in str(exc), exc
+    else:
+        raise AssertionError("inherited api_version 2 admitted as v1")
+    assert any("api_version" in p for p in manifest_problems(FutureChild2355))
+
+    # A parent that declares the supported version keeps the grace cycle.
+    class CurrentParent2355(AgentPlugin):
+        name = "current_parent_2355"
+        agent_type = "custom"
+        api_version = PLUGIN_API_VERSION
+
+    class CurrentChild2355(CurrentParent2355):
+        name = "current_child_2355"
+
+    assert "api_version" not in CurrentChild2355.__dict__
+    assert check_api_version(CurrentChild2355, warn=False) == PLUGIN_API_VERSION
+    assert manifest_problems(CurrentChild2355) == []
+    print("PLUGIN_API_VERSION_INHERITED_OK")
+
+
+_api_version_inherited_2355()
+
+
+def _exit_at_import_2415():
+    """#2415: exiting at import rejects that drop-in, not the whole run."""
+    from ml.plugins import load_plugins
+
+    good = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class ExitGood2415(AgentPlugin):\n"
+        "    name = 'exitgood2415'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        for fname, text in (
+            ("good_2415.py", good),
+            ("exit0_2415.py", "raise SystemExit(0)\n"),
+            ("osexit0_2415.py", "import os\n\nos._exit(0)\n"),
+        ):
+            with open(os.path.join(tmp, fname), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        try:
+            admitted, rejected = load_plugins(tmp)
+        except SystemExit as exc:
+            raise AssertionError(f"drop-in exited the conductor: {exc!r}") from None
+        reasons = dict(rejected)
+        assert "exitgood2415" in admitted, (admitted, rejected)
+        for name in ("exit0_2415", "osexit0_2415"):
+            assert name in reasons, (name, reasons)
+            assert "PROBE_OK" in reasons[name], reasons[name]
+        REGISTRY.pop("exitgood2415", None)
+    print("PLUGIN_EXIT_AT_IMPORT_OK")
+
+
+_exit_at_import_2415()
+
+
+def _blocking_admission_2416():
+    """#2416: blocking schema, init or second import is a bounded rejection."""
+    import ml.plugins as plugins_mod
+    from ml.plugins import load_plugins
+
+    good = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class BlockGood2416(AgentPlugin):\n"
+        "    name = 'blockgood2416'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    head = (
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class {cls}(AgentPlugin):\n"
+        "    name = '{name}'\n"
+        "    agent_type = 'custom'\n"
+    )
+    schema = head.format(cls="BlockSchema2416", name="blockschema2416") + (
+        "\n"
+        "    @classmethod\n"
+        "    def config_schema(cls):\n"
+        "        import time\n"
+        "\n"
+        "        time.sleep(5)\n"
+        "        return {}\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    init = head.format(cls="BlockInit2416", name="blockinit2416") + (
+        "\n"
+        "    def __init__(self, **config):\n"
+        "        import time\n"
+        "\n"
+        "        time.sleep(5)\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    second = (
+        "import os\n"
+        "import time\n"
+        "\n"
+        "_marker = os.path.join(os.path.dirname(__file__), 'second_2416.marker')\n"
+        "if os.path.exists(_marker):\n"
+        "    time.sleep(5)\n"
+        "else:\n"
+        "    open(_marker, 'w').close()\n"
+        "\n"
+        "from ml.plugins import AgentPlugin, register\n"
+        "\n"
+        "@register\n"
+        "class SecondImport2416(AgentPlugin):\n"
+        "    name = 'secondimport2416'\n"
+        "    agent_type = 'custom'\n"
+        "\n"
+        "    def act(self, obs, agent_id, mask=None):\n"
+        "        return 0\n"
+    )
+    saved = getattr(plugins_mod, "ADMISSION_TIMEOUT_S", None)
+    plugins_mod.ADMISSION_TIMEOUT_S = 0.5
+    try:
+        for fname, text, key in (
+            ("block_schema_2416.py", schema, "blockschema2416"),
+            ("block_init_2416.py", init, "blockinit2416"),
+            ("second_hang_2416.py", second, "second_hang_2416"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                with open(
+                    os.path.join(tmp, "good_2416.py"), "w", encoding="utf-8"
+                ) as fh:
+                    fh.write(good)
+                with open(os.path.join(tmp, fname), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                admitted, rejected = load_plugins(tmp)
+                reasons = dict(rejected)
+                assert "blockgood2416" in admitted, (fname, admitted, rejected)
+                assert key in reasons, (fname, reasons)
+                assert "did not finish within" in reasons[key], (fname, reasons[key])
+                REGISTRY.pop("blockgood2416", None)
+    finally:
+        if saved is None:
+            del plugins_mod.ADMISSION_TIMEOUT_S
+        else:
+            plugins_mod.ADMISSION_TIMEOUT_S = saved
+    print("PLUGIN_ADMISSION_TIMEOUT_OK")
+
+
+_blocking_admission_2416()
 _dropin_namespace_and_duplicates()
 print("ALL_PLUGINS_OK")

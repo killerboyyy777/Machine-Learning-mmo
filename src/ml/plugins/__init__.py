@@ -42,6 +42,7 @@ import pkgutil
 import string
 import subprocess
 import sys
+import threading
 
 try:
     from ..root_paths import asset_root
@@ -319,6 +320,11 @@ _ROOT = asset_root()
 # first agent starts.
 IMPORT_PROBE_TIMEOUT_S = 10.0
 
+# The real import and the manifest run in this process, bounded by a daemon
+# thread. A plugin that passes the probe and then blocks must not hang
+# admission (#2416). Same budget as the probe by default.
+ADMISSION_TIMEOUT_S = 10.0
+
 # Runs in a child interpreter: import one file and exit. Nothing from the
 # plugin's module survives into the conductor, which is the point -- a module
 # that loops at import time never gets the chance to loop here.
@@ -378,7 +384,13 @@ def probe_import(path, timeout=None, plugin_dir=None, is_pkg=False):
     except subprocess.TimeoutExpired:
         return f"did not import within {budget:g}s"
     if proc.returncode == 0:
-        return None
+        # A drop-in that exits at import (SystemExit(0), os._exit(0)) also
+        # returns 0, but it never printed PROBE_OK. Only a completed import
+        # is admitted (#2415).
+        lines = (proc.stdout or "").strip().splitlines()
+        if lines and lines[-1].strip() == "PROBE_OK":
+            return None
+        return "failed to import: exited with status 0 before PROBE_OK"
     tail = (proc.stderr or proc.stdout or "").strip().splitlines()
     return f"failed to import: {tail[-1] if tail else 'exit ' + str(proc.returncode)}"
 
@@ -412,10 +424,21 @@ def check_api_version(plugin_cls, warn=True):
     inherits the base default is a plugin written before the field existed,
     and it is admitted as the current version with a warning for this cycle
     instead of silently becoming a future major with the next bump. A
-    different declared major is refused.
+    different declared major is refused, including one inherited from a
+    parent that is not the base class (#2355).
     """
     name = getattr(plugin_cls, "name", "?")
     declared = plugin_cls.__dict__.get("api_version")
+    if declared is None:
+        # A subclass may inherit from a parent other than the base class.
+        # Treating a v2 parent as the pre-versioning default would launder it
+        # into v1 and run it under v1 hooks (#2355).
+        for parent in plugin_cls.__mro__[1:]:
+            inherited = parent.__dict__.get("api_version")
+            if inherited is not None:
+                if inherited != PLUGIN_API_VERSION or isinstance(inherited, bool):
+                    declared = inherited
+                break
     if declared is None:
         if warn:
             print(
@@ -475,6 +498,36 @@ def manifest_problems(plugin_cls):
     return problems
 
 
+class _AdmissionTimeout(Exception):
+    """An admission step did not finish within its budget."""
+
+
+def _bounded_call(fn, timeout, what):
+    """Run ``fn`` on a daemon thread and wait at most ``timeout`` seconds.
+
+    A drop-in that blocks in its real import, ``config_schema()`` or
+    ``__init__`` would otherwise hang admission forever (#2416). The thread
+    cannot be interrupted, so it is a daemon and the caller rejects the
+    drop-in instead of waiting for it.
+    """
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # handed back to the waiting caller
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, name=f"plugin-admission-{what}", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise _AdmissionTimeout(f"{what} did not finish within {timeout:g}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
 def load_plugins(plugin_dir=None):
     """Discover ``plugin_dir`` and admit only plugins with a sound manifest.
 
@@ -504,6 +557,7 @@ def load_plugins(plugin_dir=None):
     probe_dir = os.path.abspath(plugin_dir) if plugin_dir else None
     if probe_dir:
         sys.path.insert(0, probe_dir)
+        budget = ADMISSION_TIMEOUT_S
         for mod in sorted(pkgutil.iter_modules([probe_dir]), key=lambda m: m.name):
             path = _dropin_target(probe_dir, mod)
             why = probe_import(path, plugin_dir=probe_dir, is_pkg=mod.ispkg)
@@ -512,14 +566,35 @@ def load_plugins(plugin_dir=None):
                 continue
             seen = set(REGISTRY)
             try:
-                _import_dropin(probe_dir, mod)
+                _bounded_call(
+                    lambda entry=mod: _import_dropin(probe_dir, entry),
+                    budget,
+                    "import",
+                )
             except DuplicatePluginError as exc:
                 for added in [n for n in REGISTRY if n not in seen]:
                     REGISTRY.pop(added, None)
                 rejected.append((mod.name, str(exc)))
+            except (_AdmissionTimeout, SystemExit) as exc:
+                # An import that exits or blocks after the probe passed is a
+                # broken drop-in, not a reason to end the conductor (#2415,
+                # #2416).
+                for added in [n for n in REGISTRY if n not in seen]:
+                    REGISTRY.pop(added, None)
+                sys.modules.pop(_dropin_module_name(probe_dir, mod.name), None)
+                rejected.append((mod.name, f"failed to import: {exc}"))
     admitted = []
     for name in [n for n in REGISTRY if n not in before]:
-        problems = manifest_problems(REGISTRY[name])
+        try:
+            problems = _bounded_call(
+                lambda entry=REGISTRY[name]: manifest_problems(entry),
+                ADMISSION_TIMEOUT_S,
+                "manifest",
+            )
+        except _AdmissionTimeout as exc:
+            rejected.append((name, str(exc)))
+            REGISTRY.pop(name, None)
+            continue
         if problems:
             rejected.append((name, "; ".join(problems)))
             REGISTRY.pop(name, None)
