@@ -1183,7 +1183,7 @@ def main():
         type=int,
         default=None,
         help="steps from --epsilon-start to --epsilon-end "
-        "(default: fits --steps, capped at 5000)",
+        f"(default: fits --steps, never more than {EPSILON_DECAY_MAX})",
     )
     parser.add_argument(
         "--rnd-lambda",
