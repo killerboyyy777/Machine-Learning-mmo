@@ -9,6 +9,8 @@ as drift instead of balancing silently.
 """
 
 import asyncio
+import contextlib
+import io
 import os
 import sys
 
@@ -535,12 +537,26 @@ def test_oversized_gold_does_not_crash():
         assert isinstance(held, float) and held > 0, held
         snap = srv._ledger_snapshot()
         assert isinstance(snap["gold"]["drift"], float), snap["gold"]
+        # The clamp names the oversized total once instead of staying silent
+        # (#2436).
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            srv._held_gold_warned = False
+            srv._held_gold()
+            srv._held_gold()
+        text = out.getvalue()
+        assert text.count("Warning: world held gold") == 1, text
     finally:
         srv.GUILDS.pop(gid, None)
         srv.SCORES.pop(name.lower(), None)
     # The loaders bound the same fields, so the value never reaches the sum.
-    assert "gold_bank" not in srv._normalize_score_entry({"gold_bank": 10**400})
-    assert srv._normalize_guild_record(gid, record)["vault_gold"] == 0
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert "gold_bank" not in srv._normalize_score_entry({"gold_bank": 10**400})
+        assert srv._normalize_guild_record(gid, record)["vault_gold"] == 0
+    text = out.getvalue()
+    assert "Warning: scores gold_bank" in text, text
+    assert "Warning: guilds vault_gold" in text, text
     print("LEDGER_OVERSIZED_GOLD_OK")
 
 
