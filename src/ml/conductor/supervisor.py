@@ -544,6 +544,16 @@ class AgentTask:
                 }
                 if episode_vector:
                     event["vector"] = episode_vector
+                # v1 plugin hook (#2385): the owner of the active learn hook
+                # sees the same completed-episode event the conductor logs.
+                # A failing hook never ends the agent or the run.
+                hook_owner = getattr(self.learn_hook, "__self__", None)
+                on_episode_end = getattr(hook_owner, "on_episode_end", None)
+                if callable(on_episode_end):
+                    try:
+                        await self._plugin_hook_async(on_episode_end, event)
+                    except Exception:
+                        pass
                 yield event
         except Exception:
             # Record, then re-raise: an escaping exception is a task-killing
@@ -1065,6 +1075,7 @@ class Supervisor:
                     policy_fn = built
                 else:
                     policy_fn, learn_hook, reward_hook = built
+                    self._restore_plugin_checkpoint(learn_hook, entry.checkpoint_path)
             except Exception:
                 # A rebuild failure or a malformed return keeps the stored
                 # closure and hooks; a bare-policy return is not a failure.
@@ -1109,6 +1120,51 @@ class Supervisor:
                 self._retire(agent_id)
             self._drop_specs((agent_id,))
         return started
+
+    def _restore_plugin_checkpoint(self, learn_hook, checkpoint_path):
+        """Hand a rebuilt plugin its checkpoint through the load hook (#2385).
+
+        A plugin that declares a ``checkpoint`` config key already loads the
+        file in its constructor, so calling ``load`` again would restore
+        twice. The hook covers plugins that restore from an explicit path.
+        A failure keeps the rebuilt policy, but it is logged: a silent
+        restore miss is what made the hook look dead (#2385).
+        """
+        if not checkpoint_path or not os.path.isfile(checkpoint_path):
+            return
+        owner = getattr(learn_hook, "__self__", None)
+        load = getattr(owner, "load", None)
+        if not callable(load):
+            return
+        schema = getattr(owner, "config_schema", None)
+        try:
+            declares_checkpoint = "checkpoint" in schema()
+        except Exception:
+            return
+        if declares_checkpoint:
+            return
+        try:
+            # None means "did it, no verdict", so only an explicit False or an
+            # exception counts as a failed restore.
+            restored = load(checkpoint_path) is not False
+            error = "" if restored else "load returned False"
+        except Exception as exc:
+            restored, error = False, f"{type(exc).__name__}: {exc}"
+        if restored:
+            return
+        if self._metrics is not None:
+            try:
+                self._metrics.log(
+                    "plugin_load_error",
+                    path=checkpoint_path,
+                    error=error[-300:],
+                )
+            except Exception:
+                pass
+        print(
+            f"[conductor] plugin load failed for {checkpoint_path}: {error}",
+            file=sys.stderr,
+        )
 
     def save_checkpoint(self, agent_id, path):
         """Write one agent's live policy weights to path.

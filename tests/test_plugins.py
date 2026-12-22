@@ -6,7 +6,9 @@ slot specs, weighted conductor slots, 4-arg supervisor delivery.
 """
 
 import asyncio
+import contextlib
 import inspect
+import io
 import os
 import subprocess
 import sys
@@ -27,6 +29,7 @@ from ml.plugins import (
     get,
     instantiate,
     parse_slot,
+    register,
 )
 
 # --- built-ins registered ---
@@ -625,6 +628,144 @@ _reward_dsl_68()
 print("REWARD_DSL_68_OK")
 
 
+# --- v1 hooks are called: on_episode_end per episode, load on restore (#2385) ---
+
+
+async def _wait_until(predicate, timeout=2.0):
+    """Bound a wait on a background task instead of a fixed sleep."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return predicate()
+
+
+async def _v1_hooks(tmpdir):
+    from ml.conductor.conductor import _plugin_policy_factory
+    from ml.conductor.supervisor import Supervisor
+
+    class _Done:
+        # The sleeps let the event loop run the test body between episodes;
+        # an env that never suspends would spin the episode loop forever.
+        async def reset(self):
+            await asyncio.sleep(0)
+            return {"x": 0.0}
+
+        async def step(self, action):
+            await asyncio.sleep(0)
+            return {"x": 1.0}, 1.0, True, {}
+
+        def valid_action_mask(self):
+            return [1]
+
+    class _HookPlugin(AgentPlugin):
+        name = "hooktest2385"
+        agent_type = "custom"
+
+        def __init__(self):
+            super().__init__()
+            self.episodes = []
+            self.loaded = []
+
+        def act(self, obs, agent_id, mask=None):
+            return 0
+
+        def on_episode_end(self, info):
+            self.episodes.append(dict(info))
+
+        def load(self, path):
+            self.loaded.append(path)
+            return True
+
+    loaded = []
+
+    @register
+    class _NoCheckpointPlugin(_HookPlugin):
+        name = "nocheckpoint2385"
+
+        def load(self, path):
+            loaded.append(path)
+            return True
+
+    class _CheckpointPlugin(_HookPlugin):
+        name = "hookcp2385"
+
+        def __init__(self):
+            super().__init__()
+            self.loaded = []
+
+        @classmethod
+        def config_schema(cls):
+            return {"checkpoint": {"type": str, "default": None}}
+
+        def load(self, path):
+            self.loaded.append(path)
+            return True
+
+    checkpoint = os.path.join(tmpdir, "hooks", "weights.pt")
+    os.makedirs(os.path.dirname(checkpoint), exist_ok=True)
+    with open(checkpoint, "w", encoding="utf-8") as fh:
+        fh.write("weights")
+
+    plugin = _HookPlugin()
+    reg = Registry(os.path.join(tmpdir, "episodes"), max_agents=5)
+    reg.register("h1", "custom")
+    sup = Supervisor(reg)
+    assert await sup.start_agent(
+        "h1",
+        lambda aid: _Done(),
+        plugin.make_policy(),
+        max_steps=1,
+        learn_hook=plugin.learn,
+    ), "start_agent refused the agent"
+    assert await _wait_until(lambda: plugin.episodes), "on_episode_end never ran"
+    assert plugin.episodes[0]["agent_id"] == "h1", plugin.episodes
+    assert plugin.episodes[0]["episode"] == 1, plugin.episodes
+    await sup.stop_all()
+
+    slot = _HookPlugin()
+    reg2 = Registry(os.path.join(tmpdir, "restore"), max_agents=5)
+    reg2.register("h2", "custom", checkpoint=checkpoint)
+    sup2 = Supervisor(reg2)
+    assert await sup2.start_agent(
+        "h2",
+        lambda aid: _Done(),
+        slot.make_policy(),
+        max_steps=1,
+        learn_hook=slot.learn,
+        # The REAL factory: it builds the plugin from its own schema, so a
+        # no-checkpoint plugin must still come out constructible.
+        policy_factory=_plugin_policy_factory("nocheckpoint2385", {}),
+    ), "start_agent refused the restorable agent"
+    assert await sup2.restart_agent("h2") is True
+    assert loaded == [checkpoint], loaded
+    # A plugin that declares a checkpoint key loads it in its constructor,
+    # so the restore hook must not run a second time.
+    doubled = _CheckpointPlugin()
+    sup2._restore_plugin_checkpoint(doubled.learn, checkpoint)
+    assert doubled.loaded == [], doubled.loaded
+
+    # A failed restore keeps the policy but is not silent.
+    class _BrokenLoad(_NoCheckpointPlugin):
+        name = "brokenload2385"
+
+        def load(self, path):
+            raise OSError("disk")
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        sup2._restore_plugin_checkpoint(_BrokenLoad().learn, checkpoint)
+    assert "plugin load failed" in err.getvalue(), err.getvalue()
+    await sup2.stop_all()
+
+
+with tempfile.TemporaryDirectory() as _tmpdir:
+    asyncio.run(_v1_hooks(_tmpdir))
+print("V1_HOOKS_OK")
+
+
 def _admission_68():
     """#176: a drop-in is admitted only when its manifest holds up."""
     from ml.plugins import load_plugins
@@ -912,6 +1053,8 @@ def _config_converters_1087():
         PercentPlugin1087(rate="nope")
     except ValueError as exc:
         assert "bad config rate" in str(exc), exc
+        # #2380: the README promises the schema in a wrong-type error too.
+        assert "schema: ['rate']" in str(exc), exc
     else:
         raise AssertionError("a bad converter input was accepted")
 

@@ -126,11 +126,11 @@ class AgentPlugin:
 
     def __init__(self, **config):
         schema = self.config_schema()
+        hint = f" (schema: {sorted(schema)})"
         unknown = set(config) - set(schema)
         if unknown:
             raise ValueError(
-                f"unknown config for plugin {self.name!r}: {sorted(unknown)} "
-                f"(schema: {sorted(schema)})"
+                f"unknown config for plugin {self.name!r}: {sorted(unknown)}{hint}"
             )
         for key, spec in schema.items():
             value = config.get(key, spec.get("default"))
@@ -141,20 +141,21 @@ class AgentPlugin:
                     # int() conversion would raise OverflowError first.
                     raise ValueError(
                         f"bad config {key}={value!r} for plugin "
-                        f"{self.name!r}: must be finite"
+                        f"{self.name!r}: must be finite{hint}"
                     )
                 try:
                     value = _apply_type(value, coerce)
                 except (TypeError, ValueError, OverflowError) as e:
                     raise ValueError(
-                        f"bad config {key}={value!r} for plugin " f"{self.name!r}: {e}"
+                        f"bad config {key}={value!r} for plugin "
+                        f"{self.name!r}: {e}{hint}"
                     ) from e
                 if isinstance(value, float) and not math.isfinite(value):
                     # A converter can still produce nan or inf from a
                     # finite input; refuse that too (#1983).
                     raise ValueError(
                         f"bad config {key}={value!r} for plugin "
-                        f"{self.name!r}: must be finite"
+                        f"{self.name!r}: must be finite{hint}"
                     )
             setattr(self, key, value)
 
