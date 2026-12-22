@@ -23111,6 +23111,38 @@ def _standing_expire(commission, now):
     mark_commissions_dirty()
 
 
+def _standing_has_progress(commission):
+    """True while a hunter's logged kills can still fill this bounty.
+
+    Turn-in verifies kills from the per-hunter kill log, so an empty species
+    must not expire a row that log can still satisfy. The poster's own kills
+    never count: self-fills are rejected (#2465).
+    """
+    target = str(commission.get("target") or "").lower()
+    since = _finite_number(commission.get("created_ts"))
+    if not target or since is None:
+        return False
+    poster = str(commission.get("poster") or "").lower()
+    for hunter, entry in SCORES.items():
+        if hunter == poster or not isinstance(entry, dict):
+            continue
+        log = entry.get("kills_by_npc")
+        if not isinstance(log, dict):
+            continue
+        for npc_key, stamps in log.items():
+            if target not in str(npc_key).lower():
+                continue
+            if not isinstance(stamps, (list, tuple)):
+                continue
+            for ts in stamps:
+                if isinstance(ts, bool):
+                    continue
+                stamp = _finite_number(ts)
+                if stamp is not None and stamp >= since:
+                    return True
+    return False
+
+
 def tick_standing_bounties(now):
     global _last_standing_tick
     if _throttle_waiting(now, _last_standing_tick, STANDING_TICK_SECONDS):
@@ -23132,16 +23164,11 @@ def tick_standing_bounties(now):
         # One open overpop bounty at a time. A reachable threshold matches
         # every wild species at once, and a key per species would lock 15 x 24g
         # of the shared treasury on the first tick, starving GM spending and
-        # every other treasury consumer. A save written before the cap, or by
-        # an operator, can still hold several open rows: keep the oldest and
-        # expire the rest (#2462).
+        # every other treasury consumer.
         overpop_rows = sorted(
             (c for c in live if str(c.get("standing") or "").startswith("overpop:")),
             key=lambda c: (c.get("created_ts") or 0, c.get("id") or 0),
         )
-        for extra in overpop_rows[1:]:
-            _standing_expire(extra, now)
-        overpop_rows = overpop_rows[:1]
         counts = {}
         names = {}
         for npc in npcs.values():
@@ -23149,19 +23176,24 @@ def tick_standing_bounties(now):
                 tpl = str(npc.get("id", npc.get("name", "?"))).split("__x")[0]
                 counts[tpl] = counts.get(tpl, 0) + 1
                 names[tpl] = npc.get("name", tpl)
-        # Reconcile every open row against the alive count, including a
-        # template with no instances left at all (#2464). Expire only at zero:
-        # a kill that drops the species below the posting threshold must not
-        # cancel a bounty that still has required_kills to go (#2465).
+        # Reconcile every open row against the alive count before applying the
+        # cap, including a template with no instances left at all (#2464).
+        # Expiring a healthy row in favour of a dead older one reposts the
+        # survivor and sinks a second escrow, so dead rows go first.
+        survivors = []
         for c in overpop_rows:
             tpl = str(c.get("standing") or "")[len("overpop:") :]
-            if counts.get(tpl, 0) <= 0:
+            if counts.get(tpl, 0) <= 0 and not _standing_has_progress(c):
                 _standing_expire(c, now)
-        overpop_open = any(
-            str(c.get("standing") or "").startswith("overpop:")
-            and c.get("status") == "open"
-            for c in _commissions.values()
-        )
+            else:
+                survivors.append(c)
+        # A save written before the cap, or by an operator, can still hold
+        # several open rows: keep the oldest survivor and expire the rest
+        # (#2462).
+        for extra in survivors[1:]:
+            _standing_expire(extra, now)
+        overpop_rows = survivors[:1]
+        overpop_open = bool(overpop_rows)
         for tpl, count in counts.items():
             if count < overpop_threshold or overpop_open:
                 continue

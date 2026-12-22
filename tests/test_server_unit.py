@@ -1584,6 +1584,7 @@ def overpop_reconcile_check():
     saved = (
         srv.npcs,
         srv.tax_treasury,
+        srv.tax_sunk_lifetime,
         srv._last_standing_tick,
         srv.BOUNTY_OVERPOP_THRESHOLD,
         srv.BOUNTY_PRICESPIKE_ENABLED,
@@ -1634,16 +1635,77 @@ def overpop_reconcile_check():
         srv.npcs[f"{tpl}__x1"]["alive"] = False
         tick(t + 2 * srv.STANDING_TICK_SECONDS)
         assert srv._commissions[first]["status"] == "open", srv._commissions[first]
-        # The last instance dies: no counts entry, but the row must expire.
+        # The last instance dies, but a hunter holds two of the three kills in
+        # the log turn-in verifies: the row must survive or the 2/3 progress is
+        # lost with it (#2465).
+        hunter = "OverpopBankedHunter"
         srv.npcs[f"{tpl}__x2"]["alive"] = False
+        srv.record_npc_kill(hunter, name)
+        srv.record_npc_kill(hunter, name)
         tick(t + 3 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[first]["status"] == "open", srv._commissions[first]
+        # With the log gone there is nothing left to fill, so it expires.
+        srv.SCORES.pop(hunter.lower(), None)
+        tick(t + 4 * srv.STANDING_TICK_SECONDS)
         assert srv._commissions[first]["status"] == "expired", srv._commissions[first]
+        # Dead rows reconcile before the cap. With a dead older row and a
+        # healthy newer one, expiring the healthy row first reposts it and
+        # sinks a second escrow (976 left, 48 sunk); dead-first keeps it and
+        # the full 24g refund (1000 left, 24 sunk).
+        tpl2 = "overpop_order_probe"
+        name2 = "Overpop Order Probe"
+        srv.npcs = {
+            f"{tpl}__x{i}": {
+                "id": f"{tpl}__x{i}",
+                "name": name,
+                "hostile": True,
+                "alive": False,
+            }
+            for i in range(1, srv.MOB_EXTRA_SPAWNS + 2)
+        }
+        srv.npcs.update(
+            {
+                f"{tpl2}__x{i}": {
+                    "id": f"{tpl2}__x{i}",
+                    "name": name2,
+                    "hostile": True,
+                    "alive": True,
+                }
+                for i in range(1, srv.MOB_EXTRA_SPAWNS + 2)
+            }
+        )
+        srv.tax_treasury = 1000.0
+        srv.tax_sunk_lifetime = 0.0
+        dead_id = next(srv._commission_counter)
+        live_id = next(srv._commission_counter)
+        for cid, template, target, created in (
+            (dead_id, tpl, name, t),
+            (live_id, tpl2, name2, t + 1),
+        ):
+            srv._commissions[cid] = {
+                "id": cid,
+                "poster": srv.GUILD_POSTER,
+                "target": target,
+                "required_kills": 3,
+                "reward_gold": 24,
+                "reward_xp": 30,
+                "escrow": 24,
+                "status": "open",
+                "created_ts": created,
+                "standing": f"overpop:{template}",
+            }
+        tick(t + 5 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[dead_id]["status"] == "expired"
+        assert srv._commissions[live_id]["status"] == "open", srv._commissions[live_id]
+        assert srv.tax_treasury == 1000.0, srv.tax_treasury
+        assert srv.tax_sunk_lifetime == 24.0, srv.tax_sunk_lifetime
     finally:
         for cid in set(srv._commissions) - before:
             del srv._commissions[cid]
         (
             srv.npcs,
             srv.tax_treasury,
+            srv.tax_sunk_lifetime,
             srv._last_standing_tick,
             srv.BOUNTY_OVERPOP_THRESHOLD,
             srv.BOUNTY_PRICESPIKE_ENABLED,
