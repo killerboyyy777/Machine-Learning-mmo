@@ -1745,11 +1745,21 @@ _last_commission_prune = 0.0
 _last_standing_tick = 0.0
 
 
+def _throttle_waiting(now, last, interval):
+    """True while an in-memory throttle must still wait.
+
+    A backward wall-clock step makes now < last; treating that as fresh
+    would freeze the timer until wall time catches up, so it runs instead
+    (#2344). Persisted timestamps stay on wall time.
+    """
+    return now >= last and now - last < interval
+
+
 def prune_commissions(now=None):
     """Drop old terminal commissions so the table can't grow forever."""
     global _last_commission_prune
     now = now if now is not None else time.time()
-    if now - _last_commission_prune < 60:
+    if _throttle_waiting(now, _last_commission_prune, 60):
         return 0
     _last_commission_prune = now
     due = []
@@ -1798,7 +1808,7 @@ async def prune_market_orders(now=None):
     """
     global _last_market_prune
     now = now if now is not None else time.time()
-    if now - _last_market_prune < 60:
+    if _throttle_waiting(now, _last_market_prune, 60):
         return 0
     _last_market_prune = now
     pruned = 0
@@ -1868,7 +1878,7 @@ def prune_invites(now=None):
     """Drop unanswered party and guild invites past their TTLs."""
     global _last_invite_prune
     now = now if now is not None else time.time()
-    if now - _last_invite_prune < 60:
+    if _throttle_waiting(now, _last_invite_prune, 60):
         return 0
     _last_invite_prune = now
     pruned = 0
@@ -3590,6 +3600,21 @@ def _lineage_state(payload):
     entries = payload.get("entries", []) if payload is not None else []
     if payload is None:
         return _new_lineage_summary(), [], []
+    for section in ("lineage_base", "lineage"):
+        raw = payload.get(section)
+        if not isinstance(raw, dict):
+            continue
+        version = raw.get("version")
+        if isinstance(version, int) and version > LINEAGE_SUMMARY_VERSION:
+            # A newer build owns this summary; resetting it here would
+            # overwrite its lineage on the next breeding write (#2390).
+            _set_breed_journal_blocked(True)
+            print(
+                f"Warning: {os.path.basename(BREED_JOURNAL_FILE)} {section} "
+                f"version {version} is newer than supported "
+                f"({LINEAGE_SUMMARY_VERSION}); leaving the file untouched"
+            )
+            return _new_lineage_summary(), None, entries
     if "lineage_base" in payload:
         base = _normalize_lineage_summary(payload.get("lineage_base"))
         facts = _normalize_lineage_facts(payload.get("lineage_rows"))
@@ -5752,15 +5777,34 @@ INVENTORY_CAP = 24
 AMMO_EXEMPT_COUNT = 5
 
 
+def _pack_units(inventory, equipped=None, armor=None, offhand=None):
+    """Pack load for one inventory and its worn slots."""
+    units = len(inventory)
+    for slot in (equipped, armor, offhand):
+        if slot and slot in inventory:
+            units -= 1
+    arrows = sum(1 for iid in inventory if iid in AMMO_BONUS)
+    return max(0, units - min(arrows, AMMO_EXEMPT_COUNT))
+
+
 def _inventory_units(player):
     """Pack load in units after exemptions."""
-    units = len(player.inventory)
-    for slot in (player.equipped, player.armor, player.offhand):
-        if slot and slot in player.inventory:
-            units -= 1
-    arrows = sum(1 for iid in player.inventory if iid in AMMO_BONUS)
-    units -= min(arrows, AMMO_EXEMPT_COUNT)
-    return max(0, units)
+    return _pack_units(player.inventory, player.equipped, player.armor, player.offhand)
+
+
+def _inventory_units_after(player, iid, add=False):
+    """Pack load if one iid joined (add) or left the pack (#2382)."""
+    inventory = list(player.inventory)
+    if add:
+        inventory.append(iid)
+    else:
+        inventory.remove(iid)
+    return _pack_units(
+        inventory,
+        player.equipped if player.equipped in inventory else None,
+        player.armor if player.armor in inventory else None,
+        player.offhand if player.offhand in inventory else None,
+    )
 
 
 def _unequipped_inventory(player):
@@ -7789,15 +7833,16 @@ def _companion_assist_target(owner):
 
 
 async def _companion_attack_npc(owner, rec, npc, swing_dmg=0):
+    """Land one pet hit funded by the owner's swing. Returns True on damage."""
     if not npc or npc.get("hp", 0) <= 0:
-        return
+        return False
     max_dmg = max(0, int(npc.get("hp", 0)) - 1)
     if max_dmg <= 0:
-        return
+        return False
     if swing_dmg <= 0:
         # No owner swing, no pet damage: banking credit must not fund a
         # later tick into an attack of its own (#590).
-        return
+        return False
     # The pet rides the owner's own swing: one hit per owner swing on the same
     # hostile, and never on a clock of its own, so a dead or afk owner stops it
     # (#590). The credit carries the fractional remainder instead of flooring
@@ -7810,7 +7855,7 @@ async def _companion_attack_npc(owner, rec, npc, swing_dmg=0):
     allowed = int(credit)
     if allowed <= 0:
         rec["swing_credit"] = credit
-        return
+        return False
     dmg = min(
         max_dmg,
         allowed,
@@ -7842,6 +7887,7 @@ async def _companion_attack_npc(owner, rec, npc, swing_dmg=0):
         exclude=owner,
     )
     await sync_room(owner.room)
+    return dmg > 0
 
 
 async def _damage_companion(owner, rec, amount, source_name, now=None, source_id=None):
@@ -8240,15 +8286,15 @@ async def _dronelang_exec_action(owner, rec, action, now):
     if name == "assist":
         target = _companion_assist_target(owner)
         if target:
-            await _companion_attack_npc(owner, rec, target)
-            return True
+            # A scripted action reports what the swing contract allowed:
+            # with no owner swing there is no damage, so it is no action.
+            return await _companion_attack_npc(owner, rec, target)
         return False
     if name == "attack":
         target_name = args[0].lower()
         for npc in npcs_in_room(owner.room):
             if npc.get("hostile") and target_name in npc["name"].lower():
-                await _companion_attack_npc(owner, rec, npc)
-                return True
+                return await _companion_attack_npc(owner, rec, npc)
         return False
     if name == "gather":
         node_name = args[0].lower()
@@ -9300,7 +9346,9 @@ async def tick_bank_interest(now=None, force=False):
     global _bank_interest_paid_treasury, _bank_interest_paid_mint
     global _bank_clock_pending, _bank_clock_saved
     now = time.time() if now is None else now
-    if not force and now - _last_bank_interest_ts < BANK_INTEREST_SECONDS:
+    if not force and _throttle_waiting(
+        now, _last_bank_interest_ts, BANK_INTEREST_SECONDS
+    ):
         return []
     _last_bank_interest_ts = now
     mark_bank_dirty()
@@ -10445,7 +10493,9 @@ async def cmd_take(player, msg):
     if not iid:
         await send(player, {"type": "error", "text": f"No '{item_name}' here to take."})
         return
-    if _pack_full(player):
+    if _pack_full(player) and _inventory_units_after(player, iid, add=True) > (
+        _inventory_units(player)
+    ):
         await send(player, {"type": "error", "text": _pack_full_error()})
         return
     gathered = _remove_ground(player.room, iid)
@@ -10475,6 +10525,17 @@ async def cmd_drop(player, msg):
         return
     if iid not in player.inventory:
         await send(player, {"type": "error", "text": "You don't have that."})
+        return
+    if _inventory_units_after(player, iid) >= _inventory_units(player):
+        # An exempt arrow or a worn item rides free, so dropping it makes
+        # no room and the pack would stay full (#2382).
+        await send(
+            player,
+            {
+                "type": "error",
+                "text": f"Dropping {_iname(iid)} would not free a pack unit.",
+            },
+        )
         return
     amount = _client_int(msg.get("amount", 1), minimum=1)
     if amount is None:
@@ -16499,25 +16560,27 @@ async def cmd_quest(player, msg):
         )
 
 
+QUEST_ACTIVE_KEYS = {
+    "guard_charm": "quest_guard_active",
+    "delver": "quest_delver_active",
+    "remedy": "quest_remedy_active",
+    "tonic": "quest_tonic_active",
+}
+QUEST_COMPLETION_KEYS = {
+    "guard_charm": "quest_guard_completions",
+    "delver": "quest_delver_completions",
+    "remedy": "quest_remedy_completions",
+    "tonic": "quest_tonic_completions",
+}
+
+
 def qid_key(entry, qid, kind):
-    return {
-        "completions": {
-            "guard_charm": "quest_guard_completions",
-            "delver": "quest_delver_completions",
-            "remedy": "quest_remedy_completions",
-            "tonic": "quest_tonic_completions",
-        }[qid]
-    }[kind]
+    keys = QUEST_COMPLETION_KEYS if kind == "completions" else QUEST_ACTIVE_KEYS
+    return keys[qid]
 
 
 def _quest_active(entry, qid):
-    if qid == "guard_charm":
-        return bool(entry.get("quest_guard_active"))
-    if qid == "delver":
-        return bool(entry.get("quest_delver_active"))
-    if qid == "remedy":
-        return bool(entry.get("quest_remedy_active"))
-    return bool(entry.get("quest_tonic_active"))
+    return bool(entry.get(QUEST_ACTIVE_KEYS.get(qid, "quest_tonic_active")))
 
 
 def _set_quest_active(entry, qid, active):
@@ -17682,7 +17745,7 @@ async def _spend_tax(player, cost, what, transfers=False):
         await send(
             player,
             {
-                "type": "message",
+                "type": "error",
                 "text": f"GM: insufficient treasury for {what} ({cost} needed, {round(tax_treasury,2)} available).",
             },
         )
@@ -20183,11 +20246,18 @@ def _quest_snapshot():
     _prune_turnin_times(now)
     active = {qid: 0 for qid in QUESTS}
     completions = {qid: 0 for qid in QUESTS}
+    tracked = frozenset(
+        [QUEST_ACTIVE_KEYS[qid] for qid in QUESTS]
+        + [QUEST_COMPLETION_KEYS[qid] for qid in QUESTS]
+    )
     for e in list(SCORES.values()):
+        # Identity stubs carry no quest field; skip the per-quest reads.
+        if tracked.isdisjoint(e):
+            continue
         for qid in QUESTS:
-            if _quest_active(e, qid):
+            if e.get(QUEST_ACTIVE_KEYS[qid]):
                 active[qid] += 1
-            completions[qid] += e.get(qid_key(e, qid, "completions"), 0)
+            completions[qid] += e.get(QUEST_COMPLETION_KEYS[qid], 0)
     return {
         "catalog": [
             {
@@ -22927,7 +22997,7 @@ def _standing_expire(commission, now):
 
 def tick_standing_bounties(now):
     global _last_standing_tick
-    if now - _last_standing_tick < STANDING_TICK_SECONDS:
+    if _throttle_waiting(now, _last_standing_tick, STANDING_TICK_SECONDS):
         return
     _last_standing_tick = now
     live = [

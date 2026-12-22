@@ -825,13 +825,11 @@
   },
   "npc_archetypes": {
     "stalker": {"aggro_radius": 1, "leash_radius": 3},
-    "hunter": {"aggro_radius": 1, "leash_radius": 1},
-    "skirmisher": {"flee_below_pct": 25}
+    "hunter": {"aggro_radius": 1, "leash_radius": 1}
   },
   "npc_voice": {
     "stalker": {"temper": "low", "edge": "hiss"},
-    "hunter": {"temper": "clipped", "edge": "click"},
-    "skirmisher": {"temper": "brisk", "edge": "gasp"}
+    "hunter": {"temper": "clipped", "edge": "click"}
   },
   "items": {
     "rusty_sword": {"name": "Rusty Sword", "type": "weapon", "damage": 4},

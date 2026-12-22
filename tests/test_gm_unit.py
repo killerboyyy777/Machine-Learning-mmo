@@ -211,6 +211,7 @@ async def main():
         srv.tax_treasury = 5.0
         await srv.cmd_gm_reward(gm, {"gold": 50, "player": "Paid1"})
         assert srv.tax_treasury == 5.0, srv.tax_treasury
+        assert inbox[-1].get("type") == "error", inbox[-1]
         assert "insufficient treasury" in inbox[-1].get("text", ""), inbox[-1]
         print("GM_INSUFFICIENT_OK")
 

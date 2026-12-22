@@ -66,6 +66,7 @@ jobs:
       - run: python tests/test_tannery_fighter_material.py
       - run: python tests/test_bank_purse.py
       - run: python tests/test_bank_live.py
+      - run: python tests/test_clock_rollback.py
       - run: python tests/test_quest_grind.py
       - run: python tests/test_snapshot_additions.py
       - run: python tests/test_conductor.py
