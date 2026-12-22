@@ -8,10 +8,10 @@ errors, requires the status pill to read exactly "live" (no render-issue
 banner), requires trend canvases present, and always writes screenshots +
 DOM + console log under dashshots/ for the CI artifact upload.
 
-Run: python tests/dash_browser_smoke.py [--base URL] [--ws URL]
+Run: python tests/dash_browser_smoke.py [--base URL] [--ws URL] [--browser NAME]
   (CI starts the server first, same as the live job.)
-Needs: playwright + firefox engine (`python -m playwright install
-  firefox`), websockets (pip).
+Needs: playwright + the chosen engine (`python -m playwright install
+  firefox`, or chromium), websockets (pip).
 """
 
 import argparse
@@ -71,6 +71,42 @@ async def bot(ws_url):
     print("SMOKE_BOT_OK", flush=True)
 
 
+# One field row is four grid cells. A three-cell row (no reset override, or a
+# train/plugin row) used to shift the next row into the reset column (#2397),
+# so every row's label and input must sit on the same x and inputs share a
+# width. Measured, not read from the stylesheet.
+LAYOUT_JS = """(formId) => {
+  const form = document.getElementById(formId);
+  const rows = [...form.querySelectorAll(".cfgrow")];
+  const bad = [];
+  let labelX = null;
+  let inputX = null;
+  let inputW = null;
+  for (const row of rows) {
+    const cells = [...row.children];
+    if (!cells.length) continue;
+    const label = cells[0].getBoundingClientRect();
+    if (labelX === null) labelX = label.x;
+    else if (Math.abs(label.x - labelX) > 0.5) {
+      bad.push("label x=" + label.x + " want " + labelX + ": " +
+        cells[0].textContent.trim().slice(0, 30));
+    }
+    if (!cells[1]) continue;
+    const input = cells[1].getBoundingClientRect();
+    if (inputX === null) {
+      inputX = input.x;
+      inputW = input.width;
+    } else {
+      if (Math.abs(input.x - inputX) > 0.5) bad.push("input x=" + input.x + " want " + inputX);
+      if (Math.abs(input.width - inputW) > 0.5) {
+        bad.push("input width=" + input.width + " want " + inputW);
+      }
+    }
+  }
+  return { rows: rows.length, bad: bad.slice(0, 5) };
+}"""
+
+
 def main():
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
@@ -79,6 +115,17 @@ def main():
     ap.add_argument("--base", default="http://127.0.0.1:8766")
     ap.add_argument("--ws", default="ws://127.0.0.1:8765")
     ap.add_argument("--shots", default="dashshots")
+    ap.add_argument(
+        "--browser",
+        default="firefox",
+        choices=("firefox", "chromium"),
+        help="Playwright engine (CI installs firefox)",
+    )
+    ap.add_argument(
+        "--executable",
+        default=None,
+        help="browser binary, when the local engine version does not match",
+    )
     args = ap.parse_args()
 
     os.makedirs(args.shots, exist_ok=True)
@@ -96,7 +143,10 @@ def main():
     dom = ""
     shot = os.path.join(args.shots, "overview.png")
     with sync_playwright() as pw:
-        browser = pw.firefox.launch(headless=True)
+        launch = {"headless": True}
+        if args.executable:
+            launch["executable_path"] = args.executable
+        browser = getattr(pw, args.browser).launch(**launch)
         page = browser.new_page(viewport={"width": 1280, "height": 2200})
         page.on(
             "console",
@@ -117,6 +167,22 @@ def main():
                 print(f"RETRY {attempt}: status not live yet", flush=True)
         dom = page.content()
         page.screenshot(path=os.path.abspath(shot), full_page=True)
+
+        layout_failures = []
+        for tab, form_id in (
+            ("config", "cfgForm"),
+            ("agents", "trainForm"),
+            ("plugins", "pluginForm"),
+        ):
+            page.click(f'[data-tab="{tab}"]')
+            page.wait_for_selector(f"#{form_id} .cfgrow", timeout=20000)
+            measured = page.evaluate(LAYOUT_JS, form_id)
+            if measured["rows"] < 1 or measured["bad"]:
+                layout_failures.append(
+                    f"{form_id}: rows={measured['rows']} {measured['bad']}"
+                )
+        assert not layout_failures, layout_failures
+        print("LAYOUT_OK", flush=True)
         browser.close()
     with open(os.path.join(args.shots, "dom.html"), "w", encoding="utf-8") as f:
         f.write(dom)

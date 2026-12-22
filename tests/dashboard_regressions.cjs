@@ -198,6 +198,27 @@ function gmScenario(source) {
   if (sent.length !== 5 || sent[4].payload.amount !== 5) {
     fail.push("replacement did not deliver its queued payload");
   }
+  // #2391: a command queued while the connection fails must not replay on
+  // the next socket the operator opens for something else.
+  third.closeEvent();
+  send('gmSend({cmd:"announce",amount:6})');
+  if (buffer() !== 1) fail.push("failed-connection command was not queued");
+  const fourth = sockets[sockets.length - 1];
+  attempt(() => fourth.onerror({ target: fourth }));
+  attempt(() => fourth.onclose({ target: fourth }));
+  if (buffer() !== 0) {
+    fail.push("failed connection kept " + buffer() + " queued commands");
+  }
+  const beforeHeal = sent.length;
+  send('gmSend({cmd:"heal",amount:7})');
+  const fifth = sockets[sockets.length - 1];
+  attempt(() => fifth.open());
+  if (sent.length !== beforeHeal + 1 || sent[sent.length - 1].payload.cmd !== "heal") {
+    fail.push("new command was not the only one delivered");
+  }
+  if (sent.some(entry => entry.payload.cmd === "announce")) {
+    fail.push("stale command was replayed");
+  }
   if (thrown.length) fail.push("fake socket saw " + thrown.length + " invalid sends");
   return fail;
 }
@@ -248,6 +269,61 @@ function visibilityScenario(source, hidden) {
   return fail;
 }
 
+// #2405: WebKit under LANG=C reports "C", which Intl rejects; uPlot's
+// load-time formatter would throw and leave uPlot undefined.
+const INTL_GUARD = (() => {
+  const blocks = [...html.matchAll(/<script(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/g)]
+    .map(match => match[1]);
+  const guard = blocks.find(block => block.includes("SafeNumberFormat"));
+  if (!guard) throw new Error("Intl number-format guard missing");
+  const uplotAt = html.indexOf('<script src="/uplot.min.js">');
+  if (uplotAt < 0 || html.indexOf("SafeNumberFormat") > uplotAt) {
+    throw new Error("Intl number-format guard must run before uPlot loads");
+  }
+  return guard;
+})();
+
+function intlGuardScenario(source, mode = "normal") {
+  const fail = [];
+  const sandbox = { RangeError, console };
+  if (mode === "normal") {
+    sandbox.Intl = {
+      NumberFormat: function (locale, options) {
+        if (locale === "C") throw new RangeError("invalid language tag: C");
+        return { locale, options };
+      },
+    };
+  } else if (mode === "no-format") {
+    sandbox.Intl = {};
+  } // "no-intl": the guard has to create the namespace itself
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox, { filename: "intl-guard.js" });
+  if (mode !== "normal") {
+    try {
+      const formatter = vm.runInContext("new Intl.NumberFormat()", sandbox);
+      if (formatter.format(12.5) !== "12.5") fail.push("fallback format is wrong");
+    } catch (e) {
+      fail.push("formatter still throws: " + e.message);
+    }
+    return fail;
+  }
+  let formatter;
+  try {
+    formatter = vm.runInContext(
+      'new Intl.NumberFormat("C", {maximumFractionDigits: 2})',
+      sandbox
+    );
+  } catch (e) {
+    fail.push("C still throws: " + e.message);
+    return fail;
+  }
+  if (formatter.locale !== "en-US") fail.push("C did not fall back to en-US");
+  if (formatter.options.maximumFractionDigits !== 2) fail.push("options were dropped");
+  const valid = vm.runInContext('new Intl.NumberFormat("de-DE")', sandbox);
+  if (valid.locale !== "de-DE") fail.push("a valid tag was rewritten");
+  return fail;
+}
+
 function report(label, failures) {
   if (failures.length) {
     for (const failure of failures) console.error("FAIL " + label + ": " + failure);
@@ -264,6 +340,15 @@ if (gmBug.length) {
   console.log("GM_NEGATIVE_CONTROL_OK (" + gmBug.length + " failures detected)");
 } else {
   console.error("FAIL GM negative control did not detect the old behavior");
+  process.exitCode = 1;
+}
+report("INTL_NUMBER_GUARD", intlGuardScenario(INTL_GUARD));
+report("INTL_NUMBER_GUARD_NO_FORMAT", intlGuardScenario(INTL_GUARD, "no-format"));
+report("INTL_NUMBER_GUARD_NO_INTL", intlGuardScenario(INTL_GUARD, "no-intl"));
+if (intlGuardScenario("").length) {
+  console.log("INTL_NUMBER_GUARD_NEGATIVE_CONTROL_OK");
+} else {
+  console.error("FAIL Intl guard negative control did not detect the old behavior");
   process.exitCode = 1;
 }
 report("VISIBILITY_REFRESH", visibilityScenario(VIS_SOURCE, false));

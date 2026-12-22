@@ -5,6 +5,34 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Text MMO - Live Dashboard</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23101418'/%3E%3Ccircle cx='8' cy='8' r='4' fill='%236fc3ff'/%3E%3C/svg%3E">
+<script>
+// WebKit under LANG=C reports navigator.language as "C", which Intl rejects
+// with a RangeError; uPlot builds its number formatter at load and would stay
+// undefined, blanking every chart (#2405). A host without Intl or without
+// Intl.NumberFormat gets a plain string formatter instead of a load error.
+(function () {
+  const intl = typeof Intl === "object" && Intl ? Intl : (globalThis.Intl = {});
+  const build = typeof intl.NumberFormat === "function" ? intl.NumberFormat : null;
+  const fallback = () => ({
+    format: value => String(value),
+    resolvedOptions: () => ({ locale: "en-US" }),
+  });
+  function SafeNumberFormat(locales, options) {
+    if (!build) return fallback();
+    try {
+      return new build(locales, options);
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+      return new build("en-US", options);
+    }
+  }
+  SafeNumberFormat.prototype = build ? build.prototype : {};
+  if (build && build.supportedLocalesOf) {
+    SafeNumberFormat.supportedLocalesOf = build.supportedLocalesOf;
+  }
+  intl.NumberFormat = SafeNumberFormat;
+})();
+</script>
 <script src="/uplot.min.js"></script>
 <!-- Live dashboard (revamp #205/#206/#209, phases 1-3; promoted to the
      canonical / dashboard in #207, old file deleted with the swap).
@@ -150,6 +178,14 @@
   .cfgform h3 { grid-column: 1 / -1; margin: 10px 0 0; font-size: var(--fs-sm);
                 color: var(--dim); text-transform: uppercase; letter-spacing: 1px; }
   .cfgform .cfgsec { display: contents; }
+/* A row is one field: its label, input, value text and reset are the four
+   grid cells, not four stacked children of one cell (#2397). Subgrid keeps
+   a three-cell row (no reset override, or a train/plugin row) from pushing
+   the next row's label into the reset column. */
+.cfgrow { display: contents; }
+@supports (grid-template-columns: subgrid) {
+  .cfgform .cfgrow { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+}
   .cfgform label { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
   .cfgform input { width: 100%; font-variant-numeric: tabular-nums; }
   .cfgform input:disabled { opacity: .6; }
@@ -2460,7 +2496,10 @@ async function loadConfig() {
     // Never keep a draft whose file is no longer on screen.
     cfgDropDraft();
     renderConfigEditor();
+    // A successful reload clears the last load failure, not a save verdict
+    // that landed just before it (#2350).
     if (data.error) cfgSetMsg(data.error, "bad");
+    else if (String($("cfgMsg").className || "").includes("bad")) cfgSetMsg("");
   } catch (e) {
     if (gen !== cfgGen) return;
     // Keep the last good schema: one dropped request must not wipe the form
@@ -2537,6 +2576,10 @@ function applyConfigPreset(index) {
     if (!field) continue;
     cfgDraft[`${cfgFile}|${key}`] = values[key] === null ? null : cfgFormatDraft(field, values[key]);
   }
+  // Typed text lives in the DOM, not in the change-guard cache, so a preset
+  // that formats to the last rendered HTML would leave the typed value on
+  // screen while the draft holds the preset's (#2351).
+  delete lastHTML.cfgForm;
   renderConfigEditor();
   cfgSetMsg(`${preset.name} staged - review, then Save.`, "dim");
 }
@@ -3075,11 +3118,16 @@ function renderArenaTournaments(t) {
   }).join(""));
 }
 
+let arenaFollowSeq = 0;
 async function arenaFollowTick(id, gen) {
   if (gen !== arenaFollowGen) return;
+  // Overlapping ticks can resolve out of order: only the newest request for
+  // this match may apply its response (#2352).
+  const seq = ++arenaFollowSeq;
+  const current = () => gen === arenaFollowGen && seq === arenaFollowSeq;
   try {
     const res = await fetch(`/api/arena/${encodeURIComponent(id)}`);
-    if (gen !== arenaFollowGen) return;
+    if (!current()) return;
     if (res.status === 404) {
       // A finished match never comes back: stop the loop that outlived it.
       arenaFollowStop();
@@ -3092,14 +3140,14 @@ async function arenaFollowTick(id, gen) {
       return;
     }
     const v = await res.json();
-    if (gen !== arenaFollowGen) return;
+    if (!current()) return;
     const teams = v.teams || {team1: [], team2: []};
     const line = t => (t || []).map(p => `${p.name} ${p.hp}hp (${p.rating})`).join(", ");
     $("arenaFollowStatus").textContent = `match #${v.match_id} | ${v.state} | round ${v.round} | ${v.scores.team1}-${v.scores.team2}`;
     const events = (v.events || []).slice().reverse().map(e => esc(e)).join("<br>");
     setHTML("arenaFollow", `<div class="dim">${esc(line(teams.team1))} vs ${esc(line(teams.team2))}</div><div class="dim" style="margin-top:6px">${events}</div>`);
   } catch (e) {
-    if (gen !== arenaFollowGen) return;
+    if (!current()) return;
     // Network hiccup or a 5xx: keep the timer, the next tick may land.
     $("arenaFollowStatus").textContent = `match #${id} unreachable; retrying`;
   }
@@ -3344,6 +3392,7 @@ async function loadTrainers() {
     const data = await res.json();
     if (gen !== trainGen) return;
     trainData = data;
+    trainMsg("");
     renderTrainForm();
   } catch (e) {
     if (gen !== trainGen) return;
@@ -3372,11 +3421,22 @@ function applyTrainPreset(i) {
   trainMsg(`${preset.name} staged - review, then Start.`, "dim");
 }
 
+let trainPollSeq = 0;
 async function pollTrainOnce() {
+  // A late poll must not overwrite a newer status written by startTraining:
+  // only the newest request renders (#2352).
+  const seq = ++trainPollSeq;
+  const current = () => seq === trainPollSeq;
   try {
     const res = await fetch("/api/train/status");
-    if (res.ok) trainStatusData = await res.json();
+    if (!current()) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (!current()) return;
+      trainStatusData = data;
+    }
   } catch { /* keep the last readout; the next poll retries */ }
+  if (!current()) return;
   renderTrainStatus();
 }
 
@@ -3563,6 +3623,7 @@ async function loadPlugins() {
     pluginData = data;
     const names = (data.plugins || []).map(p => p.name);
     if (!names.includes(pluginSelected)) pluginSelected = names[0] || "";
+    pluginMsg("");
     renderPluginForm();
   } catch (e) {
     if (gen !== pluginGen) return;
@@ -3579,11 +3640,20 @@ function pluginConfig() {
   return out;
 }
 
+let agentPollSeq = 0;
 async function pollAgentsOnce() {
+  const seq = ++agentPollSeq;
+  const current = () => seq === agentPollSeq;
   try {
     const res = await fetch("/api/agents/status");
-    if (res.ok) agentStatusData = await res.json();
+    if (!current()) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (!current()) return;
+      agentStatusData = data;
+    }
   } catch { /* keep the last readout; the next poll retries */ }
+  if (!current()) return;
   renderAgentStatus();
 }
 
@@ -3766,10 +3836,16 @@ function gmOpen() {
       $("g-status").textContent = "ws: disconnected - click a button to reconnect";
       $("g-status").style.color = "var(--bad)";
       gmws = null;
+      // Commands queued for the dead socket are stale: replaying them on the
+      // next connection would fire an action the operator gave up on (#2391).
+      gmBuf.length = 0;
     };
     ws.onerror = ev => {
       const sock = (ev && ev.target) || gmws;
-      if (sock && sock === gmws) sock.close();
+      if (sock && sock === gmws) {
+        gmBuf.length = 0;
+        sock.close();
+      }
     };
   } catch (e) {
     gmlog("WS error: " + e.message);
