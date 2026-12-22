@@ -32,16 +32,22 @@ def _data_paths(root=None):
 
     The running server exports its own paths (a --config overlay and a
     wheel's data-dir copies are invisible from the package tree), and its
-    children inherit them. Without them, fall back to the shipped files.
+    children inherit them. Under an overlay the base file is exported too,
+    because the process runs with its values as well (#2282). Without them,
+    fall back to the shipped files.
     """
     root = root or asset_root()
-    return (
-        os.environ.get("TEXTMMO_SERVER_CONFIG")
-        or os.path.join(root, "server_config.json"),
-        os.environ.get("TEXTMMO_ML_CONFIG")
-        or os.path.join(root, "ml", "ml_config.json"),
-        os.path.join(root, "world.json"),
+    server_path = os.environ.get("TEXTMMO_SERVER_CONFIG") or os.path.join(
+        root, "server_config.json"
     )
+    ml_path = os.environ.get("TEXTMMO_ML_CONFIG") or os.path.join(
+        root, "ml", "ml_config.json"
+    )
+    world_path = os.path.join(root, "world.json")
+    base_path = os.environ.get("TEXTMMO_SERVER_CONFIG_BASE")
+    if base_path:
+        return (base_path, server_path, ml_path, world_path)
+    return (server_path, ml_path, world_path)
 
 
 def _world_hash(path):
@@ -99,9 +105,10 @@ def _git_sha(root):
 def checkpoint_version(obs_size, n_actions, root=None):
     root = os.path.abspath(root or asset_root())
     sha = _git_sha(root)
-    server_path, ml_path, world_path = _data_paths(root)
+    paths = _data_paths(root)
+    world_path = paths[-1]
     h = hashlib.sha256()
-    for p in (server_path, ml_path):
+    for p in paths[:-1]:
         try:
             with open(p, "rb") as f:
                 h.update(f.read())

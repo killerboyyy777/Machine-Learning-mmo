@@ -21584,6 +21584,21 @@ def _config_base_path(file_id):
     return base
 
 
+def _export_config_paths():
+    """Publish the config files this process loaded for child provenance.
+
+    Children inherit these, so their checkpoint hash covers the same files,
+    including the base under an overlay (#2282).
+    """
+    os.environ["TEXTMMO_SERVER_CONFIG"] = abspath(CONFIG_FILE)
+    os.environ["TEXTMMO_ML_CONFIG"] = abspath(_ML_CONFIG_FILE)
+    base = _config_base_path("server")
+    if base is None:
+        os.environ.pop("TEXTMMO_SERVER_CONFIG_BASE", None)
+    else:
+        os.environ["TEXTMMO_SERVER_CONFIG_BASE"] = abspath(base)
+
+
 def _config_payload():
     """Editor schema + current values for every field of both config files.
 
@@ -24638,8 +24653,7 @@ if __name__ == "__main__":
             raise SystemExit(2) from None
     # Children inherit these, so their checkpoint provenance hashes the
     # files this process actually loaded, including a --config overlay.
-    os.environ["TEXTMMO_SERVER_CONFIG"] = abspath(CONFIG_FILE)
-    os.environ["TEXTMMO_ML_CONFIG"] = abspath(_ML_CONFIG_FILE)
+    _export_config_paths()
     try:
         _status = run_status(lambda: asyncio.run(main()))
     except OSError as e:
