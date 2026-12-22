@@ -94,6 +94,11 @@ async def main():
         assert match.room_id not in srv.ROOMS
         print("PAIRING_OK")
 
+        # Opponents share the room but are not allies (#2279).
+        assert (
+            one.attack == one.base_attack + srv.ALLY_ATTACK_BONUS_PER_PLAYER
+        ), one.attack
+
         # --- The room view knows what it is ------------------------------
         view = srv.room_view(match.room_id)
         assert view["type"] == "room" and view["id"] == match.room_id
