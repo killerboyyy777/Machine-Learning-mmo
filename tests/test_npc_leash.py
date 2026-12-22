@@ -391,6 +391,20 @@ finally:
 print("RESPAWN_USES_SPAWN_ROOM_OK")
 
 
+# --- a hostile respawns at home, not where it died (#2280) ---
+saved = _save()
+try:
+    drifted = _npc(room="pinewood_thicket", spawn_room="forest_edge", alive=False)
+    srv.respawn_npc(drifted)
+    assert drifted["alive"] and drifted["room"] == "forest_edge", drifted
+    resident = _npc(hostile=False, room="market", spawn_room="forest_edge", alive=False)
+    srv.respawn_npc(resident)
+    assert resident["room"] == "market", resident
+finally:
+    _restore(saved)
+print("RESPAWN_AT_HOME_OK")
+
+
 # --- dungeon guards keep their configured timers (#700) ---
 saved = _save()
 try:

@@ -5611,9 +5611,11 @@ async def apply_death_penalty(player, gold_lost=0):
     entry = get_score_entry(player.name)
     entry["deaths"] += 1
 
-    # Track deaths by zone type for balance monitoring
+    # Track deaths by zone type for balance monitoring. A dungeon floor is an
+    # instanced room id, absent from ROOMS, so it needs the same check the
+    # death path already uses (#2278).
     room = ROOMS.get(player.room, {})
-    is_wild = room.get("wild", False)
+    is_wild = bool(room.get("wild", False) or dungeon_for_room(player.room))
     if is_wild:
         entry["wild_deaths"] = entry.get("wild_deaths", 0) + 1
     else:
@@ -6018,7 +6020,17 @@ class Player:
         bonus = 0
         if self.equipped and self.equipped in ITEM_DEFS:
             bonus += ITEM_DEFS[self.equipped].get("damage", 0)
-        allies = len([p for p in players_in_room(self.room) if p is not self])
+        # An arena match seats both teams in one room, so an opponent is not
+        # an ally (#2279).
+        match = match_for_player(self)
+        allies = len(
+            [
+                p
+                for p in players_in_room(self.room)
+                if p is not self
+                and (match is None or match.team_of(p.id) == self.arena_team)
+            ]
+        )
         bonus += min(allies, ALLY_ATTACK_BONUS_CAP) * ALLY_ATTACK_BONUS_PER_PLAYER
         bonus += _player_buff_amount(self, "attack")
         return self.base_attack + bonus
@@ -9240,6 +9252,11 @@ def respawn_npc(npc):
     npc["state"] = "IDLE"
     npc["target"] = None
     npc["engaged_since"] = None
+    home = _npc_home(npc)
+    if npc.get("hostile") and npc["room"] != home:
+        # A hostile leashed across rooms respawns at home, not where it died,
+        # so populations do not drift and stack on players (#2280).
+        npc["room"] = home
     rid = npc["room"]
     d = dungeon_for_room(rid)
     if d:

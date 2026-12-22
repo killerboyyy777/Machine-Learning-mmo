@@ -9258,6 +9258,25 @@ async def _test_commands(srv):
     assert death_sent[-1]["gained"] == -1.0, death_sent[-1]
     print("DEATH_PENALTY_APPLIED_OK")
 
+    # --- a dungeon death is a wild death, not a civilian one (#2278) ---
+    dungeon_fallen = srv.Player(ws=None, id=70101, name="DungeonDeath", logged_in=True)
+    dungeon_fallen.room = "d_probe_f1"
+    dungeon_entry = srv.get_score_entry(dungeon_fallen.name)
+    dungeon_entry["score"] = 0.0
+    real_dungeon_for_room = srv.dungeon_for_room
+    srv.dungeon_for_room = lambda rid: object() if rid == "d_probe_f1" else None
+    srv.send = capture_death
+    try:
+        await srv.apply_death_penalty(dungeon_fallen)
+    finally:
+        srv.dungeon_for_room = real_dungeon_for_room
+        srv.send = saved_send
+        srv.SCORES.pop(dungeon_fallen.name.lower(), None)
+        srv._score_history.pop(dungeon_fallen.name.lower(), None)
+    assert dungeon_entry.get("wild_deaths", 0) == 1, dungeon_entry
+    assert dungeon_entry.get("civ_deaths", 0) == 0, dungeon_entry
+    print("DUNGEON_DEATH_WILD_OK")
+
     # --- audit wave: ids, invites, collab_seen, progress, traffic (#2107,
     # #2108, #2165, #2166, #2167, #2169) ---
     sent = []
