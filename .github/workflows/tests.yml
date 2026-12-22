@@ -54,7 +54,9 @@ jobs:
       - run: pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
       - name: Install and smoke the built wheel
         run: |
-          python -m build --wheel --outdir "$RUNNER_TEMP/dist"
+          # #2407: no isolation, so the wheel uses the setuptools pin above
+          # instead of resolving a fresh backend from the network.
+          python -m build --wheel --no-isolation --outdir "$RUNNER_TEMP/dist"
           python -m venv --system-site-packages "$RUNNER_TEMP/wheel-venv"
           "$RUNNER_TEMP/wheel-venv/bin/pip" install --no-deps "$RUNNER_TEMP"/dist/*.whl
           "$RUNNER_TEMP/wheel-venv/bin/small-text-mmo" --help
@@ -273,7 +275,7 @@ jobs:
             requirements.txt
             requirements-train.txt
       - run: pip install -r requirements.txt
-      - run: pip install -r requirements-train.txt
+      - run: pip install --require-hashes -r requirements-train.txt
       - run: python tests/test_persistence.py
       - run: python tests/test_rnd.py
       - run: python tests/test_runners.py

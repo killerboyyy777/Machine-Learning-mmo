@@ -58,8 +58,14 @@ jobs:
           fi
           # Only Dependabot's own commits: a human push to the branch makes
           # the update type and the diff someone else's to judge.
-          others=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
-            --jq '.[].author.login' | grep -v '^dependabot\[bot\]$' || true)
+          # A failed API call must abort: treating it as "no authors" would
+          # let a PR with human commits through (#2408).
+          if ! authors=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+              --jq '.[].author.login'); then
+            echo "could not read commit authors for #$PR; leaving it for a human" >&2
+            exit 1
+          fi
+          others=$(printf '%s\n' "$authors" | grep -v '^dependabot\[bot\]$' || true)
           if [ -n "$others" ]; then
             echo "#$PR has non-Dependabot commits ($others); leaving it for a human"
             exit 0
