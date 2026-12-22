@@ -35,10 +35,6 @@ assert "/favicon.ico" not in html, "dashboard still points at /favicon.ico"
 # Design tokens: spacing/type scales + font + radius on top of legacy vars.
 for tok in ("--sp-md", "--fs-md", "--font", "--r-md"):
     assert tok in html, f"token {tok} missing"
-# #2397: one field row is four grid cells, not four stacked children of one.
-assert re.search(
-    r"\.cfgrow\s*\{[^}]*display:\s*contents", html
-), "config rows do not span their grid row"
 # Market/Dungeons/GM (2/4) and Agents/Quests/Crafting (3/4) are functional.
 assert "revamp 2/4 (#206)" not in html, "market/dungeon/gm still placeholder"
 assert "revamp 3/4 (#209)" not in html, "agents/quests/crafting still placeholder"

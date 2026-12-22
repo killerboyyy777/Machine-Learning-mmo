@@ -283,20 +283,30 @@ const INTL_GUARD = (() => {
   return guard;
 })();
 
-function intlGuardScenario(source) {
+function intlGuardScenario(source, mode = "normal") {
   const fail = [];
-  const sandbox = {
-    Intl: {
+  const sandbox = { RangeError, console };
+  if (mode === "normal") {
+    sandbox.Intl = {
       NumberFormat: function (locale, options) {
         if (locale === "C") throw new RangeError("invalid language tag: C");
         return { locale, options };
       },
-    },
-    RangeError,
-    console,
-  };
+    };
+  } else if (mode === "no-format") {
+    sandbox.Intl = {};
+  } // "no-intl": the guard has to create the namespace itself
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox, { filename: "intl-guard.js" });
+  if (mode !== "normal") {
+    try {
+      const formatter = vm.runInContext("new Intl.NumberFormat()", sandbox);
+      if (formatter.format(12.5) !== "12.5") fail.push("fallback format is wrong");
+    } catch (e) {
+      fail.push("formatter still throws: " + e.message);
+    }
+    return fail;
+  }
   let formatter;
   try {
     formatter = vm.runInContext(
@@ -333,6 +343,8 @@ if (gmBug.length) {
   process.exitCode = 1;
 }
 report("INTL_NUMBER_GUARD", intlGuardScenario(INTL_GUARD));
+report("INTL_NUMBER_GUARD_NO_FORMAT", intlGuardScenario(INTL_GUARD, "no-format"));
+report("INTL_NUMBER_GUARD_NO_INTL", intlGuardScenario(INTL_GUARD, "no-intl"));
 if (intlGuardScenario("").length) {
   console.log("INTL_NUMBER_GUARD_NEGATIVE_CONTROL_OK");
 } else {

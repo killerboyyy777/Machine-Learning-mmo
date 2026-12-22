@@ -8,10 +8,17 @@
 <script>
 // WebKit under LANG=C reports navigator.language as "C", which Intl rejects
 // with a RangeError; uPlot builds its number formatter at load and would stay
-// undefined, blanking every chart (#2405).
+// undefined, blanking every chart (#2405). A host without Intl or without
+// Intl.NumberFormat gets a plain string formatter instead of a load error.
 (function () {
-  const build = Intl.NumberFormat;
+  const intl = typeof Intl === "object" && Intl ? Intl : (globalThis.Intl = {});
+  const build = typeof intl.NumberFormat === "function" ? intl.NumberFormat : null;
+  const fallback = () => ({
+    format: value => String(value),
+    resolvedOptions: () => ({ locale: "en-US" }),
+  });
   function SafeNumberFormat(locales, options) {
+    if (!build) return fallback();
     try {
       return new build(locales, options);
     } catch (e) {
@@ -19,9 +26,11 @@
       return new build("en-US", options);
     }
   }
-  SafeNumberFormat.prototype = build.prototype;
-  SafeNumberFormat.supportedLocalesOf = build.supportedLocalesOf;
-  Intl.NumberFormat = SafeNumberFormat;
+  SafeNumberFormat.prototype = build ? build.prototype : {};
+  if (build && build.supportedLocalesOf) {
+    SafeNumberFormat.supportedLocalesOf = build.supportedLocalesOf;
+  }
+  intl.NumberFormat = SafeNumberFormat;
 })();
 </script>
 <script src="/uplot.min.js"></script>
@@ -170,8 +179,13 @@
                 color: var(--dim); text-transform: uppercase; letter-spacing: 1px; }
   .cfgform .cfgsec { display: contents; }
 /* A row is one field: its label, input, value text and reset are the four
-   grid cells, not four stacked children of one cell (#2397). */
+   grid cells, not four stacked children of one cell (#2397). Subgrid keeps
+   a three-cell row (no reset override, or a train/plugin row) from pushing
+   the next row's label into the reset column. */
 .cfgrow { display: contents; }
+@supports (grid-template-columns: subgrid) {
+  .cfgform .cfgrow { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+}
   .cfgform label { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
   .cfgform input { width: 100%; font-variant-numeric: tabular-nums; }
   .cfgform input:disabled { opacity: .6; }
@@ -2482,9 +2496,10 @@ async function loadConfig() {
     // Never keep a draft whose file is no longer on screen.
     cfgDropDraft();
     renderConfigEditor();
-    // A successful reload clears the last failure's message (#2350).
+    // A successful reload clears the last load failure, not a save verdict
+    // that landed just before it (#2350).
     if (data.error) cfgSetMsg(data.error, "bad");
-    else cfgSetMsg("");
+    else if (String($("cfgMsg").className || "").includes("bad")) cfgSetMsg("");
   } catch (e) {
     if (gen !== cfgGen) return;
     // Keep the last good schema: one dropped request must not wipe the form

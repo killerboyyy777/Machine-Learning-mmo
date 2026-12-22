@@ -892,6 +892,10 @@ async function configCase() {
       failed++; console.error("FAIL save body wrong: " + post.opts.body);
     }
   }
+  // The reload after a save must not wipe the save verdict it just showed.
+  if (!els["cfgMsg"]._text.includes("wrote 1 value")) {
+    failed++; console.error("FAIL save verdict was wiped by its reload: " + els["cfgMsg"]._text);
+  }
   // An off-box viewer gets the same fields with writes refused: the dashboard
   // binds 0.0.0.0, so the client has to honour the server's verdict.
   vm.runInContext("cfgData.editable = false; renderConfigEditor()", sandbox);
