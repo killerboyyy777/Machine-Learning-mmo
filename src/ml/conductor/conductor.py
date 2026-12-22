@@ -28,10 +28,12 @@ def _plugin_policy_factory(name, base_config):
     shared slot instance, which serves every agent on the slot). The
     bundle lets a restart swap the hooks with the policy, so a stateful
     plugin trains the weights it actually acts on. The instance loads
-    checkpoint_path when the file exists, with hparams overlaid onto the
-    slot config wherever they match the plugin schema (e.g. epsilon);
-    unknown hparams are ignored. A missing checkpoint file keeps the
-    slot's own checkpoint/fresh default.
+    checkpoint_path when the file exists and the plugin declares a
+    ``checkpoint`` config key, with hparams overlaid onto the slot config
+    wherever they match the plugin schema (e.g. epsilon); unknown hparams
+    are ignored. A missing checkpoint file, or a plugin without the key,
+    keeps the slot's own checkpoint/fresh default: the supervisor hands
+    such a plugin the file through its ``load`` hook instead.
     """
 
     def build(checkpoint_path, hparams):
@@ -42,7 +44,11 @@ def _plugin_policy_factory(name, base_config):
         for key, value in (hparams or {}).items():
             if key in schema:
                 config[key] = value
-        if checkpoint_path and Path(checkpoint_path).is_file():
+        if (
+            checkpoint_path
+            and Path(checkpoint_path).is_file()
+            and "checkpoint" in schema
+        ):
             config["checkpoint"] = checkpoint_path
         plugin = instantiate(name, **config)
         return (plugin.make_policy(), plugin.learn, plugin.reward)
