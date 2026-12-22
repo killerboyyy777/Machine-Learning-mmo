@@ -51,7 +51,11 @@ class ArenaMode(BaseMode):
         ledger["kills"] = ledger.get("kills", 0) + 1
         ledger["streak"] = ledger.get("streak", 0) + 1
         ledger["arena_score"] = ledger.get("arena_score", 0.0) + self.kill_points
-        return self.kill_points, 0.0
+        # The mode booked its own points; the engine's _engine totals record
+        # only what the engine awarded, which is the base it passed in
+        # (#2456). A match kill passes 0, an open-world kill passes the real
+        # award.
+        return base_points, base_xp
 
     def score_death(self, ctx, character, base_penalty):
         ledger = ctx.mode_state
