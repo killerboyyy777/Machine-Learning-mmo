@@ -33,9 +33,38 @@ for gate in (
     "prune_invites",
     "tick_standing_bounties",
     "tick_bank_interest",
+    "_scores_backup_generations",
+    "prune_score_entries",
 ):
     assert "_throttle_waiting(" in inspect.getsource(getattr(srv, gate)), gate
 print("THROTTLE_GATES_OK")
+
+# A future rotation stamp still hands out backup generations.
+saved_rotation = srv._last_scores_backup_rotation
+saved_rotation_at = srv._scores_rotation_at
+saved_recovered = srv._SCORES_RECOVERED_FROM_BACKUP
+try:
+    srv._SCORES_RECOVERED_FROM_BACKUP = False
+    srv._last_scores_backup_rotation = FUTURE
+    assert srv._scores_backup_generations() == srv.SCORES_BACKUP_GENERATIONS
+finally:
+    srv._last_scores_backup_rotation = saved_rotation
+    srv._scores_rotation_at = saved_rotation_at
+    srv._SCORES_RECOVERED_FROM_BACKUP = saved_recovered
+print("SCORES_ROTATION_CLOCK_OK")
+
+# A future prune stamp still evicts an expired entry.
+saved_scores = srv.SCORES
+saved_prune = srv._last_score_prune
+try:
+    srv.SCORES = {"clockprobe": {"last_seen": NOW - srv.SCORE_ENTRY_TTL_SECONDS - 1}}
+    srv._last_score_prune = FUTURE
+    assert srv.prune_score_entries(NOW) == 1
+    assert "clockprobe" not in srv.SCORES
+finally:
+    srv.SCORES = saved_scores
+    srv._last_score_prune = saved_prune
+print("SCORES_PRUNE_CLOCK_OK")
 
 # Invites behind a future stamp still expire.
 saved_last = srv._last_invite_prune
