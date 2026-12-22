@@ -686,6 +686,31 @@ def config_editor_check(folder):
             assert srv._config_base_path("server") is None
         finally:
             srv.CONFIG_FILE = _real_conf
+        # Children get both files, the overlay and the base it layers on, so
+        # their checkpoint provenance can hash the pair (#2282).
+        env_names = (
+            "TEXTMMO_SERVER_CONFIG",
+            "TEXTMMO_SERVER_CONFIG_BASE",
+            "TEXTMMO_ML_CONFIG",
+        )
+        saved_env = {name: os.environ.get(name) for name in env_names}
+        try:
+            srv.CONFIG_FILE = overlay
+            srv._export_config_paths()
+            assert os.environ["TEXTMMO_SERVER_CONFIG"] == os.path.abspath(overlay)
+            assert os.environ["TEXTMMO_SERVER_CONFIG_BASE"] == os.path.abspath(
+                srv._config_file("server_config.json")
+            )
+            srv.CONFIG_FILE = srv._config_file("server_config.json")
+            srv._export_config_paths()
+            assert "TEXTMMO_SERVER_CONFIG_BASE" not in os.environ
+        finally:
+            for name, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            srv.CONFIG_FILE = _real_conf
     finally:
         srv.CONFIG_FILE, srv._ML_CONFIG_FILE = real_srv, real_ml
 

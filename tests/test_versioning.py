@@ -191,6 +191,43 @@ def test_live_config_paths_are_hashed():
     print("LIVE_CONFIG_HASH_OK")
 
 
+def test_config_base_is_hashed_under_overlay():
+    # A --config overlay runs with the base file's values too, so editing the
+    # base must move config_hash (#2282).
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = _fixture(tmp)
+        base = os.path.join(tmp, "base_server_config.json")
+        overlay = os.path.join(tmp, "overlay_server_config.json")
+        with open(base, "w") as fh:
+            json.dump({"XP_BASE": 1}, fh)
+        with open(overlay, "w") as fh:
+            json.dump({"XP_BASE": 2}, fh)
+        names = (
+            "TEXTMMO_SERVER_CONFIG",
+            "TEXTMMO_SERVER_CONFIG_BASE",
+            "TEXTMMO_ML_CONFIG",
+        )
+        saved = {name: os.environ.get(name) for name in names}
+        try:
+            os.environ["TEXTMMO_SERVER_CONFIG"] = overlay
+            os.environ.pop("TEXTMMO_SERVER_CONFIG_BASE", None)
+            overlay_only = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            os.environ["TEXTMMO_SERVER_CONFIG_BASE"] = base
+            layered = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            assert layered != overlay_only, "the base file was not hashed"
+            with open(base, "w") as fh:
+                json.dump({"XP_BASE": 3}, fh)
+            edited = versioning.checkpoint_version(4, 2, root=root)["config_hash"]
+            assert edited != layered, "editing the base file did not move config_hash"
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+    print("CONFIG_BASE_HASH_OK")
+
+
 def test_non_dict_version_has_no_notes():
     # #1397: a foreign or hand-edited version field must not crash the notes.
     for saved in ({}, "v1", ["v1"], 7):
@@ -205,5 +242,6 @@ if __name__ == "__main__":
     test_git_sha_uses_root_not_cwd()
     test_linear_agent_passes_root()
     test_live_config_paths_are_hashed()
+    test_config_base_is_hashed_under_overlay()
     test_non_dict_version_has_no_notes()
     print("ALL_VERSIONING_OK")
