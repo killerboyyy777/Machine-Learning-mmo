@@ -1,8 +1,10 @@
-"""Run the offline CI suite locally.
+"""Run the offline CI test suites locally.
 
-The command list is read from the offline job in .github/workflows/tests.yml,
-so a local run covers exactly what CI covers and cannot drift. Install the
-job's dependencies first:
+The test list is read from the offline job in .github/workflows/tests.yml,
+so a local run executes the same `python tests/...` steps as CI and cannot
+drift. It does not replay the rest of that job: the wheel build, the wheel
+install, the console-script smoke and the top-level import check run only in
+CI. Install the job's dependencies first:
 
     pip install -r requirements.txt
     pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
@@ -64,7 +66,12 @@ def main(argv=None):
     failed = []
     for command in commands:
         print("+ " + command, flush=True)
-        code = subprocess.call(shlex.split(command), cwd=ROOT)
+        argv = shlex.split(command)
+        # CI's python token is the job's interpreter; here it is ours, so a
+        # host with only python3 still runs (#2396). --list stays unchanged.
+        if argv and argv[0] == "python":
+            argv[0] = sys.executable
+        code = subprocess.call(argv, cwd=ROOT)
         if code:
             failed.append(command)
             if not args.keep_going:

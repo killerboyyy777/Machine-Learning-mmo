@@ -46,6 +46,18 @@ SERVICES = (
 )
 
 
+def launch_name(argv0=None):
+    """The command a user can type to start the server again (#2383).
+
+    A wheel install runs the small-text-mmo console script; a checkout runs
+    this file, where the console script may not be installed.
+    """
+    name = os.path.basename(argv0 or sys.argv[0]).lower()
+    if name.startswith("small-text-mmo"):
+        return "small-text-mmo"
+    return "python src/start.py"
+
+
 def port_taken(port):
     """True when nothing can bind 127.0.0.1:port (i.e. it is in use)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -69,7 +81,7 @@ def check_ports(game, http, gm):
         print(f"error: port {port} ({name}) is already in use.", file=sys.stderr)
     print("Stop the other process, or move this server, e.g.:", file=sys.stderr)
     print(
-        "  python src/start.py --port 8770 --http-port 8771 --gm-port 8772",
+        f"  {launch_name()} --port 8770 --http-port 8771 --gm-port 8772",
         file=sys.stderr,
     )
     return False
@@ -148,28 +160,35 @@ def stop(proc):
             proc.wait()
 
 
-def _install_stop_signals():
-    """Route SIGTERM/SIGHUP through the Ctrl+C path (#2411).
-
-    serve's cleanup runs from the KeyboardInterrupt handler, so a service
-    manager's SIGTERM must raise it too, or the server and farm are orphaned.
-    Returns the handlers to restore.
-    """
-
-    def interrupt(signum, frame):
-        raise KeyboardInterrupt
-
+def _set_stop_signals(handler):
+    """Install handler for SIGTERM/SIGHUP, returning what to restore."""
     saved = {}
     for name in ("SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)
         if sig is None:
             continue
         try:
-            saved[sig] = signal.signal(sig, interrupt)
+            saved[sig] = signal.signal(sig, handler)
         except (OSError, ValueError, RuntimeError):
             # Not the main thread, or the platform refuses this signal.
             continue
     return saved
+
+
+def _install_stop_signals():
+    """Route SIGTERM/SIGHUP through the Ctrl+C path (#2411).
+
+    serve's cleanup runs from the KeyboardInterrupt handler, so a service
+    manager's SIGTERM must raise it too, or the server and farm are orphaned.
+    Install before spawning anything: a signal in the spawn window would
+    otherwise kill the launcher and leave the child behind (#2451).
+    Returns the handlers to restore.
+    """
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    return _set_stop_signals(interrupt)
 
 
 def _restore_stop_signals(saved):
@@ -214,17 +233,12 @@ def cmd_serve(args):
         " (dashboard GM tab, loopback-only)"
     )
     print()
-    print("  Train the ML bot:    python src/start.py client    (single agent)")
-    print("                       python src/start.py botfarm   (N concurrent bots)")
-    print(
-        "                       python src/start.py torch-bot      (PyTorch DQN, single)"
-    )
-    print(
-        "                       python src/start.py torch-farm     (PyTorch DQN, N agents)"
-    )
-    print(
-        "                       python src/start.py torch-batch-loop (4 agents, batches)"
-    )
+    cmd = launch_name()
+    print(f"  Train the ML bot:    {cmd} client    (single agent)")
+    print(f"                       {cmd} botfarm   (N concurrent bots)")
+    print(f"                       {cmd} torch-bot      (PyTorch DQN, single)")
+    print(f"                       {cmd} torch-farm     (PyTorch DQN, N agents)")
+    print(f"                       {cmd} torch-batch-loop (4 agents, batches)")
     print("  GM console:          the dashboard's GM tab  (local, no auth)")
     print()
     if args.roles:
@@ -239,23 +253,24 @@ def cmd_serve(args):
     print()
     if not check_ports(args.port, args.http_port, args.gm_port):
         return 2
-    server = subprocess.Popen(
-        [
-            PYTHON,
-            os.path.join(HERE, "server.py"),
-            "--port",
-            str(args.port),
-            "--http-port",
-            str(args.http_port),
-            "--gm-port",
-            str(args.gm_port),
-        ],
-        # A wheel lives in site-packages; keep mutable state in the caller's cwd.
-        cwd=os.getcwd(),
-    )
-    farm = None
     saved_signals = _install_stop_signals()
+    server = None
+    farm = None
     try:
+        server = subprocess.Popen(
+            [
+                PYTHON,
+                os.path.join(HERE, "server.py"),
+                "--port",
+                str(args.port),
+                "--http-port",
+                str(args.http_port),
+                "--gm-port",
+                str(args.gm_port),
+            ],
+            # A wheel lives in site-packages; keep mutable state in the caller's cwd.
+            cwd=os.getcwd(),
+        )
         if not wait_healthy(args.http_port, server):
             stop(server)
             return 1
@@ -299,9 +314,14 @@ def cmd_serve(args):
         print("Stopping...")
         return 0
     finally:
-        stop(farm)
-        stop(server)
-        _restore_stop_signals(saved_signals)
+        # A second SIGTERM must not interrupt the cleanup and skip a child
+        # (#2451); ignore stop signals until both are stopped.
+        _set_stop_signals(signal.SIG_IGN)
+        try:
+            stop(farm)
+            stop(server)
+        finally:
+            _restore_stop_signals(saved_signals)
 
 
 def cmd_client(args):
@@ -313,7 +333,7 @@ def cmd_client(args):
             " ML Client - online Q-learning agent (trains a character)",
             "=" * 60,
             "",
-            " Make sure the engine is running (python src/start.py).",
+            f" Make sure the engine is running ({launch_name()}).",
             "",
         ),
     )
@@ -342,7 +362,7 @@ def cmd_botfarm(args):
     print(" ML Bot Farm - train bots, restart only on normal exit")
     print("=" * 60)
     print()
-    print(" Make sure the engine is running (python src/start.py).")
+    print(f" Make sure the engine is running ({launch_name()}).")
     print(" Default: 4 bots until stopped.")
     print()
     base = ["--url", args.url] + args.extra
@@ -373,7 +393,7 @@ def cmd_torch_bot(args):
             " PyTorch DQN Agent for Text MMO",
             "=" * 60,
             "",
-            " Requires: server running (python src/start.py) and PyTorch installed.",
+            f" Requires: server running ({launch_name()}) and PyTorch installed.",
             "",
         ),
     )

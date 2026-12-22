@@ -14,10 +14,10 @@ index (campaign-*.json), keeps it and every measurement beside it, and
 deletes only runs/. --older-than-days keeps the newest runs. Every mode
 takes --dry-run.
 
-A path held by a running process is refused. The scan reads /proc on POSIX
-and Win32_Process on Windows, where it sees command lines and executable
-paths but not working directories. When the scan cannot run, nothing is
-pruned.
+A path held by a running process is refused. The scan reads /proc on Linux,
+`ps` where /proc is absent (macOS), and Win32_Process on Windows, where it
+sees command lines and executable paths but not working directories. When
+the scan cannot run, nothing is pruned.
 """
 
 import argparse
@@ -184,11 +184,41 @@ def _windows_processes():
     return processes
 
 
+def _ps_processes():
+    """(pid, parent pid, path texts) from ps, for hosts without /proc.
+
+    macOS has no /proc, so the POSIX scan falls back to ps (#2395).
+    """
+    completed = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,command="],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr.strip() or "process scan failed")
+    processes = []
+    for line in completed.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) < 3 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        processes.append((int(fields[0]), int(fields[1]), [fields[2]]))
+    return processes
+
+
+def _posix_paths(proc_root="/proc"):
+    if os.path.isdir(proc_root):
+        return _posix_processes(proc_root)
+    return _ps_processes()
+
+
 def process_paths():
     """(pid, parent pid, path texts) for every running process."""
     if os.name == "nt":
         return _windows_processes()
-    return _posix_processes()
+    return _posix_paths()
 
 
 def _rmtree(path):

@@ -177,6 +177,47 @@ def test_posix_process_scan():
     print("POSIX_SCAN_OK")
 
 
+def test_ps_fallback_without_proc():
+    # #2395: macOS has no /proc, so the POSIX scan falls back to ps.
+    prune = _prune()
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = str(Path(tmp, "missing-proc"))
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+            stdout = (
+                "  1234     1 /usr/bin/python3 /tmp/run.py\n"
+                "  not-a-pid line\n"
+                "  5678  1234 node /tmp/app.js\n"
+            )
+
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            return _Done()
+
+        with patch.object(prune.subprocess, "run", side_effect=fake_run):
+            processes = prune._posix_paths(missing)
+        assert seen["argv"] == ["ps", "-axo", "pid=,ppid=,command="], seen
+        assert processes == [
+            (1234, 1, ["/usr/bin/python3 /tmp/run.py"]),
+            (5678, 1234, ["node /tmp/app.js"]),
+        ], processes
+
+        _Done.returncode = 1
+        _Done.stderr = "ps: illegal option -- x"
+        with patch.object(prune.subprocess, "run", return_value=_Done()):
+            try:
+                prune._posix_paths(missing)
+            except RuntimeError as exc:
+                assert "illegal option" in str(exc), exc
+            else:
+                raise AssertionError("a failed ps scan must refuse, not pass")
+    print("PS_FALLBACK_OK")
+
+
 def test_windows_process_scan():
     prune = _prune()
 
@@ -444,6 +485,7 @@ if __name__ == "__main__":
     test_in_use_matches_whole_names()
     test_in_use_sees_a_live_process()
     test_posix_process_scan()
+    test_ps_fallback_without_proc()
     test_windows_process_scan()
     test_drop_caches()
     test_prune_campaign_keeps_index_and_measurements()

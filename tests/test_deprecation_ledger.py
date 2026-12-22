@@ -121,7 +121,17 @@ LEDGER = {
                 "src/server.py",
                 'data.get("version", SCORES_VERSION), (SCORES_VERSION,)',
             ),
-            ("src/server.py", 'if entries is None and "version" not in data:'),
+            (
+                "src/server.py",
+                'if entries is None and "version" not in data:\n'
+                "            entries = {k: v for k, v in data.items() if k != "
+                '"version"}',
+            ),
+            (
+                "src/server.py",
+                'if entries is None and "version" not in data:\n'
+                "        # Only a pre-version file is a flat table.",
+            ),
         ],
     },
     "protocol-version-less-client": {
@@ -202,8 +212,13 @@ def check_markers(failures):
             if not os.path.exists(path):
                 failures.append(f"{key}: missing file {rel}")
                 continue
-            if text not in read_text(path):
+            content = read_text(path)
+            if text not in content:
                 failures.append(f"{key}: {rel} no longer contains {text!r}")
+            elif content.count(text) > 1:
+                # A marker shared by two sites still passes when one site is
+                # deleted, so a marker must identify exactly one place (#2375).
+                failures.append(f"{key}: {rel} contains {text!r} more than once")
 
 
 def check_discovery(failures):

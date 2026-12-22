@@ -576,6 +576,127 @@ def test_serve_stop_signals_interrupt():
     print("SERVE_STOP_SIGNAL_OK")
 
 
+def test_launch_name_follows_the_entry_point():
+    # #2383: a wheel user can type small-text-mmo; a checkout has no console
+    # script, so its messages keep the script path.
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    assert start.launch_name("small-text-mmo") == "small-text-mmo"
+    assert start.launch_name("small-text-mmo.exe") == "small-text-mmo"
+    assert start.launch_name(os.path.join("src", "start.py")) == "python src/start.py"
+
+    old_taken = start.port_taken
+    old_argv = sys.argv
+    start.port_taken = lambda port: True
+    err = io.StringIO()
+    try:
+        for argv0, want in (
+            ("small-text-mmo", "small-text-mmo --port"),
+            (os.path.join("src", "start.py"), "python src/start.py --port"),
+        ):
+            sys.argv = [argv0]
+            err.seek(0)
+            err.truncate()
+            with contextlib.redirect_stderr(err):
+                assert start.check_ports(1, 2, 3) is False
+            assert want in err.getvalue(), (argv0, err.getvalue())
+    finally:
+        start.port_taken = old_taken
+        sys.argv = old_argv
+    print("LAUNCH_NAME_OK")
+
+
+def test_serve_stops_both_children_after_a_second_signal():
+    # #2451: the handler must be installed before the first spawn, and a
+    # second SIGTERM inside the finally must not skip stopping a child.
+    sys.path.insert(0, str(ROOT))
+    import start
+
+    order = []
+    handlers = {}
+    terminated = []
+    real_signal = start.signal.signal
+    stop_signal = getattr(start.signal, "SIGTERM", None)
+    originals = {}
+    if stop_signal is not None:
+        originals[stop_signal] = real_signal(stop_signal, start.signal.SIG_DFL)
+
+    def record(sig, handler):
+        order.append("signal")
+        handlers[sig] = handler
+        return real_signal(sig, handler)
+
+    class Farm:
+        returncode = 0
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            terminated.append("farm")
+            handler = handlers.get(stop_signal)
+            if callable(handler):
+                handler(stop_signal, None)
+
+        def kill(self):
+            pass
+
+    class Server:
+        returncode = 0
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            terminated.append("server")
+
+        def kill(self):
+            pass
+
+    procs = [Server(), Farm()]
+    old_popen = start.subprocess.Popen
+    old_check = start.check_ports
+    old_wait = start.wait_healthy
+    old_signal = start.signal.signal
+    old_sleep = start.time.sleep
+
+    def fake_popen(*args, **kwargs):
+        order.append("popen")
+        return procs.pop(0)
+
+    def interrupt_sleep(seconds):
+        raise KeyboardInterrupt
+
+    start.subprocess.Popen = fake_popen
+    start.check_ports = lambda *args: True
+    start.wait_healthy = lambda *args: True
+    start.signal.signal = record
+    start.time.sleep = interrupt_sleep
+    try:
+        args = SimpleNamespace(
+            port=18765, http_port=18766, gm_port=18767, roles="farm", bots=1
+        )
+        assert start.cmd_serve(args) == 0
+    finally:
+        start.subprocess.Popen = old_popen
+        start.check_ports = old_check
+        start.wait_healthy = old_wait
+        start.signal.signal = old_signal
+        start.time.sleep = old_sleep
+        for sig, handler in originals.items():
+            real_signal(sig, handler)
+    assert order.index("signal") < order.index("popen"), order
+    assert terminated == ["farm", "server"], terminated
+    print("SERVE_SECOND_SIGNAL_OK")
+
+
 def test_serve_reports_dead_farm():
     # #2412: a farm that dies while the server runs is reaped and reported,
     # not left as a zombie nobody notices.
@@ -862,6 +983,8 @@ if __name__ == "__main__":
     test_console_launcher_uses_caller_cwd()
     test_serve_banner_names_the_bound_host()
     test_serve_stop_signals_interrupt()
+    test_launch_name_follows_the_entry_point()
+    test_serve_stops_both_children_after_a_second_signal()
     test_serve_reports_dead_farm()
     test_repo_root_checkpoints_are_ignored()
     test_trainer_defaults_live_in_data_dir()
