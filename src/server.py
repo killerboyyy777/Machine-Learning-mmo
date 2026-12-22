@@ -3055,7 +3055,15 @@ _SCORES_STORE = DURABLE.register(
 )
 
 
+# Keys whose entry already went through get_score_entry's default backfill,
+# mapped to the entry object itself. Owned here beside the loader: a reload
+# clears it, a pruned key is dropped, and an identity mismatch re-runs the
+# backfill after an entry is replaced (#2253).
+_SCORE_ENTRIES_READY = {}
+
+
 def load_scores():
+    _SCORE_ENTRIES_READY.clear()
     return _SCORES_STORE.open().state
 
 
@@ -3119,6 +3127,7 @@ def _bound_identity_stubs():
     )
     for key in stubs[: max(0, len(stubs) - IDENTITY_KEEP_MAX)]:
         del SCORES[key]
+        _SCORE_ENTRIES_READY.pop(key, None)
         mark_scores_dirty()
 
 
@@ -3157,6 +3166,7 @@ def prune_score_entries(now=None):
             SCORES[key] = _keep_identity(entry)
         else:
             del SCORES[key]
+        _SCORE_ENTRIES_READY.pop(key, None)
         track_log.pop(key, None)
         _score_history.pop(key, None)
         evicted += 1
@@ -5343,10 +5353,15 @@ async def intel_save_loop():
 
 def get_score_entry(name):
     key = name_key(name)
-    if key not in SCORES:
-        SCORES[key] = {}
-    entry = SCORES[key]
+    entry = SCORES.get(key)
+    if entry is None:
+        entry = SCORES[key] = {}
     entry["last_seen"] = time.time()
+    if _SCORE_ENTRIES_READY.get(key) is entry:
+        # The defaults were filled once for this exact entry; only the
+        # threshold derived from the stored level can go stale (#2253).
+        entry["xp_to_next"] = xp_to_next(entry.get("level", 1))
+        return entry
     entry.setdefault("display_name", name)
     entry.setdefault("score", 0.0)
     entry.setdefault("history", [])  # recent (cmd, arg) signatures, most-recent last
@@ -5396,6 +5411,7 @@ def get_score_entry(name):
     entry.setdefault(
         "collab_fills", {}
     )  # filler_name -> count (poster tracks how many times this filler collected)
+    _SCORE_ENTRIES_READY[key] = entry
     return entry
 
 
