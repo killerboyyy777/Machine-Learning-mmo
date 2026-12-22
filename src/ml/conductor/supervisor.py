@@ -400,6 +400,7 @@ class AgentTask:
                         # 2 args: (obs, agent_id); 3: + mask; 4: + env
                         # (scripted plugins work straight from the env).
                         self._policy_arity = n_params
+                    mask = None
                     if self._policy_arity >= 3:
                         try:
                             mask = self.env.valid_action_mask()
@@ -440,6 +441,30 @@ class AgentTask:
                             f"(episode {self.episodes + 1})"
                         )
                         raise PolicyFailure(self.last_error) from exc
+                    # An action the env cannot take is the policy's fault,
+                    # not the world's: without this it dies in env.step()
+                    # and the slot never counts a fault (#2417).
+                    if isinstance(action, bool) or not isinstance(action, int):
+                        self.last_error = (
+                            f"plugin returned {type(action).__name__} action "
+                            f"{action!r}, not an int (episode {self.episodes + 1})"
+                        )
+                        raise PolicyFailure(self.last_error)
+                    limit = len(mask) if mask is not None else None
+                    if limit is None:
+                        # A 2-arg policy gets no mask, but the env still knows
+                        # its action space; a range error must count as a
+                        # policy fault there too (#2417 review).
+                        try:
+                            limit = len(self.env.valid_action_mask())
+                        except Exception:
+                            limit = None
+                    if action < 0 or (limit is not None and action >= limit):
+                        self.last_error = (
+                            f"plugin returned out-of-range action {action} "
+                            f"(episode {self.episodes + 1})"
+                        )
+                        raise PolicyFailure(self.last_error)
                     prev_obs = obs
                     try:
                         if self.step_timeout is not None:

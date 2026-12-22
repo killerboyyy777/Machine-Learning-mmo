@@ -467,20 +467,43 @@ async def status_logger(
         attribution = _Attribution(
             baseline if baseline is not None else cond.resume_baseline()
         )
-    await asyncio.sleep(min(interval, 5.0))
-    while cond.status()["running"]:
-        snap = summarize(cond, attribution=attribution)
-        _append_jsonl(path, snap)
-        if run is not None:
-            # One run-log sample per status line (#65): a soak is hours long,
-            # so this is the only thing that makes its progress comparable
-            # against a shorter run.
+    warned = False
+
+    def write_snapshot(snap):
+        # The status log is telemetry, not the run: a bad path or a full
+        # disk must not skip the report and verdict (#2330).
+        nonlocal warned
+        try:
+            _append_jsonl(path, snap)
+        except OSError as exc:
+            if not warned:
+                warned = True
+                print(f"[soak] status log {path} unwritable: {exc}", flush=True)
+
+    def record_snapshot(snap):
+        nonlocal warned
+        if run is None:
+            return
+        # One run-log sample per status line (#65): a soak is hours long,
+        # so this is the only thing that makes its progress comparable
+        # against a shorter run.
+        try:
             run.record(
                 episodes=snap["episodes"],
                 mean_reward=snap["mean_reward"],
                 alive=snap["alive"],
                 duration=snap["uptime"],
             )
+        except OSError as exc:
+            if not warned:
+                warned = True
+                print(f"[soak] run sample log unwritable: {exc}", flush=True)
+
+    await asyncio.sleep(min(interval, 5.0))
+    while cond.status()["running"]:
+        snap = summarize(cond, attribution=attribution)
+        write_snapshot(snap)
+        record_snapshot(snap)
         # Sliced so a run that ends mid-interval does not hold the process
         # (and the caller's gather) open for the rest of it: the default
         # 300s interval otherwise adds five idle minutes to every smoke run.
@@ -490,18 +513,12 @@ async def status_logger(
             await asyncio.sleep(step)
             slept += step
     final = summarize(cond, attribution=attribution)
-    _append_jsonl(path, final)
-    if run is not None:
-        # The loop exits without one more record, so a soak's last sample
-        # would otherwise be up to interval seconds stale -- and with
-        # --status-every large enough to be the whole run, the run would
-        # record nothing at all and compare as a flat line.
-        run.record(
-            episodes=final["episodes"],
-            mean_reward=final["mean_reward"],
-            alive=final["alive"],
-            duration=final["uptime"],
-        )
+    write_snapshot(final)
+    # The loop exits without one more record, so a soak's last sample
+    # would otherwise be up to interval seconds stale -- and with
+    # --status-every large enough to be the whole run, the run would
+    # record nothing at all and compare as a flat line.
+    record_snapshot(final)
 
 
 async def gm_tables_snapshot(gm_url, timeout=10.0):
