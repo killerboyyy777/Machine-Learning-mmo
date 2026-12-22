@@ -102,6 +102,31 @@ try:
         assert isinstance(fixed, dict) and fixed["level"] == 1, fixed
         print("SCORES_SCALAR_SKIPPED_OK")
 
+        # The default backfill runs once per entry, not on every lookup,
+        # and a replaced entry is normalized again (#2253).
+        class CountingEntry(dict):
+            def __init__(self):
+                super().__init__()
+                self.setdefaults = 0
+
+            def setdefault(self, key, default=None):
+                self.setdefaults += 1
+                return super().setdefault(key, default)
+
+        probe = CountingEntry()
+        srv.SCORES["cacheprobe"] = probe
+        srv.get_score_entry("CacheProbe")
+        first = probe.setdefaults
+        assert first > 0, first
+        srv.get_score_entry("CacheProbe")
+        assert probe.setdefaults == first, (probe.setdefaults, first)
+        replaced = CountingEntry()
+        srv.SCORES["cacheprobe"] = replaced
+        srv.get_score_entry("CacheProbe")
+        assert replaced.setdefaults > 0, replaced.setdefaults
+        srv.SCORES.pop("cacheprobe", None)
+        print("SCORE_ENTRY_NORMALIZED_ONCE_OK")
+
         # Unversioned files remain readable as v1 (fresh "{}" seeds included).
         _write(path, {"legacy": {"level": 3}})
         assert set(srv.load_scores()) == {"legacy"}
