@@ -1113,6 +1113,42 @@ def test_lineage_survives_journal_compaction():
         print("LINEAGE_COMPACTION_RESTART_OK")
 
 
+def test_newer_lineage_summary_is_not_reset():
+    # #2390: a nested summary version from a newer build blocks the next
+    # write instead of being replaced with an empty one.
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _isolate_journal(tmp)
+        was_blocked = srv.BREED_JOURNAL_FILE_BLOCKED
+        try:
+            srv._set_breed_journal_blocked(False)
+            payload = {
+                "version": srv.BREED_JOURNAL_VERSION,
+                "entries": [],
+                "lineage": {
+                    "version": srv.LINEAGE_SUMMARY_VERSION + 1,
+                    "breeds": 42,
+                    "max_depth": 7,
+                    "depth": {},
+                    "parents": {},
+                    "owner_depth": {},
+                },
+            }
+            with open(srv.BREED_JOURNAL_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            with open(srv.BREED_JOURNAL_FILE, "rb") as f:
+                before = f.read()
+            base, _facts, _entries = srv._lineage_state(payload)
+            assert srv.BREED_JOURNAL_FILE_BLOCKED, "a newer summary did not block"
+            assert base["breeds"] == 0, base
+            assert srv._write_breeding_journal([]) is False, "the file was rewritten"
+            with open(srv.BREED_JOURNAL_FILE, "rb") as f:
+                assert f.read() == before, "the newer summary was overwritten"
+        finally:
+            srv._set_breed_journal_blocked(was_blocked)
+            _restore_journal(saved)
+    print("LINEAGE_FORWARD_VERSION_OK")
+
+
 def test_lineage_uses_entry_time_order():
     with tempfile.TemporaryDirectory() as tmp:
         saved = _isolate_journal(tmp)
@@ -1326,6 +1362,7 @@ def main():
             test_lineage_uses_entry_time_order()
             test_lineage_reflects_pending_state()
             test_lineage_pending_finishes_after_compaction()
+            test_newer_lineage_summary_is_not_reset()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file

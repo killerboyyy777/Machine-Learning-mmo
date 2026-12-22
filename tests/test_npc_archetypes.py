@@ -42,7 +42,6 @@ assert srv.NPC_ARCHETYPE_DEFAULTS == {
 assert WORLD["npc_archetypes"] == {
     "stalker": {"aggro_radius": 1, "leash_radius": 3},
     "hunter": {"aggro_radius": 1, "leash_radius": 1},
-    "skirmisher": {"flee_below_pct": 25},
 }
 
 STALKERS = {"crag_stalker"}
@@ -54,6 +53,10 @@ assert assigned == {
     **{nid: "stalker" for nid in STALKERS},
     **{nid: "hunter" for nid in HUNTERS},
 }, assigned
+# Every preset and voice is reachable in play, not just defined (#2347).
+used = set(assigned.values())
+assert set(WORLD["npc_archetypes"]) <= used, set(WORLD["npc_archetypes"]) - used
+assert set(WORLD["npc_voice"]) <= used, set(WORLD["npc_voice"]) - used
 for nid, tmpl in WORLD["npcs"].items():
     resolved = srv._npc_archetype(tmpl)
     if nid in STALKERS:

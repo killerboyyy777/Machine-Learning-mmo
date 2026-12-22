@@ -8850,14 +8850,19 @@ async def _test_actions(srv):
     result = await _dronelang_exec_action(
         owner, rec, {"name": "assist", "args": []}, time.time()
     )
-    assert result is True
-    print("DRONE_ACTION_ASSIST_OK")
+    # No owner swing funded the pet, so the action reports nothing (#2336).
+    assert result is False, "an unarmed scripted assist claimed an action"
+    assert srv_mod.npcs[target_npc_id]["hp"] == 10
+    assert srv_mod.npcs[target_npc_id]["contributors"] == {}
+    print("DRONE_ACTION_ASSIST_NEEDS_SWING_OK")
 
     result = await _dronelang_exec_action(
         owner, rec, {"name": "attack", "args": ["Test Hostile"]}, time.time()
     )
-    assert result is True
-    print("DRONE_ACTION_ATTACK_HOSTILE_OK")
+    assert result is False, "an unarmed scripted attack claimed an action"
+    assert srv_mod.npcs[target_npc_id]["hp"] == 10
+    assert srv_mod.npcs[target_npc_id]["contributors"] == {}
+    print("DRONE_ACTION_ATTACK_NEEDS_SWING_OK")
 
     result = await _dronelang_exec_action(
         owner, rec, {"name": "attack", "args": ["Test Player"]}, time.time()

@@ -159,6 +159,32 @@ def test_recipes_snapshot():
     print("RECIPES_SNAPSHOT_OK")
 
 
+def test_quest_snapshot_skips_identity_stubs():
+    # #2354: a stub entry is skipped before any per-quest read, and the real
+    # counts are unchanged.
+    class Counting(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            Counting.reads += 1
+            return super().get(key, default)
+
+    saved = srv.SCORES
+    stub = Counting({"id": "stub", "first_seen": 1.0})
+    try:
+        srv.SCORES = {
+            "stub": stub,
+            "real": {"quest_guard_active": True, "quest_guard_completions": 3},
+        }
+        shot = srv._quest_snapshot()
+    finally:
+        srv.SCORES = saved
+    assert stub.reads == 0, stub.reads
+    assert shot["active"]["guard_charm"] == 1, shot["active"]
+    assert shot["completions"]["guard_charm"] == 3, shot["completions"]
+    print("QUEST_SNAPSHOT_STUB_OK")
+
+
 def test_steam_medians():
     # 4. Steam medians: median math on a known fill set (odd + even counts)
     # computed from server.py's market history snapshot data.
@@ -254,4 +280,5 @@ if __name__ == "__main__":
     test_recent_turnins()
     test_recipes_snapshot()
     test_steam_medians()
+    test_quest_snapshot_skips_identity_stubs()
     print("SNAPSHOT_ADDITIONS_OK")

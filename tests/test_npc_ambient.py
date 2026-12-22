@@ -44,7 +44,6 @@ def _snapshot(env, keys):
 # --- voice traits are world data, plus a per-entity override -----------------
 assert srv.NPC_VOICES["stalker"] == {"temper": "low", "edge": "hiss"}
 assert srv.NPC_VOICES["hunter"] == {"temper": "clipped", "edge": "click"}
-assert srv.NPC_VOICES["skirmisher"] == {"temper": "brisk", "edge": "gasp"}
 assert srv._npc_voice(_npc(archetype="hunter")) == {
     "temper": "clipped",
     "edge": "click",
@@ -97,7 +96,7 @@ env._state["guild_members"] = 4
 env._state["guild_vault_gold"] = 77
 env._state["guild_invite"] = "Sentinel Invite"
 baseline = _snapshot(env, keys)
-for archetype in (None, "stalker", "hunter", "skirmisher"):
+for archetype in (None, "stalker", "hunter"):
     for state in srv.NPC_STATES:
         for hp in (10, 2):
             for phase in range(1, 60):

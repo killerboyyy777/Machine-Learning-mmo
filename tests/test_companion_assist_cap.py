@@ -19,6 +19,7 @@ small swings the pet still lands SWING_FRAC of the owner's damage.
 import asyncio
 import os
 import sys
+import time
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -99,6 +100,42 @@ stalled = _npc(50)
 assert _swing(owner, _wolf(), stalled, 0) == 0
 assert stalled["hp"] == 50
 print("NO_FREE_ATTACK_OK")
+
+# The return value is the contract a DroneLang action reports: it is True
+# only when a hit landed (#2336).
+assert (
+    asyncio.run(srv._companion_attack_npc(owner, _wolf(), _npc(50), swing_dmg=0))
+    is False
+)
+assert (
+    asyncio.run(srv._companion_attack_npc(owner, _wolf(), _npc(50), swing_dmg=30))
+    is True
+)
+print("ATTACK_RESULT_OK")
+
+
+# A scripted attack with no owner swing reports no action, so it no longer
+# blocks the default-assist path while dealing nothing (#2336).
+async def _scripted_attack():
+    npc = _npc(50)
+    srv.npcs[npc["id"]] = npc
+    owner.room = npc["room"]
+    rec = _wolf()
+    rec["script"] = 'if (always) { attack("cap"); };'
+    try:
+        assert await srv.dronelang_tick(owner, rec) == (False, None)
+        assert npc["hp"] == 50 and npc["contributors"] == {}, npc
+        srv.COMPANION_TARGETS[owner.name.lower()] = (npc["id"], time.time())
+        rec["script"] = "if (always) { assist };"
+        assert await srv.dronelang_tick(owner, rec) == (False, None)
+        assert npc["hp"] == 50 and npc["contributors"] == {}, npc
+    finally:
+        srv.npcs.pop(npc["id"], None)
+        srv.COMPANION_TARGETS.pop(owner.name.lower(), None)
+
+
+asyncio.run(_scripted_attack())
+print("SCRIPTED_ATTACK_HONEST_OK")
 
 # The owner's own damage is untouched by the pet.
 assert srv.DAMAGE_STATS["player"] == player_before
