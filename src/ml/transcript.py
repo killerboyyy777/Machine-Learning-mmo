@@ -16,6 +16,32 @@ import math
 import os
 import time
 
+# Fields a recorded step can carry. Every row the writer emits has at least
+# incarnation and elapsed_s, so any payload it accepts is still a row; a
+# parsed object with none of these is not one. The shape has to be checked
+# after the parse because some interpreters turn a deeply nested corrupt
+# line into a dict instead of raising RecursionError (#2333).
+STEP_FIELDS = frozenset(
+    {
+        "agent_id",
+        "episode",
+        "step",
+        "prev_obs",
+        "action",
+        "reward",
+        "obs",
+        "done",
+        "info",
+        "incarnation",
+        "elapsed_s",
+    }
+)
+
+
+def _is_step_row(row):
+    """Whether a parsed JSON line has the shape of a transcript row."""
+    return isinstance(row, dict) and not STEP_FIELDS.isdisjoint(row)
+
 
 def _json_line(obj):
     return json.dumps(obj, sort_keys=True, default=str) + "\n"
@@ -45,9 +71,11 @@ def _last_row(path, chunk=65536):
                         continue
                     try:
                         row = json.loads(line.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
+                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        # A deeply nested row is as unreadable as a torn one:
+                        # the writer only needs the clock, not the row (#2333).
                         continue
-                    if isinstance(row, dict):
+                    if _is_step_row(row):
                         return row
     except OSError:
         return None
@@ -116,6 +144,6 @@ def read_transcript(path):
                 row = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if isinstance(row, dict):
+            if _is_step_row(row):
                 rows.append(row)
     return rows

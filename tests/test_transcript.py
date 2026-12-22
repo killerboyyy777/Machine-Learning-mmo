@@ -272,6 +272,55 @@ def test_transcript_is_off_by_default():
     print("TRANSCRIPT_DEFAULT_OFF_OK")
 
 
+def test_reader_skips_unknown_event_shapes():
+    # json.loads accepts any JSON object, so a corrupt or foreign line can
+    # still parse into a dict. Only rows with a known step shape load, on
+    # every Python version (#2333, #2334).
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "agent.jsonl")
+        writer = TranscriptWriter(path)
+        writer.record(agent_id="a1", episode=1, step=0, action=2, reward=1.0)
+        with open(path, "a", encoding="utf-8") as fh:
+            for line in (
+                '"just a string"',
+                "17",
+                "[1, 2]",
+                '{"kind": "mystery"}',
+                '{"kind": 7}',
+                '{"a": {"b": 1}}',
+                '{"payload": [1, 2, 3]}',
+            ):
+                fh.write(line + "\n")
+        rows = read_transcript(path)
+        assert len(rows) == 1, rows
+        assert rows[0]["agent_id"] == "a1" and rows[0]["step"] == 0
+        # The writer's payload stays free-form: a row with only custom
+        # fields still carries the stamps and loads.
+        writer.record(custom={"x": 1})
+        rows = read_transcript(path)
+        assert len(rows) == 2 and rows[1]["custom"] == {"x": 1}, rows
+    print("TRANSCRIPT_UNKNOWN_SHAPE_OK")
+
+
+def test_deeply_nested_last_line_does_not_break_the_writer():
+    # A corrupt tail row must not stop a reused transcript directory from
+    # opening: the writer only needs the clock, not the row (#2333).
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "agent.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            # The shallow object parses on every version, so the shape check
+            # is what rejects it. The deep line may parse or raise depending
+            # on the interpreter's recursion limit; either way it is skipped.
+            fh.write('{"a": {"b": 1}}\n')
+            fh.write('{"a":' * 100000 + "1" + "}" * 100000 + "\n")
+        assert read_transcript(path) == []
+        writer = TranscriptWriter(path)
+        writer.record(step=1)
+        rows = read_transcript(path)
+        assert len(rows) == 1 and rows[0]["step"] == 1, rows
+    print("TRANSCRIPT_DEEP_NESTING_OK")
+
+
 if __name__ == "__main__":
     test_writer_reader_round_trip()
     test_reader_skips_torn_records()
@@ -282,4 +331,6 @@ if __name__ == "__main__":
     test_supervisor_builds_writer_from_transcript_dir()
     test_restart_keeps_one_transcript_timeline()
     test_transcript_is_off_by_default()
+    test_reader_skips_unknown_event_shapes()
+    test_deeply_nested_last_line_does_not_break_the_writer()
     print("ALL_TRANSCRIPT_OK")

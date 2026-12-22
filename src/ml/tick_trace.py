@@ -19,6 +19,8 @@ import os
 
 SCHEMA_VERSION = 1
 EVENT_KINDS = ("connect", "command", "disconnect", "spawn", "episode", "auth")
+# Kinds whose session is a player id: replayed as a dict key and a Player id.
+SESSION_KINDS = ("connect", "command", "disconnect", "auth")
 
 
 class TraceError(ValueError):
@@ -38,10 +40,8 @@ def new_trace(seed=0, tick_seconds=3.0, start_time=0.0):
 
 def append_event(trace, tick, kind, **fields):
     """Append one event at a tick. Returns the event."""
-    try:
-        tick = int(tick)
-    except (TypeError, ValueError):
-        raise TraceError(f"tick must be an integer, got {tick!r}") from None
+    if isinstance(tick, bool) or not isinstance(tick, int):
+        raise TraceError(f"tick must be an integer, got {tick!r}")
     if tick < 0:
         raise TraceError(f"tick must be non-negative, got {tick}")
     if not isinstance(kind, str) or not kind:
@@ -65,6 +65,16 @@ def _check_event(event):
     tick = event.get("tick")
     if isinstance(tick, bool) or not isinstance(tick, int) or tick < 0:
         raise TraceError(f"event has a bad tick: {event!r}")
+    kind = event.get("kind")
+    if kind not in EVENT_KINDS:
+        # Replay silently skips an unknown kind, so a misspelled command
+        # would vanish from a determinism run (#2334).
+        raise TraceError(f"event has an unknown kind: {event!r}")
+    if kind in SESSION_KINDS:
+        session = event.get("session")
+        if isinstance(session, bool) or not isinstance(session, int):
+            # A list session is unhashable and crashed replay with TypeError.
+            raise TraceError(f"event has a bad session: {event!r}")
     return event
 
 

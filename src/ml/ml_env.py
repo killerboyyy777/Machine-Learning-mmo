@@ -515,7 +515,10 @@ def _apply_ml_config():
     try:
         with open(_ML_CONFIG_FILE) as f:
             cfg = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (ValueError, RecursionError, UnicodeDecodeError, OSError) as e:
+        # json.load raises plain ValueError for an integer literal past the
+        # digit limit and RecursionError for deep nesting, not only
+        # JSONDecodeError (#2370).
         raise config_schema.ConfigError(f"ml_config.json: could not load ({e})") from e
     g = globals()
     # Materialize first: a file that fails halfway must not leave the
