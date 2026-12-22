@@ -23132,10 +23132,16 @@ def tick_standing_bounties(now):
         # One open overpop bounty at a time. A reachable threshold matches
         # every wild species at once, and a key per species would lock 15 x 24g
         # of the shared treasury on the first tick, starving GM spending and
-        # every other treasury consumer.
-        overpop_open = any(
-            str(c.get("standing") or "").startswith("overpop:") for c in live
+        # every other treasury consumer. A save written before the cap, or by
+        # an operator, can still hold several open rows: keep the oldest and
+        # expire the rest (#2462).
+        overpop_rows = sorted(
+            (c for c in live if str(c.get("standing") or "").startswith("overpop:")),
+            key=lambda c: (c.get("created_ts") or 0, c.get("id") or 0),
         )
+        for extra in overpop_rows[1:]:
+            _standing_expire(extra, now)
+        overpop_rows = overpop_rows[:1]
         counts = {}
         names = {}
         for npc in npcs.values():
@@ -23143,24 +23149,32 @@ def tick_standing_bounties(now):
                 tpl = str(npc.get("id", npc.get("name", "?"))).split("__x")[0]
                 counts[tpl] = counts.get(tpl, 0) + 1
                 names[tpl] = npc.get("name", tpl)
+        # Reconcile every open row against the alive count, including a
+        # template with no instances left at all (#2464). Expire only at zero:
+        # a kill that drops the species below the posting threshold must not
+        # cancel a bounty that still has required_kills to go (#2465).
+        for c in overpop_rows:
+            tpl = str(c.get("standing") or "")[len("overpop:") :]
+            if counts.get(tpl, 0) <= 0:
+                _standing_expire(c, now)
+        overpop_open = any(
+            str(c.get("standing") or "").startswith("overpop:")
+            and c.get("status") == "open"
+            for c in _commissions.values()
+        )
         for tpl, count in counts.items():
-            key = f"overpop:{tpl}"
-            if key in have:
-                if count < overpop_threshold:
-                    for c in live:
-                        if c.get("standing") == key:
-                            _standing_expire(c, now)
+            if count < overpop_threshold or overpop_open:
                 continue
-            if count >= overpop_threshold and not overpop_open:
-                if _standing_post(
-                    key,
-                    names[tpl],
-                    BOUNTY_OVERPOP_KILLS,
-                    BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_GOLD,
-                    BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_XP,
-                    now,
-                ):
-                    overpop_open = True
+            key = f"overpop:{tpl}"
+            if _standing_post(
+                key,
+                names[tpl],
+                BOUNTY_OVERPOP_KILLS,
+                BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_GOLD,
+                BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_XP,
+                now,
+            ):
+                overpop_open = True
     # FAMILY 2: price spikes - a resting ask >= MULT x merchant price points
     # at its loot-source mob.
     if BOUNTY_PRICESPIKE_ENABLED:
