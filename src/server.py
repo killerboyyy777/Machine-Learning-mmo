@@ -17499,11 +17499,11 @@ async def _settle_market_fill(
     # self-deals are refused at every entry (#188), circular wash burns tax
     # per leg, and award_points still runs every award through variety x
     # diminish. A two-account wash only burns the tax, so the reward comes
-    # out of the tax and never exceeds it (#2381, #2453): the flat floor is
-    # not a real contribution, and the rest is split between score and XP
-    # and between the two sides. A pair always gets back less than it burned,
-    # at every price.
-    earned = int(tax) - TAX_MINIMUM
+    # out of the tax and never exceeds it (#2381, #2453): the whole tax is
+    # split between score and XP and between the two sides. Dropping the
+    # flat floor from the budget zeroed the median 2g trade (tax 1), which
+    # starved ordinary traders of XP, so the floor counts as the tax it is.
+    earned = int(tax)
     if earned > 0:
         score_budget = earned // 2
         xp_budget = earned - score_budget
