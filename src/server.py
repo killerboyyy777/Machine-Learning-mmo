@@ -3016,7 +3016,9 @@ def _scores_backup_generations():
         # lands.
         return 0
     now = time.time()
-    if now - _last_scores_backup_rotation >= SCORES_BACKUP_ROTATE_SECONDS:
+    if not _throttle_waiting(
+        now, _last_scores_backup_rotation, SCORES_BACKUP_ROTATE_SECONDS
+    ):
         # The rotation runs before the final replace, so consume the window
         # when it is handed out: a failed save must not rotate the surviving
         # backups again on retry (#1777).
@@ -3146,7 +3148,7 @@ def prune_score_entries(now=None):
     """
     global _last_score_prune
     now = now if now is not None else time.time()
-    if now - _last_score_prune < 60:
+    if _throttle_waiting(now, _last_score_prune, 60):
         return 0
     _last_score_prune = now
     online = {name_key(p.name) for p in players.values() if p.logged_in and p.name}
