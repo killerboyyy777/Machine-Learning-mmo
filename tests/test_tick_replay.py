@@ -92,6 +92,10 @@ def test_trace_rejects_junk():
             json.dumps({"schema": 1, "tick_seconds": 0}) + "\n",
             json.dumps({"schema": 1, "tick_seconds": -1.0}) + "\n",
             json.dumps({"schema": 1, "start_time": "soon"}) + "\n",
+            # A deeply nested line exhausts the parser's stack. That is a
+            # RecursionError, not a ValueError, so it escaped as a
+            # traceback instead of a TraceError (#2470).
+            json.dumps({"schema": 1}) + "\n" + "[" * 100000 + "]" * 100000 + "\n",
             # An unknown kind is a silent no-op in replay and an unhashable
             # session crashes it, so both are refused at load (#2334).
             json.dumps({"schema": 1})

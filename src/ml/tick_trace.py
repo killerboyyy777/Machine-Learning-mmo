@@ -133,7 +133,9 @@ def load_trace(path):
                     continue
                 try:
                     row = json.loads(line)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
+                    # A deeply nested line exhausts the parser's stack, and
+                    # RecursionError is not a ValueError (#2470).
                     raise TraceError(f"{path}:{number} is not JSON: {exc}") from exc
                 if not isinstance(row, dict):
                     raise TraceError(f"{path}:{number} is not an object")

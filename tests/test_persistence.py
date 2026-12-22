@@ -449,6 +449,17 @@ def runlog_check(folder):
             assert not re.match(r"[A-Za-z]:[\\/]", text), text
             assert "/home/" not in text and "C:\\Users" not in text, text
 
+    # A redaction that drops or empties the whole error would pass the
+    # checks above, so the file name and the message tail must survive
+    # (#2473).
+    failed_row = next(
+        row
+        for row in runlog.runs_payload(root=root)["runs"]
+        if row["run_id"] == failed.run_id
+    )
+    assert "ckpt.pt" in failed_row["error"], failed_row
+    assert "No such file or directory" in failed_row["error"], failed_row
+
     assert runlog.redact_paths("open /home/op/secret/ckpt.pt failed") == (
         "open ckpt.pt failed"
     )
@@ -459,6 +470,20 @@ def runlog_check(folder):
     assert runlog.redact_paths("see https://example.com/x and 3/4") == (
         "see https://example.com/x and 3/4"
     )
+    # A whitespace path keeps no directory tail, a quoted one may contain
+    # spaces, and a file URL and a non-string error are redacted too (#2472).
+    assert runlog.redact_paths("open /home/op/my models/ckpt.pt failed") == (
+        "open ckpt.pt failed"
+    )
+    assert runlog.redact_paths("open '/home/op/my models/ckpt.pt' failed") == (
+        "open 'ckpt.pt' failed"
+    )
+    assert runlog.redact_paths("see file:///home/op/x.pt") == "see x.pt"
+    assert (
+        runlog.public_run({"run_id": "r", "error": {"path": "/home/op/x.pt"}})["error"]
+        == "{'path': 'x.pt'}"
+    )
+    assert runlog.public_run({"run_id": "r", "error": 5})["error"] == "5"
 
     # Retention: past the cap a finished run goes at once, a fresh "running"
     # one stays (it may be live), and a stale one goes (a kill leaves it

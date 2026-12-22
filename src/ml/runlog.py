@@ -648,12 +648,29 @@ def root_name(root):
 # An absolute path in a run's error text names the operator's checkout, data
 # dir or checkpoint, and /api/runs is reachable from the LAN (#2434). The
 # reader keeps the file name and loses the location.
-_ABSOLUTE_PATH = re.compile(r"(?<![\w:/])(?:[A-Za-z]:[\\/]|/|\\\\)[^\s'\"]*")
+_ABSOLUTE_PATH = re.compile(
+    r"(?<![\w:/])(?:"
+    # A file URL keeps its own scheme so the lookbehind sees no slash.
+    r"file://(?:[A-Za-z]:[\\/])?[^\s'\"]*"
+    # A quoted path may contain spaces, so take the whole quoted span.
+    r"|(['\"])(?:[A-Za-z]:[\\/]|/|\\\\)[^'\"]*\1"
+    # A bare path ends at whitespace, unless the next token still looks
+    # like a path segment (a slash and a letter, not a ratio like 3/4).
+    r"|(?:[A-Za-z]:[\\/]|/|\\\\)(?:[^\s'\"]+|\s+(?=[^\s'\"]*[\\/])(?=[^\s'\"]*[A-Za-z]))*"
+    r")"
+)
 
 
 def _file_name(match):
-    parts = [part for part in re.split(r"[\\/]", match.group(0)) if part]
-    return parts[-1] if parts else match.group(0)
+    text = match.group(0)
+    if text.startswith("file://"):
+        text = text[len("file://") :]
+    quote = text[0] if text[:1] in ("'", '"') else ""
+    if quote:
+        text = text[1:-1]
+    parts = [part for part in re.split(r"[\\/]", text) if part]
+    name = parts[-1] if parts else text
+    return quote + name + quote
 
 
 def redact_paths(text):
@@ -685,7 +702,9 @@ PUBLIC_RUN_FIELDS = (
 def public_run(run):
     """One manifest reduced to the fields a dashboard reader may see."""
     out = {key: run[key] for key in PUBLIC_RUN_FIELDS if key in run}
-    if isinstance(out.get("error"), str):
+    # A hand-edited or old manifest can hold a non-string error, and it
+    # must not bypass the redaction (#2472).
+    if out.get("error") is not None:
         out["error"] = redact_paths(out["error"])
     metrics = run.get("metrics")
     out["metrics"] = dict(metrics) if isinstance(metrics, dict) else {}
