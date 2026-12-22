@@ -310,6 +310,64 @@ def flip_margin(iid, orders, exclude_seller=None, gathered=False):
     )
 
 
+class _BookIndex:
+    """The market book split and priced in one pass for one observation.
+
+    _refresh_holdings and the market mask used to rescan every order for
+    every carried item and every market action: at 1000 orders that was
+    about 7,000 seller-name folds per observation (#2353). This keeps the
+    own/other split, the cheapest non-own ask per item, and the cheapest
+    ask overall from a single pass.
+    """
+
+    __slots__ = (
+        "ask_by_item",
+        "cheapest_ask",
+        "others_asks",
+        "others_bids",
+        "own_asks",
+        "own_bids",
+        "stamp",
+    )
+
+    def __init__(self, orders, bids, is_me, exclude_seller):
+        # Identity of the book this was built from: a replaced snapshot
+        # rebuilds, an unchanged one is reused.
+        self.stamp = (id(orders), id(bids), len(orders or ()), len(bids or ()))
+        self.own_asks = []
+        self.own_bids = []
+        self.others_asks = []
+        self.others_bids = []
+        grouped = {}
+        for order in orders or []:
+            if not isinstance(order, dict):
+                continue
+            if is_me(order.get("seller")):
+                self.own_asks.append(order)
+                continue
+            self.others_asks.append(order)
+            grouped.setdefault(order.get("item"), []).append(order)
+        for bid in bids or []:
+            if not isinstance(bid, dict):
+                continue
+            if is_me(bid.get("buyer")):
+                self.own_bids.append(bid)
+            else:
+                self.others_bids.append(bid)
+        # best_ask per item reuses the shared price and identity rules, and
+        # the sum of the groups is the whole book, so this stays linear.
+        self.ask_by_item = {
+            item: economy_rules.best_ask(rows, item, exclude_seller)
+            for item, rows in grouped.items()
+        }
+        priced = [p for p in self.ask_by_item.values() if p is not None]
+        self.cheapest_ask = min(priced) if priced else None
+
+    def ask(self, item):
+        """Cheapest non-own ask for an item display name, or None."""
+        return self.ask_by_item.get(item)
+
+
 # Item ids the agent must never liquidate blindly (resolved once; rules
 # degrade gracefully to "no exception" if the catalog ever renames them).
 _HEALING_HERB_ID = srv.find_item_by_name(srv.ITEM_DEFS, "healing herb")
@@ -1475,6 +1533,8 @@ class TextMMOEnv:
         if spawn_room is not None and spawn_room not in srv.ROOMS:
             raise ValueError(f"spawn_room {spawn_room!r} is not a room in world.json")
         self.name = str(name).strip()
+        # Folded once: _is_me runs thousands of times per observation.
+        self._name_lower = self.name.lower()
         # Never derive the login credential from the character name alone:
         # the name is public, the secret is not (#2422). Filled on connect.
         self._auth_token = None
@@ -1642,6 +1702,7 @@ class TextMMOEnv:
         # and the mask rebuild asks for the same names dozens of times.
         self._item_ids = {}
         self._flip_table = []  # ditto: per-holding value/margin rows
+        self._book = None  # ditto: one market-book pass per observation (#2353)
         # Rooms traversed by the last reset()'s spawn walk, so a trainer can
         # tell setup apart from wherever the character wanders next (#417).
         self.walked_rooms: list[str] = []
@@ -2853,25 +2914,32 @@ class TextMMOEnv:
         identities (``_own_open_orders``), so every mirror comparison here
         must fold too or party, guild and own-order state desync (#2050).
         """
-        return str(name or "").strip().lower() == self.name.lower()
+        return str(name or "").strip().lower() == self._name_lower
+
+    def _book_index(self):
+        """The current market book, folded once per snapshot (#2353)."""
+        ms = self._state.get("market_state") or {}
+        orders, bids = ms.get("orders"), ms.get("bids")
+        stamp = (id(orders), id(bids), len(orders or ()), len(bids or ()))
+        if self._book is None or self._book.stamp != stamp:
+            self._book = _BookIndex(orders, bids, self._is_me, self.name)
+        return self._book
 
     def _own_orders(self):
         """Our standing sell orders with exact after-tax net, from the latest
         `market` snapshot. The item id lets trainers tell a fill (item gone)
         from a cancel or expiry (item back in the inventory)."""
-        ms = self._state.get("market_state") or {}
         out = []
-        for o in ms.get("orders") or []:
-            if self._is_me(o.get("seller")):
-                price = o.get("price", 0)
-                out.append(
-                    {
-                        "id": o.get("id"),
-                        "item": o.get("item"),
-                        "price": price,
-                        "net": market_net(price),
-                    }
-                )
+        for o in self._book_index().own_asks:
+            price = o.get("price", 0)
+            out.append(
+                {
+                    "id": o.get("id"),
+                    "item": o.get("item"),
+                    "price": price,
+                    "net": market_net(price),
+                }
+            )
         return out
 
     def _holdings(self):
@@ -2908,7 +2976,7 @@ class TextMMOEnv:
 
     def _refresh_holdings(self):
         s = self._state
-        orders = (s.get("market_state") or {}).get("orders") or []
+        book = self._book_index()
         credits = _credit_counts(s.get("gathered_units"))
         rows = []
         for name in s.get("inv_names") or []:
@@ -2918,13 +2986,17 @@ class TextMMOEnv:
             gathered = credits.get(iid, 0) > 0
             if gathered:
                 credits[iid] -= 1
+            display = srv.ITEM_DEFS.get(iid, {}).get("name", iid)
             rows.append(
                 {
                     "name": name,
                     "iid": iid,
                     "value": merchant_value(iid, gathered),
-                    "margin": flip_margin(
-                        iid, orders, exclude_seller=self.name, gathered=gathered
+                    "margin": economy_rules.flip_margin(
+                        book.ask(display),
+                        merchant_value(iid, gathered),
+                        TAX_RATE,
+                        TAX_MINIMUM,
                     ),
                 }
             )
@@ -3618,15 +3690,8 @@ class TextMMOEnv:
             # respected -- expand instead once full. Same keep rules as sell.
             # Priced, not zero (#194): undercut the best ask by 1 when the
             # book prices the item, else merchant value + 1.
-            own_open = sum(
-                1
-                for o in ((s.get("market_state") or {}).get("orders") or [])
-                if self._is_me(o.get("seller"))
-            ) + sum(
-                1
-                for b in ((s.get("market_state") or {}).get("bids") or [])
-                if self._is_me(b.get("buyer"))
-            )
+            book = self._book_index()
+            own_open = len(book.own_asks) + len(book.own_bids)
             if own_open >= s.get("market_slots", MARKET_SLOTS_BASE):
                 return None
             cands = [
@@ -3640,11 +3705,7 @@ class TextMMOEnv:
             cands.sort(key=lambda c: (-c[0], -c[1]))
             best = next((r for r in self._holdings() if r["name"] == cands[0][2]), None)
             ask = (
-                best_market_ask(
-                    (s.get("market_state") or {}).get("orders"),
-                    best["iid"],
-                    exclude_seller=self.name,
-                )
+                book.ask(srv.ITEM_DEFS.get(best["iid"], {}).get("name", best["iid"]))
                 if best
                 else None
             )
@@ -3660,11 +3721,8 @@ class TextMMOEnv:
             # snapshot yet) still goes through; the server decides.
             ms = s.get("market_state") or {}
             if ms.get("orders") is not None:
-                others = [o for o in ms["orders"] if not self._is_me(o.get("seller"))]
-                if not others:
-                    return None
-                cheapest = min(o.get("price", 0) for o in others)
-                if s.get("gold", 0) < cheapest:
+                cheapest = self._book_index().cheapest_ask
+                if cheapest is None or s.get("gold", 0) < cheapest:
                     return None
             return {"cmd": "market_buy"}
         if action == "market_buy_order":
@@ -3674,15 +3732,11 @@ class TextMMOEnv:
             # sellers compete downward; the server sweeps on create.
             if s.get("room_id") != "market":
                 return None
-            ms = s.get("market_state") or {}
-            bids = ms.get("bids") or []
-            asks = ms.get("orders") or []
-            own_open = sum(1 for o in asks if self._is_me(o.get("seller"))) + sum(
-                1 for b in bids if self._is_me(b.get("buyer"))
-            )
+            book = self._book_index()
+            own_open = len(book.own_asks) + len(book.own_bids)
             if own_open >= s.get("market_slots", MARKET_SLOTS_BASE):
                 return None
-            others = [o for o in asks if not self._is_me(o.get("seller"))]
+            others = book.others_asks
             if not others:
                 return None
             top = max(others, key=lambda o: o.get("price", 0))
@@ -3701,21 +3755,14 @@ class TextMMOEnv:
             # error server-side (#1903).
             ms = s.get("market_state")
             cancelled = self._cancelled_order_ids
+            book = self._book_index()
             if ms and ms.get("orders"):
-                mine = [
-                    o
-                    for o in ms["orders"]
-                    if self._is_me(o.get("seller")) and o.get("id") not in cancelled
-                ]
+                mine = [o for o in book.own_asks if o.get("id") not in cancelled]
                 if mine:
                     cheapest = min(mine, key=lambda o: o.get("price", 0))
                     return {"cmd": "market_cancel", "id": cheapest["id"]}
             if s.get("room_id") == "market" and ms and ms.get("bids"):
-                mine_b = [
-                    b
-                    for b in ms["bids"]
-                    if self._is_me(b.get("buyer")) and b.get("id") not in cancelled
-                ]
+                mine_b = [b for b in book.own_bids if b.get("id") not in cancelled]
                 if mine_b:
                     cheapest = min(mine_b, key=lambda b: b.get("price", 0))
                     return {"cmd": "market_cancel", "id": cheapest["id"]}
@@ -3746,15 +3793,8 @@ class TextMMOEnv:
             # and the next slot is affordable (mirrors the server's doubling
             # price from the 50g base; the server has the final word).
             slots = s.get("market_slots", MARKET_SLOTS_BASE)
-            own_open = sum(
-                1
-                for o in ((s.get("market_state") or {}).get("orders") or [])
-                if self._is_me(o.get("seller"))
-            ) + sum(
-                1
-                for b in ((s.get("market_state") or {}).get("bids") or [])
-                if self._is_me(b.get("buyer"))
-            )
+            book = self._book_index()
+            own_open = len(book.own_asks) + len(book.own_bids)
             if own_open < slots:
                 return None
             if s.get("gold", 0) >= market_slot_price(slots):
@@ -3966,12 +4006,8 @@ class TextMMOEnv:
         ms = s.get("market_state")
         market_norm = min(s["market_orders"], 20) / 20.0
         market_any = 1.0 if (ms and ms.get("orders")) else 0.0
-        orders = (ms or {}).get("orders") or []
-        own_net = sum(
-            market_net(o.get("price", 0))
-            for o in orders
-            if self._is_me(o.get("seller"))
-        )
+        book = self._book_index()
+        own_net = sum(market_net(o.get("price", 0)) for o in book.own_asks)
 
         # --- Disposition features: quicksell vs hold vs speculate ---
         # Best flip margin across sellable holdings (unknown-ask items count
