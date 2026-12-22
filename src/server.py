@@ -718,6 +718,10 @@ BOUNTY_OVERPOP_THRESHOLD = None
 BOUNTY_OVERPOP_KILLS = 3
 BOUNTY_OVERPOP_PAYOUT_GOLD = 8
 BOUNTY_OVERPOP_PAYOUT_XP = 10
+# A row with banked kills survives an empty species only while a hunter could
+# still turn those kills in: past this window the log is stale, the row
+# expires and the family can post again instead of stalling forever (#2465).
+OVERPOP_PROGRESS_GRACE_S = 3600
 BOUNTY_PRICESPIKE_ENABLED = True
 BOUNTY_PRICESPIKE_MULT = 3.0  # best ask >= MULT x merchant price
 BOUNTY_PRICESPIKE_KILLS = 3
@@ -23111,6 +23115,43 @@ def _standing_expire(commission, now):
     mark_commissions_dirty()
 
 
+def _standing_has_progress(commission, now):
+    """True while a hunter's logged kills can still fill this bounty.
+
+    Turn-in verifies kills from the per-hunter kill log with a raw,
+    case-sensitive key match, so an empty species must not expire a row that
+    log can still satisfy, and a legacy key turn-in cannot match must not keep
+    it alive. Kills older than the grace window are stale: the hunter may never
+    return, and one open row blocks the whole family (#2465). The poster's own
+    kills never count: self-fills are rejected.
+    """
+    target = str(commission.get("target") or "").lower()
+    since = _finite_number(commission.get("created_ts"))
+    if not target or since is None:
+        return False
+    cutoff = max(since, now - OVERPOP_PROGRESS_GRACE_S)
+    poster = str(commission.get("poster") or "").lower()
+    for hunter, entry in SCORES.items():
+        if hunter == poster or not isinstance(entry, dict):
+            continue
+        log = entry.get("kills_by_npc")
+        if not isinstance(log, dict):
+            continue
+        for npc_key, stamps in log.items():
+            # verified_npc_kills compares the lowered target to the raw key.
+            if target not in str(npc_key):
+                continue
+            if not isinstance(stamps, (list, tuple)):
+                continue
+            for ts in stamps:
+                if isinstance(ts, bool):
+                    continue
+                stamp = _finite_number(ts)
+                if stamp is not None and stamp >= cutoff:
+                    return True
+    return False
+
+
 def tick_standing_bounties(now):
     global _last_standing_tick
     if _throttle_waiting(now, _last_standing_tick, STANDING_TICK_SECONDS):
@@ -23133,8 +23174,9 @@ def tick_standing_bounties(now):
         # every wild species at once, and a key per species would lock 15 x 24g
         # of the shared treasury on the first tick, starving GM spending and
         # every other treasury consumer.
-        overpop_open = any(
-            str(c.get("standing") or "").startswith("overpop:") for c in live
+        overpop_rows = sorted(
+            (c for c in live if str(c.get("standing") or "").startswith("overpop:")),
+            key=lambda c: (c.get("created_ts") or 0, c.get("id") or 0),
         )
         counts = {}
         names = {}
@@ -23143,24 +23185,37 @@ def tick_standing_bounties(now):
                 tpl = str(npc.get("id", npc.get("name", "?"))).split("__x")[0]
                 counts[tpl] = counts.get(tpl, 0) + 1
                 names[tpl] = npc.get("name", tpl)
+        # Reconcile every open row against the alive count before applying the
+        # cap, including a template with no instances left at all (#2464).
+        # Expiring a healthy row in favour of a dead older one reposts the
+        # survivor and sinks a second escrow, so dead rows go first.
+        survivors = []
+        for c in overpop_rows:
+            tpl = str(c.get("standing") or "")[len("overpop:") :]
+            if counts.get(tpl, 0) <= 0 and not _standing_has_progress(c, now):
+                _standing_expire(c, now)
+            else:
+                survivors.append(c)
+        # A save written before the cap, or by an operator, can still hold
+        # several open rows: keep the oldest survivor and expire the rest
+        # (#2462).
+        for extra in survivors[1:]:
+            _standing_expire(extra, now)
+        overpop_rows = survivors[:1]
+        overpop_open = bool(overpop_rows)
         for tpl, count in counts.items():
-            key = f"overpop:{tpl}"
-            if key in have:
-                if count < overpop_threshold:
-                    for c in live:
-                        if c.get("standing") == key:
-                            _standing_expire(c, now)
+            if count < overpop_threshold or overpop_open:
                 continue
-            if count >= overpop_threshold and not overpop_open:
-                if _standing_post(
-                    key,
-                    names[tpl],
-                    BOUNTY_OVERPOP_KILLS,
-                    BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_GOLD,
-                    BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_XP,
-                    now,
-                ):
-                    overpop_open = True
+            key = f"overpop:{tpl}"
+            if _standing_post(
+                key,
+                names[tpl],
+                BOUNTY_OVERPOP_KILLS,
+                BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_GOLD,
+                BOUNTY_OVERPOP_KILLS * BOUNTY_OVERPOP_PAYOUT_XP,
+                now,
+            ):
+                overpop_open = True
     # FAMILY 2: price spikes - a resting ask >= MULT x merchant price points
     # at its loot-source mob.
     if BOUNTY_PRICESPIKE_ENABLED:

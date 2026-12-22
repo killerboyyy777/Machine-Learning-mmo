@@ -1552,6 +1552,188 @@ def standing_bounty_expiry_check():
     print("STANDING_BOUNTY_EXPIRY_OK")
 
 
+def standing_refund_below_reserve_check():
+    # #2463: an expiry refund that lands below the reserve banks up to it and
+    # sinks the excess, and the principal never counts as income. Posting from
+    # just above the reserve leaves the treasury below it at expiry.
+    saved = (
+        srv.tax_treasury,
+        srv.tax_collected_lifetime,
+        srv.tax_sunk_lifetime,
+    )
+    try:
+        srv.tax_treasury = srv.TREASURY_RESERVE + 40.0
+        srv.tax_collected_lifetime = 0.0
+        srv.tax_sunk_lifetime = 0.0
+        assert srv._standing_post("refund_probe", "rat", 1, 100, 0, 1.0) is True
+        cid = max(srv._commissions)
+        assert srv.tax_treasury == srv.TREASURY_RESERVE - 60.0, srv.tax_treasury
+        srv._standing_expire(srv._commissions[cid], 2.0)
+        assert srv.tax_treasury == srv.TREASURY_RESERVE, srv.tax_treasury
+        assert srv.tax_sunk_lifetime == 40.0, srv.tax_sunk_lifetime
+        assert srv.tax_collected_lifetime == 0.0, srv.tax_collected_lifetime
+    finally:
+        srv.tax_treasury, srv.tax_collected_lifetime, srv.tax_sunk_lifetime = saved
+    print("STANDING_REFUND_BELOW_RESERVE_OK")
+
+
+def overpop_reconcile_check():
+    # #2462/#2464/#2465: a loaded save with two open overpop rows collapses to
+    # one, a bounty survives a kill below the posting threshold, and it expires
+    # once the species has no alive instance left.
+    saved = (
+        srv.npcs,
+        srv.tax_treasury,
+        srv.tax_sunk_lifetime,
+        srv._last_standing_tick,
+        srv.BOUNTY_OVERPOP_THRESHOLD,
+        srv.BOUNTY_PRICESPIKE_ENABLED,
+        srv.BOUNTY_UNDELVED_ENABLED,
+    )
+    before = set(srv._commissions)
+    tpl = "overpop_reconcile_probe"
+    name = "Overpop Reconcile Probe"
+    hunter = "OverpopBankedHunter"
+
+    def tick(t):
+        srv._last_standing_tick = t - srv.STANDING_TICK_SECONDS
+        srv.tick_standing_bounties(t)
+
+    def open_rows():
+        return [
+            c
+            for c in srv._commissions.values()
+            if str(c.get("standing") or "") == f"overpop:{tpl}"
+            and c.get("status") == "open"
+        ]
+
+    try:
+        srv.npcs = {
+            f"{tpl}__x{i}": {
+                "id": f"{tpl}__x{i}",
+                "name": name,
+                "hostile": True,
+                "alive": True,
+            }
+            for i in range(1, srv.MOB_EXTRA_SPAWNS + 2)
+        }
+        srv.tax_treasury = 1000.0
+        srv.BOUNTY_OVERPOP_THRESHOLD = None
+        srv.BOUNTY_PRICESPIKE_ENABLED = False
+        srv.BOUNTY_UNDELVED_ENABLED = False
+        t = 2_000_000.0
+        tick(t)
+        rows = open_rows()
+        assert len(rows) == 1, rows
+        first = rows[0]["id"]
+        # An extra row from a save written before the cap.
+        assert srv._standing_post(f"overpop:{tpl}", name, 3, 24, 30, t + 1) is True
+        extra = max(set(srv._commissions) - before)
+        tick(t + srv.STANDING_TICK_SECONDS)
+        assert [c["id"] for c in open_rows()] == [first], open_rows()
+        assert srv._commissions[extra]["status"] == "expired"
+        # One kill drops the species below the threshold, not to zero.
+        srv.npcs[f"{tpl}__x1"]["alive"] = False
+        tick(t + 2 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[first]["status"] == "open", srv._commissions[first]
+        # The last instance dies, but a hunter holds two of the three kills in
+        # the log turn-in verifies: the row must survive or the 2/3 progress is
+        # lost with it (#2465).
+        srv.npcs[f"{tpl}__x2"]["alive"] = False
+        srv.record_npc_kill(hunter, name)
+        srv.record_npc_kill(hunter, name)
+        tick(t + 3 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[first]["status"] == "open", srv._commissions[first]
+        # With the log gone there is nothing left to fill, so it expires.
+        srv.SCORES.pop(hunter.lower(), None)
+        tick(t + 4 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[first]["status"] == "expired", srv._commissions[first]
+        # Turn-in matches the raw log key, so a legacy uppercase key cannot
+        # keep a row open even though its timestamp is fresh.
+        assert srv._standing_post(f"overpop:{tpl}", name, 3, 24, 30, t + 5) is True
+        upper_id = max(set(srv._commissions) - before)
+        srv.SCORES[hunter.lower()] = {"kills_by_npc": {name.upper(): [t + 10]}}
+        tick(t + 6 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[upper_id]["status"] == "expired", srv._commissions[
+            upper_id
+        ]
+        # Banked kills older than the grace window are stale: the hunter may
+        # never return, and one open row blocks the family forever.
+        assert srv._standing_post(f"overpop:{tpl}", name, 3, 24, 30, t + 10) is True
+        stale_id = max(set(srv._commissions) - before)
+        srv.SCORES[hunter.lower()] = {"kills_by_npc": {name.lower(): [t + 20]}}
+        tick(t + 20 + srv.OVERPOP_PROGRESS_GRACE_S + srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[stale_id]["status"] == "expired", srv._commissions[
+            stale_id
+        ]
+        srv.SCORES.pop(hunter.lower(), None)
+        # Dead rows reconcile before the cap. With a dead older row and a
+        # healthy newer one, expiring the healthy row first reposts it and
+        # sinks a second escrow (976 left, 48 sunk); dead-first keeps it and
+        # the full 24g refund (1000 left, 24 sunk).
+        tpl2 = "overpop_order_probe"
+        name2 = "Overpop Order Probe"
+        srv.npcs = {
+            f"{tpl}__x{i}": {
+                "id": f"{tpl}__x{i}",
+                "name": name,
+                "hostile": True,
+                "alive": False,
+            }
+            for i in range(1, srv.MOB_EXTRA_SPAWNS + 2)
+        }
+        srv.npcs.update(
+            {
+                f"{tpl2}__x{i}": {
+                    "id": f"{tpl2}__x{i}",
+                    "name": name2,
+                    "hostile": True,
+                    "alive": True,
+                }
+                for i in range(1, srv.MOB_EXTRA_SPAWNS + 2)
+            }
+        )
+        srv.tax_treasury = 1000.0
+        srv.tax_sunk_lifetime = 0.0
+        dead_id = next(srv._commission_counter)
+        live_id = next(srv._commission_counter)
+        for cid, template, target, created in (
+            (dead_id, tpl, name, t),
+            (live_id, tpl2, name2, t + 1),
+        ):
+            srv._commissions[cid] = {
+                "id": cid,
+                "poster": srv.GUILD_POSTER,
+                "target": target,
+                "required_kills": 3,
+                "reward_gold": 24,
+                "reward_xp": 30,
+                "escrow": 24,
+                "status": "open",
+                "created_ts": created,
+                "standing": f"overpop:{template}",
+            }
+        tick(t + 5 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[dead_id]["status"] == "expired"
+        assert srv._commissions[live_id]["status"] == "open", srv._commissions[live_id]
+        assert srv.tax_treasury == 1000.0, srv.tax_treasury
+        assert srv.tax_sunk_lifetime == 24.0, srv.tax_sunk_lifetime
+    finally:
+        srv.SCORES.pop(hunter.lower(), None)
+        for cid in set(srv._commissions) - before:
+            del srv._commissions[cid]
+        (
+            srv.npcs,
+            srv.tax_treasury,
+            srv.tax_sunk_lifetime,
+            srv._last_standing_tick,
+            srv.BOUNTY_OVERPOP_THRESHOLD,
+            srv.BOUNTY_PRICESPIKE_ENABLED,
+            srv.BOUNTY_UNDELVED_ENABLED,
+        ) = saved
+    print("OVERPOP_RECONCILE_OK")
+
+
 async def main():
     # A repeat run gets a fresh data dir, so no saved state from an earlier
     # run can seed this one (#2490).
@@ -4287,6 +4469,7 @@ async def main():
         srv.BOUNTY_PRICESPIKE_ENABLED = _op_spike_saved
         srv.BOUNTY_UNDELVED_ENABLED = _op_und_saved
     print("OVERPOP_DEFAULT_REACHABLE_OK")
+    overpop_reconcile_check()
 
     # --- Standing-bounty post/expiry route refunds through the reserve sink ---
     _t2_saved = srv.tax_treasury
@@ -4336,6 +4519,7 @@ async def main():
         print("GUILD_EXPIRE_RESERVE_SINK_OK")
     finally:
         srv.tax_treasury, srv.tax_collected_lifetime, srv.tax_sunk_lifetime = _bx3_saved
+    standing_refund_below_reserve_check()
 
     # --- Standing-bounty post-time name validation (regular-post parity) ---
     _t2b_saved = srv.tax_treasury
