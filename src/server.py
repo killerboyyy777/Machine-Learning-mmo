@@ -718,6 +718,10 @@ BOUNTY_OVERPOP_THRESHOLD = None
 BOUNTY_OVERPOP_KILLS = 3
 BOUNTY_OVERPOP_PAYOUT_GOLD = 8
 BOUNTY_OVERPOP_PAYOUT_XP = 10
+# A row with banked kills survives an empty species only while a hunter could
+# still turn those kills in: past this window the log is stale, the row
+# expires and the family can post again instead of stalling forever (#2465).
+OVERPOP_PROGRESS_GRACE_S = 3600
 BOUNTY_PRICESPIKE_ENABLED = True
 BOUNTY_PRICESPIKE_MULT = 3.0  # best ask >= MULT x merchant price
 BOUNTY_PRICESPIKE_KILLS = 3
@@ -23111,17 +23115,21 @@ def _standing_expire(commission, now):
     mark_commissions_dirty()
 
 
-def _standing_has_progress(commission):
+def _standing_has_progress(commission, now):
     """True while a hunter's logged kills can still fill this bounty.
 
-    Turn-in verifies kills from the per-hunter kill log, so an empty species
-    must not expire a row that log can still satisfy. The poster's own kills
-    never count: self-fills are rejected (#2465).
+    Turn-in verifies kills from the per-hunter kill log with a raw,
+    case-sensitive key match, so an empty species must not expire a row that
+    log can still satisfy, and a legacy key turn-in cannot match must not keep
+    it alive. Kills older than the grace window are stale: the hunter may never
+    return, and one open row blocks the whole family (#2465). The poster's own
+    kills never count: self-fills are rejected.
     """
     target = str(commission.get("target") or "").lower()
     since = _finite_number(commission.get("created_ts"))
     if not target or since is None:
         return False
+    cutoff = max(since, now - OVERPOP_PROGRESS_GRACE_S)
     poster = str(commission.get("poster") or "").lower()
     for hunter, entry in SCORES.items():
         if hunter == poster or not isinstance(entry, dict):
@@ -23130,7 +23138,8 @@ def _standing_has_progress(commission):
         if not isinstance(log, dict):
             continue
         for npc_key, stamps in log.items():
-            if target not in str(npc_key).lower():
+            # verified_npc_kills compares the lowered target to the raw key.
+            if target not in str(npc_key):
                 continue
             if not isinstance(stamps, (list, tuple)):
                 continue
@@ -23138,7 +23147,7 @@ def _standing_has_progress(commission):
                 if isinstance(ts, bool):
                     continue
                 stamp = _finite_number(ts)
-                if stamp is not None and stamp >= since:
+                if stamp is not None and stamp >= cutoff:
                     return True
     return False
 
@@ -23183,7 +23192,7 @@ def tick_standing_bounties(now):
         survivors = []
         for c in overpop_rows:
             tpl = str(c.get("standing") or "")[len("overpop:") :]
-            if counts.get(tpl, 0) <= 0 and not _standing_has_progress(c):
+            if counts.get(tpl, 0) <= 0 and not _standing_has_progress(c, now):
                 _standing_expire(c, now)
             else:
                 survivors.append(c)

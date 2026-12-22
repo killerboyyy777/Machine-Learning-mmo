@@ -1593,6 +1593,7 @@ def overpop_reconcile_check():
     before = set(srv._commissions)
     tpl = "overpop_reconcile_probe"
     name = "Overpop Reconcile Probe"
+    hunter = "OverpopBankedHunter"
 
     def tick(t):
         srv._last_standing_tick = t - srv.STANDING_TICK_SECONDS
@@ -1638,7 +1639,6 @@ def overpop_reconcile_check():
         # The last instance dies, but a hunter holds two of the three kills in
         # the log turn-in verifies: the row must survive or the 2/3 progress is
         # lost with it (#2465).
-        hunter = "OverpopBankedHunter"
         srv.npcs[f"{tpl}__x2"]["alive"] = False
         srv.record_npc_kill(hunter, name)
         srv.record_npc_kill(hunter, name)
@@ -1648,6 +1648,25 @@ def overpop_reconcile_check():
         srv.SCORES.pop(hunter.lower(), None)
         tick(t + 4 * srv.STANDING_TICK_SECONDS)
         assert srv._commissions[first]["status"] == "expired", srv._commissions[first]
+        # Turn-in matches the raw log key, so a legacy uppercase key cannot
+        # keep a row open even though its timestamp is fresh.
+        assert srv._standing_post(f"overpop:{tpl}", name, 3, 24, 30, t + 5) is True
+        upper_id = max(set(srv._commissions) - before)
+        srv.SCORES[hunter.lower()] = {"kills_by_npc": {name.upper(): [t + 10]}}
+        tick(t + 6 * srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[upper_id]["status"] == "expired", srv._commissions[
+            upper_id
+        ]
+        # Banked kills older than the grace window are stale: the hunter may
+        # never return, and one open row blocks the family forever.
+        assert srv._standing_post(f"overpop:{tpl}", name, 3, 24, 30, t + 10) is True
+        stale_id = max(set(srv._commissions) - before)
+        srv.SCORES[hunter.lower()] = {"kills_by_npc": {name.lower(): [t + 20]}}
+        tick(t + 20 + srv.OVERPOP_PROGRESS_GRACE_S + srv.STANDING_TICK_SECONDS)
+        assert srv._commissions[stale_id]["status"] == "expired", srv._commissions[
+            stale_id
+        ]
+        srv.SCORES.pop(hunter.lower(), None)
         # Dead rows reconcile before the cap. With a dead older row and a
         # healthy newer one, expiring the healthy row first reposts it and
         # sinks a second escrow (976 left, 48 sunk); dead-first keeps it and
@@ -1700,6 +1719,7 @@ def overpop_reconcile_check():
         assert srv.tax_treasury == 1000.0, srv.tax_treasury
         assert srv.tax_sunk_lifetime == 24.0, srv.tax_sunk_lifetime
     finally:
+        srv.SCORES.pop(hunter.lower(), None)
         for cid in set(srv._commissions) - before:
             del srv._commissions[cid]
         (
