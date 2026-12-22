@@ -1173,11 +1173,15 @@ def training_launch_check(folder):
             code, body = srv._train_start({})
             assert code == 200, (code, body)
             argv = seen["argv"]
+            # The launcher returns canonical paths, and on Windows TEMP can be
+            # the 8.3 short form (RUNNER~1), so compare resolved spellings.
+            root = os.path.normcase(os.path.realpath(fresh))
             for flag, name in (
                 ("--weights", "ml_farm_weights.pt"),
                 ("--best-weights", "ml_farm_best.pt"),
             ):
-                assert argv[argv.index(flag) + 1] == os.path.join(fresh, name), argv
+                value = os.path.normcase(os.path.realpath(argv[argv.index(flag) + 1]))
+                assert value == os.path.join(root, name), (value, root)
         finally:
             (
                 srv.DATA_DIR,
