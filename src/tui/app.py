@@ -19,6 +19,7 @@ import contextlib
 import math
 import os
 import queue
+import shutil
 import socket
 import sys
 import threading
@@ -66,6 +67,23 @@ def _positive_float(value):
     if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError(f"{value} must be a finite number > 0")
     return number
+
+
+def _positive_int(value):
+    """argparse type for a width in columns (#2392)."""
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {value}") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{value} must be an integer >= 1")
+    return number
+
+
+def _terminal_size():
+    """Current terminal (columns, lines), part of the repaint key (#2394)."""
+    size = shutil.get_terminal_size()
+    return (size.columns, size.lines)
 
 
 def load_extra(client, tab):
@@ -373,7 +391,12 @@ class TuiApp:
             self._extra_version = extra_version
             self.extras.update(payloads)
             self._extra_errors = errors
-        state = (self.poller.version(), self.tab, extra_version)
+        state = (
+            self.poller.version(),
+            self.tab,
+            extra_version,
+            _terminal_size(),
+        )
         if state != self._state:
             self._state = state
             live.update(self.frame(), refresh=True)
@@ -407,7 +430,9 @@ def build_parser():
         "--once", action="store_true", help="render one frame to stdout and exit"
     )
     parser.add_argument(
-        "--width", type=int, help="force output width (default: terminal)"
+        "--width",
+        type=_positive_int,
+        help="force output width in columns (default: terminal, must be >= 1)",
     )
     return parser
 

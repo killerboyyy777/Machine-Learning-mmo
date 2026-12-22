@@ -31,6 +31,13 @@ DEFAULT_TIMEOUT = 5.0
 DEFAULT_INTERVAL = 2.0  # dashboard polls /api/state on the same cadence
 
 
+def _authority(host, port):
+    """host:port for a URL, bracketing a bare IPv6 literal (#2393)."""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{host}:{port}"
+
+
 class SnapshotError(Exception):
     """A snapshot could not be fetched or was not a JSON object."""
 
@@ -45,7 +52,7 @@ class SnapshotClient:
 
     @property
     def url(self):
-        return f"http://{self.host}:{self.port}{STATE_PATH}"
+        return f"http://{_authority(self.host, self.port)}{STATE_PATH}"
 
     def fetch(self):
         """Return the snapshot dict, or raise SnapshotError.
@@ -68,7 +75,7 @@ class SnapshotClient:
         return self._get_json(PLUGINS_PATH)
 
     def _get_json(self, path):
-        url = f"http://{self.host}:{self.port}{path}"
+        url = f"http://{_authority(self.host, self.port)}{path}"
         try:
             with urlopen(url, timeout=self.timeout) as resp:
                 body = resp.read()
