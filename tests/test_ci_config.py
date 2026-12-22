@@ -840,6 +840,9 @@ def test_docs_guard_rejects_disabled_checks(root=None):
             *(p.name for p in base.glob("requirements*.txt")),
         ):
             shutil.copy2(base / name, Path(tmp) / name)
+        # The CI config checks read the ports declared by the server.
+        (Path(tmp) / "src").mkdir()
+        shutil.copy2(base / "src" / "server.py", Path(tmp) / "src" / "server.py")
         proc = subprocess.run(
             [sys.executable, "tests/test_ci_config.py"],
             cwd=tmp,
@@ -860,6 +863,9 @@ def test_docs_guard_rejects_disabled_checks(root=None):
                 *(p.name for p in base.glob("requirements*.txt")),
             ):
                 shutil.copy2(base / name, Path(tmp) / name)
+            # The CI config checks read the ports declared by the server.
+            (Path(tmp) / "src").mkdir()
+            shutil.copy2(base / "src" / "server.py", Path(tmp) / "src" / "server.py")
             workflow = Path(tmp) / ".github" / "workflows" / "docs.yml"
             text = workflow.read_text(encoding="utf-8")
             changed = text.replace(old, new)
@@ -1347,6 +1353,88 @@ def test_windows_subset_runs_the_platform_suites():
     print("WINDOWS_SUBSET_OK")
 
 
+def test_ml_env_targets_the_server_ports():
+    """#2493: test_env must connect to the ports the live job starts."""
+    server = (ROOT / "src" / "server.py").read_text(encoding="utf-8")
+    ports = dict(
+        re.findall(r"^(PORT|GM_PORT|HTTP_PORT) = (\d+)$", server, re.MULTILINE)
+    )
+    assert ports == {"PORT": "8765", "GM_PORT": "8767", "HTTP_PORT": "8766"}, ports
+    env = (ROOT / "tests" / "test_env.py").read_text(encoding="utf-8")
+    assert f'ws://127.0.0.1:{ports["PORT"]}' in env, "game port drifted"
+    assert f'ws://127.0.0.1:{ports["GM_PORT"]}' in env, "GM port drifted"
+    live = _active_lines(_workflow("tests.yml"))
+    assert f'http://127.0.0.1:{ports["HTTP_PORT"]}/health' in live, "health drifted"
+    print("ML_ENV_PORTS_OK")
+
+
+def _live_env_isolation_problems(text):
+    """Reasons the live job shares test_live's server with test_env (#2493)."""
+    jobs = _docs_jobs(_active_lines(text))
+    steps = ["\n".join(step) for step in jobs["live"]["steps"]]
+
+    def positions(command):
+        return [index for index, step in enumerate(steps) if command in step]
+
+    live, env = positions("python tests/test_live.py"), positions(
+        "python tests/test_env.py"
+    )
+    if len(live) != 1 or len(env) != 1:
+        return [f"test_live steps {live}, test_env steps {env}"]
+    if live[0] > env[0]:
+        return ["test_env runs before test_live"]
+    problems = []
+    restarts = [
+        step for step in steps[live[0] + 1 : env[0]] if "TEXTMMO_DATA_DIR=" in step
+    ]
+    if len(restarts) != 1:
+        return [f"server restarts between the suites: {len(restarts)}"]
+    restart = restarts[0]
+    directory = re.search(r'TEXTMMO_DATA_DIR="\$PWD/([^"]+)"', restart)
+    if not directory:
+        problems.append("the fresh data dir is not under the workspace")
+    else:
+        name = directory.group(1)
+        if f"rm -rf {name}" not in restart:
+            problems.append("the env data dir is not reset")
+        if f"mkdir -p {name}" not in restart:
+            problems.append("the env data dir is not recreated")
+    if "pid=$(cat server.pid)" not in restart:
+        problems.append("the old server pid is not read")
+    if 'kill "$pid"' not in restart:
+        problems.append("the old server is not stopped")
+    elif restart.index('kill "$pid"') > restart.index("src/server.py"):
+        problems.append("the new server starts before the old one stops")
+    if "8766/health" not in steps[env[0] - 1]:
+        problems.append("test_env connects without waiting for the new server")
+    return problems
+
+
+def test_live_env_gets_a_fresh_server():
+    """#2493: test_live drains the treasury that test_env heals from."""
+    text = _workflow("tests.yml")
+    steps = _docs_jobs(_active_lines(text))["live"]["steps"]
+    start = [
+        step
+        for step in steps
+        if any("nohup python src/server.py > server.ci.log" in line for line in step)
+    ]
+    assert len(start) == 1, start
+    assert "echo $! > server.pid" in start[0], start[0]
+    assert not _live_env_isolation_problems(text), _live_env_isolation_problems(text)
+    # Dropping the restart must fail the pin, not silently share the server.
+    regressed = re.sub(
+        r"      - name: Restart the server on a fresh data dir.*?(?=      - name: Wait)",
+        "",
+        text,
+        count=1,
+        flags=re.DOTALL,
+    )
+    assert regressed != text, "probe setup: restart step not found"
+    assert _live_env_isolation_problems(regressed), "a missing restart still passes"
+    print("LIVE_ENV_ISOLATION_OK")
+
+
 if __name__ == "__main__":
     test_every_job_has_timeout()
     test_test_branch_triggers()
@@ -1386,4 +1474,6 @@ if __name__ == "__main__":
     test_required_checks_match_job_names()
     test_protection_script_resolves_ruleset()
     test_windows_subset_runs_the_platform_suites()
+    test_ml_env_targets_the_server_ports()
+    test_live_env_gets_a_fresh_server()
     print("CI_CONFIG_OK")

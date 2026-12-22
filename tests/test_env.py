@@ -65,7 +65,10 @@ async def gm_heal(env):
     """Top up a player; a heal at full HP answers an error and costs nothing."""
     reply = await _gm_command("gm_heal", player=env.name)
     if reply.get("type") == "error":
-        assert "already at full HP" in str(reply.get("text", "")), reply
+        text = str(reply.get("text", ""))
+        assert (
+            "already at full HP" in text
+        ), f"gm_heal for {env.name} failed for a reason other than full HP: {reply}"
 
 
 async def main():

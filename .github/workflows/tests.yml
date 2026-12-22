@@ -236,7 +236,9 @@ jobs:
           cache-dependency-path: .github/workflows/tests.yml
       - run: pip install websockets==17.4
       - run: echo '{}' > scores.json
-      - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
+      - run: |
+          TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
+          echo $! > server.pid
       - name: Wait for server health
         run: |
           for i in $(seq 1 60); do
@@ -250,6 +252,37 @@ jobs:
           cat server.ci.log
           exit 1
       - run: python tests/test_live.py
+      # test_live spends the GM treasury down while asserting exact
+      # arithmetic. test_env rewards and heals from that same treasury, so it
+      # gets a restarted server on a fresh data dir instead (#2493).
+      - name: Restart the server on a fresh data dir for the ML env
+        run: |
+          pid=$(cat server.pid)
+          kill "$pid" 2>/dev/null || true
+          for i in $(seq 1 30); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+          fi
+          rm -rf live-env-data
+          mkdir -p live-env-data
+          echo '{}' > live-env-data/scores.json
+          TEXTMMO_GM_SEED=700 TEXTMMO_DATA_DIR="$PWD/live-env-data" nohup python src/server.py > server.env.log 2>&1 &
+          echo $! > server.pid
+      - name: Wait for server health (fresh data dir)
+        run: |
+          for i in $(seq 1 60); do
+            if curl --silent --fail http://127.0.0.1:8766/health > /dev/null; then
+              echo "SERVER_HEALTHY after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Server did not answer /health within 60s"
+          cat server.env.log
+          exit 1
       - run: python tests/test_env.py
       - run: python tests/test_protocol_golden.py
       - run: python src/ml/conductor/soak.py --agents 2 --duration 20 --min-agents 1 --base-dir soak_smoke
@@ -259,7 +292,9 @@ jobs:
           name: live-failure-logs-py${{ matrix.python-version }}
           path: |
             server.ci.log
+            server.env.log
             scores.json
+            live-env-data/*.json
 
   persistence:
     name: Checkpoint save/load round-trip (needs torch)
