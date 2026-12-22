@@ -3608,12 +3608,15 @@ def _lineage_state(payload):
         if isinstance(version, int) and version > LINEAGE_SUMMARY_VERSION:
             # A newer build owns this summary; resetting it here would
             # overwrite its lineage on the next breeding write (#2390).
+            # The block persists until an operator repairs the file, so warn
+            # on the transition only instead of on every snapshot (#2491).
+            if not BREED_JOURNAL_FILE_BLOCKED:
+                print(
+                    f"Warning: {os.path.basename(BREED_JOURNAL_FILE)} {section} "
+                    f"version {version} is newer than supported "
+                    f"({LINEAGE_SUMMARY_VERSION}); leaving the file untouched"
+                )
             _set_breed_journal_blocked(True)
-            print(
-                f"Warning: {os.path.basename(BREED_JOURNAL_FILE)} {section} "
-                f"version {version} is newer than supported "
-                f"({LINEAGE_SUMMARY_VERSION}); leaving the file untouched"
-            )
             return _new_lineage_summary(), None, entries
     if "lineage_base" in payload:
         base = _normalize_lineage_summary(payload.get("lineage_base"))

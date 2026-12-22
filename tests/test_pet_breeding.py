@@ -9,6 +9,8 @@ it rechecks every gate before the journal records both file payloads.
 """
 
 import asyncio
+import contextlib
+import io
 import json
 import os
 import random
@@ -1149,6 +1151,35 @@ def test_newer_lineage_summary_is_not_reset():
     print("LINEAGE_FORWARD_VERSION_OK")
 
 
+def test_newer_lineage_summary_warns_once():
+    # #2491: the blocked-journal warning must not repeat on every snapshot.
+    was_blocked = srv.BREED_JOURNAL_FILE_BLOCKED
+    try:
+        srv._set_breed_journal_blocked(False)
+        payload = {
+            "version": srv.BREED_JOURNAL_VERSION,
+            "entries": [],
+            "lineage": {
+                "version": srv.LINEAGE_SUMMARY_VERSION + 1,
+                "breeds": 42,
+                "max_depth": 7,
+                "depth": {},
+                "parents": {},
+                "owner_depth": {},
+            },
+        }
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            srv._lineage_state(payload)
+            srv._lineage_state(payload)
+            srv._lineage_state(payload)
+        text = out.getvalue()
+        assert text.count("is newer than supported") == 1, text
+    finally:
+        srv._set_breed_journal_blocked(was_blocked)
+    print("LINEAGE_WARN_ONCE_OK")
+
+
 def test_lineage_uses_entry_time_order():
     with tempfile.TemporaryDirectory() as tmp:
         saved = _isolate_journal(tmp)
@@ -1363,6 +1394,7 @@ def main():
             test_lineage_reflects_pending_state()
             test_lineage_pending_finishes_after_compaction()
             test_newer_lineage_summary_is_not_reset()
+            test_newer_lineage_summary_warns_once()
             test_observation_contract()
         finally:
             srv.SCORES_FILE = scores_file
