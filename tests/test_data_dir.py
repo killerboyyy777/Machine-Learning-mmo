@@ -7,6 +7,7 @@ resolution is exercised with the real environment, not a reloaded module.
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -152,6 +153,27 @@ print("PROBE " + json.dumps({
     ],
     "data": os.environ.get("TEXTMMO_DATA_DIR") or os.getcwd(),
     "package": os.path.dirname(os.path.dirname(os.path.abspath(botfarm.__file__))),
+}))
+"""
+
+
+FILL_REPLAY_PROBE = r"""
+import json
+import os
+
+import server as srv
+
+price = int(os.environ["PROBE_FILL_PRICE"])
+tax, payout = srv.economy_rules.settle_sale(price, srv.TAX_RATE, srv.TAX_MINIMUM)
+print("PROBE " + json.dumps({
+    "treasury": srv.tax_treasury,
+    "collected": srv.tax_collected_lifetime,
+    "sunk": srv.tax_sunk_lifetime,
+    "reserve": srv.TREASURY_RESERVE,
+    "tax": tax,
+    "payout": payout,
+    "seller_bank": srv.get_score_entry("Seller").get("gold_bank", 0),
+    "buyer_items": srv.get_score_entry("Buyer").get("item_bank", []),
 }))
 """
 
@@ -971,6 +993,81 @@ def test_data_dir_lock():
     print("DATA_DIR_LOCK_OK")
 
 
+def _fill_journal(price, seq=123456789, buyer="Buyer", seller="Seller", item="sword"):
+    blob = json.dumps(
+        [seq, buyer, seller, item, price], sort_keys=True, separators=(",", ":")
+    )
+    claims = {
+        kind: hashlib.sha1(f"{kind}:{blob}".encode("utf-8")).hexdigest()[:16]
+        for kind in ("seller", "delivered", "refund")
+    }
+    return {
+        "version": 1,
+        "seq": seq,
+        "buyer": buyer,
+        "seller": seller,
+        "item": item,
+        "price": price,
+        "refund": 0,
+        "order": None,
+        "bid": None,
+        "claims": claims,
+    }
+
+
+def _run_fill_probe(data, price):
+    env = dict(os.environ)
+    # A seeded treasury would hide the reserve split this test checks.
+    env.pop("TEXTMMO_GM_SEED", None)
+    env["TEXTMMO_DATA_DIR"] = data
+    env["PROBE_FILL_PRICE"] = str(price)
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-c", FILL_REPLAY_PROBE],
+        cwd=data,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+    assert len(lines) == 1, proc.stdout
+    return json.loads(lines[0][len("PROBE ") :])
+
+
+def test_stranded_fill_replays_on_import():
+    """#2508: the import-time replay ran before _gold_destroyed was defined."""
+    price = 100000
+    with tempfile.TemporaryDirectory() as data:
+        entry = _fill_journal(price)
+        name = "market.json.fill." + entry["claims"]["seller"]
+        with open(os.path.join(data, name), "w", encoding="utf-8") as handle:
+            json.dump(entry, handle)
+        # Before the fix this import died with NameError in _treasury_credit:
+        # the tax sinks past the reserve and calls _gold_destroyed.
+        info = _run_fill_probe(data, price)
+        assert info["payout"] + info["tax"] == price, info
+        assert info["collected"] == info["tax"], info
+        assert info["treasury"] == min(info["tax"], info["reserve"]), info
+        assert info["sunk"] == round(info["tax"] - info["treasury"], 2), info
+        # Conservation: every coin of tax is either banked or sunk.
+        assert info["treasury"] + info["sunk"] == info["collected"], info
+        assert info["seller_bank"] == info["payout"], info
+        assert info["buyer_items"] == ["sword"], info
+        # Control: an empty data dir replays nothing and credits nothing.
+        empty = os.path.join(data, "empty")
+        os.makedirs(empty)
+        control = _run_fill_probe(empty, price)
+        assert (control["treasury"], control["collected"], control["sunk"]) == (
+            0,
+            0,
+            0,
+        ), control
+        assert control["seller_bank"] == 0, control
+        assert control["buyer_items"] == [], control
+    print("FILL_REPLAY_OK")
+
+
 if __name__ == "__main__":
     test_default_dir_is_cwd()
     test_override_moves_state_not_inputs()
@@ -993,4 +1090,5 @@ if __name__ == "__main__":
     test_serve_flags_survive_subcommand()
     test_serve_rejects_out_of_range_ports()
     test_data_dir_lock()
+    test_stranded_fill_replays_on_import()
     print("DATA_DIR_OK")
