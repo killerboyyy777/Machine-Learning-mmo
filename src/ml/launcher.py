@@ -39,19 +39,20 @@ from os.path import (
 TRAINER = "torch_farm"
 TRAINER_SCRIPT = ("torch_agents", "torch_farm.py")
 
-# The launch panel's own checkpoint home, confined to the repo allowlist
-# below because --weights is overwritten on save. torch_farm.py falls back
-# to DATA_DIR when no --weights is given (#1799), so a dashboard fleet and a
-# CLI fleet share files only through an explicit --weights.
-DEFAULT_WEIGHTS = join("torch_agents", "ml_farm_weights.pt")
-DEFAULT_BEST_WEIGHTS = join("torch_agents", "ml_farm_best.pt")
+# The launch panel's checkpoint defaults match the CLI's
+# (checkpoint.default_farm_paths: DATA_DIR/ml_farm_weights.pt), so a
+# dashboard fleet and a CLI fleet resume and save the same file (#2452).
+# --weights is overwritten on save, so the paths stay inside the repo
+# allowlist below.
+DEFAULT_WEIGHTS = "ml_farm_weights.pt"
+DEFAULT_BEST_WEIGHTS = "ml_farm_best.pt"
 
 # Where trainers write checkpoints, and the only places --weights may name.
 # An allowlist, not merely "inside the repo": --weights is overwritten on
 # save, so pointing it at server_config.json or ml_config.json would clobber
-# live configuration.
+# live configuration. The repo root holds the CLI's default farm checkpoints.
 CHECKPOINT_DIRS = ("torch_agents", "ml", "checkpoints")
-_DIRS_TEXT = "torch_agents/, ml/ or checkpoints/"
+_DIRS_TEXT = "torch_agents/, ml/, checkpoints/ or the repo root"
 
 # Bound the shape of the fleet. A typo like agents=4000 would otherwise open
 # 4000 websockets against the game server from a dashboard click.
@@ -195,9 +196,11 @@ def resolve_checkpoint(repo_root, path):
     parts = [
         p for p in normpath(relative).replace("\\", "/").split("/") if p and p != "."
     ]
-    if len(parts) != 2 or parts[0] not in CHECKPOINT_DIRS:
+    in_allowed_dir = len(parts) == 2 and parts[0] in CHECKPOINT_DIRS
+    at_root = len(parts) == 1
+    if not in_allowed_dir and not at_root:
         return None, f"checkpoint path must be a file directly in {_DIRS_TEXT}"
-    if not _checkpoint_name_ok(parts[1]):
+    if not _checkpoint_name_ok(parts[-1]):
         return None, "checkpoint path must end in .pt, .pth or a weights/best .json"
     return target, ""
 
@@ -245,7 +248,7 @@ def checkpoints(repo_root):
     repo-relative paths so nothing absolute is ever handed to a client.
     """
     found = []
-    for folder in CHECKPOINT_DIRS:
+    for folder in ("", *CHECKPOINT_DIRS):
         directory = join(abspath(repo_root), folder)
         try:
             names = sorted(os.listdir(directory))
@@ -254,7 +257,7 @@ def checkpoints(repo_root):
         for name in names:
             if not _checkpoint_name_ok(name):
                 continue
-            rel = join(folder, name).replace("\\", "/")
+            rel = join(folder, name).replace("\\", "/") if folder else name
             try:
                 mtime = os.path.getmtime(join(directory, name))
             except OSError:

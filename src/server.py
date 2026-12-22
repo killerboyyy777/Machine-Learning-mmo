@@ -22136,8 +22136,9 @@ def _agents_start(body):
         str(agents),
         # soak.py defaults this to 40 and refuses min > agents, so every
         # dashboard run below 41 used to exit 2 before starting (#2314).
+        # Zero would disable the alive-count gate entirely (#2357).
         "--min-agents",
-        "0",
+        str(min(40, agents)),
         "--duration",
         str(duration),
         "--base-dir",

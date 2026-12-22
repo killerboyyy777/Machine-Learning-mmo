@@ -963,15 +963,10 @@ def training_launch_check(folder):
     # A resolved checkpoint is absolute, and build_argv must not re-root it.
     weights = argv[argv.index("--weights") + 1]
     assert os.path.isabs(weights) and weights.endswith("ml_farm_weights.pt"), weights
-    # The dashboard default stays in its repo-confined allowlist; the CLI
-    # fallback is DATA_DIR-based (#1799), so the two fleets share a file
-    # only through an explicit --weights.
-    assert values["weights"].endswith(
-        os.path.join("torch_agents", "ml_farm_weights.pt")
-    )
-    assert values["best_weights"].endswith(
-        os.path.join("torch_agents", "ml_farm_best.pt")
-    )
+    # The dashboard default is the CLI's default farm checkpoint (#2452),
+    # so both fleets on one data dir resume and save the same file.
+    assert values["weights"] == os.path.join(ROOT, "ml_farm_weights.pt")
+    assert values["best_weights"] == os.path.join(ROOT, "ml_farm_best.pt")
     # No --url unless the caller supplies one; then exactly one.
     assert "--url" not in argv
     argv = launcher.build_argv(values, ROOT, ws_url="ws://127.0.0.1:8765")
@@ -1010,7 +1005,7 @@ def training_launch_check(folder):
             got, err = launcher.validate(
                 {"weights": "torch_agents/config_weights.pt"}, test_root
             )
-            assert got is None and "directly in" in err, (got, err)
+            assert got is None and "weights/best .json" in err, (got, err)
 
     for bad, fragment in (
         ({"agent": 2}, "unknown field"),
@@ -1025,8 +1020,8 @@ def training_launch_check(folder):
         ({"weights": 5}, "non-empty"),
         # An inside-root path is not enough: --weights is overwritten on save,
         # so it must be a checkpoint (allowed dir + extension), never config.
-        ({"weights": "torch_agents/../server_config.json"}, "directly in"),
-        ({"weights": "server_config.json"}, "directly in"),
+        ({"weights": "torch_agents/../server_config.json"}, "weights/best .json"),
+        ({"weights": "server_config.json"}, "weights/best .json"),
         ({"weights": "torch_agents/ml_config.json"}, "weights/best .json"),
         ({"weights": "ml/ml_config.json"}, "weights/best .json"),
         ({"weights": "torch_agents/sub/a.json"}, "directly in"),
@@ -1162,10 +1157,8 @@ def training_launch_check(folder):
             srv._train_proc, srv._train_meta = saved_train
     print("TRAIN_STATE_ROOT_OK")
 
-    # --- #2406: the defaults' parent folder is created on a fresh data dir --
-    # The dashboard defaults live under DATA_DIR/torch_agents; nothing created
-    # it, so the trainer's first save raised "Parent directory ... does not
-    # exist" on every fresh data dir.
+    # --- #2406/#2452: the defaults live beside the CLI's, so their parent
+    # is the data root itself and a fresh data dir needs no extra folder.
     with tempfile.TemporaryDirectory() as fresh:
         saved_state = (
             srv.DATA_DIR,
@@ -1179,7 +1172,16 @@ def training_launch_check(folder):
             srv._train_proc, srv._train_meta = None, {}
             code, body = srv._train_start({})
             assert code == 200, (code, body)
-            assert os.path.isdir(os.path.join(fresh, "torch_agents")), os.listdir(fresh)
+            argv = seen["argv"]
+            # The launcher returns canonical paths, and on Windows TEMP can be
+            # the 8.3 short form (RUNNER~1), so compare resolved spellings.
+            root = os.path.normcase(os.path.realpath(fresh))
+            for flag, name in (
+                ("--weights", "ml_farm_weights.pt"),
+                ("--best-weights", "ml_farm_best.pt"),
+            ):
+                value = os.path.normcase(os.path.realpath(argv[argv.index(flag) + 1]))
+                assert value == os.path.join(root, name), (value, root)
         finally:
             (
                 srv.DATA_DIR,
