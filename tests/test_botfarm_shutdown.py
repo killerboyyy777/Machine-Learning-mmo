@@ -234,6 +234,7 @@ def test_shutdown_does_not_wait_out_stagger():
 
 if __name__ == "__main__":
     test_interrupt_saves_weights_and_exits_nonzero()
+    test_start_wrapper_stops_after_interrupt()
     test_evaluator_crash_exits_nonzero()
     test_shutdown_does_not_wait_out_eval_sleep()
     test_shutdown_does_not_wait_out_stagger()

@@ -450,7 +450,16 @@ class AgentTask:
                             f"{action!r}, not an int (episode {self.episodes + 1})"
                         )
                         raise PolicyFailure(self.last_error)
-                    if mask is not None and not (0 <= action < len(mask)):
+                    limit = len(mask) if mask is not None else None
+                    if limit is None:
+                        # A 2-arg policy gets no mask, but the env still knows
+                        # its action space; a range error must count as a
+                        # policy fault there too (#2417 review).
+                        try:
+                            limit = len(self.env.valid_action_mask())
+                        except Exception:
+                            limit = None
+                    if action < 0 or (limit is not None and action >= limit):
                         self.last_error = (
                             f"plugin returned out-of-range action {action} "
                             f"(episode {self.episodes + 1})"

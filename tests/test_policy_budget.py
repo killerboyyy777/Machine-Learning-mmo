@@ -654,11 +654,15 @@ def test_a_raising_policy_is_retired_after_the_fault_limit():
     print("POLICY_FAULT_LIMIT_OK")
 
 
-def test_a_non_int_action_is_a_policy_fault():
-    """A policy returning a non-int must count faults like a raise (#2417)."""
+def test_a_bad_action_is_a_policy_fault():
+    """A non-int or out-of-range action counts faults like a raise (#2417)."""
 
-    def bad_action(obs, agent_id):
+    def bad_type(obs, agent_id):
         return "not-an-int"
+
+    def bad_range(obs, agent_id):
+        # A 2-arg policy gets no mask, so the range comes from the env.
+        return 5
 
     async def wait_for_death(sup, name):
         for _ in range(100):
@@ -667,23 +671,29 @@ def test_a_non_int_action_is_a_policy_fault():
             await asyncio.sleep(0.02)
         return False
 
-    async def main():
+    async def fault_out(policy):
         registry = FakeRegistry()
         metrics = FakeMetrics()
         sup = Supervisor(registry, max_concurrent=2, metrics=metrics)
-        started = 0
         for i in range(POLICY_FAULT_LIMIT):
             name = f"bad-{i}"
-            started += await sup.start_agent(name, lambda aid: FakeEnv(), bad_action)
+            assert await sup.start_agent(name, lambda aid: FakeEnv(), policy)
             assert await wait_for_death(sup, name)
-        return started, sup.policy_disabled(bad_action), metrics
+        return sup.policy_disabled(policy), metrics
 
-    started, disabled, metrics = asyncio.run(main())
-    assert started == POLICY_FAULT_LIMIT, started
-    assert disabled is not None and "not an int" in disabled, disabled
-    assert [e for e, _ in metrics.events if e == "plugin_disabled"], metrics.events
-    assert len(metrics.deaths) == POLICY_FAULT_LIMIT, metrics.deaths
-    print("POLICY_NON_INT_ACTION_OK")
+    async def main():
+        return await fault_out(bad_type), await fault_out(bad_range)
+
+    (type_disabled, type_metrics), (range_disabled, range_metrics) = asyncio.run(main())
+    assert type_disabled is not None and "not an int" in type_disabled, type_disabled
+    assert (
+        range_disabled is not None and "out-of-range" in range_disabled
+    ), range_disabled
+    assert [
+        e for e, _ in type_metrics.events if e == "plugin_disabled"
+    ], type_metrics.events
+    assert len(range_metrics.deaths) == POLICY_FAULT_LIMIT, range_metrics.deaths
+    print("POLICY_BAD_ACTION_OK")
 
 
 def test_aclose_retires_plugin_state_for_its_env():
@@ -904,5 +914,5 @@ def test_restart_refuses_a_retired_fault_policy():
 
 
 test_restart_refuses_a_retired_fault_policy()
-test_a_non_int_action_is_a_policy_fault()
+test_a_bad_action_is_a_policy_fault()
 print("ALL_POLICY_BUDGET_OK")
