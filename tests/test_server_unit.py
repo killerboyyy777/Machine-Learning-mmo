@@ -7,9 +7,11 @@ generation + seal/respawn rules, market tax math, GM treasury spending
 """
 
 import asyncio
+import atexit
 import json
 import os
 import random
+import shutil
 import socket
 import sys
 import tempfile
@@ -19,9 +21,40 @@ import time
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
-import server as srv
+
+# A repeat run must not load the previous run's saved state (market recovery
+# journals, scores). CI starts from a clean checkout; a dev worktree does not
+# (#2490).
+_TEST_DATA_DIR = tempfile.mkdtemp(prefix="textmmo-server-unit-")
+os.environ["TEXTMMO_DATA_DIR"] = _TEST_DATA_DIR
+atexit.register(shutil.rmtree, _TEST_DATA_DIR, True)
+
+import server as srv  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+
+
+async def wait_for_port(port, task, timeout=120.0):
+    """Wait until port accepts, surfacing a failed startup task at once.
+
+    A fixed wait budget fails under load even though the server is fine, and
+    hides the real startup exception behind a timeout (#2490).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if task.done():
+            task.result()  # raise the real startup failure
+            raise AssertionError(f"server exited before listening on {port}")
+        try:
+            probe = socket.socket()
+            probe.connect(("127.0.0.1", port))
+            probe.close()
+            return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"server did not listen on {port} in {timeout:.0f}s")
+        await asyncio.sleep(0.1)
 
 
 def dashboard_post_json_check():
@@ -1520,6 +1553,27 @@ def standing_bounty_expiry_check():
 
 
 async def main():
+    # A repeat run gets a fresh data dir, so no saved state from an earlier
+    # run can seed this one (#2490).
+    assert os.path.normcase(srv.DATA_DIR) != os.path.normcase(os.getcwd()), srv.DATA_DIR
+    print("DATA_DIR_ISOLATED_OK")
+
+    # A startup that fails must raise its own error at once, not sit out a
+    # fixed wait budget and then report a timeout (#2490).
+    async def _boom():
+        raise RuntimeError("boot probe boom")
+
+    _failed = asyncio.create_task(_boom())
+    _started = time.monotonic()
+    try:
+        await wait_for_port(1, _failed, timeout=60)
+    except RuntimeError as exc:
+        assert "boot probe boom" in str(exc), exc
+    else:
+        raise AssertionError("a failed startup must surface its exception")
+    assert time.monotonic() - _started < 5, "the wait did not surface the failure"
+    print("BOOT_WAIT_FAILS_FAST_OK")
+
     def read_bytes(path):
         with open(path, "rb") as fh:
             return fh.read()
@@ -6413,19 +6467,7 @@ async def main():
     srv.PORT, srv.GM_PORT, srv.HTTP_PORT = 18801, 18802, 18803
     try:
         _fail_main = asyncio.create_task(srv.main())
-        for _ in range(100):
-            await asyncio.sleep(0.1)
-            try:
-                _probe4 = _socket.socket()
-                _probe4.connect(("127.0.0.1", 18801))
-                _probe4.close()
-                break
-            except OSError:
-                pass
-        else:
-            if _fail_main.done():
-                _fail_main.result()  # surface the startup failure
-            raise AssertionError("save-failure test server did not boot")
+        await wait_for_port(18801, _fail_main)
         output = _io.StringIO()
         with _contextlib.redirect_stdout(output):
             status = await _fail_main
