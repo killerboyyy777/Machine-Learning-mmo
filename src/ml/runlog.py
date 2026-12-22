@@ -32,9 +32,11 @@ import uuid
 from urllib.parse import parse_qsl
 
 try:
+    from .logrotate import rotate
     from .root_paths import data_dir as _data_dir
     from .root_paths import repo_root as _find_repo_root
 except ImportError:  # flat import from server and trainers
+    from logrotate import rotate
     from root_paths import data_dir as _data_dir
     from root_paths import repo_root as _find_repo_root
 
@@ -169,6 +171,13 @@ def _atomic_write_json(path, obj):
 def _append_jsonl(path, obj):
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(obj, sort_keys=True) + "\n")
+
+
+# A run's sample log is appended for the whole run and used to grow without a
+# bound, unlike the conductor's other logs. Rotate it like metrics.jsonl
+# (#2374); the manifest keeps the latest folded values either way.
+SAMPLES_ROTATE_BYTES = 64 * 1024 * 1024
+SAMPLES_KEEP = 2
 
 
 def _claim_run_dir(path):
@@ -344,6 +353,7 @@ class Run:
         sample = {"_ts": round(time.time(), 3)}
         sample.update(metrics)
         with self._lock:
+            rotate(self.samples_path, SAMPLES_ROTATE_BYTES, SAMPLES_KEEP)
             _append_jsonl(self.samples_path, sample)
             self.manifest["metrics"].update(metrics)
             self.manifest["elapsed"] = round(time.time() - self.manifest["started"], 3)

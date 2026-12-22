@@ -251,7 +251,7 @@
     },
     "ml.transcript.TranscriptWriter": {
       "kind": "class",
-      "signature": "(path, incarnation=None, started=None)"
+      "signature": "(path, incarnation=None, started=None, max_bytes=67108864, keep=2)"
     },
     "ml.versioning.checkpoint_version": {
       "kind": "callable",

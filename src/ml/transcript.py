@@ -16,6 +16,8 @@ import math
 import os
 import time
 
+from .logrotate import rotate
+
 # Fields a recorded step can carry. Every row the writer emits has at least
 # incarnation and elapsed_s, so any payload it accepts is still a row; a
 # parsed object with none of these is not one. The shape has to be checked
@@ -43,8 +45,37 @@ def _is_step_row(row):
     return isinstance(row, dict) and not STEP_FIELDS.isdisjoint(row)
 
 
+# A transcript is one line per step (about 2.4 KB with a 228-float
+# observation), so an unbounded file reached tens of GB in a day of soak.
+# Rotate at 64 MB and keep two older segments: at most 192 MB per agent.
+TRANSCRIPT_MAX_BYTES = 64 * 1024 * 1024
+TRANSCRIPT_KEEP = 2
+
+
 def _json_line(obj):
     return json.dumps(obj, sort_keys=True, default=str) + "\n"
+
+
+def _rotated_segments(path):
+    """Rotated segments of a JSONL log, oldest first.
+
+    The writer shifts path -> path.1 -> ..., so the highest existing suffix
+    holds the oldest data.
+    """
+    directory = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    found = []
+    try:
+        names = os.listdir(directory)
+    except (OSError, ValueError):
+        return []
+    for name in names:
+        if not name.startswith(base + "."):
+            continue
+        suffix = name[len(base) + 1 :]
+        if suffix.isdigit():
+            found.append((int(suffix), os.path.join(directory, name)))
+    return [segment for _index, segment in sorted(found, reverse=True)]
 
 
 def _last_row(path, chunk=65536):
@@ -89,8 +120,21 @@ class TranscriptWriter:
     was otherwise healthy. The parent directory is created on first write.
     """
 
-    def __init__(self, path, incarnation=None, started=None):
+    def __init__(
+        self,
+        path,
+        incarnation=None,
+        started=None,
+        max_bytes=TRANSCRIPT_MAX_BYTES,
+        keep=TRANSCRIPT_KEEP,
+    ):
         self.path = os.path.abspath(path)
+        self.max_bytes = max_bytes
+        self.keep = keep
+        try:
+            self._bytes = os.path.getsize(self.path)
+        except (OSError, ValueError):
+            self._bytes = 0
         # A PBT restart reuses the agent's file. The incarnation marks each
         # generation and the carried start keeps elapsed_s monotonic, so a
         # consumer can key on (incarnation, episode, step) and read one
@@ -100,6 +144,14 @@ class TranscriptWriter:
         # pointed at a reused directory inherits too: pass explicit values
         # when the new run must start its own timeline.
         last = _last_row(self.path) if os.path.exists(self.path) else None
+        if last is None:
+            # A crash between the rotation rename and the next append leaves
+            # path.1 as the newest data. Inherit from it, or a restart would
+            # reset incarnation and started and split the timeline (#1737).
+            for segment in reversed(_rotated_segments(self.path)):
+                last = _last_row(segment)
+                if last is not None:
+                    break
         if last is not None:
             if incarnation is None:
                 inherited = last.get("incarnation")
@@ -124,26 +176,44 @@ class TranscriptWriter:
             row = dict(fields)
             row["incarnation"] = self.incarnation
             row["elapsed_s"] = round(time.time() - self.started, 6)
+            line = _json_line(row)
+            size = len(line.encode("utf-8"))
+            if self._bytes and self._bytes + size > self.max_bytes:
+                if rotate(self.path, self.max_bytes, self.keep):
+                    self._bytes = 0
             with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(_json_line(row))
+                fh.write(line)
+            self._bytes += size
         except Exception:
             pass
 
 
 def read_transcript(path):
-    """Read a transcript back into a list of step dicts (empty if absent)."""
-    if not os.path.exists(path):
-        return []
+    """Read a transcript back into a list of step dicts (empty if absent).
+
+    Rotated segments are read oldest first, so the whole retained timeline
+    comes back instead of only the current file (#2374 review).
+    """
     rows = []
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if _is_step_row(row):
-                rows.append(row)
+    for name in [*_rotated_segments(path), path]:
+        if not os.path.exists(name):
+            continue
+        try:
+            with open(name, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    # Every row from every segment keeps the shape check
+                    # #2333 added.
+                    if _is_step_row(row):
+                        rows.append(row)
+        except OSError:
+            # A rotation can remove a segment between the listing and the
+            # open; the rest is still readable.
+            continue
     return rows
