@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir --require-hashes -r requirements-docker.txt
 # Kept as a build arg so the default `docker compose up` stays small.
 ARG INSTALL_TORCH=0
 RUN if [ "$INSTALL_TORCH" = "1" ]; then \
-      pip install --no-cache-dir -r requirements-train.txt; \
+      pip install --no-cache-dir --require-hashes -r requirements-train.txt; \
     fi
 
 # Runtime code: the src tree (game + dashboard + configs + world, TUI and

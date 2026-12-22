@@ -356,6 +356,30 @@ def test_actions_are_pinned_to_shas():
     print("ACTIONS_PINNED_OK")
 
 
+def test_training_lock_is_hashed_and_verified():
+    """#2376: the training deps resolve by hash, never from a bare index."""
+    lock = (ROOT / "requirements-train.txt").read_text(encoding="utf-8")
+    assert (
+        "--index-url https://download.pytorch.org/whl/cpu" in lock
+    ), "the torch index is not named"
+    blocks = re.findall(
+        r"^[A-Za-z0-9_.-]+==[^\s\\]+ \\\n((?:    --hash=sha256:[0-9a-f]{64} ?\\?\n)+)",
+        lock,
+        re.MULTILINE,
+    )
+    pins = len(re.findall(r"^[A-Za-z0-9_.-]+==", lock, re.MULTILINE))
+    assert pins, "the training lock has no pins"
+    assert len(blocks) == pins, (pins, len(blocks))
+    for name, body in (
+        ("Dockerfile", (ROOT / "Dockerfile").read_text(encoding="utf-8")),
+        ("tests.yml", _workflow("tests.yml")),
+    ):
+        for line in body.splitlines():
+            if "pip install" in line and "requirements-train.txt" in line:
+                assert "--require-hashes" in line, (name, line)
+    print("TRAINING_LOCK_OK")
+
+
 def test_offline_covers_policy_budget_and_wheel():
     offline = _workflow("tests.yml").split("  live:", 1)[0]
     assert "python tests/test_policy_budget.py" in offline
@@ -365,9 +389,11 @@ def test_offline_covers_policy_budget_and_wheel():
         r"pip install[^\n]*build==[^\n]*setuptools==", offline
     ), "wheel backend not installed"
     # #1632: the wheel is installed and run, not only inspected as an archive.
+    # #2407: --no-isolation keeps the setuptools pin above in charge of the
+    # build instead of resolving a fresh backend from the network.
     assert (
-        'python -m build --wheel --outdir "$RUNNER_TEMP/dist"' in offline
-    ), "wheel not built"
+        'python -m build --wheel --no-isolation --outdir "$RUNNER_TEMP/dist"' in offline
+    ), "wheel built without the pinned backend"
     assert (
         '"$RUNNER_TEMP/wheel-venv/bin/pip" install --no-deps "$RUNNER_TEMP"/dist/*.whl'
         in offline
@@ -385,7 +411,7 @@ def test_offline_covers_policy_budget_and_wheel():
 def test_persistence_runs_torch_halves():
     workflow = _workflow("tests.yml")
     persistence = workflow.split("  persistence:", 1)[1].split("\n  audit:", 1)[0]
-    assert "pip install -r requirements-train.txt" in persistence
+    assert "pip install --require-hashes -r requirements-train.txt" in persistence
     for script in (
         "test_training_health.py",
         "test_ml_cli_guards.py",
@@ -810,6 +836,7 @@ def test_docs_guard_rejects_disabled_checks(root=None):
             "THIRD_PARTY_NOTICES.md",
             "CONTRIBUTING.md",
             ".pre-commit-config.yaml",
+            "Dockerfile",
             *(p.name for p in base.glob("requirements*.txt")),
         ):
             shutil.copy2(base / name, Path(tmp) / name)
@@ -901,11 +928,23 @@ def test_release_permissions_are_scoped():
     assert (
         "    env:\n      PROFILE_DISPATCH_TOKEN:" not in text
     ), "the profile PAT is exposed to the whole release job"
+    # #2402: a step's if: cannot read its own env, so the token is checked in
+    # an earlier step and the dispatch gates on that step's output.
+    token_step = text.split("name: Check profile dispatch token", 1)
+    assert len(token_step) == 2, "no step checks the profile PAT"
+    check, dispatch = token_step[1].split("name: Refresh agent profile metrics", 1)
     assert (
-        "        env:\n"
-        "          PROFILE_DISPATCH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}\n"
-        "          GH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}"
-    ) in text, "the profile PAT is not on the dispatch step"
+        "PROFILE_DISPATCH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}" in check
+    ), "the token check step does not read the profile PAT"
+    assert (
+        "env.PROFILE_DISPATCH_TOKEN" not in dispatch
+    ), "the dispatch if: reads an env var its own step defines"
+    assert (
+        "if: steps.profile-token.outputs.present == 'true'" in dispatch
+    ), "the dispatch is not gated on the token check"
+    assert (
+        "GH_TOKEN: ${{ secrets.PROFILE_DISPATCH_TOKEN }}" in dispatch
+    ), "the profile PAT is not on the dispatch step"
     print("RELEASE_PERMISSIONS_OK")
 
 
@@ -1279,6 +1318,20 @@ def test_automerge_uses_a_public_repo_trigger():
     print("AUTOMERGE_TRIGGER_OK")
 
 
+def test_automerge_commit_guard_fails_closed():
+    """#2408: a failed commits API call must not look like a clean PR."""
+    text = _active_lines(_workflow("automerge.yml"))
+    assert "if ! authors=$(gh api" in text, "commits API failure is not checked"
+    assert (
+        "others=$(printf '%s\\n' \"$authors\" | grep -v '^dependabot\\[bot\\]$' || true)"
+        in text
+    ), "the author filter no longer runs on the captured list"
+    assert (
+        "--jq '.[].author.login' | grep" not in text
+    ), "the commits API call is piped into grep, so its failure is swallowed"
+    print("AUTOMERGE_COMMIT_GUARD_OK")
+
+
 def test_windows_subset_runs_the_platform_suites():
     """Windows bundles ship, so the platform gets at least an advisory run."""
     text = _workflow("windows.yml")
@@ -1306,6 +1359,7 @@ if __name__ == "__main__":
     test_no_mutable_branch_refs()
     test_actions_are_pinned_to_shas()
     test_offline_covers_policy_budget_and_wheel()
+    test_training_lock_is_hashed_and_verified()
     test_persistence_runs_torch_halves()
     test_pip_audit_covers_every_requirements_file()
     test_every_test_script_is_wired()
@@ -1317,6 +1371,7 @@ if __name__ == "__main__":
     test_workflows_declare_minimal_permissions()
     test_pre_commit_pins_match_ci()
     test_automerge_uses_a_public_repo_trigger()
+    test_automerge_commit_guard_fails_closed()
     test_docs_check_names_and_pins()
     test_docs_workflow_yaml()
     test_docs_normalization_matches_yaml()
