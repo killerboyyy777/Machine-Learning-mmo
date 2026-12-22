@@ -15964,7 +15964,10 @@ TURNIN_WINDOW_SECONDS = 60
 def _prune_turnin_times(now=None):
     now = time.time() if now is None else now
     cutoff = now - TURNIN_WINDOW_SECONDS
-    if quest_turnin_times and quest_turnin_times[0] < cutoff:
+    if quest_turnin_times:
+        # Rebuild every time: after a backward clock step the head is no
+        # longer the oldest stamp, so an early-exit on it keeps stale rows
+        # (#2457). The #2348 trim keeps the list bounded.
         quest_turnin_times[:] = [t for t in quest_turnin_times if t >= cutoff]
 
 
@@ -17379,7 +17382,6 @@ async def _settle_market_fill(
     _treasury_credit(tax)
     buyer_entry = get_score_entry(buyer_name)
     seller_entry = get_score_entry(seller_name)
-    buyer_entry["trades_completed"] = buyer_entry.get("trades_completed", 0) + 1
     seller_entry["tax_paid"] = seller_entry.get("tax_paid", 0.0) + tax
     # credit_gold pays live sellers directly (spendable immediately) and
     # banks it for offline ones.
@@ -17413,39 +17415,58 @@ async def _settle_market_fill(
                 _recovery_record(buyer_entry, delivered_claim)
             finally:
                 _recovery_settle_end((delivered_claim,))
-    market_history.append(
-        {
-            "time": time.strftime("%H:%M:%S"),
-            "ts": time.time(),
-            "buyer": buyer_name,
-            "seller": seller_name,
-            "item": ITEM_DEFS.get(iid, {}).get("name", iid),
-            economy_rules.HISTORY_PRICE: price,
-            economy_rules.HISTORY_TAX: tax,
-            economy_rules.HISTORY_PAYOUT: seller_payout,
-            "via": via,
-        }
-    )
-    while len(market_history) > MARKET_HISTORY_SIZE:
-        del market_history[0]
+    # Untaxed fills are not trade telemetry: a price-1 wash earns nothing and
+    # must not raise trade_count or evict real rows from the bounded history
+    # (#2454). Every taxed fill stays here; the reward below is the subset
+    # above the floor.
+    if tax > 0:
+        buyer_entry["trades_completed"] = buyer_entry.get("trades_completed", 0) + 1
+        market_history.append(
+            {
+                "time": time.strftime("%H:%M:%S"),
+                "ts": time.time(),
+                "buyer": buyer_name,
+                "seller": seller_name,
+                "item": ITEM_DEFS.get(iid, {}).get("name", iid),
+                economy_rules.HISTORY_PRICE: price,
+                economy_rules.HISTORY_TAX: tax,
+                economy_rules.HISTORY_PAYOUT: seller_payout,
+                "via": via,
+            }
+        )
+        while len(market_history) > MARKET_HISTORY_SIZE:
+            del market_history[0]
     mark_scores_dirty()
     # Trade score (#352, moderated R3): filling an order is real
-    # value-add (liquidity for the seller, goods for the buyer), so both
-    # sides earn price-scaled score. Wash-proof: self-deals are refused at
-    # every entry (#188), circular wash burns 10% tax per leg, and
-    # award_points still runs every award through variety x diminish.
-    # A 1g fill pays no tax, so it earns nothing: paying it turned a
-    # two-account wash at price 1 into a free XP and score farm (#2381).
-    if tax > 0:
-        if buyer is not None:
-            await award_points(buyer, 1 + price // 20, "made a market purchase")
-        else:
-            await award_points_to_name(
-                buyer_name, 1 + price // 20, "made a market purchase"
-            )
-        await award_xp(buyer_name, 3, "made a market purchase")
-        await award_points_to_name(seller_name, 1 + tax // 2, "made a market sale")
-        await award_xp(seller_name, 3, "made a market sale")
+    # value-add (liquidity for the seller, goods for the buyer). Wash-proof:
+    # self-deals are refused at every entry (#188), circular wash burns tax
+    # per leg, and award_points still runs every award through variety x
+    # diminish. A two-account wash only burns the tax, so the reward comes
+    # out of the tax and never exceeds it (#2381, #2453): the flat floor is
+    # not a real contribution, and the rest is split between score and XP
+    # and between the two sides. A pair always gets back less than it burned,
+    # at every price.
+    earned = int(tax) - TAX_MINIMUM
+    if earned > 0:
+        score_budget = earned // 2
+        xp_budget = earned - score_budget
+        buyer_score = score_budget // 2
+        seller_score = score_budget - buyer_score
+        buyer_xp = xp_budget // 2
+        seller_xp = xp_budget - buyer_xp
+        if buyer_score:
+            if buyer is not None:
+                await award_points(buyer, buyer_score, "made a market purchase")
+            else:
+                await award_points_to_name(
+                    buyer_name, buyer_score, "made a market purchase"
+                )
+        if buyer_xp:
+            await award_xp(buyer_name, buyer_xp, "made a market purchase")
+        if seller_score:
+            await award_points_to_name(seller_name, seller_score, "made a market sale")
+        if seller_xp:
+            await award_xp(seller_name, seller_xp, "made a market sale")
 
 
 async def cmd_market_buy(player, msg):
@@ -19042,6 +19063,10 @@ def _arena_decided_winner(match):
 
 
 async def _arena_end_round(match, winner_team, reason):
+    if match.state != "fighting":
+        # One round, one score: a duplicate kill or expiry must not add a
+        # second point (#2455).
+        return
     match.state = "pause"
     match.timer = time.time() + ARENA_ROUND_PAUSE_SECONDS
     if winner_team:
@@ -19190,10 +19215,18 @@ async def arena_attack(player, target_name):
             player, {"type": "error", "text": f"{target.name} is your team-mate."}
         )
         return True
+    if target.hp <= 0:
+        # Already down this round: a second blow must not credit the kill
+        # again (#2455).
+        return True
     dmg = _incoming_damage(random.randint(1, player.attack), target)
     # Clamp before the stats frame goes out: a killing blow used to put a
     # negative HP on the wire before the correction (#1701).
+    was_up = target.hp > 0
     target.hp = max(0, target.hp - dmg)
+    # Remember whose blow actually dropped the target: after the awaits below
+    # a different attacker can resume first and would otherwise claim it.
+    lethal = was_up and target.hp <= 0
     await send(player, {"type": "combat", "text": f"You hit {target.name} for {dmg}."})
     await broadcast_room(
         match.room_id,
@@ -19207,7 +19240,11 @@ async def arena_attack(player, target_name):
         {"type": "combat", "text": f"{player.name} hits {target.name} for {dmg}."},
     )
     await send(target, stats_view(target))
-    if target.hp <= 0:
+    if lethal and match.state == "fighting":
+        # The state check runs after the awaits: two attackers can both reach
+        # here for one death, and _arena_end_round has already set "pause" for
+        # the first, so the second credits nothing (#2455). The lethal flag
+        # keeps the credit on the blow that actually dropped the target.
         # A match kill is the arena's real scoring event: credit the
         # killer's mode ledger. There is no engine award here to rescore,
         # so the base row is zero.

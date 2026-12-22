@@ -32,6 +32,11 @@ async def main():
     async def fake_send(player, payload):
         inbox.setdefault(player.name, []).append(payload)
 
+    async def yielding_send(player, payload):
+        # An await point, so two attacks can interleave like the live loop.
+        await asyncio.sleep(0)
+        await fake_send(player, payload)
+
     saved_send = srv.send
     srv.send = fake_send
 
@@ -215,10 +220,12 @@ async def main():
             await srv.cmd_attack(one, {"target": "ArenaThree"})
         finally:
             srv.random.randint = real_randint
-        # A match kill credits the killer's mode ledger (#2377).
+        # A match kill credits the killer's mode ledger (#2377), and only the
+        # mode's own ledger: the engine awarded nothing (#2456).
         arena_ledger = srv.mode_context(one, arena_mode).mode_state
         assert arena_ledger.get("kills") == 1, arena_ledger
         assert arena_ledger.get("arena_score") == arena_mode.kill_points, arena_ledger
+        assert not arena_ledger.get("_engine"), arena_ledger
         one.mode = None
         one.mode_store.pop("arena", None)
         assert three.hp == 0, three.hp
@@ -249,8 +256,27 @@ async def main():
         await srv.regen_players(time.time() + 100)
         assert one.hp == 5, one.hp
         three.hp = 1
-        await srv.cmd_attack(one, {"target": "ArenaThree"})
-        assert match.scores[1] == 2
+        # Two attackers reach one death at once: it must pay one kill and one
+        # round point (#2455). The yielding send is what lets them interleave.
+        for fighter in (one, two):
+            fighter.mode = arena_mode
+        srv.random.randint = max_randint
+        srv.send = yielding_send
+        try:
+            await asyncio.gather(
+                srv.cmd_attack(one, {"target": "ArenaThree"}),
+                srv.cmd_attack(two, {"target": "ArenaThree"}),
+            )
+        finally:
+            srv.random.randint = real_randint
+            srv.send = fake_send
+        ledgers = [srv.mode_context(p, arena_mode).mode_state for p in (one, two)]
+        for fighter in (one, two):
+            fighter.mode = None
+            fighter.mode_store.pop("arena", None)
+        assert sum(row.get("kills", 0) for row in ledgers) == 1, ledgers
+        assert all(not row.get("_engine") for row in ledgers), ledgers
+        assert match.scores[1] == 2, match.scores
         match.timer = time.time() - 1
         await srv._arena_tick_match(match, time.time())
         assert match.id not in srv.ARENA_MATCHES
@@ -270,12 +296,55 @@ async def main():
         assert len(srv.DEATH_LOG) == deaths_before
         print("MATCH_TEARDOWN_OK")
 
+        # An open-world kill by an arena-mode player records the engine's real
+        # award in _engine, while the mode keeps its own ledger (#2456).
+        one.mode = arena_mode
+        try:
+            srv.mode_award_kill(one, "Open World Rat", 3.0, 7.0)
+        finally:
+            one.mode = None
+        ledger = srv.mode_context(one, arena_mode).mode_state
+        assert ledger.get("_engine") == {"points": 3.0, "xp": 7.0}, ledger
+        assert ledger.get("arena_score") == arena_mode.kill_points, ledger
+        one.mode_store.pop("arena", None)
+
         # --- Disconnect forfeits and frees the others ---------------------
         one.room, two.room = "town_square", "town_square"
         three.room, four.room = "town_square", "town_square"
         for player in fighters:
             await srv.cmd_arena(player, {"action": "enter", "mode": "2v2"})
         match = next(iter(srv.ARENA_MATCHES.values()))
+        # Forced race: the non-lethal blow resumes first, so only the lethal
+        # blow may credit the kill (#2455).
+        await srv._arena_begin_round(match)
+        real_end = srv._arena_end_round
+
+        async def no_end(_match, _winner, _reason):
+            return
+
+        srv._arena_end_round = no_end
+        one.base_attack, two.base_attack = 1, 1000
+        three.hp = 100
+        for fighter in (one, two):
+            fighter.mode = arena_mode
+        srv.random.randint = max_randint
+        srv.send = yielding_send
+        try:
+            await asyncio.gather(
+                srv.cmd_attack(one, {"target": "ArenaThree"}),
+                srv.cmd_attack(two, {"target": "ArenaThree"}),
+            )
+        finally:
+            srv.random.randint = real_randint
+            srv.send = fake_send
+            srv._arena_end_round = real_end
+            one.base_attack = two.base_attack = 6
+        ledgers = [srv.mode_context(p, arena_mode).mode_state for p in (one, two)]
+        for fighter in (one, two):
+            fighter.mode = None
+            fighter.mode_store.pop("arena", None)
+        assert ledgers[1].get("kills") == 1, ledgers
+        assert not ledgers[0].get("kills"), ledgers
         await srv.arena_on_disconnect(one)
         assert match.id not in srv.ARENA_MATCHES
         assert one.arena_match == 0

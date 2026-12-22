@@ -158,7 +158,11 @@ print("CONFIG_FINITE_OK")
 ledger_ctx = ModeContext(mode_state=arena.initial_state())
 engine_score_before = 100.0
 pts, xp = arena.score_kill(ledger_ctx, "Alice", "Bob", 10.0, 5.0)
-assert (pts, xp) == (5.0, 0.0), (pts, xp)
+# The mode booked its own ledger; the engine's award is the base it passed
+# in, and a match kill passes 0 (#2456).
+assert (pts, xp) == (10.0, 5.0), (pts, xp)
+zero_ctx = ModeContext(mode_state=arena.initial_state())
+assert (arena.score_kill(zero_ctx, "Alice", "Bob", 0.0, 0.0)) == (0.0, 0.0)
 assert ledger_ctx.mode_state["arena_score"] == 5.0
 assert ledger_ctx.mode_state["kills"] == 1
 assert ledger_ctx.mode_state["streak"] == 1

@@ -4696,6 +4696,10 @@ async def main():
         srv.quest_turnin_times[:] = [_now - 3600 - i for i in range(10000)]
         srv._note_turnin_time(_now)
         assert srv.quest_turnin_times == [_now], srv.quest_turnin_times
+        # #2457: after a backward step the head is not the oldest stamp.
+        srv.quest_turnin_times[:] = [_now, _now - 120]
+        srv._prune_turnin_times(_now)
+        assert srv.quest_turnin_times == [_now], srv.quest_turnin_times
     finally:
         srv.quest_turnin_times[:] = _turnin_saved
     print("TURNIN_WINDOW_BOUNDED_OK")
@@ -4709,7 +4713,9 @@ async def main():
     wash.gold = 200
     wash.inventory.append("healing_herb")
     wash_xp0 = srv.get_score_entry("Wash")["xp"]
-    await srv.cmd_market_post(wash, {"item": herb_name, "price": 10})
+    # Price 100 pays 10g of tax, so the reward budget (tax above the floor)
+    # leaves something for both sides (#2453).
+    await srv.cmd_market_post(wash, {"item": herb_name, "price": 100})
     oid = max(o["id"] for o in srv.market_orders if o["seller"] == "Wash")
     await srv.cmd_market_buy(wash, {"id": oid})
     assert inbox[-1]["type"] == "error" and "own listing" in inbox[-1]["text"], inbox[
@@ -4747,6 +4753,11 @@ async def main():
         penny_before = {
             name: _trade_rewards(name) for name in ("PennySeller", "PennyBuyer")
         }
+        penny_history = list(srv.market_history)
+        penny_trades = {
+            name: srv.get_score_entry(name).get("trades_completed", 0)
+            for name in ("PennySeller", "PennyBuyer")
+        }
         for _ in range(3):
             await srv.cmd_market_post(penny_seller, {"item": herb_name, "price": 1})
             penny_oid = max(
@@ -4759,12 +4770,66 @@ async def main():
             name: _trade_rewards(name) for name in ("PennySeller", "PennyBuyer")
         }
         assert penny_after == penny_before, (penny_before, penny_after)
+        # #2454: an untaxed fill is not trade volume or market history.
+        assert srv.market_history == penny_history, srv.market_history[-3:]
+        assert {
+            name: srv.get_score_entry(name).get("trades_completed", 0)
+            for name in ("PennySeller", "PennyBuyer")
+        } == penny_trades
     finally:
         for _penny in (penny_seller, penny_buyer):
             unplayer(_penny)
         srv.SCORES.pop("pennyseller", None)
         srv.SCORES.pop("pennybuyer", None)
     print("PENNY_TRADE_NO_REWARD_OK")
+
+    # #2453: the reward is bounded by the tax above the flat floor, so a
+    # two-account wash gets back less than it burns at every price, not just
+    # where the 1g floor applies.
+    for wash_price in (2, 15, 20, 100):
+        wash_seller = mkplayer(f"Wash{wash_price}S", 50005 + wash_price, room="market")
+        wash_buyer = mkplayer(f"Wash{wash_price}B", 50105 + wash_price, room="market")
+        wash_seller.gold = 0
+        wash_buyer.gold = wash_price * 4
+        wash_seller.inventory.append("healing_herb")
+        try:
+
+            def _wash_rewards(name):
+                entry = srv.get_score_entry(name)
+                return entry["xp"], entry["score"]
+
+            names = (wash_seller.name, wash_buyer.name)
+            before = {name: _wash_rewards(name) for name in names}
+            fills = 3
+            for _ in range(fills):
+                await srv.cmd_market_post(
+                    wash_seller, {"item": herb_name, "price": wash_price}
+                )
+                wash_oid = max(
+                    o["id"]
+                    for o in srv.market_orders
+                    if o["seller"] == wash_seller.name
+                )
+                await srv.cmd_market_buy(wash_buyer, {"id": wash_oid})
+                wash_buyer.inventory.remove("healing_herb")
+                wash_seller.inventory.append("healing_herb")
+            after = {name: _wash_rewards(name) for name in names}
+            gained = sum(
+                after[name][0] - before[name][0] + after[name][1] - before[name][1]
+                for name in names
+            )
+            budget = fills * (
+                srv.economy_rules.market_tax(wash_price) - srv.TAX_MINIMUM
+            )
+            assert gained <= budget, (wash_price, gained, budget)
+            if wash_price == 2:
+                assert gained == 0, gained
+        finally:
+            for _wash in (wash_seller, wash_buyer):
+                unplayer(_wash)
+            srv.SCORES.pop(wash_seller.name.lower(), None)
+            srv.SCORES.pop(wash_buyer.name.lower(), None)
+    print("WASH_REWARD_BOUNDED_OK")
 
     # buy orders #158: escrowed bid fills vs cheapest sell at ask price
     bbuyer = mkplayer("Bidder", 50010, room="market")
