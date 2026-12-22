@@ -10,13 +10,13 @@ Everyone is welcome. Non-coder players and config tuners sit on one side, ML res
    - `offline` runs every suite that needs no server, including the unit, economy, persistence, ML env and conductor tests.
    - `live` starts a server and runs `tests/test_live.py`, `tests/test_env.py`, `tests/test_protocol_golden.py` and a soak smoke.
 
-   Run the whole offline set in CI order after installing its dependencies:
+   Run the offline test suites in CI order after installing its dependencies:
    ```bash
    pip install -r requirements.txt
    pip install build==1.6.1 setuptools==78.1.0 pyyaml==6.0.3
    python scripts/run_offline_tests.py
    ```
-   `--list` prints the commands and a word like `market` runs only the matching suites. The list comes from `.github/workflows/tests.yml`, so it matches CI by construction, and `tests/test_ci_config.py` fails when the runner and the workflow disagree.
+   `--list` prints the commands and a word like `market` runs only the matching suites. The list comes from `.github/workflows/tests.yml`, so the test suites match CI by construction, and `tests/test_ci_config.py` fails when the runner and the workflow disagree. The runner replays only the `python tests/...` steps: the offline job's wheel build, wheel install, console-script smoke and top-level import check run in CI, not locally.
 
    If you touched the protocol or the economy, also run the live suite against a fresh server. Clear `scores.json` with `echo '{}' > scores.json`, start the server with `TEXTMMO_GM_SEED=700`, then run `python tests/test_live.py && python tests/test_env.py`.
 4. **Keep the protocol stable.** The WebSocket JSON protocol is the contract between the server, dashboard, bots, and agents. If you change a command, event, or observation shape, say so in the PR and update the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki), `src/dashboard.html`, and the ML env in the same change.

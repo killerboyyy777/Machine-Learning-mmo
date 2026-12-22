@@ -508,6 +508,36 @@ def test_offline_runner_matches_workflow():
     print("OFFLINE_RUNNER_OK")
 
 
+def test_offline_runner_replays_with_our_interpreter():
+    """#2396: CI writes `python`; a host with only python3 must still run."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import run_offline_tests
+    finally:
+        sys.path.pop(0)
+
+    calls = []
+    old_call = run_offline_tests.subprocess.call
+    run_offline_tests.subprocess.call = lambda argv, **kw: calls.append(argv) or 0
+    try:
+        assert run_offline_tests.main([]) == 0
+    finally:
+        run_offline_tests.subprocess.call = old_call
+    assert calls, "the runner ran nothing"
+    assert all(argv[0] == sys.executable for argv in calls), calls
+    print("OFFLINE_RUNNER_INTERPRETER_OK")
+
+
+def test_offline_runner_docs_name_what_it_skips():
+    """#2403: the runner replays the test steps, not the wheel smoke."""
+    script = (ROOT / "scripts" / "run_offline_tests.py").read_text(encoding="utf-8")
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    for word in ("wheel build", "console-script smoke"):
+        assert word in script, ("runner docstring", word)
+        assert word in contributing, ("CONTRIBUTING", word)
+    print("OFFLINE_RUNNER_DOCS_OK")
+
+
 def test_docs_check_names_and_pins():
     text = _workflow("docs.yml")
     assert "name: Docs Check" in text
@@ -1280,6 +1310,8 @@ if __name__ == "__main__":
     test_pip_audit_covers_every_requirements_file()
     test_every_test_script_is_wired()
     test_offline_runner_matches_workflow()
+    test_offline_runner_replays_with_our_interpreter()
+    test_offline_runner_docs_name_what_it_skips()
     test_soak_gate_follows_agents()
     test_playwright_cache_saves_only_on_master()
     test_workflows_declare_minimal_permissions()
