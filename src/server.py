@@ -2370,6 +2370,18 @@ def _finite_int(value, minimum=None, maximum=None):
     return number
 
 
+COIN_FIELDS = frozenset({"gold", "gold_bank"})
+
+
+def _warn_coin(store, field, value, action):
+    """Name a rejected persisted coin value, with a short prefix of it."""
+    print(
+        f"Warning: {store} {field} {str(value)[:20]!r} is not a usable coin "
+        f"amount; {action}",
+        flush=True,
+    )
+
+
 def _row_id(value):
     """A table row ID: a real int or its canonical decimal string, else None.
 
@@ -2636,6 +2648,8 @@ def _normalize_score_entry(entry):
         if key in norm:
             value = _finite_int(norm[key], minimum=minimum, maximum=maximum)
             if value is None:
+                if key in COIN_FIELDS:
+                    _warn_coin("scores", key, norm[key], "dropped")
                 norm.pop(key)
             else:
                 norm[key] = value
@@ -4031,6 +4045,7 @@ def _normalize_guild_record(guild_id, rec):
         rec.get("vault_gold", 0) or 0, minimum=0, maximum=COIN_FIELD_MAX
     )
     if vault_gold is None:
+        _warn_coin("guilds", "vault_gold", rec.get("vault_gold"), "set to 0")
         vault_gold = 0
     raw_items = rec.get("vault_items")
     vault_items = (
@@ -20202,8 +20217,12 @@ def _freight_held_gold(rec):
     return held
 
 
+_held_gold_warned = False
+
+
 def _held_gold():
     """Every coin the world holds, summed over its stores."""
+    global _held_gold_warned
     total = sum(int(p.gold or 0) for p in players.values())
     for entry in SCORES.values():
         if isinstance(entry, dict):
@@ -20224,7 +20243,12 @@ def _held_gold():
     # One numeric type at the end: an oversized stored coin is clamped into
     # float range before the float tax is added, so startup cannot raise here
     # (#2337). A real total stays far below the clamp.
-    return round(min(total, COIN_TOTAL_MAX) + float(tax_treasury or 0), 6)
+    if total > COIN_TOTAL_MAX:
+        if not _held_gold_warned:
+            _held_gold_warned = True
+            _warn_coin("world", "held gold", total, f"clamped to {COIN_TOTAL_MAX}")
+        total = COIN_TOTAL_MAX
+    return round(total + float(tax_treasury or 0), 6)
 
 
 def _ledger_rebase():
