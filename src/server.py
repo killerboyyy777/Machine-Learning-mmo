@@ -17414,13 +17414,6 @@ def _replay_market_fills():
         _replay_market_fill(path, entry)
 
 
-_replay_market_fills()
-# A crash can strand a journal whose payout already reached both files: the
-# replays above prove the claims, but only a scores save clears the sidecar,
-# and an idle restart may never make one. Settle that backlog once at boot.
-_recovery_after_scores_save()
-
-
 async def _settle_market_fill(
     buyer, buyer_name, seller_name, iid, price, via, journal=None
 ):
@@ -24678,6 +24671,16 @@ def parse_args(argv=None):
     )
     return ap.parse_args(argv)
 
+
+# Replay stranded journals here, after every definition is bound: the treasury
+# sink in _treasury_credit calls _gold_destroyed, which the ledger defines far
+# below the replay's old import-time spot (#2508). This also precedes the
+# rebase, so the counters the replay records are not lost.
+# A crash can strand a journal whose payout already reached both files: the
+# replays prove the claims, but only a scores save clears the sidecar, and an
+# idle restart may never make one. Settle that backlog once at boot.
+_replay_market_fills()
+_recovery_after_scores_save()
 
 # Baseline the conservation identity on the state the process loaded. The
 # counters are process-lifetime and never persisted, so every start begins
