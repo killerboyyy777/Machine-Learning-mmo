@@ -2473,7 +2473,9 @@ function renderConfigEditor() {
   }
   setHTML("cfgPath", meta.error
     ? `<span class="bad">${esc(meta.path)}: ${esc(meta.error)}</span>`
-    : `${esc(meta.path)} <span class="dim">${esc(meta.restart)}</span>`);
+    : meta.base_error
+      ? `<span class="bad">base: ${esc(meta.base_error)}</span>`
+      : `${esc(meta.path)} <span class="dim">${esc(meta.restart)}</span>`);
   setHTML("cfgPresets", (cfgData.presets || []).map((p, i) =>
     `<button type="button" class="gm-preset" data-cfgpreset="${i}"` +
     ` title="${esc(p.help)}"${cfgData.editable ? "" : " disabled"}>${esc(p.name)}</button>`

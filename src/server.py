@@ -21590,9 +21590,12 @@ def _config_payload():
         data, error = _config_read(_config_path(file_id), file_id)
         base_path = _config_base_path(file_id)
         inherited = {}
+        base_error = ""
         if base_path is not None:
-            base_data, _base_error = _config_read(base_path, file_id)
-            if isinstance(base_data, dict):
+            base_data, base_error = _config_read(base_path, file_id)
+            # A base this build cannot read must not look like inherited
+            # values; report it instead (#2437).
+            if not base_error and isinstance(base_data, dict):
                 inherited = base_data
         sections = []
         for section, keys in config_schema.sections(file_id):
@@ -21648,6 +21651,7 @@ def _config_payload():
                 "path": _config_display_path(file_id),
                 "restart": meta["restart"],
                 "error": error,
+                "base_error": base_error,
                 "sections": sections,
             }
         )

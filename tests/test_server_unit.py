@@ -661,6 +661,19 @@ def config_editor_check(folder):
                 "ACTION_WINDOW"
             ]
             assert window["source"] == "file", window
+            # A base from a future build is not inherited and its error is
+            # surfaced, instead of showing values this build cannot read
+            # (#2437).
+            base_data["version"] = config_schema.CONFIG_VERSION + 1
+            write_text(base, json.dumps(base_data, indent=2))
+            over = {f["id"]: f for f in srv._config_payload()["files"]}
+            sections = {s["name"]: s for s in over["server"]["sections"]}
+            rate = {f["key"]: f for f in sections["economy"]["fields"]}["TAX_RATE"]
+            assert rate["source"] == "default", rate
+            assert rate["value"] == rate["default"], rate
+            assert "not supported" in over["server"]["base_error"], over["server"][
+                "base_error"
+            ]
         finally:
             srv._config_base_path = real_base
         # The real resolver: an overlay layers on the default file, the ml
