@@ -10,7 +10,7 @@
 # Regenerate after changing a pin, from a host with network access:
 #    export PIP_INDEX_URL=https://download.pytorch.org/whl/cpu
 #    export PIP_EXTRA_INDEX_URL=https://pypi.org/simple
-#    PIN="torch==2.15.0+cpu numpy==2.5.5"
+#    PIN="torch==2.16.0+cpu numpy==2.5.5"
 #    pip download --only-binary :all: -d wheels/linux-cp312 \
 #        --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64 \
 #        --platform manylinux_2_28_x86_64 \
@@ -36,7 +36,7 @@
 #
 --index-url https://download.pytorch.org/whl/cpu
 --extra-index-url https://pypi.org/simple
-torch==2.15.0+cpu \
+torch==2.16.0+cpu \
     --hash=sha256:01bdc7d291e3f6b5c03cf72d8a1718a5012d9fad5f380e67b563b0a76592055a \
     --hash=sha256:0955c7e3446326293f48af18fad67872fa31dee5a36a87690eb9e5be8b465be3 \
     --hash=sha256:5af9fb357790db09e62484b12032304f046c22c4b1895ca88c4cf5987ea369ca \
