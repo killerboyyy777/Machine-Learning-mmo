@@ -4989,7 +4989,7 @@ async def main():
     wash.gold = 200
     wash.inventory.append("healing_herb")
     wash_xp0 = srv.get_score_entry("Wash")["xp"]
-    # Price 100 pays 10g of tax, so the reward budget (tax above the floor)
+    # Price 100 pays 10g of tax, so the reward budget (the tax itself)
     # leaves something for both sides (#2453).
     await srv.cmd_market_post(wash, {"item": herb_name, "price": 100})
     oid = max(o["id"] for o in srv.market_orders if o["seller"] == "Wash")
@@ -5059,9 +5059,9 @@ async def main():
         srv.SCORES.pop("pennybuyer", None)
     print("PENNY_TRADE_NO_REWARD_OK")
 
-    # #2453: the reward is bounded by the tax above the flat floor, so a
-    # two-account wash gets back less than it burns at every price, not just
-    # where the 1g floor applies.
+    # #2453: the reward is bounded by the tax itself, so a two-account wash
+    # never gets back more than it burns at every price, and the 2g trade
+    # that pays 1g of tax still earns something.
     for wash_price in (2, 15, 20, 100):
         wash_seller = mkplayer(f"Wash{wash_price}S", 50005 + wash_price, room="market")
         wash_buyer = mkplayer(f"Wash{wash_price}B", 50105 + wash_price, room="market")
@@ -5094,12 +5094,11 @@ async def main():
                 after[name][0] - before[name][0] + after[name][1] - before[name][1]
                 for name in names
             )
-            budget = fills * (
-                srv.economy_rules.market_tax(wash_price) - srv.TAX_MINIMUM
-            )
+            budget = fills * srv.economy_rules.market_tax(wash_price)
             assert gained <= budget, (wash_price, gained, budget)
             if wash_price == 2:
-                assert gained == 0, gained
+                # The median trade pays 1g of tax; it must not earn zero.
+                assert gained > 0, gained
         finally:
             for _wash in (wash_seller, wash_buyer):
                 unplayer(_wash)
