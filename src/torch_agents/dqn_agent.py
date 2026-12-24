@@ -128,13 +128,13 @@ def _round_or_none(v):
     return None if v is None else round(float(v), 6)
 
 
-def _noop_mask(states, next_states, dones):
+def _noop_mask(states, next_states, terminals):
     """Penalty weight for unchanged, non-terminal transitions.
 
     A terminal row has no future to penalize, so it is excluded (#1151).
     """
     same = torch.all(states == next_states, dim=1).float()
-    return same * (1.0 - dones)
+    return same * (1.0 - terminals)
 
 
 # ---------------------------------------------------------------------------
@@ -668,9 +668,18 @@ class TorchDQNAgent:
         dones = torch.tensor(
             [b["done"] for b in batch], dtype=torch.float32, device=self.device
         )
+        trunc = torch.tensor(
+            [bool(b.get("truncated", False)) for b in batch],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        # A step-capped episode is done for bookkeeping only: the character
+        # persists, so TD bootstrap and no-op penalty must keep its future
+        # (#2535).
+        terminals = dones * (1.0 - trunc)
         # The no-op mask and the bootstrap cut only matter when a penalty is
         # configured; at the default 0.0 both terms are exactly zero.
-        noop = _noop_mask(states, next_states, dones) if self.noop_penalty else None
+        noop = _noop_mask(states, next_states, terminals) if self.noop_penalty else None
         next_masks = torch.stack(
             [
                 (
@@ -748,11 +757,11 @@ class TorchDQNAgent:
             # feeds V(s) back into the no-op's own target and swallows the
             # penalty. Only cut the bootstrap when a penalty is set.
             if noop is not None and self.noop_penalty > 0.0:
-                td_targets = shaped + self.gamma * target_q * (1.0 - dones) * (
+                td_targets = shaped + self.gamma * target_q * (1.0 - terminals) * (
                     1.0 - noop
                 )
             else:
-                td_targets = shaped + self.gamma * target_q * (1.0 - dones)
+                td_targets = shaped + self.gamma * target_q * (1.0 - terminals)
 
         # #416b: fit q toward its own value plus a per-batch normalized,
         # clipped advantage. Normalizing the residual (not the target)

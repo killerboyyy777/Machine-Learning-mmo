@@ -681,4 +681,28 @@ if HAVE_TORCH:
         assert _ckpt.read_best_score(best) == 100.0
     print("TRAIN_BEST_BETWEEN_BOUNDARIES_OK")
 
+    def _truncated_bootstrap_loss(truncated):
+        import torch as _torch
+
+        _a = TorchDQNAgent(replay_size=4, batch_size=1, gamma=0.9, td_norm=False)
+        _a.target.get_q = lambda states: _torch.full(
+            (len(states), N_ACTIONS), 10.0, dtype=_torch.float32
+        )
+        _a.store(
+            {
+                "state": [0.0] * OBS_SIZE,
+                "action": 0,
+                "reward": 0.0,
+                "next_state": [0.0] * OBS_SIZE,
+                "done": True,
+                "truncated": truncated,
+            }
+        )
+        return _a.learn()["td"]
+
+    _trunc_td = _truncated_bootstrap_loss(True)
+    _terminal_td = _truncated_bootstrap_loss(False)
+    assert _trunc_td > 1.0 and _terminal_td < 0.01, (_trunc_td, _terminal_td)
+    print("TRUNCATED_TD_BOOTSTRAP_OK")
+
 print("ALL_TRAINING_LOOPS_OK")

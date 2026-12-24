@@ -8,6 +8,7 @@ slot specs, weighted conductor slots, 4-arg supervisor delivery.
 import asyncio
 import contextlib
 import inspect
+import random
 import io
 import os
 import subprocess
@@ -1577,4 +1578,52 @@ def _blocking_admission_2416():
 
 _blocking_admission_2416()
 _dropin_namespace_and_duplicates()
+
+
+def _scripted_rng_isolated():
+    """#2539: scripted roles use per-agent streams derived from the run seed."""
+    from ml.ml_env import ACTIONS
+    from ml.plugins.scripted import GatherPlugin
+
+    class _ScriptEnv:
+        def __init__(self, name):
+            self.name = name
+            self._state = {"room_id": "town_square", "hp": 20, "max_hp": 20}
+            self._step_count = 0
+
+        def valid_action_mask(self):
+            return [a.startswith("move_") for a in ACTIONS]
+
+    def env_for(name):
+        return _ScriptEnv(name)
+
+    a, b = env_for("RoleA"), env_for("RoleB")
+    p1 = GatherPlugin(seed=4242)
+    seq_a, seq_b = [], []
+    for i in range(16):
+        random.seed(1000 + i)
+        seq_a.append(p1._random_move(a))
+        random.seed(2000 + i)
+        seq_b.append(p1._random_move(b))
+    p2 = GatherPlugin(seed=4242)
+    rev_b, rev_a = [], []
+    for _ in range(16):
+        rev_b.append(p2._random_move(b))
+        rev_a.append(p2._random_move(a))
+    assert seq_a == rev_a and seq_b == rev_b, (seq_a, rev_a, seq_b, rev_b)
+    # Distinct agents on one shared slot get distinct streams.
+    assert seq_a != seq_b, (seq_a, seq_b)
+    # Conductor passes the run seed into scripted slots.
+    with tempfile.TemporaryDirectory() as td:
+        c = Conductor(
+            td,
+            seed=4242,
+            resume=False,
+            runners=[{"plugin": "gather"}, {"plugin": "linear"}],
+        )
+        assert c._slots[0]["learn_hook"].__self__.seed == 4242
+    print("SCRIPTED_RNG_ISOLATED_OK")
+
+
+_scripted_rng_isolated()
 print("ALL_PLUGINS_OK")
