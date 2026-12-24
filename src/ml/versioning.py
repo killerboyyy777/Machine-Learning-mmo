@@ -12,6 +12,7 @@ Best effort throughout: "unknown"/"missing" markers, never crashes.
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -150,4 +151,43 @@ def version_notes(saved, obs_size, n_actions, root=None):
             saved_world = str(saved_world)
         if saved_world and saved_world != cur["world_hash"]:
             notes.append("world differs")
+    return notes
+
+
+_SCHEDULE_FIELDS = (
+    ("epsilon_start", "epsilon start"),
+    ("epsilon_end", "epsilon end"),
+    ("epsilon_decay_steps", "epsilon decay steps"),
+)
+
+
+def _schedule_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def epsilon_schedule_notes(saved, current):
+    """Drift notes between a checkpoint's epsilon schedule and the live run.
+
+    Checkpoints saved before schedule provenance carried only the scalar
+    epsilon, so they resume at that fixed rate; the note names it. A missing
+    or unusable field is reported rather than treated as a match.
+    """
+    if not isinstance(current, dict) or not current:
+        return []
+    saved = saved if isinstance(saved, dict) else {}
+    values = {key: _schedule_number(saved.get(key)) for key, _ in _SCHEDULE_FIELDS}
+    if all(value is None for value in values.values()):
+        scalar = _schedule_number(saved.get("epsilon"))
+        if scalar is not None:
+            return [f"epsilon schedule absent; using stored epsilon={scalar:.3f}"]
+        return ["epsilon schedule absent"]
+    notes = []
+    for key, label in _SCHEDULE_FIELDS:
+        old = values[key]
+        new = _schedule_number(current.get(key))
+        if old is not None and new is not None and old == new:
+            continue
+        notes.append(f"{label} {old!r} vs {new!r}")
     return notes

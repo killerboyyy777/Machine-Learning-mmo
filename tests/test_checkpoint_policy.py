@@ -207,7 +207,7 @@ def test_legacy_json_resume(tmp):
 
 try:
     import torch  # noqa: E402
-    from dqn_agent import TorchDQNAgent  # noqa: E402
+    from dqn_agent import TorchDQNAgent, epsilon_decay_for_steps  # noqa: E402
 
     HAVE_TORCH = True
 except ImportError as e:
@@ -226,6 +226,9 @@ if HAVE_TORCH:
         "rnd_mean",
         "rnd_var",
         "epsilon",
+        "epsilon_start",
+        "epsilon_end",
+        "epsilon_decay_steps",
         "training_steps",
         "learn_step",
         "best_score",
@@ -1150,6 +1153,60 @@ if HAVE_TORCH:
             assert checkpoint.read_best_score(best) == float("-inf"), bad
         print("OPTIONAL_METADATA_OK")
 
+    def test_plugin_epsilon_decay_fits_slot_steps():
+        # #2521: the plugin's default agent must decay over the slot budget.
+        from ml.plugins.torch_plugin import TorchPlugin
+
+        plugin = TorchPlugin()
+        assert plugin._agent.epsilon_decay_steps == epsilon_decay_for_steps(2000)
+        plugin._agent.t_step = 2000
+        assert abs(plugin._agent._epsilon() - 0.05) < 1e-9, plugin._agent._epsilon()
+        print("PLUGIN_EPSILON_DECAY_OK")
+
+    def test_epsilon_schedule_survives_resume(tmp):
+        # #2522: resuming under a different --steps must keep the saved
+        # exploration schedule and report the drift.
+        source = TorchDQNAgent(epsilon_decay_steps=50000)
+        source.t_step = 2000
+        path = os.path.join(tmp, "schedule.pt")
+        checkpoint.save(source, path)
+        saved = torch.load(path, weights_only=True)
+        assert saved["epsilon_start"] == 1.0
+        assert saved["epsilon_end"] == 0.05
+        assert saved["epsilon_decay_steps"] == 50000
+
+        resumed = TorchDQNAgent(epsilon_decay_steps=2000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert checkpoint.load(resumed, path)
+        assert resumed.t_step == 2000
+        assert (resumed.epsilon_start, resumed.epsilon_end) == (1.0, 0.05)
+        assert resumed.epsilon_decay_steps == 50000
+        assert abs(resumed._epsilon() - saved["epsilon"]) < 1e-9
+        notes = out.getvalue()
+        assert "50000" in notes and "2000" in notes and "epsilon" in notes, notes
+        print("EPSILON_SCHEDULE_RESUME_OK")
+
+    def test_legacy_checkpoint_keeps_stored_epsilon(tmp):
+        # #2522: a checkpoint without schedule fields resumes at its scalar
+        # epsilon and notes the missing schedule provenance.
+        source = TorchDQNAgent(epsilon_decay_steps=50000)
+        source.t_step = 2000
+        full = checkpoint._payload(source)
+        legacy = {
+            k: v
+            for k, v in full.items()
+            if k not in ("epsilon_start", "epsilon_end", "epsilon_decay_steps")
+        }
+        path = _matrix_save(tmp, "legacy-schedule", legacy)
+        resumed = TorchDQNAgent(epsilon_decay_steps=2000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert checkpoint.load(resumed, path)
+        assert abs(resumed._epsilon() - legacy["epsilon"]) < 1e-9
+        assert "schedule" in out.getvalue(), out.getvalue()
+        print("LEGACY_EPSILON_SCHEDULE_OK")
+
     def test_implausible_counters_are_refused(tmp):
         """#2039: an oversized or negative counter cannot break epsilon."""
         source = _matrix_agent()
@@ -1238,4 +1295,7 @@ with tempfile.TemporaryDirectory() as folder:
         test_train_survives_a_locked_best_save(folder)
         test_implausible_counters_are_refused(folder)
         test_optional_metadata_does_not_discard_checkpoint(folder)
+        test_plugin_epsilon_decay_fits_slot_steps()
+        test_epsilon_schedule_survives_resume(folder)
+        test_legacy_checkpoint_keeps_stored_epsilon(folder)
 print("ALL_CHECKPOINT_POLICY_OK")

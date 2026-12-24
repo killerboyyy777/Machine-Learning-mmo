@@ -5,6 +5,7 @@ without it; instantiating this plugin without torch raises a clear error.
 """
 
 import asyncio
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -20,6 +21,9 @@ from torch_agents.gcrl import GROUP_AXES, goal_vector, has_positive_goal, sample
 from torch_agents.shaping import TransitionShaper
 
 GOAL_DIM = len(GOAL_AXES)
+# The supervisor's default per-agent step budget. Without an explicit decay
+# horizon the plugin fits #2414's epsilon schedule to this slot length.
+_DEFAULT_SLOT_STEPS = 2000
 # The policy worker may hold the lock until its timeout abandons the call.
 # Event-loop callers must never wait on that worker: a wedged act would
 # otherwise block learn, close and the whole conductor.
@@ -62,6 +66,12 @@ class TorchPlugin(AgentPlugin):
                 "default": None,
                 "help": "fixed exploration rate; unset uses the DQN schedule",
             },
+            "epsilon_decay_steps": {
+                "type": int,
+                "default": None,
+                "help": "steps from epsilon_start to epsilon_end; unset fits "
+                "the slot's step budget",
+            },
             "learn_every": {
                 "type": int,
                 "default": 4,
@@ -99,12 +109,21 @@ class TorchPlugin(AgentPlugin):
             from torch_agents.dqn_agent import TorchDQNAgent
         except ImportError as e:
             raise ImportError(f"torch plugin needs torch + torch_agents: {e}") from e
+        dqn_mod = sys.modules.get("torch_agents.dqn_agent")
+        decay = getattr(self, "epsilon_decay_steps", None)
+        if decay is None:
+            for_steps = getattr(dqn_mod, "epsilon_decay_for_steps", None)
+            if for_steps is not None:
+                decay = for_steps(_DEFAULT_SLOT_STEPS)
+        if decay is not None and decay < 1:
+            raise ValueError(f"bad config epsilon_decay_steps={decay!r}: must be >= 1")
+        agent_kwargs = {}
+        if decay is not None:
+            agent_kwargs["epsilon_decay_steps"] = decay
         if getattr(self, "her", False):
-            self._agent = TorchDQNAgent(
-                her=True, her_social=bool(getattr(self, "her_social", False))
-            )
-        else:
-            self._agent = TorchDQNAgent()
+            agent_kwargs["her"] = True
+            agent_kwargs["her_social"] = bool(getattr(self, "her_social", False))
+        self._agent = TorchDQNAgent(**agent_kwargs)
         if self.checkpoint and not self._agent.load_weights(self.checkpoint):
             raise RuntimeError(
                 f"refused checkpoint {self.checkpoint} with "
