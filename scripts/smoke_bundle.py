@@ -10,9 +10,11 @@ import argparse
 import base64
 import hashlib
 import json
+import ntpath
 import os
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -225,6 +227,30 @@ def check_shutdown(code, data_dir):
         raise RuntimeError("graceful shutdown did not save scores.json")
 
 
+def extract_checked(archive, root):
+    """Extract a release archive only after every member is proven contained."""
+    base = root.resolve()
+    for info in archive.infolist():
+        name = info.filename.replace("\\", "/")
+        is_link = stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK
+        if (
+            not name
+            or name.startswith("/")
+            or ntpath.splitdrive(name)[0]
+            or ".." in name.split("/")
+            or is_link
+        ):
+            raise ValueError(f"unsafe archive member: {info.filename!r}")
+        try:
+            target = (root / name).resolve()
+            contained = os.path.commonpath((str(base), str(target))) == str(base)
+        except (OSError, ValueError):
+            contained = False
+        if not contained:
+            raise ValueError(f"unsafe archive member: {info.filename!r}")
+    archive.extractall(root)
+
+
 def run(bundle):
     check_ports_free()
     with tempfile.TemporaryDirectory() as tmp:
@@ -232,7 +258,7 @@ def run(bundle):
         work = root / "work"
         work.mkdir()
         with zipfile.ZipFile(bundle) as archive:
-            archive.extractall(root)
+            extract_checked(archive, root)
         exe = find_exe(root)
         log = root / "server.log"
         env = dict(os.environ)

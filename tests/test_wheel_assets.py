@@ -75,6 +75,19 @@ def test_package_data_covers_assets():
     print("PACKAGE_DATA_OK")
 
 
+def test_wheel_dependency_matches_audited_pin():
+    # #2534: the wheel must not allow a websockets release pip-audit never saw.
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    pinned = next(
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith("websockets==")
+    )
+    assert data["project"]["dependencies"] == [pinned], data["project"]["dependencies"]
+    print("WHEEL_DEPENDENCY_PIN_OK")
+
+
 def test_py_modules_cover_src():
     # A top-level module outside py-modules is not shipped, and server imports
     # several of them at module level (#1480).
@@ -148,7 +161,7 @@ def test_wheel_archive():
             line for line in metadata.splitlines() if line.startswith("Requires-Dist:")
         ]
         assert any(
-            line.startswith("Requires-Dist: websockets>=17.4") for line in requires
+            line.startswith("Requires-Dist: websockets==17.4") for line in requires
         ), requires
         assert any(
             line.startswith("Requires-Dist: rich") and 'extra == "tui"' in line
@@ -189,6 +202,7 @@ def test_wheel_archive():
 if __name__ == "__main__":
     test_assets_exist()
     test_package_data_covers_assets()
+    test_wheel_dependency_matches_audited_pin()
     test_py_modules_cover_src()
     test_manifest_includes_assets()
     test_wheel_archive()

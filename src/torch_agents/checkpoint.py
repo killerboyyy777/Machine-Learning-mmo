@@ -648,6 +648,9 @@ FORMAT_METADATA_KEYS = (
     "n_actions",
     "policy_input_size",
     "her",
+    "td_norm",
+    "td_clip",
+    "noop_penalty",
 )
 
 

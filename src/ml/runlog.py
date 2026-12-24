@@ -299,6 +299,11 @@ def seed_everything(seed):
         return True
     if getattr(torch, "cuda", None) is not None and torch.cuda.is_available():
         torch.cuda.manual_seed_all(int(seed))
+        cudnn = getattr(getattr(torch, "backends", None), "cudnn", None)
+        if cudnn is not None:
+            # Seeding alone still allows nondeterministic autotuned cuDNN kernels.
+            cudnn.deterministic = True
+            cudnn.benchmark = False
     return True
 
 

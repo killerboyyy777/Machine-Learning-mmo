@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -224,6 +225,75 @@ def test_run_checks_shutdown_on_windows():
     print("SMOKE_RUN_SHUTDOWN_OK")
 
 
+def test_extract_checked_rejects_unsafe_members():
+    # #2541: crafted release archives must not write outside the extraction root.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "root"
+        root.mkdir()
+        cases = (
+            ("../escape.txt", 0o100644),
+            ("/escape.txt", 0o100644),
+            ("C:/escape.txt", 0o100644),
+            ("sub/../../escape.txt", 0o100644),
+            ("link", 0o120777),
+        )
+        for name, mode in cases:
+            archive = Path(tmp) / "crafted.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = mode << 16
+                zf.writestr(info, "payload")
+            with zipfile.ZipFile(archive) as zf:
+                try:
+                    smoke.extract_checked(zf, root)
+                except ValueError as exc:
+                    assert "unsafe" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"accepted unsafe member {name!r}")
+            assert not list(root.iterdir()), name
+        benign = Path(tmp) / "ok.zip"
+        with zipfile.ZipFile(benign, "w") as zf:
+            zf.writestr("data/notes.txt", "ok")
+        with zipfile.ZipFile(benign) as zf:
+            smoke.extract_checked(zf, root)
+        assert (root / "data" / "notes.txt").read_text(encoding="utf-8") == "ok"
+    print("SMOKE_ARCHIVE_MEMBERS_OK")
+
+
+def test_run_rejects_traversal_bundle():
+    # #2541: run() extracts before find_exe, so a traversal member must be
+    # refused before any file lands outside the temporary root.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        root = base / "root"
+        root.mkdir()
+        sentinel = base / "escape.txt"
+        bundle = base / "small-text-mmo-crafted.zip"
+        with zipfile.ZipFile(bundle, "w") as zf:
+            zf.writestr("../escape.txt", "pwned")
+
+        class Temp:
+            def __enter__(self):
+                return str(root)
+
+            def __exit__(self, *exc):
+                return False
+
+        with (
+            mock.patch.object(smoke, "check_ports_free"),
+            mock.patch.object(
+                smoke, "tempfile", SimpleNamespace(TemporaryDirectory=Temp)
+            ),
+        ):
+            try:
+                smoke.run(bundle)
+            except (RuntimeError, ValueError):
+                pass
+        assert not sentinel.exists(), "crafted archive escaped the extraction root"
+    print("SMOKE_RUN_TRAVERSAL_OK")
+
+
 if __name__ == "__main__":
     test_windows_launch_retries_transient_denial()
     test_posix_launch_does_not_retry()
@@ -232,3 +302,5 @@ if __name__ == "__main__":
     test_windows_stop_force_kills_a_hung_bundle()
     test_shutdown_checks_run_on_windows()
     test_run_checks_shutdown_on_windows()
+    test_extract_checked_rejects_unsafe_members()
+    test_run_rejects_traversal_bundle()

@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
-dependencies = ["websockets>=17.4"]
+dependencies = ["websockets==17.4"]
 
 [project.optional-dependencies]
 tui = ["rich>=15.0.0"]
