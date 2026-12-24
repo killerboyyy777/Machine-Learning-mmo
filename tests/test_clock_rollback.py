@@ -1,10 +1,12 @@
-"""A backward wall-clock step must not stall the in-memory throttle gates (#2344).
+"""A backward wall-clock step must not stall or double-fire timed work (#2344, #2516).
 
 Run from the repo root:  python tests/test_clock_rollback.py
 
 NTP setbacks and manual clock changes leave a gate's last stamp in the
 future. Treating that as "just ran" freezes market, commission, invite,
 standing-bounty and bank-interest timers until wall time catches up.
+The bank interest clock must not rewind either, or a recent payout gets
+paid a second time.
 """
 
 import asyncio
@@ -96,5 +98,134 @@ finally:
     srv._last_bank_interest_ts = saved_ts
     srv._bank_interest_ticks = saved_ticks
 print("BANK_CLOCK_OK")
+
+
+def test_bank_interest_clock_rollback():
+    """A backward or oscillating wall clock cannot pay one period twice."""
+    keys = (
+        "SCORES",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "_bank_interest_ticks",
+        "_bank_interest_paid",
+        "_bank_interest_paid_treasury",
+        "_bank_interest_paid_mint",
+        "_bank_dirty",
+        "_scores_dirty",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    t = 1790000000.0
+    interval = srv.BANK_INTEREST_SECONDS
+    try:
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 100000.0
+        srv.SCORES = {
+            "a": {"gold_bank": 1000, "bank_interest_ts": t, "display_name": "a"}
+        }
+        srv._last_bank_interest_ts = t
+        srv._bank_clock_pending = 0.0
+        srv._bank_clock_saved = t
+        srv._bank_dirty = False
+        srv._scores_dirty = False
+        entry = srv.SCORES["a"]
+
+        # The issue reproduction: tick just after a backward step.
+        assert asyncio.run(srv.tick_bank_interest(now=t - 1000)) == []
+        assert entry == {
+            "gold_bank": 1000,
+            "bank_interest_ts": t,
+            "display_name": "a",
+        }, entry
+        assert srv.tax_treasury == 100000.0
+        assert srv._last_bank_interest_ts == t
+        assert srv._bank_clock_saved == t
+
+        # Oscillating steps cannot unlock the period either.
+        for now in (t - 500, t + 100, t + interval - 1, t - 2000):
+            assert asyncio.run(srv.tick_bank_interest(now=now)) == []
+        assert srv._last_bank_interest_ts == t
+        assert entry["gold_bank"] == 1000 and entry["bank_interest_ts"] == t
+        assert srv.tax_treasury == 100000.0
+
+        # Normal forward time pays the period once when it comes due.
+        paid = asyncio.run(srv.tick_bank_interest(now=t + interval))
+        assert [row["amount"] for row in paid] == [20], paid
+        assert entry["gold_bank"] == 1020 and entry["bank_interest_ts"] == t + interval
+        assert srv.tax_treasury == 99980.0
+        assert srv._last_bank_interest_ts == t + interval
+        assert asyncio.run(srv.tick_bank_interest(now=t + interval + 1)) == []
+
+        # A later backward step does not pay or rewind the new stamp.
+        assert asyncio.run(srv.tick_bank_interest(now=t + 1000)) == []
+        assert entry["gold_bank"] == 1020 and entry["bank_interest_ts"] == t + interval
+        assert srv.tax_treasury == 99980.0
+        assert srv._last_bank_interest_ts == t + interval
+
+        # Mint funding cannot replay the period either.
+        srv.BANK_INTEREST_SOURCE = 1
+        created = srv.LEDGER["gold"]["created"]
+        assert asyncio.run(srv.tick_bank_interest(now=t + 1000)) == []
+        assert srv.LEDGER["gold"]["created"] == created
+        print("BANK_INTEREST_ROLLBACK_OK")
+    finally:
+        for key, value in saved.items():
+            setattr(srv, key, value)
+
+
+def test_bank_interest_forward_control():
+    """Normal forward ticks and both funding sources stay exact."""
+    keys = (
+        "SCORES",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "_bank_interest_ticks",
+        "_bank_interest_paid",
+        "_bank_interest_paid_treasury",
+        "_bank_interest_paid_mint",
+        "_bank_dirty",
+        "_scores_dirty",
+    )
+    saved = {key: getattr(srv, key) for key in keys}
+    t = 1790000000.0
+    interval = srv.BANK_INTEREST_SECONDS
+    created = srv.LEDGER["gold"]["created"]
+    try:
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 100000.0
+        srv.SCORES = {
+            "a": {"gold_bank": 1000, "bank_interest_ts": t, "display_name": "a"}
+        }
+        srv._last_bank_interest_ts = t
+        srv._bank_clock_pending = 0.0
+        srv._bank_clock_saved = t
+        entry = srv.SCORES["a"]
+
+        paid = asyncio.run(srv.tick_bank_interest(now=t + interval))
+        assert [row["amount"] for row in paid] == [20], paid
+        assert entry["gold_bank"] + srv.tax_treasury == 101000.0
+        assert entry["bank_interest_ts"] == t + interval
+        assert asyncio.run(srv.tick_bank_interest(now=t + interval + 1)) == []
+
+        srv.BANK_INTEREST_SOURCE = 1
+        paid = asyncio.run(srv.tick_bank_interest(now=t + 2 * interval))
+        assert [row["amount"] for row in paid] == [20], paid
+        assert srv.LEDGER["gold"]["created"] == created + 20
+        assert (
+            entry["gold_bank"] == 1040 and entry["bank_interest_ts"] == t + 2 * interval
+        )
+        print("BANK_INTEREST_FORWARD_OK")
+    finally:
+        for key, value in saved.items():
+            setattr(srv, key, value)
+
+
+test_bank_interest_clock_rollback()
+test_bank_interest_forward_control()
 
 print("CLOCK_ROLLBACK_OK")
