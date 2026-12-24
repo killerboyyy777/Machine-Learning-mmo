@@ -3,6 +3,8 @@
 Run from the repo root:  python tests/test_prune_worktrees.py
 """
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -371,6 +373,25 @@ def test_prune_campaign_refuses_negative_age():
         with patch.object(prune, "process_paths", return_value=[]):
             assert prune.main(["campaign", str(out), "--older-than-days", "-1"]) == 1
         assert recent.exists() and older.exists()
+
+        for value in ("nan", "inf", "-inf"):
+            message = _refused(
+                prune,
+                lambda value=value: prune.prune_campaign(
+                    out, older_than_days=float(value), processes=[]
+                ),
+            )
+            assert "finite" in message, message
+            assert recent.exists() and older.exists()
+            stdout = io.StringIO()
+            with patch.object(prune, "process_paths", return_value=[]):
+                with contextlib.redirect_stdout(stdout):
+                    assert (
+                        prune.main(["campaign", str(out), f"--older-than-days={value}"])
+                        == 1
+                    )
+            assert "REFUSED" in stdout.getvalue() and "finite" in stdout.getvalue()
+            assert recent.exists() and older.exists()
 
         line = prune.prune_campaign(out, older_than_days=7, processes=[])
         assert "removed 1 run(s)" in line and "kept 1" in line, line

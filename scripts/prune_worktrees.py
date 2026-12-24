@@ -22,6 +22,7 @@ the scan cannot run, nothing is pruned.
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -374,8 +375,8 @@ def campaign_index(out_dir):
 
 def prune_campaign(out_dir, older_than_days=0.0, processes=None, dry_run=False):
     """Delete runs/ under a finished campaign out dir and return a report line."""
-    if older_than_days < 0:
-        raise Refused("negative older_than_days")
+    if not math.isfinite(older_than_days) or older_than_days < 0:
+        raise Refused("older_than_days must be finite and nonnegative")
     target = Path(out_dir)
     if not target.is_dir():
         raise Refused("not a directory")
