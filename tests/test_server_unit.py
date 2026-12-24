@@ -6639,12 +6639,14 @@ async def main():
         _p = srv.SCORES_FILE + _sfx
         saved_scores4[_sfx] = read_bytes(_p) if _os.path.exists(_p) else None
     _real_install_stop = srv._install_stop_handlers
+    _stop_handlers = []
     _stop_timer = []
 
     def _install_stop_soon(loop, stop):
         # Drive the real graceful path (the stop event), not task
-        # cancellation, so the shutdown result is observable.
-        _stop_timer.append(loop.call_later(0.5, stop.set))
+        # cancellation, so the shutdown result is observable. Save the loop
+        # and event so the timer starts after the listener is up (#2528).
+        _stop_handlers.append((loop, stop))
 
     def _free_ports(count):
         holders = [socket.socket() for _ in range(count)]
@@ -6668,6 +6670,20 @@ async def main():
         with _contextlib.redirect_stdout(output):
             _fail_main = asyncio.create_task(srv.main())
             await wait_for_port(_fail_ports[0], _fail_main)
+            # The game listener binds before the GM listener and the stop
+            # handlers follow both binds, so poll until main reaches them.
+            _stop_deadline = time.monotonic() + 10.0
+            while not _stop_handlers:
+                if _fail_main.done():
+                    _fail_main.result()
+                    raise AssertionError(
+                        "server exited before installing stop handlers"
+                    )
+                if time.monotonic() >= _stop_deadline:
+                    raise AssertionError("stop handlers not installed in 10s")
+                await asyncio.sleep(0.1)
+            _stop_loop, _stop_event = _stop_handlers[0]
+            _stop_timer.append(_stop_loop.call_later(0.5, _stop_event.set))
             status = await _fail_main
         assert status == 1, status
         printed = output.getvalue()
