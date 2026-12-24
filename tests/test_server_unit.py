@@ -6646,13 +6646,28 @@ async def main():
         # cancellation, so the shutdown result is observable.
         _stop_timer.append(loop.call_later(0.5, stop.set))
 
+    def _free_ports(count):
+        holders = [socket.socket() for _ in range(count)]
+        try:
+            for holder in holders:
+                holder.bind(("127.0.0.1", 0))
+            return tuple(holder.getsockname()[1] for holder in holders)
+        finally:
+            for holder in holders:
+                holder.close()
+
     srv._install_stop_handlers = _install_stop_soon
-    srv.PORT, srv.GM_PORT, srv.HTTP_PORT = 18801, 18802, 18803
+    # Capture from task creation so a slow boot cannot emit the shutdown
+    # verdict before the redirect opens, and use free ports so parallel runs
+    # cannot connect to each other's listeners (#2506).
+    _fail_ports = _free_ports(3)
+    srv.PORT, srv.GM_PORT, srv.HTTP_PORT = _fail_ports
+    output = _io.StringIO()
+    _fail_main = None
     try:
-        _fail_main = asyncio.create_task(srv.main())
-        await wait_for_port(18801, _fail_main)
-        output = _io.StringIO()
         with _contextlib.redirect_stdout(output):
+            _fail_main = asyncio.create_task(srv.main())
+            await wait_for_port(_fail_ports[0], _fail_main)
             status = await _fail_main
         assert status == 1, status
         printed = output.getvalue()
@@ -6660,7 +6675,7 @@ async def main():
         assert "Scores saved. Bye." not in printed, printed
         assert srv.shutdown_save_status() == 1
     finally:
-        if not _fail_main.done():
+        if _fail_main is not None and not _fail_main.done():
             _fail_main.cancel()
             try:
                 await _fail_main
