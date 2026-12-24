@@ -347,6 +347,40 @@ def test_prune_campaign_older_than_days():
     print("PRUNE_CAMPAIGN_AGE_OK")
 
 
+def test_prune_campaign_refuses_negative_age():
+    prune = _prune()
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        recent = out / "runs" / "recent"
+        older = out / "runs" / "older"
+        for run, days in ((recent, 2), (older, 9)):
+            run.mkdir(parents=True)
+            marker = run / "metrics.jsonl"
+            marker.write_text("x", encoding="utf-8")
+            past = time.time() - days * 86400
+            os.utime(marker, (past, past))
+            os.utime(run, (past, past))
+        (out / "campaign-core.json").write_text("{}", encoding="utf-8")
+
+        message = _refused(
+            prune,
+            lambda: prune.prune_campaign(out, older_than_days=-1, processes=[]),
+        )
+        assert "negative" in message, message
+        assert recent.exists() and older.exists()
+        with patch.object(prune, "process_paths", return_value=[]):
+            assert prune.main(["campaign", str(out), "--older-than-days", "-1"]) == 1
+        assert recent.exists() and older.exists()
+
+        line = prune.prune_campaign(out, older_than_days=7, processes=[])
+        assert "removed 1 run(s)" in line and "kept 1" in line, line
+        assert not older.exists() and recent.exists()
+        line = prune.prune_campaign(out, older_than_days=0, processes=[])
+        assert "removed 1 run(s)" in line, line
+        assert not recent.exists()
+    print("PRUNE_CAMPAIGN_NEGATIVE_AGE_OK")
+
+
 def test_prune_campaign_dry_run_changes_nothing():
     prune = _prune()
     with tempfile.TemporaryDirectory() as tmp:
@@ -493,6 +527,7 @@ if __name__ == "__main__":
     test_prune_campaign_refuses_without_index()
     test_prune_campaign_refuses_a_held_dir()
     test_prune_campaign_older_than_days()
+    test_prune_campaign_refuses_negative_age()
     test_prune_campaign_dry_run_changes_nothing()
     test_prune_worktree_removes_a_clean_wave()
     test_prune_worktree_drops_caches_before_the_dirty_check()
