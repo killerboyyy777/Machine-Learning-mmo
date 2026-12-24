@@ -2788,10 +2788,10 @@ def _score_backup_ready(path, after=0):
     """True when open() would load a generation after `after`.
 
     The scan follows open()'s order: a candidate it would abort on (not an
-    object, or a version this build does not read) hides every later
-    generation, while one it would retry on (a torn table or entry) does
-    not. Promising past an abort would turn one torn field into an empty,
-    blocked table (#2146).
+    object, or a newer version) hides every later generation, while one it
+    would retry on (a corrupt marker, a torn table or entry) does not.
+    Promising past an abort would turn one torn field into an empty, blocked
+    table (#2146).
     """
     for index in range(after + 1, SCORES_BACKUP_GENERATIONS + 1):
         try:
@@ -2801,10 +2801,11 @@ def _score_backup_ready(path, after=0):
             continue
         if not isinstance(data, dict):
             return False
-        if not durable_state.version_supported(
-            data.get("version", SCORES_VERSION), (SCORES_VERSION,)
-        ):
-            return False
+        version = data.get("version", SCORES_VERSION)
+        if not durable_state.version_supported(version, (SCORES_VERSION,)):
+            if durable_state.version_newer(version, (SCORES_VERSION,)):
+                return False
+            continue
         entries = data.get("scores")
         if entries is None and "version" not in data:
             entries = {k: v for k, v in data.items() if k != "version"}
@@ -2869,24 +2870,30 @@ def _torn_score_entry(entry, source, path):
     return retry
 
 
-def _backup_table(path, versions):
-    """The newest saved backup's mapping, or None when it is missing or torn.
+def _backup_table(path, versions, generations=1):
+    """The newest readable backup's mapping, or None when open() would not load one.
 
     A retry for a torn row is worth it only when a later generation can be
     read: durable_state falls back to an empty state when every candidate
-    fails, which would cost the whole file instead of one field.
+    fails, which would cost the whole file instead of one field. A missing or
+    non-integer marker is corruption that tries the next generation, not an
+    abort (#2340).
     """
-    try:
-        with open(path + ".1", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError, RecursionError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    version = data.get("version")
-    if not durable_state.version_supported(version, versions):
-        return None
-    return data
+    for index in range(1, generations + 1):
+        try:
+            with open(f"{path}.{index}", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            return None
+        version = data.get("version")
+        if not durable_state.version_supported(version, versions):
+            if durable_state.version_newer(version, versions):
+                return None
+            continue
+        return data
+    return None
 
 
 def _is_number(value):

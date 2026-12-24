@@ -5,7 +5,9 @@ Covers #166 (rotated backups, corrupt-primary recovery) and #173
 (--host/--port/--http-port/--gm-port parsing).
 """
 
+import contextlib
 import copy
+import io
 import json
 import os
 import sys
@@ -429,6 +431,67 @@ with tempfile.TemporaryDirectory() as tmp:
 srv._RECOVERY_APPLIED.clear()
 srv._RECOVERY_APPLIED.update(saved_applied)
 print("RECOVERY_SIDECAR_UNLINK_OK")
+
+# --- #2515: corrupt non-integer version markers continue to the next
+# generation, the way Store.open does, so torn recovery claims retry into .2.
+with tempfile.TemporaryDirectory() as tmp:
+    db = os.path.join(tmp, "scores.json")
+    old_file = srv.SCORES_FILE
+    saved_scores = copy.deepcopy(srv.SCORES)
+    saved_rotation = srv._last_scores_backup_rotation
+    saved_recovered = srv._SCORES_RECOVERED_FROM_BACKUP
+    saved_blocked = srv.SCORES_FILE_BLOCKED
+    srv.SCORES_FILE = db
+    srv.SCORES = {}
+    srv.SCORES_FILE_BLOCKED = False
+    srv._SCORES_RECOVERED_FROM_BACKUP = False
+    try:
+        good = {
+            "version": srv.SCORES_VERSION,
+            "scores": {"holder": {"gold_bank": 90000, "recovery_claims": ["claimA"]}},
+        }
+        with open(db, "w") as f:
+            json.dump(
+                {
+                    "version": srv.SCORES_VERSION,
+                    "scores": {
+                        "holder": {"gold_bank": 90000, "recovery_claims": "torn"}
+                    },
+                },
+                f,
+            )
+        with open(db + ".2", "w") as f:
+            json.dump(good, f)
+        for corrupt_marker in (True, "4", 4.0, [], {}):
+            with open(db + ".1", "w") as f:
+                json.dump({"version": corrupt_marker, "scores": {}}, f)
+            assert srv._score_backup_ready(db, after=0) is True, corrupt_marker
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                loaded = srv.load_scores()
+            assert loaded["holder"]["recovery_claims"] == ["claimA"], loaded
+            assert "trying backup" in out.getvalue(), out.getvalue()
+            assert "dropping it" not in out.getvalue(), out.getvalue()
+            assert srv.SCORES_FILE_BLOCKED is False, corrupt_marker
+        # A newer integer version still aborts the scan like Store.open.
+        with open(db + ".1", "w") as f:
+            json.dump({"version": srv.SCORES_VERSION + 1, "scores": {}}, f)
+        assert srv._score_backup_ready(db, after=0) is False
+        assert srv._backup_table(db, (srv.SCORES_VERSION,), generations=2) is None
+        with open(db + ".1", "w") as f:
+            json.dump({"version": True, "scores": {}}, f)
+        assert srv._backup_table(db, (srv.SCORES_VERSION,), generations=2) == good
+        with open(db + ".1", "w") as f:
+            json.dump({"scores": {}}, f)
+        assert srv._backup_table(db, (srv.SCORES_VERSION,), generations=2) == good
+        print("CORRUPT_VERSION_MARKER_RETRIES_OK")
+    finally:
+        srv.SCORES_FILE = old_file
+        srv.SCORES.clear()
+        srv.SCORES.update(saved_scores)
+        srv._last_scores_backup_rotation = saved_rotation
+        srv._SCORES_RECOVERED_FROM_BACKUP = saved_recovered
+        srv.SCORES_FILE_BLOCKED = saved_blocked
 
 # --- #173 flag parsing (defaults preserve current behavior) ---
 d = srv.parse_args([])

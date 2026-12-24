@@ -11,8 +11,10 @@ as drift instead of balancing silently.
 import asyncio
 import contextlib
 import io
+import json
 import os
 import sys
+import tempfile
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
@@ -560,6 +562,106 @@ def test_oversized_gold_does_not_crash():
     print("LEDGER_OVERSIZED_GOLD_OK")
 
 
+def test_stranded_fill_claims_from_backup():
+    """#2515: a corrupt marker must not drop claims a fill sidecar already paid."""
+    fill = {
+        "version": srv.MARKET_FILL_VERSION,
+        "seq": 1000,
+        "buyer": "LedgerFillBuyer",
+        "seller": "LedgerFillSeller",
+        "item": "sword",
+        "price": 100000,
+        "refund": 0,
+        "order": None,
+        "bid": None,
+    }
+    claims = srv._market_fill_claims(fill)
+    fill["claims"] = claims
+    good = {
+        "version": srv.SCORES_VERSION,
+        "scores": {
+            fill["seller"]: {
+                "gold_bank": 90000,
+                "recovery_claims": [claims["seller"]],
+            },
+            fill["buyer"]: {"recovery_claims": [claims["delivered"]]},
+        },
+    }
+    torn = {
+        "version": srv.SCORES_VERSION,
+        "scores": {
+            fill["seller"]: {"gold_bank": 90000, "recovery_claims": "torn"},
+        },
+    }
+    saved = {
+        "scores_file": srv.SCORES_FILE,
+        "market_file": srv.MARKET_FILE,
+        "scores": dict(srv.SCORES),
+        "applied": dict(srv._RECOVERY_APPLIED),
+        "recovered": srv._SCORES_RECOVERED_FROM_BACKUP,
+        "blocked": srv.SCORES_FILE_BLOCKED,
+        "rotation": srv._last_scores_backup_rotation,
+        "tax_collected": srv.tax_collected_lifetime,
+        "tax_sunk": srv.tax_sunk_lifetime,
+        "treasury": srv.tax_treasury,
+        "purge": srv._MARKET_BACKUP_PURGE,
+        "dirty": srv._scores_dirty,
+    }
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "scores.json")
+            srv.SCORES_FILE = db
+            srv.MARKET_FILE = os.path.join(tmp, "market.json")
+            sidecar = srv._market_fill_sidecar(claims["seller"])
+            srv.SCORES.clear()
+            srv.SCORES_FILE_BLOCKED = False
+            srv._SCORES_RECOVERED_FROM_BACKUP = False
+            srv._RECOVERY_APPLIED.clear()
+            with open(db, "w", encoding="utf-8") as f:
+                json.dump(torn, f)
+            with open(db + ".1", "w", encoding="utf-8") as f:
+                json.dump({"version": True, "scores": {}}, f)
+            with open(db + ".2", "w", encoding="utf-8") as f:
+                json.dump(good, f)
+            with open(sidecar, "w", encoding="utf-8") as f:
+                json.dump(fill, f)
+
+            srv.SCORES = srv.load_scores()
+            assert srv._recovery_claimed(
+                srv.SCORES[fill["seller"].lower()], claims["seller"]
+            )
+            assert srv._recovery_claimed(
+                srv.SCORES[fill["buyer"].lower()], claims["delivered"]
+            )
+            srv._ledger_rebase()
+            srv._replay_market_fills()
+            srv._recovery_after_scores_save()
+            seller = srv.get_score_entry(fill["seller"])
+            buyer = srv.get_score_entry(fill["buyer"])
+            assert seller["gold_bank"] == 90000, seller["gold_bank"]
+            assert buyer.get("item_bank", []) == [], buyer.get("item_bank")
+            assert srv.tax_collected_lifetime == saved["tax_collected"]
+            assert srv.tax_sunk_lifetime == saved["tax_sunk"]
+            assert_balanced("LEDGER_STRANDED_FILL_IDEMPOTENT")
+            assert srv.save_scores() is True
+            assert not os.path.exists(sidecar), "sidecar survived a claims-bearing save"
+    finally:
+        srv.SCORES_FILE = saved["scores_file"]
+        srv.MARKET_FILE = saved["market_file"]
+        srv.SCORES.clear()
+        srv.SCORES.update(saved["scores"])
+        srv._RECOVERY_APPLIED.clear()
+        srv._RECOVERY_APPLIED.update(saved["applied"])
+        srv._SCORES_RECOVERED_FROM_BACKUP = saved["recovered"]
+        srv.SCORES_FILE_BLOCKED = saved["blocked"]
+        srv._last_scores_backup_rotation = saved["rotation"]
+        srv.tax_collected_lifetime = saved["tax_collected"]
+        srv.tax_sunk_lifetime = saved["tax_sunk"]
+        srv.tax_treasury = saved["treasury"]
+        srv._MARKET_BACKUP_PURGE = saved["purge"]
+        srv._scores_dirty = saved["dirty"]
+
+
 def main():
     setup()
     test_gather()
@@ -585,6 +687,7 @@ def main():
     test_freight_round_trip()
     test_treasury_sink()
     test_disconnect_banks()
+    test_stranded_fill_claims_from_backup()
     print("CONSERVATION_LEDGER_OK")
 
 
