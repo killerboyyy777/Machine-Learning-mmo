@@ -293,6 +293,50 @@ def _pbt_checkpoint_format_guard():
     assert pbt_fmt.step() == []
     print("PBT_CHECKPOINT_FORMAT_OK")
 
+    # --- #2538: TD-objective provenance belongs to the format contract ---
+    def write_objective(path, td_norm, td_clip, noop_penalty):
+        torch.save(
+            {
+                "format_version": 2,
+                "obs_size": 100,
+                "n_actions": 7,
+                "policy_input_size": 100,
+                "her": False,
+                "td_norm": td_norm,
+                "td_clip": td_clip,
+                "noop_penalty": noop_penalty,
+            },
+            path,
+        )
+
+    def objective_pair(winner_obj, loser_obj, expect_copy):
+        write_objective(wf.checkpoint_path, *winner_obj)
+        if loser_obj is None:
+            write(lf.checkpoint_path, False, 100)
+        else:
+            write_objective(lf.checkpoint_path, *loser_obj)
+        with open(lf.checkpoint_path, "rb") as f:
+            before = f.read()
+        pbt_fmt.exploit_done("torch_plain")
+        pbt_fmt.report("torch_plain", 1.0)
+        pbt_fmt.report("torch_her", 10.0)
+        ops = pbt_fmt.step()
+        with open(lf.checkpoint_path, "rb") as f:
+            after = f.read()
+        if expect_copy:
+            assert len(ops) == 1 and ops[0]["weights_copied"] is True, ops
+        else:
+            assert ops == [], ops
+            assert after == before
+
+    base = (False, 5.0, 0.0)
+    for winner_obj in ((True, 5.0, 0.0), (False, 2.0, 0.0), (False, 5.0, 0.1)):
+        objective_pair(winner_obj, base, False)
+    objective_pair(base, base, True)
+    # A legacy loser lacks the objective fields: unknown, not incompatible.
+    objective_pair((True, 5.0, 0.0), None, True)
+    print("PBT_OBJECTIVE_METADATA_OK")
+
 
 _pbt_checkpoint_format_guard()
 

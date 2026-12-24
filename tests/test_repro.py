@@ -9,6 +9,8 @@ import os
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, ROOT)
@@ -461,6 +463,38 @@ def test_redteam_write_failure_leaves_no_path():
     print("REDTEAM_WRITE_FAILURE_OK")
 
 
+def test_seed_everything_sets_deterministic_cudnn_when_cuda():
+    # #2540: seeding without cuDNN flags leaves CUDA kernels nondeterministic.
+    def fake_torch(available):
+        return SimpleNamespace(
+            manual_seed=mock.Mock(),
+            cuda=SimpleNamespace(
+                is_available=lambda: available, manual_seed_all=mock.Mock()
+            ),
+            backends=SimpleNamespace(
+                cudnn=SimpleNamespace(deterministic=False, benchmark=True)
+            ),
+        )
+
+    on = fake_torch(True)
+    with mock.patch.dict(sys.modules, {"torch": on}):
+        assert runlog.seed_everything(7) is True
+    on.manual_seed.assert_called_once_with(7)
+    on.cuda.manual_seed_all.assert_called_once_with(7)
+    assert on.backends.cudnn.deterministic is True
+    assert on.backends.cudnn.benchmark is False
+    assert runlog.seed_everything(None) is False
+    assert on.manual_seed.call_count == 1
+
+    off = fake_torch(False)
+    with mock.patch.dict(sys.modules, {"torch": off}):
+        assert runlog.seed_everything(7) is True
+    off.cuda.manual_seed_all.assert_not_called()
+    assert off.backends.cudnn.deterministic is False
+    assert off.backends.cudnn.benchmark is True
+    print("SEED_CUDNN_DETERMINISM_OK")
+
+
 def main():
     test_runlog_list_runs_skips_invalid_started()
     test_repro_ignores_oversized_numeric_fields()
@@ -476,6 +510,7 @@ def main():
     test_redteam_writes_retrievable_findings_to_out_dir()
     test_redteam_repro_has_trigger_transition()
     test_redteam_write_failure_leaves_no_path()
+    test_seed_everything_sets_deterministic_cudnn_when_cuda()
     print("ALL_REPRO_OK")
 
 
