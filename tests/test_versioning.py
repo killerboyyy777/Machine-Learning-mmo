@@ -228,6 +228,23 @@ def test_config_base_is_hashed_under_overlay():
     print("CONFIG_BASE_HASH_OK")
 
 
+def test_epsilon_schedule_notes():
+    current = {
+        "epsilon_start": 1.0,
+        "epsilon_end": 0.05,
+        "epsilon_decay_steps": 2000,
+    }
+    assert versioning.epsilon_schedule_notes(current, current) == []
+    drift = versioning.epsilon_schedule_notes(
+        dict(current, epsilon_decay_steps=50000), current
+    )
+    assert any("50000" in note and "2000" in note for note in drift), drift
+    legacy = versioning.epsilon_schedule_notes({"epsilon": 0.962}, current)
+    assert len(legacy) == 1 and "schedule" in legacy[0], legacy
+    assert "0.962" in legacy[0], legacy
+    print("EPSILON_SCHEDULE_NOTES_OK")
+
+
 def test_non_dict_version_has_no_notes():
     # #1397: a foreign or hand-edited version field must not crash the notes.
     for saved in ({}, "v1", ["v1"], 7):
@@ -243,5 +260,6 @@ if __name__ == "__main__":
     test_linear_agent_passes_root()
     test_live_config_paths_are_hashed()
     test_config_base_is_hashed_under_overlay()
+    test_epsilon_schedule_notes()
     test_non_dict_version_has_no_notes()
     print("ALL_VERSIONING_OK")

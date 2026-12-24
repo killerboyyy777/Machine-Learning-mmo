@@ -166,6 +166,11 @@ def _payload(agent):
         "rnd_mean": agent._rnd_mean,
         "rnd_var": agent._rnd_var,
         "epsilon": agent._epsilon(),
+        # #2522: the schedule defines the exploration policy these weights
+        # were trained under, so a resume under different --steps keeps it.
+        "epsilon_start": float(agent.epsilon_start),
+        "epsilon_end": float(agent.epsilon_end),
+        "epsilon_decay_steps": int(agent.epsilon_decay_steps),
         "training_steps": agent.t_step,
         "learn_step": agent.learn_step,
         "best_score": agent.best_score,
@@ -245,6 +250,9 @@ def _snapshot(agent):
         "rnd_mean": agent._rnd_mean,
         "rnd_var": agent._rnd_var,
         "ckpt_version": agent.ckpt_version,
+        "epsilon_start": agent.epsilon_start,
+        "epsilon_end": agent.epsilon_end,
+        "epsilon_decay_steps": agent.epsilon_decay_steps,
         "t_step": agent.t_step,
         "learn_step": agent.learn_step,
         "best_score": agent.best_score,
@@ -263,6 +271,9 @@ def _restore(agent, snapshot):
     agent._rnd_mean = snapshot["rnd_mean"]
     agent._rnd_var = snapshot["rnd_var"]
     agent.ckpt_version = snapshot["ckpt_version"]
+    agent.epsilon_start = snapshot["epsilon_start"]
+    agent.epsilon_end = snapshot["epsilon_end"]
+    agent.epsilon_decay_steps = snapshot["epsilon_decay_steps"]
     agent.t_step = snapshot["t_step"]
     agent.learn_step = snapshot["learn_step"]
     agent.best_score = snapshot["best_score"]
@@ -583,6 +594,52 @@ def _dim_int(value):
     return int(number)
 
 
+def _load_epsilon_schedule(agent, ckpt, path):
+    """Restore the saved exploration schedule, or hold the scalar epsilon.
+
+    Checkpoints written before #2522 carry no schedule fields; resuming them
+    at their stored epsilon keeps the old exploration rate instead of silently
+    adopting the live run's --steps horizon.
+    """
+    keys = ("epsilon_start", "epsilon_end", "epsilon_decay_steps")
+    if all(ckpt.get(key) is None for key in keys):
+        saved_epsilon = _float_field(ckpt, "epsilon", path)
+        if saved_epsilon is not None and 0.0 <= saved_epsilon <= 1.0:
+            agent.epsilon_start = saved_epsilon
+            agent.epsilon_end = saved_epsilon
+            agent.epsilon_decay_steps = 1
+        elif saved_epsilon is not None:
+            print(
+                f"Checkpoint {path} has an out-of-range epsilon={saved_epsilon}; "
+                "ignoring it."
+            )
+        return
+    start = _float_field(ckpt, "epsilon_start", path)
+    end = _float_field(ckpt, "epsilon_end", path)
+    decay = _dim_int(ckpt.get("epsilon_decay_steps"))
+    if (
+        start is None
+        or end is None
+        or decay is None
+        or not 1 <= decay <= MAX_COUNTER
+        or not (0.0 <= start <= 1.0 and 0.0 <= end <= start)
+    ):
+        bad = tuple(ckpt.get(key) for key in keys)
+        print(
+            f"Checkpoint {path} has an unusable epsilon schedule {bad!r}; "
+            "using stored epsilon."
+        )
+        saved_epsilon = _float_field(ckpt, "epsilon", path)
+        if saved_epsilon is not None and 0.0 <= saved_epsilon <= 1.0:
+            agent.epsilon_start = saved_epsilon
+            agent.epsilon_end = saved_epsilon
+            agent.epsilon_decay_steps = 1
+        return
+    agent.epsilon_start = start
+    agent.epsilon_end = end
+    agent.epsilon_decay_steps = decay
+
+
 # The checkpoint contract a resume checks: the fields _refusal() names.
 # Two agents can share agent_type "torch" and still disagree on these.
 FORMAT_METADATA_KEYS = (
@@ -671,9 +728,14 @@ def load(agent, path=None):
         path = _legacy_weights_path(path)
     import torch
     from ml_env import N_ACTIONS, OBS_SIZE
-    from versioning import version_notes
+    from versioning import epsilon_schedule_notes, version_notes
 
     snapshot = _snapshot(agent)
+    live_schedule = {
+        "epsilon_start": agent.epsilon_start,
+        "epsilon_end": agent.epsilon_end,
+        "epsilon_decay_steps": agent.epsilon_decay_steps,
+    }
     try:
         ckpt = torch.load(path, map_location=agent.device, weights_only=True)
         refusal = _refusal(agent, ckpt)
@@ -694,8 +756,10 @@ def load(agent, path=None):
         _load_rnd(agent, ckpt, path)
         agent.ckpt_version = ckpt.get("version")
         notes = version_notes(agent.ckpt_version, OBS_SIZE, N_ACTIONS)
+        notes += epsilon_schedule_notes(ckpt, live_schedule)
         if notes:
             print(f"Checkpoint {path} version notes: " + "; ".join(notes))
+        _load_epsilon_schedule(agent, ckpt, path)
         agent.t_step = int(ckpt.get("training_steps", 0))
         agent.learn_step = int(ckpt.get("learn_step", 0))
         raw_best = ckpt.get("best_score")

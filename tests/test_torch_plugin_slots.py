@@ -58,9 +58,14 @@ class _FakeDQNAgent:
         pass
 
 
+def _decay_for_steps(steps):
+    return min(int(steps), 50000) if steps and steps > 0 else 50000
+
+
 def _fake_module(agent_cls=_FakeDQNAgent):
     fake = ModuleType("torch_agents.dqn_agent")
     fake.TorchDQNAgent = agent_cls
+    fake.epsilon_decay_for_steps = _decay_for_steps
     return fake
 
 
@@ -116,6 +121,17 @@ def test_default_epsilon_uses_the_schedule():
             torch_plugin.TorchPlugin(epsilon=0.2).act({}, "a")
     assert seen == [None, 0.2], seen
     print("TORCH_PLUGIN_EPSILON_SCHEDULE_OK")
+
+
+def test_default_epsilon_decay_fits_slot_steps():
+    # #2521: the plugin must pass the #2414 run-length horizon into the agent
+    # instead of leaving it on TorchDQNAgent's 50k default.
+    with patch.dict(sys.modules, {"torch_agents.dqn_agent": _fake_module()}):
+        default = torch_plugin.TorchPlugin()
+        explicit = torch_plugin.TorchPlugin(epsilon_decay_steps=123)
+    assert default._agent.kwargs["epsilon_decay_steps"] == 2000, default._agent.kwargs
+    assert explicit._agent.kwargs["epsilon_decay_steps"] == 123, explicit._agent.kwargs
+    print("TORCH_PLUGIN_DECAY_SCHEDULE_OK")
 
 
 def test_checkpoint_refusal_fails_closed():
@@ -380,8 +396,16 @@ def test_social_goal_opt_in():
 
     assert solo_env.goal["w_social"] == 0.0, solo_env.goal
     assert group_env.goal["w_social"] > 0.0, group_env.goal
-    assert default._agent.kwargs == {"her": True, "her_social": False}
-    assert opted._agent.kwargs == {"her": True, "her_social": True}
+    assert default._agent.kwargs == {
+        "her": True,
+        "her_social": False,
+        "epsilon_decay_steps": 2000,
+    }
+    assert opted._agent.kwargs == {
+        "her": True,
+        "her_social": True,
+        "epsilon_decay_steps": 2000,
+    }
     assert opted._agent.goal_sets[-1]["w_social"] > 0.0
     print("TORCH_PLUGIN_SOCIAL_GOAL_OPT_IN_OK")
 
@@ -522,6 +546,7 @@ def main():
     test_independent_slot_cadences()
     test_learn_advances_t_step()
     test_default_epsilon_uses_the_schedule()
+    test_default_epsilon_decay_fits_slot_steps()
     test_checkpoint_refusal_fails_closed()
     test_each_episode_gets_a_fresh_goal()
     test_closing_envs_releases_per_env_state()
