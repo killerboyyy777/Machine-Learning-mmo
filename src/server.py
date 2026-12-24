@@ -24497,13 +24497,8 @@ async def main():
     # save_scores() concurrently with the final save below (same tmp file
     # + rotation).
     bg_tasks = []
-    # Graceful shutdown (#55): SIGTERM/SIGINT break the wait below so the
-    # finally chain runs -- listeners close, player sockets close, scores
-    # persist, exit 0. Platforms without handler support fall back to
-    # KeyboardInterrupt in __main__.
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    _install_stop_handlers(loop, stop)
     # A process that never bound a listener must not write state: the
     # snapshot it loaded can be older than the running server's, and the
     # first save also rotates the backup generations (#1527).
@@ -24534,6 +24529,12 @@ async def main():
             await game_server.wait_closed()
             raise
         served = True
+        # Graceful shutdown (#55): SIGTERM/SIGINT break the wait below so the
+        # finally chain runs -- listeners close, player sockets close, scores
+        # persist, exit 0. Platforms without handler support fall back to
+        # KeyboardInterrupt in __main__. Install after both binds so a stop
+        # request cannot close the listeners before clients see them (#2528).
+        _install_stop_handlers(loop, stop)
         if REPLAY_PLAY_PATH:
             # A replay owns the world clock: no wall-clock loop may mutate
             # state between its ticks, and it stops the server when done.
