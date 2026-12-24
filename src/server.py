@@ -9407,7 +9407,12 @@ async def tick_bank_interest(now=None, force=False):
         now, _last_bank_interest_ts, BANK_INTEREST_SECONDS
     ):
         return []
-    _last_bank_interest_ts = now
+    # _throttle_waiting fires after a backward wall-clock step (#2344), so
+    # keep the bank clock at its high-water mark. Rewinding it would zero
+    # recent payout stamps and pay the same period twice (#2516). An explicit
+    # force tick sets the clock to its given time.
+    tick_now = now if force else max(now, _last_bank_interest_ts)
+    _last_bank_interest_ts = tick_now
     mark_bank_dirty()
     _bank_interest_ticks += 1
     payments = []
@@ -9426,11 +9431,11 @@ async def tick_bank_interest(now=None, force=False):
         # the clock a period behind, so the stamp is the authority on whether
         # this account was already paid (#1781).
         stamp = _finite_number(entry.get("bank_interest_ts", 0))
-        if stamp is not None and stamp > now:
-            # The clock moved back or the value is corrupt. Trusting it would
-            # lock the account out until it passes, so it counts as stale.
+        if stamp is not None and stamp > tick_now:
+            # A stamp beyond the bank clock's high-water mark is corrupt;
+            # trusting it would lock the account out until it passes.
             stamp = 0.0
-        if not force and stamp is not None and now - stamp < BANK_INTEREST_SECONDS:
+        if not force and stamp is not None and tick_now - stamp < BANK_INTEREST_SECONDS:
             continue
         due = bank_interest_amount(balance)
         if due <= 0:
@@ -9445,7 +9450,7 @@ async def tick_bank_interest(now=None, force=False):
         entry["gold_bank"] = balance + paid
         if BANK_INTEREST_SOURCE != 0:
             _gold_created(paid, "bank_interest")
-        entry["bank_interest_ts"] = now
+        entry["bank_interest_ts"] = tick_now
         _bank_interest_paid += paid
         if BANK_INTEREST_SOURCE == 0:
             _bank_interest_paid_treasury += paid
@@ -9462,7 +9467,7 @@ async def tick_bank_interest(now=None, force=False):
     if payments:
         # bank.json may not claim this tick until scores.json holds its
         # credits; _release_bank_clock runs after that save (#1781).
-        _bank_clock_pending = now
+        _bank_clock_pending = tick_now
         mark_scores_dirty()
         await broadcast_gm(
             {
@@ -9473,7 +9478,7 @@ async def tick_bank_interest(now=None, force=False):
         )
     elif not _bank_clock_pending:
         # Nothing is waiting on a scores save, so the clock can move.
-        _bank_clock_saved = now
+        _bank_clock_saved = tick_now
     return payments
 
 
