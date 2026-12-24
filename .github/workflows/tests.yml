@@ -79,6 +79,7 @@ jobs:
       - run: python tests/test_reward_modes.py
       - run: python tests/test_shaping.py
       - run: python tests/test_scripted_bots.py
+      - run: python tests/test_det_baseline.py
       - run: python tests/test_pbt.py
       - run: python tests/test_curriculum.py
       - run: python tests/test_ml_config_load.py

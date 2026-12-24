@@ -68,3 +68,10 @@ def make_torch_policy(checkpoint=None, epsilon=0.0, **agent_kwargs):
         )
     plugin = instantiate("torch", checkpoint=checkpoint, epsilon=epsilon)
     return plugin.make_policy()
+
+
+def make_det_baseline_policy():
+    """Return policy_fn for the deterministic non-learning baseline arm.
+
+    Opt-in comparison runner only: no training hook, no gate threshold."""
+    return instantiate("det_baseline").make_policy()

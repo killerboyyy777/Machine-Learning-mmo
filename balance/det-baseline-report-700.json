@@ -1,0 +1,305 @@
+{
+  "meta": {
+    "arms": [
+      "det_baseline",
+      "gather",
+      "dungeon",
+      "hunter",
+      "market"
+    ],
+    "checkpoint": null,
+    "reward_mode": "score",
+    "run_id": "det700-fresh2",
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "steps": 120,
+    "url": "ws://127.0.0.1:18765"
+  },
+  "schema": "det_baseline_compare/v1",
+  "seeds": {
+    "det_baseline": [
+      {
+        "action_counts": {
+          "buy": 1,
+          "equip": 1,
+          "gather": 4,
+          "move_east": 1,
+          "move_north": 52,
+          "move_south": 52,
+          "move_west": 3,
+          "sell": 5,
+          "take": 1
+        },
+        "fingerprint": "f2df15436577",
+        "reward": 8.99,
+        "score": 8.98,
+        "seed": 0,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "buy": 1,
+          "equip": 1,
+          "move_north": 58,
+          "move_south": 58,
+          "move_west": 2
+        },
+        "fingerprint": "3654968404d6",
+        "reward": 6.97,
+        "score": 6.97,
+        "seed": 1,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "buy": 1,
+          "equip": 1,
+          "move_north": 58,
+          "move_south": 58,
+          "move_west": 2
+        },
+        "fingerprint": "3654968404d6",
+        "reward": 6.97,
+        "score": 6.97,
+        "seed": 2,
+        "steps": 120
+      }
+    ],
+    "dungeon": [
+      {
+        "action_counts": {
+          "companion_adopt": 2,
+          "companion_summon": 1,
+          "move_east": 1,
+          "move_enter": 57,
+          "move_south": 1,
+          "move_up": 56,
+          "move_west": 1,
+          "quest2_accept": 1
+        },
+        "fingerprint": "32bd7561766b",
+        "reward": 3.92,
+        "score": 3.92,
+        "seed": 0,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "companion_adopt": 2,
+          "companion_summon": 1,
+          "move_east": 1,
+          "move_enter": 57,
+          "move_south": 1,
+          "move_up": 56,
+          "move_west": 1,
+          "quest2_accept": 1
+        },
+        "fingerprint": "32bd7561766b",
+        "reward": 3.92,
+        "score": 3.92,
+        "seed": 1,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "companion_adopt": 2,
+          "companion_summon": 1,
+          "move_east": 1,
+          "move_enter": 57,
+          "move_south": 1,
+          "move_up": 56,
+          "move_west": 1,
+          "quest2_accept": 1
+        },
+        "fingerprint": "32bd7561766b",
+        "reward": 3.92,
+        "score": 3.92,
+        "seed": 2,
+        "steps": 120
+      }
+    ],
+    "gather": [
+      {
+        "action_counts": {
+          "buy": 1,
+          "market_post": 1,
+          "move_east": 26,
+          "move_north": 33,
+          "move_south": 31,
+          "move_west": 27,
+          "take": 1
+        },
+        "fingerprint": "99dcec2d60e5",
+        "reward": 8.06,
+        "score": 8.06,
+        "seed": 0,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "buy": 1,
+          "move_east": 21,
+          "move_north": 38,
+          "move_south": 38,
+          "move_west": 21,
+          "sell": 1
+        },
+        "fingerprint": "89e1a53cb3fb",
+        "reward": 7.99,
+        "score": 7.99,
+        "seed": 1,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "buy": 1,
+          "move_east": 33,
+          "move_north": 25,
+          "move_south": 25,
+          "move_west": 35,
+          "sell": 1
+        },
+        "fingerprint": "3adaf48310e3",
+        "reward": 7.44,
+        "score": 7.45,
+        "seed": 2,
+        "steps": 120
+      }
+    ],
+    "hunter": [
+      {
+        "action_counts": {
+          "attack": 4,
+          "buy": 1,
+          "equip": 1,
+          "move_east": 56,
+          "move_north": 1,
+          "move_west": 57
+        },
+        "fingerprint": "d624830c134d",
+        "reward": 5.77,
+        "score": 5.78,
+        "seed": 0,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "attack": 2,
+          "buy": 1,
+          "equip": 1,
+          "move_east": 57,
+          "move_north": 1,
+          "move_west": 58
+        },
+        "fingerprint": "cbb99af1912a",
+        "reward": 12.01,
+        "score": 12.01,
+        "seed": 1,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "buy": 1,
+          "equip": 1,
+          "move_east": 58,
+          "move_north": 1,
+          "move_west": 59
+        },
+        "fingerprint": "196ef693ea27",
+        "reward": 5.77,
+        "score": 5.78,
+        "seed": 2,
+        "steps": 120
+      }
+    ],
+    "market": [
+      {
+        "action_counts": {
+          "market_buy": 1,
+          "market_cancel": 58,
+          "market_list": 1,
+          "market_post": 59,
+          "move_west": 1
+        },
+        "fingerprint": "3745efa96797",
+        "reward": 2.0,
+        "score": 2.0,
+        "seed": 0,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "market_buy": 1,
+          "market_cancel": 58,
+          "market_list": 1,
+          "market_post": 59,
+          "move_west": 1
+        },
+        "fingerprint": "3745efa96797",
+        "reward": 2.0,
+        "score": 2.0,
+        "seed": 1,
+        "steps": 120
+      },
+      {
+        "action_counts": {
+          "market_buy": 1,
+          "market_cancel": 58,
+          "market_list": 1,
+          "market_post": 59,
+          "move_west": 1
+        },
+        "fingerprint": "3745efa96797",
+        "reward": 2.0,
+        "score": 2.0,
+        "seed": 2,
+        "steps": 120
+      }
+    ]
+  },
+  "summary": {
+    "det_baseline": {
+      "completion": 1.0,
+      "distinct_actions": 9,
+      "fingerprint": "d2746ce28edc5818",
+      "mean_reward": 7.643333,
+      "mean_score": 7.64,
+      "top_action_share": 0.466667
+    },
+    "dungeon": {
+      "completion": 1.0,
+      "distinct_actions": 8,
+      "fingerprint": "de11d60456800672",
+      "mean_reward": 3.92,
+      "mean_score": 3.92,
+      "top_action_share": 0.475
+    },
+    "gather": {
+      "completion": 1.0,
+      "distinct_actions": 8,
+      "fingerprint": "a5274396103f900d",
+      "mean_reward": 7.83,
+      "mean_score": 7.833333,
+      "top_action_share": 0.266667
+    },
+    "hunter": {
+      "completion": 1.0,
+      "distinct_actions": 6,
+      "fingerprint": "68dba5435bcfdc07",
+      "mean_reward": 7.85,
+      "mean_score": 7.856667,
+      "top_action_share": 0.483333
+    },
+    "market": {
+      "completion": 1.0,
+      "distinct_actions": 5,
+      "fingerprint": "e90b75e14cfcc081",
+      "mean_reward": 2.0,
+      "mean_score": 2.0,
+      "top_action_share": 0.491667
+    }
+  }
+}

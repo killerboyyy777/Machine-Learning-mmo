@@ -12,6 +12,7 @@ Built-ins (all usable from ``--slot`` today, no extra installs):
 - ``torch`` -- DQN checkpoint, epsilon-greedy (needs torch)
 - ``gather`` / ``dungeon`` / ``market`` / ``commissioner``
   -- scripted behavior-tree baselines (no learning)
+- ``det_baseline`` -- deterministic heuristic arm for comparison and reward checks
 
 External plugins live in ``--plugin-dir``: any ``*.py`` file defining
 ``AgentPlugin`` subclasses decorated with :func:`register` is picked up
@@ -61,7 +62,7 @@ REGISTRY = {}  # plugin name -> AgentPlugin subclass
 # set keeps it from re-entering the registry after its plugin was rejected.
 _ABANDONED_MODULES = set()
 
-_BUILTINS = ("linear", "torch_plugin", "scripted")
+_BUILTINS = ("linear", "torch_plugin", "scripted", "det_baseline")
 
 # The plugin API version this build implements. A plugin declares its own
 # ``api_version``; 1.0 pins both at 1, and admission refuses another major.
