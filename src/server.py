@@ -9779,7 +9779,9 @@ def _login_failed(player):
     row = _login_failures.get(peer)
     if row is None:
         if len(_login_failures) >= MAX_PEER_CONNECTIONS:
-            _login_failures.clear()
+            _login_failures.pop(
+                min(_login_failures, key=lambda k: _login_failures[k][1])
+            )
         row = _login_failures[peer] = [0, 0.0]
     player.login_failures += 1
     row[0] += 1
@@ -18190,7 +18192,23 @@ async def broadcast_all(payload):
             await send(p, payload)
 
 
+GM_MAX_STREAMS = 8
+GM_MAX_PEER_STREAMS = 2
+GM_MAX_FRAME_BYTES = 64 * 1024
+GM_MAX_QUEUE = 8
+
 GM_STREAMS = set()
+
+
+def _gm_peer_host(ws):
+    """Remote host of a GM socket, "?" when it is missing or malformed."""
+    try:
+        peer = getattr(ws, "remote_address", None)
+        if isinstance(peer, (tuple, list)) and peer:
+            return str(peer[0])
+        return "?" if peer is None else str(peer)
+    except Exception:
+        return "?"
 
 
 async def broadcast_gm(payload):
@@ -18336,16 +18354,20 @@ async def handle_gm_connection(ws):
     # _loopback_peer decides what loopback means, so this gate and the
     # dashboard accept the same peers. remote_address is never a hostname,
     # so "localhost" here is a malformed peer and stays refused.
-    host = "?"
-    try:
-        peer = ws.remote_address if hasattr(ws, "remote_address") else None
-        if isinstance(peer, (tuple, list)) and peer:
-            host = str(peer[0])
-        elif peer is not None:
-            host = str(peer)
-    except Exception:
-        host = "?"
+    host = _gm_peer_host(ws)
     if host == "localhost" or not _loopback_peer(host) or not _gm_origin_ok(ws):
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        return
+    if (
+        len(GM_STREAMS) >= GM_MAX_STREAMS
+        or sum(
+            _gm_peer_host(getattr(stream, "ws", None)) == host for stream in GM_STREAMS
+        )
+        >= GM_MAX_PEER_STREAMS
+    ):
         try:
             await ws.close()
         except Exception:
@@ -21522,8 +21544,10 @@ def _loopback_host(host_header, bind_host):
     # --http-host may arrive bracketed for IPv6 ([::1]) while the bind strips
     # the brackets; the check must read the same address (#2158).
     bind_host = str(bind_host).strip("[]")
-    if not _loopback_peer(bind_host) or not host_header:
+    if not _loopback_peer(bind_host):
         return True
+    if not host_header:
+        return False
     from urllib.parse import urlsplit
 
     try:
@@ -24376,6 +24400,15 @@ def ws_serve_options():
     }
 
 
+def _gm_serve_options():
+    """The player-facing liveness bounds plus tight GM frame and queue caps."""
+    return {
+        **ws_serve_options(),
+        "max_size": GM_MAX_FRAME_BYTES,
+        "max_queue": GM_MAX_QUEUE,
+    }
+
+
 def _install_stop_handlers(loop, stop):
     """Route the signals that request a graceful shutdown into stop (#55).
 
@@ -24521,7 +24554,7 @@ async def main():
         )
         try:
             gm_server = await websockets.serve(
-                handle_gm_connection, GM_HOST, GM_PORT, ping_interval=None
+                handle_gm_connection, GM_HOST, GM_PORT, **_gm_serve_options()
             )
         except Exception:
             # Don't leak the game listener when the GM bind fails (#242).

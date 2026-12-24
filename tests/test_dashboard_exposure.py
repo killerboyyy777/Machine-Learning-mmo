@@ -299,6 +299,11 @@ def test_gate_helpers():
     assert not srv._loopback_peer("127.0.evil.com")
     assert not srv._loopback_host("127.0.evil.com:8766", "127.0.0.1")
     assert not srv._loopback_origin("http://127.0.evil.com:8766", 8766)
+    # #2530: a missing or empty Host fails closed on loopback binds.
+    for missing in (None, ""):
+        assert not srv._loopback_host(missing, "127.0.0.1")
+        assert not srv._loopback_host(missing, "[::1]")
+        assert srv._loopback_host(missing, "0.0.0.0")
     # #1957: the Origin is compared with the authority the browser used, so
     # the port comes from the Host header, not from the bind port.
     assert srv._host_port("localhost:9000", 8766) == 9000
@@ -806,12 +811,86 @@ def test_state_activity_is_loopback_only():
     print("STATE_ACTIVITY_LOOPBACK_OK")
 
 
+def _handler_methods(*names):
+    """Extract the real dashboard handler methods without binding a port."""
+    with open(SRC, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    start = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "start_dashboard"
+    )
+    handler = next(
+        n for n in start.body if isinstance(n, ast.ClassDef) and n.name == "Handler"
+    )
+    methods = [
+        n for n in handler.body if isinstance(n, ast.FunctionDef) and n.name in names
+    ]
+    module = ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[]))
+    ns = dict(srv.__dict__)
+    exec(compile(module, SRC, "exec"), ns)
+    return ns
+
+
+def test_missing_host_header():
+    """#2530: GET and POST refuse a missing Host on a loopback bind."""
+    ns = _handler_methods("do_GET", "do_POST")
+    ns["state_payload"] = lambda peer: "{}"
+    do_get, do_post = ns["do_GET"], ns["do_POST"]
+
+    class HostStub:
+        def __init__(self, path, host=None):
+            self.path = path
+            self.headers = {} if host is None else {"Host": host}
+            self.client_address = ("127.0.0.1", 12345)
+            self.close_connection = False
+            self._raw_headers = b""
+            self.sent = []
+            self.errors = []
+
+        def _send(self, body, content_type, status=200):
+            self.sent.append((body, status))
+
+        def _send_json(self, obj, status=200):
+            self.sent.append((obj, status))
+
+        def send_error(self, code, *args, **kwargs):
+            self.errors.append(code)
+
+    for bind, errors, get_sent in (
+        ("127.0.0.1", [403], []),
+        ("0.0.0.0", [], [(b"{}", 200)]),
+    ):
+        ns["HTTP_HOST"] = bind
+        get = HostStub("/api/state")
+        do_get(get)
+        assert get.errors == errors and get.sent == get_sent, (
+            bind,
+            get.errors,
+            get.sent,
+        )
+        post = HostStub("/api/state")
+        do_post(post)
+        assert post.errors == ([403] if bind == "127.0.0.1" else [404]), (
+            bind,
+            post.errors,
+            post.sent,
+        )
+        assert post.sent == [], (bind, post.sent)
+    ns["HTTP_HOST"] = "127.0.0.1"
+    ok = HostStub("/api/state", "localhost:8766")
+    do_get(ok)
+    assert ok.errors == [] and ok.sent == [(b"{}", 200)], (ok.errors, ok.sent)
+    print("MISSING_HOST_HEADER_OK")
+
+
 if __name__ == "__main__":
     test_bind_defaults()
     test_activity_stream_per_client_quota()
     test_responses_refuse_framing()
     test_exposure_wiring()
     test_gate_helpers()
+    test_missing_host_header()
     test_state_activity_is_loopback_only()
     test_dashboard_framing_host_origin()
     test_dashboard_unread_body_closes()

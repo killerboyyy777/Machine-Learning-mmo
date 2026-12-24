@@ -42,7 +42,7 @@ def handler_method(name):
 class Stub:
     def __init__(self, path):
         self.path = path
-        self.headers = {}
+        self.headers = {"Host": "localhost:8766"}
         self.client_address = ("127.0.0.1", 12345)
         self.calls = []
         self._raw_headers = b""
@@ -59,7 +59,7 @@ class Stub:
 
 def call_get(path, headers=None):
     stub = Stub(path)
-    stub.headers = headers or {}
+    stub.headers = dict(stub.headers, **(headers or {}))
     handler_method("do_GET")(stub)
     assert len(stub.calls) == 1, stub.calls
     return stub.calls[0]
@@ -141,7 +141,7 @@ def test_whoami_route():
     client = body["client"]
     assert client["peer"] == "127.0.0.1", client
     assert client["loopback"] is True and client["writes_allowed"] is True, client
-    assert client["host"] == "" and client["user_agent"] == "", client
+    assert client["host"] == "localhost:8766" and client["user_agent"] == "", client
     assert body["server"]["protocol_version"] == srv.PROTOCOL_VERSION
     assert body["server"]["ws_port"] == srv.PORT
     assert body["server"]["http_port"] == srv.HTTP_PORT

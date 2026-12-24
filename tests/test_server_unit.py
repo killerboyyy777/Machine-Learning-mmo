@@ -94,6 +94,7 @@ def dashboard_post_json_check():
 
         def __init__(self, raw):
             self.headers = {
+                "Host": "localhost:8766",
                 "Content-Type": "application/json",
                 "Content-Length": str(len(raw)),
             }
