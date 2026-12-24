@@ -10,6 +10,7 @@ import argparse
 import base64
 import hashlib
 import json
+import ntpath
 import os
 import signal
 import socket
@@ -235,7 +236,7 @@ def extract_checked(archive, root):
         if (
             not name
             or name.startswith("/")
-            or os.path.splitdrive(name)[0]
+            or ntpath.splitdrive(name)[0]
             or ".." in name.split("/")
             or is_link
         ):
