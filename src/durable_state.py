@@ -356,18 +356,19 @@ def version_supported(version, versions):
     )
 
 
-def _newer_version(data, versions):
-    """The version of a payload this build cannot write yet, or None."""
-    if not isinstance(data, dict):
-        return None
-    version = data.get("version")
-    if (
+def version_newer(version, versions):
+    """True for an exact integer version marker from a newer build."""
+    return (
         isinstance(version, int)
         and not isinstance(version, bool)
         and version > max(versions)
-    ):
-        return version
-    return None
+    )
+
+
+def _newer_version(data, versions):
+    """The version of a payload this build cannot write yet, or None."""
+    version = data.get("version") if isinstance(data, dict) else None
+    return version if version_newer(version, versions) else None
 
 
 class Store:
