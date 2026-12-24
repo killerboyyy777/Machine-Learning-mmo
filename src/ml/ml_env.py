@@ -2108,23 +2108,12 @@ class TextMMOEnv:
             self._reader_task is not None and self._reader_task.done()
         )
 
-    async def _settle_zero_delay(self):
-        """Wait for the server to answer this step when step_delay is 0 (#2387).
-
-        A market_list reply is a barrier: the server handles one
-        connection's commands in order, so its reply arrives after every
-        event the action produced. Replies are counted by request ordinal,
-        so a stale reply from an earlier request cannot satisfy this wait.
-        """
+    async def _wait_market_reply(self, target):
+        """Wait for market reply `target` or the socket to end."""
         waiter = asyncio.Event()
         self._settle_waiter = waiter
-        target = self._market_requests + 1
         deadline = asyncio.get_running_loop().time() + self.connect_timeout
         try:
-            try:
-                await self._send("market_list")
-            except CONNECTION_ERRORS:
-                return
             while self._market_replies < target and not self._reader_ended():
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
@@ -2133,6 +2122,21 @@ class TextMMOEnv:
                 await self._wait_for_input(waiter, remaining)
         finally:
             self._settle_waiter = None
+
+    async def _settle_zero_delay(self):
+        """Wait for the server to answer this step when step_delay is 0 (#2387).
+
+        A market_list reply is a barrier: the server handles one
+        connection's commands in order, so its reply arrives after every
+        event the action produced. Replies are counted by request ordinal,
+        so a stale reply from an earlier request cannot satisfy this wait.
+        """
+        target = self._market_requests + 1
+        try:
+            await self._send("market_list")
+        except CONNECTION_ERRORS:
+            return
+        await self._wait_market_reply(target)
 
     async def _close_ws(self):
         """Drop the current socket, never hanging: cancel the reader, then
@@ -2278,6 +2282,11 @@ class TextMMOEnv:
             pass
         if self._login_error:
             raise ConnectionError(f"{self.name}: {self._login_error}")
+        if self.step_delay == 0:
+            # The reset() market_list reply can trail stats, so wait for this
+            # connection's own ordinal before building the first observation
+            # and cached action mask (#2520).
+            await self._wait_market_reply(self._market_requests)
 
         self._reset_episode_counters()
         self.walked_rooms = []

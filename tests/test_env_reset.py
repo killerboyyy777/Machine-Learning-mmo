@@ -174,6 +174,92 @@ asyncio.run(_zero_delay_waits_for_the_server())
 print("ZERO_DELAY_DETERMINISM_OK")
 
 
+def _zero_delay_reset_waits_for_market():
+    """#2520: reset() at step_delay=0 waits for its own market_list reply."""
+    import json as _json
+
+    import websockets
+
+    async def handler(ws):
+        async for raw in ws:
+            cmd = _json.loads(raw)["cmd"]
+            if cmd == "login":
+                await ws.send(_json.dumps({"type": "welcome", "protocol_version": 2}))
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "room",
+                            "id": "town_square",
+                            "exits": {},
+                            "npcs": [],
+                            "items": [],
+                            "players": [],
+                            "gold": 0,
+                        }
+                    )
+                )
+            elif cmd == "stats":
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "stats",
+                            "gold": 7,
+                            "hp": 10,
+                            "max_hp": 10,
+                            "level": 1,
+                            "xp": 0,
+                            "xp_to_next": 10,
+                            "score": 0,
+                            "inv": [],
+                        }
+                    )
+                )
+            elif cmd == "market_list":
+                # The market frame trails stats, so only stats settles the
+                # login wait used by the old reset().
+                await asyncio.sleep(0.05)
+                await ws.send(
+                    _json.dumps(
+                        {
+                            "type": "market",
+                            "orders": [
+                                {
+                                    "id": 1,
+                                    "seller": "Merchant",
+                                    "item": "healing herb",
+                                    "price": 12,
+                                }
+                            ],
+                            "bids": [],
+                        }
+                    )
+                )
+
+    async def run():
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            env = TextMMOEnv(
+                "ResetMarket",
+                url=f"ws://127.0.0.1:{port}",
+                step_delay=0,
+                connect_timeout=1.0,
+            )
+            try:
+                await env.reset()
+                assert env._state["market_state"] is not None, env._state
+                assert env._book_index().cheapest_ask == 12
+                assert env.valid_action_mask()[ACTIONS.index("market_buy")] == 0
+                assert env._market_requests == 1, env._market_requests
+            finally:
+                await env.close()
+
+    asyncio.run(run())
+
+
+_zero_delay_reset_waits_for_market()
+print("ZERO_DELAY_RESET_MARKET_OK")
+
+
 def _zero_delay_attributes_replies():
     """#2387: a reply to the step lands in that step, whatever its delay."""
     import json as _json
