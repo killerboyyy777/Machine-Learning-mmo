@@ -452,6 +452,145 @@ def test_settlement_defers_when_clean_write_fails():
     print("SETTLEMENT_DEFERRED_OK")
 
 
+def test_nested_settle_at_open_refreshes_pending():
+    # #2531, #2547: open() retires a different pending recovery first, so the
+    # outer settlement must read the slot again instead of the stale old one.
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        old = ds.Recovery(
+            path=demo.path,
+            write=lambda: True,
+            settle=lambda: demo.settled.append("old"),
+        )
+        demo.pending = old
+        demo.blocked = True
+        clears = []
+        real_set_blocked = store._set_blocked
+
+        def track_blocked(value):
+            if value is False:
+                clears.append(1)
+            return real_set_blocked(value)
+
+        store._set_blocked = track_blocked
+        _write(demo.path, {"version": 1, "rows": [{"id": 1}, "bad"]})
+        opened = store.open()
+        assert opened.state == {"rows": [{"id": 1}]}, opened
+        assert demo.settled == ["old", "bad"], demo.settled
+        assert demo.pending is None, demo.pending
+        assert demo.blocked is False
+        assert len(clears) == 2, clears
+        assert store.save() is True
+        assert demo.settled == ["old", "bad"], demo.settled
+        assert demo.pending is None
+        assert demo.blocked is False
+
+        # A failed clean write must warn for the new recovery even when an
+        # older one was retired in the same open().
+        demo.adapter.warn_pending_once = True
+        earlier = ds.Recovery(
+            path=demo.path,
+            write=lambda: True,
+            settle=lambda: demo.settled.append("earlier"),
+        )
+        demo.pending = earlier
+        demo.blocked = True
+        _write(demo.path, {"version": 1, "rows": [{"id": 2}, "again"]})
+        real_write = ds.atomic_write
+        ds.atomic_write = lambda *args, **kwargs: False
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                deferred = store.open()
+        finally:
+            ds.atomic_write = real_write
+        assert deferred.state == {"rows": [{"id": 2}]}, deferred
+        assert demo.settled == ["old", "bad", "earlier"], demo.settled
+        assert (
+            "could not clean demo.json; saves blocked" in output.getvalue()
+        ), output.getvalue()
+        assert demo.pending is not None and demo.pending is not earlier
+        assert demo.blocked is True
+        assert store.save() is True
+        assert demo.settled == ["old", "bad", "earlier", "again"], demo.settled
+        assert demo.pending is None
+        assert demo.blocked is False
+    print("NESTED_SETTLE_OPEN_OK")
+
+
+def test_nested_settle_recovery_refreshes_pending():
+    # #2531, #2547: settle_recovery() takes the same nested path as open().
+    with tempfile.TemporaryDirectory() as tmp:
+        demo = Demo(tmp)
+        store = ds.Durable().register(demo.adapter)
+        _write(demo.path, {"version": 1, "rows": [{"id": 1}, "bad"]})
+        old = ds.Recovery(
+            path=demo.path,
+            write=lambda: True,
+            settle=lambda: demo.settled.append("old"),
+        )
+        demo.pending = old
+        demo.blocked = True
+        clears = []
+        real_set_blocked = store._set_blocked
+
+        def track_blocked(value):
+            if value is False:
+                clears.append(1)
+            return real_set_blocked(value)
+
+        store._set_blocked = track_blocked
+        new = ds.Recovery(
+            path=demo.path,
+            write=lambda: ds.atomic_write(
+                demo.path, {"version": 1, "rows": [{"id": 1}]}
+            ),
+            settle=lambda: demo.settled.append("new"),
+        )
+        assert store.settle_recovery(new) is True
+        assert demo.settled == ["old", "new"], demo.settled
+        assert demo.pending is None, demo.pending
+        assert demo.blocked is False
+        assert len(clears) == 2, clears
+        assert _read(demo.path)["rows"] == [{"id": 1}]
+        assert store.save() is True
+        assert demo.settled == ["old", "new"], demo.settled
+        assert demo.pending is None
+        assert demo.blocked is False
+
+        demo.adapter.warn_pending_once = True
+        earlier = ds.Recovery(
+            path=demo.path,
+            write=lambda: True,
+            settle=lambda: demo.settled.append("earlier"),
+        )
+        demo.pending = earlier
+        demo.blocked = True
+        deferred = ds.Recovery(
+            path=demo.path,
+            write=lambda: False,
+            settle=lambda: demo.settled.append("deferred"),
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert store.settle_recovery(deferred) is False
+        assert (
+            "could not clean demo.json; saves blocked" in output.getvalue()
+        ), output.getvalue()
+        assert demo.pending is deferred, demo.pending
+        assert demo.blocked is True
+        assert demo.settled == ["old", "new", "earlier"], demo.settled
+        deferred.write = lambda: ds.atomic_write(
+            demo.path, {"version": 1, "rows": [{"id": 1}]}
+        )
+        assert store.settle_recovery(deferred) is True
+        assert demo.settled == ["old", "new", "earlier", "deferred"], demo.settled
+        assert demo.pending is None
+        assert demo.blocked is False
+    print("NESTED_SETTLE_RECOVERY_OK")
+
+
 def test_atomic_write_failure():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "missing", "state.json")
@@ -713,6 +852,8 @@ if __name__ == "__main__":
     test_explicit_load_order()
     test_settlement_at_open()
     test_settlement_defers_when_clean_write_fails()
+    test_nested_settle_at_open_refreshes_pending()
+    test_nested_settle_recovery_refreshes_pending()
     test_settle_refuses_newer_file()
     test_atomic_write_failure()
     test_atomic_write_returns_false_on_too_deep_payload()
