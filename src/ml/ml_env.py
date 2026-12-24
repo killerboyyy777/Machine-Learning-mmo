@@ -330,10 +330,16 @@ class _BookIndex:
         "stamp",
     )
 
-    def __init__(self, orders, bids, is_me, exclude_seller):
-        # Identity of the book this was built from: a replaced snapshot
-        # rebuilds, an unchanged one is reused.
-        self.stamp = (id(orders), id(bids), len(orders or ()), len(bids or ()))
+    def __init__(self, orders, bids, is_me, exclude_seller, snapshot_seq):
+        # A monotonic market-event sequence identifies the snapshot; CPython
+        # recycles list ids of equal length across snapshots (#2536).
+        self.stamp = (
+            snapshot_seq,
+            id(orders),
+            id(bids),
+            len(orders or ()),
+            len(bids or ()),
+        )
         self.own_asks = []
         self.own_bids = []
         self.others_asks = []
@@ -1703,6 +1709,7 @@ class TextMMOEnv:
         self._item_ids = {}
         self._flip_table = []  # ditto: per-holding value/margin rows
         self._book = None  # ditto: one market-book pass per observation (#2353)
+        self._market_snapshot_seq = 0
         # Rooms traversed by the last reset()'s spawn walk, so a trainer can
         # tell setup apart from wherever the character wanders next (#417).
         self.walked_rooms: list[str] = []
@@ -1890,6 +1897,7 @@ class TextMMOEnv:
                 event["history"] = []
             else:
                 event["history"] = [row for row in rows if isinstance(row, dict)]
+            self._market_snapshot_seq += 1
             self._state["market_state"] = event
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
@@ -2409,10 +2417,12 @@ class TextMMOEnv:
         self._steps_since_death += 1
         self._step_count += 1
         self._maybe_advance_curriculum()
-        if episode_done:
-            done = True
-        else:
-            done = self.max_steps is not None and self._step_count >= self.max_steps
+        truncated = (
+            not episode_done
+            and not self._socket_closed
+            and self.max_steps is not None
+            and self._step_count >= self.max_steps
+        )
         flags_after = {
             k: bool(self._state.get(k))
             for _, akey, rkey in _QUEST_FLAG_SPECS
@@ -2567,11 +2577,8 @@ class TextMMOEnv:
                 },
             },
         }
-        done = (
-            episode_done
-            or self._socket_closed
-            or (self.max_steps is not None and self._step_count >= self.max_steps)
-        )
+        done = episode_done or self._socket_closed or truncated
+        info["truncated"] = truncated
         info.update(self._version_info())
         info["action_mask"] = 1 if cmd is not None else 0
         if signals is not None:
@@ -2925,13 +2932,44 @@ class TextMMOEnv:
         """
         return str(name or "").strip().lower() == self._name_lower
 
+    def _allies_here(self, s):
+        """Allies in this room besides us: party roster here plus a summoned
+        companion, matching the server's should_flee count (#2537). Counting
+        the whole party or every other player overstates friendly strength
+        (#1906)."""
+        in_room = {str(n).lower() for n in (s.get("player_names") or []) if n}
+        party_size = max(1, int(s.get("party_size", 1) or 1))
+        info = s.get("party_info") or {}
+        members = info.get("members") if isinstance(info, dict) else None
+        if isinstance(members, list):
+            roster = {
+                str(m.get("name") or "").lower()
+                for m in members
+                if isinstance(m, dict) and m.get("name")
+            }
+            allies = len((roster - {self._name_lower}) & in_room)
+        else:
+            allies = min(party_size - 1, max(0, len(in_room) - 1))
+        companion = s.get("companion") or {}
+        if isinstance(companion, dict) and companion.get("summoned"):
+            allies += 1
+        return allies
+
     def _book_index(self):
         """The current market book, folded once per snapshot (#2353)."""
         ms = self._state.get("market_state") or {}
         orders, bids = ms.get("orders"), ms.get("bids")
-        stamp = (id(orders), id(bids), len(orders or ()), len(bids or ()))
+        stamp = (
+            self._market_snapshot_seq,
+            id(orders),
+            id(bids),
+            len(orders or ()),
+            len(bids or ()),
+        )
         if self._book is None or self._book.stamp != stamp:
-            self._book = _BookIndex(orders, bids, self._is_me, self.name)
+            self._book = _BookIndex(
+                orders, bids, self._is_me, self.name, self._market_snapshot_seq
+            )
         return self._book
 
     def _own_orders(self):
@@ -3905,29 +3943,7 @@ class TextMMOEnv:
             threshold = getattr(srv, "FLEE_THRESHOLD", 0.25)
             if hp < max_hp * threshold:
                 return {"cmd": "flee"}
-            companion = s.get("companion") or {}
-            party_size = max(1, int(s.get("party_size", 1) or 1))
-            in_room = {str(n).lower() for n in (s.get("player_names") or []) if n}
-            friendly = 1
-            info = s.get("party_info") or {}
-            members = info.get("members") if isinstance(info, dict) else None
-            if isinstance(members, list):
-                roster = {
-                    str(m.get("name") or "").lower()
-                    for m in members
-                    if isinstance(m, dict) and m.get("name")
-                }
-                # The server counts only party members in this room plus
-                # summoned companions (cmd_flee). Counting the whole party
-                # would keep an outnumbered agent in the fight (#1906).
-                friendly += len((roster - {self.name.lower()}) & in_room)
-            else:
-                # No roster yet: cap the party by the players actually here.
-                friendly += min(party_size - 1, max(0, len(in_room) - 1))
-            if companion.get("summoned"):
-                # Only our own companion sheet is known; companions of other
-                # party members stay uncounted.
-                friendly += 1
+            friendly = 1 + self._allies_here(s)
             if hostile_count > friendly:
                 return {"cmd": "flee"}
             return None
@@ -4147,7 +4163,7 @@ class TextMMOEnv:
             "gold_norm": min(s["gold"] / 200.0, 1.0),
             "score_norm": min(s["score"] / 100.0, 1.0),
             "variety": s["variety"],
-            "allies_norm": min(s["other_players"], 5) / 5.0,
+            "allies_norm": min(self._allies_here(s), 5) / 5.0,
             "party_norm": min(s["party_size"], PARTY_MAX_MEMBERS) / PARTY_MAX_MEMBERS,
             "level_norm": min(s["level"], 20) / 20.0,
             "xp_progress": min(1.0, s["xp"] / max(1.0, s["xp_to_next"])),

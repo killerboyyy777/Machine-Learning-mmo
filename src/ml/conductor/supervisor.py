@@ -523,6 +523,12 @@ class AgentTask:
                                 next_mask = self.env.valid_action_mask()
                             except Exception:
                                 pass
+                        # A step-capped episode ends for bookkeeping but the
+                        # character persists, so the learn hook sees terminal,
+                        # not done (#2535).
+                        terminal = done
+                        if isinstance(info, dict) and info.get("truncated"):
+                            terminal = False
                         try:
                             if self._learn_takes_mask:
                                 await self._plugin_hook_async(
@@ -531,12 +537,17 @@ class AgentTask:
                                     action,
                                     reward,
                                     obs,
-                                    done,
+                                    terminal,
                                     next_mask,
                                 )
                             else:
                                 await self._plugin_hook_async(
-                                    self.learn_hook, prev_obs, action, reward, obs, done
+                                    self.learn_hook,
+                                    prev_obs,
+                                    action,
+                                    reward,
+                                    obs,
+                                    terminal,
                                 )
                         except Exception:
                             pass

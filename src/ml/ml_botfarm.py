@@ -315,7 +315,11 @@ class BotRunner:
         self.score = 0.0
         self.total_steps = 0
         role = farm.role_list[index]
-        self.policy = SCRIPTED_POLICIES[role]() if role else None
+        self.policy = (
+            SCRIPTED_POLICIES[role](seed=getattr(farm.args, "seed", None))
+            if role
+            else None
+        )
 
     def fitness(self):
         r = self.recent_rewards

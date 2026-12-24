@@ -478,13 +478,15 @@ class Runner:
                             self.achieved, flows_vector(info.get("reward_vector"))
                         )
                         train_reward = sparse_reward(next_achieved, self.goal_vec)
+                    truncated = bool(info.get("truncated")) if info else False
                     transition = {
                         "state": self.features,
                         "action": action_index,
                         "reward": train_reward,
                         "next_state": next_features,
                         "next_mask": next_mask,
-                        "done": done,
+                        "done": bool(done) and not truncated,
+                        "truncated": truncated,
                         "gold_delta": targets.gold_delta,
                         "loot_delta": targets.loot_delta,
                         "market_pnl": targets.market_pnl,

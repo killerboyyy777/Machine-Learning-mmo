@@ -1866,4 +1866,69 @@ test_commission_rows_need_their_fields()
 test_harness_token_is_keyed_on_a_secret()
 test_ml_auth_secret_fails_closed()
 test_observation_book_work_is_one_pass()
+
+
+def test_step_timeout_sets_truncated():
+    """#2535: max_steps timeout is truncation, not a character death."""
+    e = TextMMOEnv("TruncProbe", step_delay=0, max_steps=1)
+    _obs, _reward, done, info = asyncio.run(e.step(ACTIONS.index("flee")))
+    assert done is True and info.get("truncated") is True, info
+    e._socket_closed = True
+    _obs, _reward, done, info = asyncio.run(e.step(ACTIONS.index("flee")))
+    assert done is True and info.get("truncated") is False, info
+    print("STEP_TRUNCATED_INFO_OK")
+
+
+def test_book_index_snapshot_seq_prevents_id_reuse():
+    """#2536: distinct market snapshots never reuse a stale _BookIndex."""
+    e = TextMMOEnv("BookSeq", step_delay=0)
+    seen = []
+    for price in (11, 22, 33):
+        e._apply_event(
+            {
+                "type": "market",
+                "orders": [
+                    {"id": 1, "seller": "Other", "item": "iron ore", "price": price}
+                ],
+                "bids": [],
+            }
+        )
+        book = e._book_index()
+        seen.append((e._market_snapshot_seq, book.stamp, book.cheapest_ask))
+    assert e._market_snapshot_seq == 3
+    assert [row[0] for row in seen] == [1, 2, 3]
+    assert len({row[1] for row in seen}) == 3, seen
+    assert [row[2] for row in seen] == [11, 22, 33], seen
+    print("BOOK_INDEX_SNAPSHOT_SEQ_OK")
+
+
+def test_allies_norm_counts_party_and_companion():
+    """#2537: allies_norm is party members here plus a summoned companion."""
+    e = TextMMOEnv("AllyProbe", step_delay=0)
+    e._state["party_size"] = 1
+    e._state["party_info"] = {"members": [{"name": "AllyProbe"}]}
+    e._state["player_names"] = ["AllyProbe", "HostileA", "HostileB", "HostileC"]
+    e._state["other_players"] = 3
+    assert e._build_obs()["allies_norm"] == 0.0
+    assert flatten_obs(e._build_obs())[189] == 0.0
+    e._state["party_info"] = {
+        "members": [{"name": "AllyProbe"}, {"name": "Friend"}, {"name": "Elsewhere"}]
+    }
+    e._state["player_names"] = ["AllyProbe", "Friend", "HostileA"]
+    assert e._build_obs()["allies_norm"] == 0.2
+    e._state["companion"] = {"summoned": True}
+    assert e._build_obs()["allies_norm"] == 0.4
+    print("ALLIES_NORM_OK")
+
+
+test_market_buy_reply_sets_fill_cost()
+test_market_event_drops_non_dict_rows()
+test_market_event_drops_non_finite_prices()
+test_commission_rows_need_their_fields()
+test_harness_token_is_keyed_on_a_secret()
+test_ml_auth_secret_fails_closed()
+test_observation_book_work_is_one_pass()
+test_step_timeout_sets_truncated()
+test_book_index_snapshot_seq_prevents_id_reuse()
+test_allies_norm_counts_party_and_companion()
 print("ALL_ENV_PARSE_OK")

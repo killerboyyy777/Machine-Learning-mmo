@@ -48,6 +48,10 @@ import server as srv  # noqa: E402
 from . import AgentPlugin, register  # noqa: E402
 
 
+def _keep_value(value):
+    return value
+
+
 class ScriptedPolicy(AgentPlugin):
     """Fixed behavior-tree baseline: no learning, just a priority list over
     the env's valid-action mask. Serves as the fixed comparison point for
@@ -98,6 +102,16 @@ class ScriptedPolicy(AgentPlugin):
         "quest_tonic_ready",
     )
 
+    @classmethod
+    def config_schema(cls):
+        return {
+            "seed": {
+                "type": _keep_value,
+                "default": None,
+                "help": "run seed for per-agent RNG streams",
+            }
+        }
+
     def __init__(self, **config):
         super().__init__(**config)
         # One instance serves every agent on a conductor slot, so the
@@ -105,9 +119,25 @@ class ScriptedPolicy(AgentPlugin):
         self._stuck_state = {}
         # Last _step_count seen per agent: a smaller value is a new episode.
         self._last_step = {}
+        self._rngs = {}
 
     def _agent_key(self, env):
         return getattr(env, "name", None) or id(env)
+
+    def _rng_for(self, env):
+        """A private RNG stream per role and agent, never the global random
+        module (#2539). Under a run seed the stream is reproducible regardless
+        of agent count, churn order or thread timing."""
+        key = self._agent_key(env)
+        rng = self._rngs.get(key)
+        if rng is None:
+            rng = (
+                random.Random(f"{self.seed}:{self.name}:{key}")
+                if self.seed is not None
+                else random.Random()
+            )
+            self._rngs[key] = rng
+        return rng
 
     def _episode_key(self, env):
         """The agent key, with per-episode state cleared at a reset.
@@ -148,7 +178,7 @@ class ScriptedPolicy(AgentPlugin):
                 return i
         return None
 
-    def _random_move(self, env, mask=None, prefer=()):
+    def _random_move(self, env, mask=None, prefer=(), rng=None):
         """A valid move action, preferring `prefer` names, else uniform
         among valid moves (deterministic priority would march every bot
         into the same wall-hugging loop)."""
@@ -165,7 +195,7 @@ class ScriptedPolicy(AgentPlugin):
             for i in moves
             if self._survivable(env, exits.get(ACTIONS[i][len("move_") :]))
         ]
-        return random.choice(safe or moves)
+        return (rng or self._rng_for(env)).choice(safe or moves)
 
     def _in_room(self, env, room):
         return env._state.get("room_id") == room
@@ -282,7 +312,7 @@ class ScriptedPolicy(AgentPlugin):
                 queue.append((dest, next_path))
         return None
 
-    def _safe_random_move(self, env, mask=None):
+    def _safe_random_move(self, env, mask=None, rng=None):
         """A valid move preferring destinations with no hostiles, then the
         least damaging one.
 
@@ -300,12 +330,13 @@ class ScriptedPolicy(AgentPlugin):
                 continue
             options.append((self._room_incoming(dest), i))
         if not options:
-            return self._random_move(env, mask)
+            return self._random_move(env, mask, rng=rng)
+        rng = rng or self._rng_for(env)
         calm = [i for incoming, i in options if incoming == 0]
         if calm:
-            return random.choice(calm)
+            return rng.choice(calm)
         least = min(incoming for incoming, _ in options)
-        return random.choice([i for incoming, i in options if incoming == least])
+        return rng.choice([i for incoming, i in options if incoming == least])
 
     def _path_attack_cost(self, start, target):
         """Sum hostile attack along the plain shortest path to `target`."""

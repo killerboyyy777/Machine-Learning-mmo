@@ -1855,4 +1855,43 @@ def _metrics_rotation_blocked_middle_keeps_segments():
 _metrics_rotation_blocked_middle_keeps_segments()
 print("METRICS_ROTATION_BLOCKED_MIDDLE_OK")
 
+
+# #2535: truncated step ends the episode for bookkeeping but passes terminal
+# (not done) to the learn hook so the TD bootstrap survives the step cap.
+_trunc_learn_calls = []
+
+
+class _TruncEnv:
+    async def reset(self):
+        await asyncio.sleep(0)
+        return {"obs": 0}
+
+    async def step(self, action):
+        await asyncio.sleep(0)
+        return ({"obs": 1}, 1.0, True, {"truncated": True})
+
+    def valid_action_mask(self):
+        return [1] * 4
+
+
+async def _trunc_hook_run():
+    _r = Registry(os.path.join(tmpdir, "trunclearn"), max_agents=5)
+    _sup = Supervisor(_r)
+    _ok = await _sup.start_agent(
+        "tl1",
+        lambda aid: _TruncEnv(),
+        lambda obs, aid: 0,
+        learn_hook=lambda p, a, r, n, d, m: _trunc_learn_calls.append(d),
+    )
+    assert _ok
+    await asyncio.sleep(0.2)
+    await _sup.stop_all()
+
+
+asyncio.run(_trunc_hook_run())
+assert _trunc_learn_calls and all(
+    d is False for d in _trunc_learn_calls
+), _trunc_learn_calls
+print("TRUNCATED_LEARN_TERMINAL_OK")
+
 print("ALL_CONDUCTOR_OK")

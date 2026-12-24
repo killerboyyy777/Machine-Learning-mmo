@@ -20,7 +20,18 @@ from .retention import RunLock, RunMarker, other_run_active
 from .supervisor import Supervisor
 
 
-def _plugin_policy_factory(name, base_config):
+def _seeded_config(name, config, seed):
+    """Give scripted plugin slots the run seed for per-agent RNG streams."""
+    if seed is None:
+        return dict(config)
+    from ml.plugins import get
+
+    if "seed" not in get(name).config_schema():
+        return dict(config)
+    return {"seed": seed, **config}
+
+
+def _plugin_policy_factory(name, base_config, seed=None):
     """Build a restart-time rebuilder for a plugin slot.
 
     Returns factory(checkpoint_path, hparams) -> (policy_fn, learn_hook,
@@ -40,7 +51,7 @@ def _plugin_policy_factory(name, base_config):
         from ml.plugins import get, instantiate
 
         schema = get(name).config_schema()
-        config = dict(base_config)
+        config = _seeded_config(name, base_config, seed)
         for key, value in (hparams or {}).items():
             if key in schema:
                 config[key] = value
@@ -56,7 +67,7 @@ def _plugin_policy_factory(name, base_config):
     return build
 
 
-def _materialize_slot(slot, url):
+def _materialize_slot(slot, url, seed=None):
     """Turn a slot spec into a runnable slot.
 
     Accepts either a plugin spec (``{"plugin": name, "config": {...},
@@ -77,7 +88,8 @@ def _materialize_slot(slot, url):
     if "plugin" in slot:
         from ml.plugins import instantiate
 
-        plugin = instantiate(slot["plugin"], **slot.get("config", {}))
+        config = _seeded_config(slot["plugin"], slot.get("config", {}), seed)
+        plugin = instantiate(slot["plugin"], **config)
         env_kwargs = {"url": url}
         env_kwargs.update(slot.get("env", {}))
         return {
@@ -88,9 +100,7 @@ def _materialize_slot(slot, url):
             "policy_fn": plugin.make_policy(),
             # Fresh per-agent rebuilds on PBT restart (shared slot
             # instance must never reload: it serves the whole slot).
-            "policy_factory": _plugin_policy_factory(
-                slot["plugin"], slot.get("config", {})
-            ),
+            "policy_factory": _plugin_policy_factory(slot["plugin"], config, seed),
             "learn_hook": plugin.learn,
             # #68: a plugin may supply its own reward function. Attached
             # to the env by the supervisor, so it must not be a bound
@@ -223,7 +233,7 @@ class Conductor:
         raw_slots = list(runners or [])
         if runner is not None:
             raw_slots.append(runner)
-        self._slots = [_materialize_slot(s, url) for s in raw_slots]
+        self._slots = [_materialize_slot(s, url, seed=seed) for s in raw_slots]
         self._cycle = [i for i, s in enumerate(self._slots) for _ in range(s["weight"])]
         self._cursor = 0
         self._agent_slots = {}  # agent_id -> login-wrapped env factory

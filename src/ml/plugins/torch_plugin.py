@@ -260,21 +260,24 @@ class TorchPlugin(AgentPlugin):
     def learn(self, prev_obs, action, reward, next_obs, done, next_mask=None):
         """Store every transition; learn every K shared slot steps."""
         with self._held("learn"):
+            # The supervisor's learn hook carries no step info, so the
+            # wrapped env is where the shaping targets come from.
+            context = self._step_context
+            env, info = context if context else (None, None)
+            truncated = bool(info.get("truncated")) if isinstance(info, dict) else False
+            terminal = bool(done) and not truncated
             transition = {
                 "state": flatten_obs(prev_obs),
                 "action": action,
                 "reward": reward,
                 "next_state": flatten_obs(next_obs),
-                "done": done,
+                "done": terminal,
+                "truncated": truncated,
             }
             # Omit, not None: replay defaults a missing mask to all-valid, but
             # a None value cannot become a tensor in the DQN batch conversion.
             if next_mask is not None:
                 transition["next_mask"] = next_mask
-            # The supervisor's learn hook carries no step info, so the
-            # wrapped env is where the shaping targets come from.
-            context = self._step_context
-            env, info = context if context else (None, None)
             key = id(env)
             if info is not None:
                 shaper = self._shapers.get(key)
