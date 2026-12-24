@@ -2801,9 +2801,11 @@ def _score_backup_ready(path, after=0):
             continue
         if not isinstance(data, dict):
             return False
-        version = data.get("version", SCORES_VERSION)
-        if not durable_state.version_supported(version, (SCORES_VERSION,)):
-            if durable_state.version_newer(version, (SCORES_VERSION,)):
+        if not durable_state.version_supported(
+            data.get("version", SCORES_VERSION), (SCORES_VERSION,)
+        ):
+            # The default above is supported, so an unsupported marker is present.
+            if durable_state.version_newer(data["version"], (SCORES_VERSION,)):
                 return False
             continue
         entries = data.get("scores")
