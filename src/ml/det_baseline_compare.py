@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import sys
 
 _SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,6 +25,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from ml import agent_compare as ac  # noqa: E402
+
 from ml.ml_env import ACTIONS, TextMMOEnv, flatten_obs  # noqa: E402
 from ml.plugins import instantiate  # noqa: E402
 from ml.repro import repro_fingerprint  # noqa: E402
@@ -33,9 +35,8 @@ DEFAULT_ARMS = ("det_baseline", "gather", "dungeon", "hunter", "market")
 
 
 def arm_name(arm, run_id, seed):
-    """Stable, run-scoped character name for one arm and seed."""
-    tag = ac._tag(arm, "detcmp")
-    material = f"{tag}:{run_id}:{seed}"
+    """Stable, cwd-independent character name for one arm and seed."""
+    material = f"det_baseline_compare:{arm}:{run_id}:{seed}"
     return "Det" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:20]
 
 
@@ -48,13 +49,19 @@ def load_arm(spec, checkpoint=None, policy="torch"):
     raise ValueError(f"unknown arm {spec!r} (known: {', '.join(DEFAULT_ARMS)})")
 
 
-async def run_seed(arm, kind, policy_fn, url, seed, steps, reward_mode, run_id):
+async def run_seed(
+    arm, kind, policy_fn, url, seed, steps, reward_mode, run_id, step_delay=0.0
+):
     """One fresh character on one seed, using the same env API as RL evals."""
+    random.seed(seed)
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.manual_seed(seed)
     name = arm_name(arm, run_id, seed)
     env = TextMMOEnv(
         name,
         url=url,
-        step_delay=0,
+        step_delay=step_delay,
         max_steps=steps,
         reward_mode=reward_mode,
     )
@@ -77,8 +84,8 @@ async def run_seed(arm, kind, policy_fn, url, seed, steps, reward_mode, run_id):
         ]
         counts = {}
         for action in actions:
-            name = ACTIONS[action]
-            counts[name] = counts.get(name, 0) + 1
+            action_name = ACTIONS[action]
+            counts[action_name] = counts.get(action_name, 0) + 1
         return {
             "seed": seed,
             "score": round(float(obs["score_raw"]), 6),
@@ -120,7 +127,7 @@ def summarize(arms, seeds, steps):
     return summary
 
 
-async def collect(arms, url, seeds, steps, reward_mode, run_id):
+async def collect(arms, url, seeds, steps, reward_mode, run_id, step_delay=0.0):
     """Run every arm over the same seeds in arm order, seed order."""
     results = {}
     for arm, (kind, policy_fn) in arms.items():
@@ -128,7 +135,15 @@ async def collect(arms, url, seeds, steps, reward_mode, run_id):
         for seed in seeds:
             results[arm].append(
                 await run_seed(
-                    arm, kind, policy_fn, url, seed, steps, reward_mode, run_id
+                    arm,
+                    kind,
+                    policy_fn,
+                    url,
+                    seed,
+                    steps,
+                    reward_mode,
+                    run_id,
+                    step_delay=step_delay,
                 )
             )
     return results
@@ -154,10 +169,20 @@ def main(argv=None):
     parser.add_argument("--policy", default="torch", choices=("torch", "linear"))
     parser.add_argument("--label", default="checkpoint")
     parser.add_argument("--run-id", default="det-baseline")
+    parser.add_argument(
+        "--step-delay",
+        type=float,
+        default=0.0,
+        help="env step delay; 0.15 matches torch_agents.eval.eval_seed",
+    )
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     if args.seeds < 1 or args.steps < 1:
         parser.error("--seeds and --steps must be >= 1")
+    if args.step_delay < 0:
+        parser.error("--step-delay must be >= 0")
+    if args.checkpoint and args.label in DEFAULT_ARMS:
+        parser.error("--label must name a learned arm, not a scripted default")
 
     names = [part.strip() for part in args.arms.split(",") if part.strip()]
     if "det_baseline" not in names:
@@ -173,7 +198,15 @@ def main(argv=None):
 
     seeds = list(range(args.seeds))
     results = asyncio.run(
-        collect(arms, args.url, seeds, args.steps, args.reward_mode, args.run_id)
+        collect(
+            arms,
+            args.url,
+            seeds,
+            args.steps,
+            args.reward_mode,
+            args.run_id,
+            step_delay=args.step_delay,
+        )
     )
     summary = summarize(results, seeds, args.steps)
     report = {

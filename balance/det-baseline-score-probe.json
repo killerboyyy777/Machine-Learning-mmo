@@ -1,0 +1,47 @@
+{
+  "meta": {
+    "arms": [
+      "det_baseline"
+    ],
+    "checkpoint": null,
+    "reward_mode": "score",
+    "run_id": "det700-score",
+    "seeds": [
+      0
+    ],
+    "steps": 120,
+    "url": "ws://127.0.0.1:18765"
+  },
+  "schema": "det_baseline_compare/v1",
+  "seeds": {
+    "det_baseline": [
+      {
+        "action_counts": {
+          "buy": 1,
+          "equip": 1,
+          "gather": 4,
+          "move_east": 2,
+          "move_north": 52,
+          "move_south": 52,
+          "move_west": 4,
+          "sell": 4
+        },
+        "fingerprint": "22d7c951b5b8",
+        "reward": 8.56,
+        "score": 8.56,
+        "seed": 0,
+        "steps": 120
+      }
+    ]
+  },
+  "summary": {
+    "det_baseline": {
+      "completion": 1.0,
+      "distinct_actions": 8,
+      "fingerprint": "320fd01cb511ef35",
+      "mean_reward": 8.56,
+      "mean_score": 8.56,
+      "top_action_share": 0.433333
+    }
+  }
+}

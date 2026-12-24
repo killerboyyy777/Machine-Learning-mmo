@@ -4,16 +4,18 @@ A fixed heuristic over the env's observation and valid-action mask, with no
 training, no RNG and no wall-clock reads. It is a comparison arm and reward
 probe, never a calibration source for the v1.0 balance gate.
 
-Decision boundary: ``select(env)`` reads only ``env._state``,
-``env.valid_action_mask()`` and ``env._step_count``. Every tie-break is by a
-sorted room or direction name or by the fixed ACTIONS order. The only state
-the plugin keeps is a deterministic patrol cursor per character that advances
-when it reaches its target and resets on episode restart. No RNG, wall clock
-or learned weights enter the decision path. The world still supplies
-nondeterminism (server RNG for spawns and loot, tick timing, other players and
-the live market book), so identical observations and cursor state always
-produce identical actions while two live runs on the same seeds are only
-comparable, not byte-identical at the world level.
+Decision boundary: ``select(env)`` reads ``env._state``,
+``env.valid_action_mask()``, ``env._step_count`` and the live world tables
+(``srv.npcs``, ``srv.ROOMS``, ``srv.gather_nodes``), matching the scripted
+baseline plugins. Every tie-break is by a sorted room or direction name or by
+the fixed ACTIONS order. The only state the plugin keeps is a deterministic
+patrol cursor per character that advances when it reaches its target and
+resets on episode restart. No RNG, wall clock or learned weights enter the
+decision path. The world still supplies nondeterminism (server RNG for spawns
+and loot, tick timing, other players and the live market book), so identical
+observations, world state and cursor always produce identical actions.
+Byte-for-byte reproducibility is proved offline on fixed streams; two live
+runs on the same seeds are comparable, not byte identical at the world level.
 """
 
 import sys
@@ -146,7 +148,7 @@ class DetBaselinePlugin(AgentPlugin):
 
     def _patrol_target(self, env, cands):
         """Next calm gather room in a fixed cyclic patrol, without RNG."""
-        key = getattr(env, "name", None) or id(env)
+        key = getattr(env, "name", None) or "unnamed"
         step = int(getattr(env, "_step_count", 0) or 0)
         st = self._patrol.get(key)
         if st is None or step < st["step"] or st["rooms"] != cands:
