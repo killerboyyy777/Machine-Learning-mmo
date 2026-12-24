@@ -660,6 +660,38 @@ async def test_login_throttle():
         drop_entry("ThrottleProbe")
 
 
+async def test_login_lockout_cap():
+    """#2532: a full failure map evicts one peer, not every active lockout."""
+    failures = srv._login_failures
+    saved_cap, saved_burst = srv.MAX_PEER_CONNECTIONS, srv.LOGIN_FAILURE_BURST
+    try:
+        failures.clear()
+        srv.MAX_PEER_CONNECTIONS = 4
+        srv.LOGIN_FAILURE_BURST = 2
+        now = srv.time.monotonic()
+        peer_rows = {
+            "198.51.100.1": [0, now + 10.0],
+            "198.51.100.2": [0, now + 20.0],
+            "198.51.100.3": [0, now + 30.0],
+            "198.51.100.4": [0, now + 40.0],
+        }
+        failures.update(peer_rows)
+        incoming = WriterWS()
+        incoming.remote_address = ("198.51.100.5", 1234)
+        newcomer = srv.Player(ws=incoming, id=92350, name="", logged_in=False)
+        srv._login_failed(newcomer)
+        assert len(failures) == 4, len(failures)
+        assert "198.51.100.5" in failures, list(failures)
+        for peer, row in peer_rows.items():
+            if peer == "198.51.100.1":
+                assert peer not in failures, list(failures)
+            else:
+                assert failures[peer] == row, (peer, failures.get(peer), row)
+    finally:
+        failures.clear()
+        srv.MAX_PEER_CONNECTIONS, srv.LOGIN_FAILURE_BURST = saved_cap, saved_burst
+
+
 async def test_reclaim_waits_for_pending_connection():
     """#2398 follow-up: no reclaim while the token-holding connection is live.
 
@@ -739,5 +771,6 @@ async def test_stale_welcome_keeps_newer_gate():
 asyncio.run(test_delivered_welcome_confirms_token())
 asyncio.run(test_reclaim_waits_for_pending_connection())
 asyncio.run(test_login_throttle())
+asyncio.run(test_login_lockout_cap())
 asyncio.run(test_stale_welcome_keeps_newer_gate())
 asyncio.run(main())

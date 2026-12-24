@@ -44,7 +44,7 @@ def real_do_GET():
 class Stub:
     def __init__(self, path):
         self.path = path
-        self.headers = {}
+        self.headers = {"Host": "localhost:8766"}
         self.client_address = ("127.0.0.1", 12345)
         self.calls = []
         self._raw_headers = b""

@@ -14,6 +14,8 @@ import os
 import sys
 from types import SimpleNamespace
 
+import websockets
+
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
@@ -345,4 +347,79 @@ async def main():
     print("ALL_GM_UNIT_OK")
 
 
+class PeerGMWS(FakeGMWS):
+    def __init__(self, peer):
+        super().__init__()
+        self.remote_address = peer
+
+
+async def test_gm_limits():
+    """#2533: GM listener applies liveness, frame, queue and stream caps."""
+    options = srv._gm_serve_options()
+    assert options["max_size"] == 64 * 1024, options
+    assert options["max_queue"] == 8, options
+    assert options["ping_interval"] == srv.WS_PING_INTERVAL, options
+    assert options["ping_timeout"] == srv.WS_PING_TIMEOUT, options
+    assert options["open_timeout"] == srv.WS_OPEN_TIMEOUT, options
+    src = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "server.py"
+    )
+    with open(src, encoding="utf-8") as fh:
+        gm_serve = (
+            fh.read()
+            .split("gm_server = await websockets.serve(", 1)[1]
+            .split("\n            )", 1)[0]
+        )
+    assert "**_gm_serve_options()" in gm_serve, gm_serve
+
+    async with websockets.serve(
+        srv.handle_gm_connection, "127.0.0.1", 0, **options
+    ) as ws_server:
+        port = ws_server.sockets[0].getsockname()[1]
+        async with websockets.connect(
+            f"ws://127.0.0.1:{port}", ping_interval=None
+        ) as ws:
+            try:
+                await ws.send("x" * (64 * 1024 + 1))
+                await ws.recv()
+            except websockets.ConnectionClosed:
+                pass
+            assert ws.close_code == 1009, ws.close_code
+
+    saved_streams = set(srv.GM_STREAMS)
+    srv.GM_STREAMS.clear()
+    tasks = []
+
+    async def open_gm(peer):
+        ws = PeerGMWS(peer)
+        task = asyncio.create_task(srv.handle_gm_connection(ws))
+        await asyncio.sleep(0)
+        tasks.append((ws, task))
+        return ws
+
+    try:
+        for idx in range(srv.GM_MAX_PEER_STREAMS):
+            ws = await open_gm(("127.0.0.1", 2000 + idx))
+            assert not ws.closed and len(srv.GM_STREAMS) == idx + 1
+        over_peer = await open_gm(("127.0.0.1", 2002))
+        assert over_peer.closed and len(srv.GM_STREAMS) == srv.GM_MAX_PEER_STREAMS
+        other = await open_gm(("127.0.0.2", 2003))
+        assert not other.closed and len(srv.GM_STREAMS) == srv.GM_MAX_PEER_STREAMS + 1
+        for idx in range(srv.GM_MAX_PEER_STREAMS + 1, srv.GM_MAX_STREAMS):
+            ws = await open_gm((f"127.0.{idx + 10}.1", 2000 + idx))
+            assert not ws.closed, idx
+        assert len(srv.GM_STREAMS) == srv.GM_MAX_STREAMS
+        over_total = await open_gm(("127.0.99.1", 2999))
+        assert over_total.closed and len(srv.GM_STREAMS) == srv.GM_MAX_STREAMS
+    finally:
+        for ws, task in tasks:
+            ws.ended = True
+            await ws.inbox.put("")
+            await task
+        srv.GM_STREAMS.clear()
+        srv.GM_STREAMS.update(saved_streams)
+    print("GM_LIMITS_OK")
+
+
 asyncio.run(main())
+asyncio.run(test_gm_limits())
