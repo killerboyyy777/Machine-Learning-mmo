@@ -584,6 +584,7 @@ class Store:
             # this one would replace it and lose its payout.
             if not self._settle(pending):
                 return False
+            pending = self._pending()
         if self._newer_on_disk(recovery.path) is not None:
             # A file this build cannot read is never cleaned away: the clean
             # write would replace newer state (#1973). The payout stays
@@ -597,9 +598,10 @@ class Store:
             return False
         if recovery.write():
             recovery.settle()
-            # Only the recovery that is pending may clear the slot: another
-            # one for the same path settled nothing it owns.
-            if pending is recovery:
+            # Only a slot this recovery owns, or one an older recovery just
+            # emptied, may be cleared; a new pending from settlement stays.
+            slot = self._pending()
+            if slot is None or slot is recovery:
                 self._set_pending(None)
                 if adapter.block_on_pending_failure:
                     self._set_blocked(False)
