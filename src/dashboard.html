@@ -137,14 +137,6 @@
   .tscroll.cap { max-height: 340px; overflow-y: auto; }
   @media (max-width: 1100px) { .grid { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 700px) { .gmform, .cfgform { grid-template-columns: 1fr; } }
-@media (max-width: 700px) {
-  .cfgform h3, .cfgform .cfgsec { grid-column: 1; }
-  .cfgform h3, .cfgform .cfgsec { grid-column: 1; }
-  .grid { grid-template-columns: minmax(0, 1fr); }
-  .trendcell { min-width: 100%; }
-  .stat { min-width: 0; }
-  .stat .v { min-width: 0; }
-}
   /* .panel is the single shared panel component: every card on every tab. */
   .panel { background: var(--panel); border: 1px solid var(--border);
            border-radius: var(--r-md); padding: var(--sp-lg); margin-bottom: var(--sp-lg);
@@ -346,6 +338,12 @@
   /* Dev metrics are opt-in via ?dev=1; hidden otherwise. */
   .dev-only { display: none; }
   body.dev-on .dev-only { display: inline-block; }
+  @media (max-width: 700px) {
+    .gmform, .cfgform, .grid { grid-template-columns: minmax(0, 1fr); }
+    .cfgform h3, .cfgform .cfgsec { grid-column: 1; }
+    .trendcell, .stat { flex: 1 1 100%; min-width: 0; }
+    .stat .v { min-width: 0; }
+  }
 </style>
 </head>
 <body>
