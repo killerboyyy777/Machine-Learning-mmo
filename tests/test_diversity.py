@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.join(ROOT, "ml"))
 
 from diversity import (  # noqa: E402
     action_histogram,
+    diversity_timeline,
     read_summary,
     reuse_ratio,
     shannon_entropy,
@@ -128,6 +129,61 @@ def test_write_read_round_trip():
     print("DIVERSITY_IO_OK")
 
 
+class _CountingRows:
+    def __init__(self, rows):
+        self.rows = rows
+        self.visits = 0
+
+    def __iter__(self):
+        for row in self.rows:
+            self.visits += 1
+            yield row
+
+
+def test_summarize_consumes_generator_once():
+    rows = (
+        rows_from([0, 0, 1, 2, 2, 2], agent="a", episode=1)
+        + ["garbage", {"action": None}]
+        + [{"action": ["unhashable"], "agent_id": "a", "episode": 1}]
+        + rows_from([3, 3, 3], agent="b", episode=2)
+    )
+    yielded = []
+
+    def stream():
+        for row in rows:
+            yielded.append(row)
+            yield row
+
+    expected = summarize(rows, agent_id="a", episode=1)
+    assert summarize(stream(), agent_id="a", episode=1) == expected
+    assert len(yielded) == len(rows)
+
+    generator = stream()
+    assert summarize(generator, agent_id="a", episode=1) == expected
+    assert list(generator) == []
+
+    assert diversity_timeline(stream(), window=4) == diversity_timeline(rows, window=4)
+    print("DIVERSITY_GENERATOR_OK")
+
+
+def test_summary_and_timeline_make_bounded_passes():
+    rows = rows_from([i % 7 for i in range(12005)])
+    counted = _CountingRows(rows)
+    summary = summarize(counted)
+    assert counted.visits == len(rows)
+    assert summary["n_steps"] == len(rows)
+    assert summary["n_actions"] == 7
+    assert summary["top_action_share"] == round(1 / 7, 6)
+
+    counted = _CountingRows(rows)
+    timeline = diversity_timeline(counted, window=100)
+    assert counted.visits == len(rows)
+    assert len(timeline) == 121
+    assert all(window["n_steps"] == 100 for window in timeline[:-1])
+    assert timeline[-1]["n_steps"] == 5
+    print("DIVERSITY_SINGLE_PASS_OK")
+
+
 def main():
     test_histogram_and_share()
     test_reuse_ratio_order_sensitive()
@@ -136,6 +192,8 @@ def main():
     test_timeline_forwards_collapse_threshold_and_filters()
     test_empty_and_edges()
     test_write_read_round_trip()
+    test_summarize_consumes_generator_once()
+    test_summary_and_timeline_make_bounded_passes()
     print("ALL_DIVERSITY_OK")
 
 
