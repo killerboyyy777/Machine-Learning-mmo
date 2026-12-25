@@ -42,48 +42,89 @@
      /api/activity/stream (SSE). -->
 <style>
   :root {
-    --bg: #101418; --panel: #171c22; --panel2: #1e252d; --border: #2a333d;
-    --text: #d7e0e8; --dim: #8b98a5; --accent: #6fc3ff; --good: #7ee787;
-    --warn: #ffb454; --bad: #ff7b72;
+    /* Primitives: one cool-slate neutral ramp, one signal hue, three states.
+       Semantic roles below reference these so both themes swap in one block. */
+    --slate-950: #0e1318; --slate-900: #161c24; --slate-850: #1c242e;
+    --slate-800: #26303c; --slate-700: #334050; --slate-500: #8899aa;
+    --slate-300: #d6e0ea; --slate-100: #f1f4f7; --slate-000: #fcfdfe;
+    --signal-400: #6fc3ff; --signal-700: #0b6bcb;
+    --ok-400: #7ee787; --ok-700: #166534;
+    --warn-400: #ffb454; --warn-700: #854d0e;
+    --bad-400: #ff7b72; --bad-700: #b91c1c;
+    --cmd-move: #79c0ff; --cmd-attack: #ff7b72; --cmd-take: #d2a8ff;
+    --cmd-say: #7ee787; --cmd-trade: #ffb454;
+    /* Semantic roles (dark default). */
+    --bg: var(--slate-950); --panel: var(--slate-900); --panel2: var(--slate-850);
+    --border: var(--slate-800); --text: var(--slate-300); --dim: var(--slate-500);
+    --accent: var(--signal-400); --good: var(--ok-400); --warn: var(--warn-400);
+    --bad: var(--bad-400); --on-accent: #0b1622;
+    --focus: var(--accent); --selection: #274a69;
+    --shadow: 0 1px 2px rgba(6, 10, 14, .35);
     /* v2 design tokens (#205): spacing, type, status, radius. New styles
        use these; legacy vars above stay for the copied components. */
     --sp-xs: 4px; --sp-sm: 8px; --sp-md: 12px; --sp-lg: 16px; --sp-xl: 24px;
-    --fs-xs: 11px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 16px; --fs-xl: 20px;
+    --fs-xs: 13px; --fs-sm: 13px; --fs-md: 14px; --fs-lg: 17px; --fs-xl: 22px;
     --font: ui-monospace, "Cascadia Mono", Consolas, monospace;
     --r-sm: 6px; --r-md: 8px;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --dur-fast: 120ms;
   }
-  /* Light theme: same tokens, flipped values. Toggled from the header,
-     persisted in localStorage. Every component reads vars, so this is
-     the entire theming surface. */
+  /* Light theme: only the semantic layer flips (dark mode is not the light
+     ramp reversed). Toggled from the header, persisted in localStorage. */
   [data-theme="light"] {
-    --bg: #f2f4f7; --panel: #ffffff; --panel2: #e8ecf1; --border: #d3dae2;
-    --text: #1c2733; --dim: #5d6f80; --accent: #0b6bcb; --good: #1a7f37;
-    --warn: #9a6700; --bad: #cf222e;
+    --bg: var(--slate-100); --panel: var(--slate-000); --panel2: var(--slate-100);
+    --border: #cdd7e1; --text: #1c2733; --dim: #4b5d6f;
+    --accent: var(--signal-700); --good: var(--ok-700); --warn: var(--warn-700);
+    --bad: var(--bad-700); --on-accent: #fcfdfe;
+    --cmd-move: #0b6bcb; --cmd-attack: #b91c1c; --cmd-take: #6e3ac9;
+    --cmd-say: #166534; --cmd-trade: #854d0e;
+    --focus: var(--signal-700); --selection: #c6def5;
+    --shadow: 0 1px 2px rgba(28, 39, 51, .08);
   }
+  /* Browser surfaces the defaults never style: selection, caret, scrollbars. */
+  ::selection { background: var(--selection); color: var(--text); }
+  :focus-visible { caret-color: var(--accent); }
+  input, textarea { caret-color: var(--accent); }
+  * { scrollbar-color: var(--border) var(--panel); scrollbar-width: thin; }
+  html { scroll-padding-block-start: var(--sp-lg); }
+  body[data-theme="light"] .cmd-move, body[data-theme="light"] .cmd-attack,
+  body[data-theme="light"] .cmd-take, body[data-theme="light"] .cmd-say,
+  body[data-theme="light"] .cmd-buy, body[data-theme="light"] .cmd-sell,
+  body[data-theme="light"] .cmd-craft, body[data-theme="light"] .cmd-market_post,
+  body[data-theme="light"] .cmd-market_buy, body[data-theme="light"] .cmd-party_invite,
+  body[data-theme="light"] .cmd-party_accept, body[data-theme="light"] .buy,
+  body[data-theme="light"] .sell { color: inherit; font-weight: 600; }
   * { box-sizing: border-box; }
   body { margin: 0; padding: var(--sp-lg); background: var(--bg); color: var(--text);
-         font: var(--fs-md)/1.45 var(--font); }
+         font: var(--fs-md)/1.5 var(--font); }
   h1 { font-size: var(--fs-lg); margin: 0; }
   h2 { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em;
-       color: var(--dim); margin: 0 0 var(--sp-sm); }
+       color: var(--dim); margin: 0 0 var(--sp-md); text-wrap: balance; }
+  h2 + * { margin-top: 0; }
   h3 { margin: 0 0 6px; font-size: var(--fs-md); }
-  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
-           padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
-  header .meta { color: var(--dim); font-size: var(--fs-sm); }
-  header .meta b { color: var(--text); }
+  .skip { position: absolute; left: -9999px; top: var(--sp-sm); z-index: 10;
+          padding: var(--sp-sm) var(--sp-md); background: var(--accent);
+          color: var(--on-accent); border-radius: var(--r-sm); }
+  .skip:focus { left: var(--sp-sm); }
+  body, html { margin: 0; }
+  header { position: sticky; top: 0; z-index: 5;
+           display: flex; align-items: center; gap: var(--sp-lg); flex-wrap: wrap;
+           padding: var(--sp-md) var(--sp-lg); margin: calc(var(--sp-lg) * -1) calc(var(--sp-lg) * -1) var(--sp-lg);
+           background: var(--bg); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: var(--fs-lg); font-weight: 700; letter-spacing: -0.01em; }
+  header .meta { color: var(--dim); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+  header .meta b { color: var(--text); font-weight: 600; }
   #dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good);
-         display: inline-block; margin-right: 6px; }
+         display: inline-block; margin-right: var(--sp-sm); }
   #dot.stale { background: var(--bad); }
-  .tabs { display: flex; gap: 4px; margin-bottom: 12px; flex-wrap: wrap; }
-  .tab { padding: 6px 14px; border: 1px solid var(--border); border-radius: 6px;
-         background: var(--panel); color: var(--dim); cursor: pointer; user-select: none; }
+  .tabs { display: flex; gap: var(--sp-xs); margin-bottom: var(--sp-lg); flex-wrap: wrap; }
+  .tab { padding: var(--sp-sm) var(--sp-md); min-height: 32px;
+         border: 1px solid var(--border); border-radius: var(--r-sm);
+         background: var(--panel); color: var(--dim); cursor: pointer; user-select: none;
+         transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
   .tab:hover { color: var(--text); border-color: var(--accent); }
-  .tab.active { background: var(--accent); color: #0b1622; border-color: var(--accent); font-weight: bold; }
-  /* Light theme: the dark fixed text on accent buttons is unreadable
-     against the dark-blue light accent, so it flips to white. */
-  [data-theme="light"] .tab.active, [data-theme="light"] .gm-preset.on { color: #ffffff; }
-  .tabview { display: none; }
-  .tabview.active { display: block; }
+  .tab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+  .gm-preset.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
   .grid { display: grid; grid-template-columns: 1fr 340px; gap: 12px; }
   /* Containment (owner round 2: charts/tables blew out of their panels):
      grid children default to min-width:auto, so a fixed-width canvas or a
@@ -94,16 +135,27 @@
   .panel { min-width: 0; }
   .tscroll { overflow-x: auto; }
   .tscroll.cap { max-height: 340px; overflow-y: auto; }
-  @media (max-width: 1100px) { .grid { grid-template-columns: 1fr; } }
+  @media (max-width: 1100px) { .grid { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 700px) { .gmform, .cfgform { grid-template-columns: 1fr; } }
+@media (max-width: 700px) {
+  .cfgform h3, .cfgform .cfgsec { grid-column: 1; }
+  .cfgform h3, .cfgform .cfgsec { grid-column: 1; }
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .trendcell { min-width: 100%; }
+  .stat { min-width: 0; }
+  .stat .v { min-width: 0; }
+}
   /* .panel is the single shared panel component: every card on every tab. */
   .panel { background: var(--panel); border: 1px solid var(--border);
-           border-radius: var(--r-md); padding: var(--sp-md); margin-bottom: var(--sp-md); }
-  table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; color: var(--dim); font-weight: normal;
-       font-size: var(--fs-xs); text-transform: uppercase; padding: 4px 6px;
-       border-bottom: 1px solid var(--border); }
-  td { padding: 4px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+           border-radius: var(--r-md); padding: var(--sp-lg); margin-bottom: var(--sp-lg);
+           box-shadow: var(--shadow); }
+  main { display: block; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: left; color: var(--dim); font-weight: 600;
+       font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .04em;
+       padding: var(--sp-sm) var(--sp-md); border-bottom: 1px solid var(--border); }
+  td { padding: var(--sp-sm) var(--sp-md); border-bottom: 1px solid var(--border); white-space: nowrap; }
+  tbody tr:hover td { background: var(--panel2); }
   tr:last-child td { border-bottom: none; }
   .rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 10px; }
   /* Tiles hold still during live runs: tabular numbers + reserved widths
@@ -117,8 +169,9 @@
   .world-map { overflow: auto; background: var(--panel2); border: 1px solid var(--border);
                border-radius: 6px; margin-bottom: 10px; min-height: 180px; }
   .world-map canvas { display: block; }
-  .tag { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 7px; border-radius: 999px;
-         font-size: var(--fs-xs); background: var(--panel); border: 1px solid var(--border); }
+  .tag { display: inline-block; margin: 2px 4px 2px 0; padding: 2px 8px; border-radius: 999px;
+         font-size: var(--fs-xs); background: var(--panel2); border: 1px solid var(--border);
+         font-variant-numeric: tabular-nums; }
   .alive { color: var(--good); } .dead { color: var(--bad); }
   .itemtag { color: var(--warn); }
   .exittag { color: var(--accent); border-style: dashed; }
@@ -149,10 +202,13 @@
   #trackDetail .tmeta { color: var(--dim); margin-bottom: 6px; }
   #trackDetail .tmeta b { color: var(--text); }
   #trackSelect { width: 100%; margin-bottom: 8px; }
-  .cmd-move { color: #79c0ff; } .cmd-attack { color: #ff7b72; } .cmd-take { color: #d2a8ff; }
-  .cmd-say { color: #7ee787; } .cmd-buy, .cmd-sell, .cmd-craft { color: #ffb454; }
-  .cmd-market_post { color: #ffb454; } .cmd-market_buy { color: #79c0ff; }
-  .cmd-party_invite, .cmd-party_accept { color: #d2a8ff; }
+  .cmd-move, .cmd-market_buy { color: var(--cmd-move); }
+  .cmd-attack { color: var(--cmd-attack); }
+  .cmd-take, .cmd-party_invite, .cmd-party_accept { color: var(--cmd-take); }
+  .cmd-say { color: var(--cmd-say); }
+  .cmd-buy, .cmd-sell, .cmd-craft, .cmd-market_post { color: var(--cmd-trade); }
+  .buy { color: var(--cmd-move); font-weight: 700; }
+  .sell { color: var(--cmd-trade); font-weight: 700; }
   .empty { color: var(--dim); font-style: italic; }
   .dim { color: var(--dim); }
   .statrow { display: flex; gap: 24px; flex-wrap: wrap; }
@@ -163,11 +219,17 @@
            border: 1px solid var(--border); border-radius: var(--r-sm); padding: 5px 8px; }
   input, button { font: inherit; background: var(--panel2); color: var(--text);
                   border: 1px solid var(--border); border-radius: var(--r-sm); padding: 5px 8px; }
-  input:focus, select:focus { outline: none; border-color: var(--accent); }
-  :focus-visible, input:focus-visible, select:focus-visible {
+  input:focus, select:focus { border-color: var(--accent); }
+  :focus-visible, input:focus-visible, select:focus-visible,
+  button:focus-visible, .tab:focus-visible {
     outline: 2px solid var(--accent); outline-offset: 2px; }
-  button { cursor: pointer; background: var(--panel); }
+  button { cursor: pointer; background: var(--panel);
+           min-height: 28px; padding: var(--sp-sm) var(--sp-md);
+           transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
   button:hover { border-color: var(--accent); color: var(--accent); }
+  button:active { background: var(--panel2); }
+  button:disabled, input:disabled, select:disabled { opacity: .5; cursor: not-allowed; }
+  input, select { min-height: 28px; }
   .gmform { display: grid; grid-template-columns: 150px 1fr; gap: 8px 12px; align-items: center; }
   .gmform label { color: var(--dim); }
   /* Config editor (#63): a label/input/reset grid. The reset column is always
@@ -198,10 +260,8 @@
   #cfgPresets { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
   .cfgrow-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
   .cfgrow-actions button { padding: 6px 14px; }
-  .gm-pane { display: none; margin-top: 10px; }
-  .gm-pane.active { display: grid; }
   .gm-cost { color: var(--warn); font-size: var(--fs-xs); }
-  .gm-preset.on { background: var(--accent); color: #0b1622; border-color: var(--accent); }
+
   #gmlog { max-height: 320px; overflow-y: auto; background: var(--panel2); border: 1px solid var(--border);
            border-radius: var(--r-sm); padding: 8px; margin-top: 10px; font-size: var(--fs-sm); }
   #gmlog .row { padding: 2px 0; border-bottom: 1px dotted var(--border); }
@@ -211,7 +271,6 @@
   #guildFeed .row:last-child { border-bottom: none; }
   .gmcred { display: flex; gap: 12px; flex-wrap: wrap; color: var(--dim); }
   .gmcred b { color: var(--text); }
-  .buy { color: #79c0ff; font-weight: bold; } .sell { color: #ffb454; font-weight: bold; }
   .buff { display: inline-block; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); margin: 2px 4px 2px 0; font-size: var(--fs-xs); }
   .buff.on { border-color: var(--good); color: var(--good); }
   .dung { background: var(--panel2); border: 1px solid var(--border); border-radius: var(--r-md); padding: 10px; margin-bottom: 10px; }
@@ -219,8 +278,8 @@
   .floor:last-child { border-bottom: none; }
   .floor .fn { width: 90px; color: var(--accent); }
   .floor .st { color: var(--dim); }
-  .legend { font-size: var(--fs-xs); color: var(--dim); font-weight: normal; text-transform: none;
-            letter-spacing: 0; margin-left: 8px; }
+  .legend { font-size: var(--fs-xs); color: var(--dim); font-weight: 400; text-transform: none;
+            letter-spacing: 0; margin-left: var(--sp-sm); }
   /* v2 trend charts (uPlot mounts its canvas here; explicit height, fluid width).
      uPlot's layers (.u-under, canvas, .u-over) are absolutely positioned
      by its own stylesheet -- which we don't ship -- so without the rules
@@ -230,13 +289,21 @@
      Absolute positioning restores the intended 80px overlay; the clip and
      max-width stay as belt-and-braces. */
   /* Always-visible current values (owner round 3: no numberless charts). */
-  .trendval { color: var(--text); font-size: var(--fs-sm); font-weight: bold; }
+  .trendval { color: var(--text); font-size: var(--fs-sm); font-weight: 700; font-variant-numeric: tabular-nums; }
   /* Sortable table headers (owner sort rule): pointer + hint. */
   table[data-sort] th { cursor: pointer; }
   table[data-sort] th:hover { color: var(--accent); }
   .sortctl { font-size: var(--fs-xs); color: var(--dim); font-weight: normal;
              text-transform: none; letter-spacing: 0; margin-left: 8px; }
   .sortctl select { font-size: var(--fs-xs); padding: 2px 5px; margin-left: 4px; }
+  .trendrow { display: flex; gap: var(--sp-md); flex-wrap: wrap; }
+  .tabview { display: none; }
+  .tabview.active { display: block; }
+  .gm-pane { display: none; margin-top: 10px; }
+  .gm-pane.active { display: grid; }
+  [hidden] { display: none !important; }
+  .trendcell { flex: 1; min-width: 200px; }
+  .trendlabel { color: var(--dim); font-size: var(--fs-xs); margin-bottom: var(--sp-xs); }
   .trend { height: 80px; overflow: hidden; }
   .trend .uplot { width: 100%; position: relative; }
   .trend .u-under, .trend .u-over { position: absolute; left: 0; top: 0; }
@@ -268,16 +335,25 @@
               background: linear-gradient(90deg, var(--panel2), var(--border), var(--panel2));
               background-size: 200% 100%; animation: sk-shimmer 1.4s linear infinite; }
   @keyframes sk-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    .skeleton { animation: none; background: var(--panel2); }
+    .tab, button { transition: none; }
+  }
+  @media (prefers-contrast: more) {
+    :root { --border: var(--slate-700); --dim: var(--slate-300); }
+    [data-theme="light"] { --border: #7a8ea2; --dim: #243447; }
+  }
   /* Dev metrics are opt-in via ?dev=1; hidden otherwise. */
   .dev-only { display: none; }
   body.dev-on .dev-only { display: inline-block; }
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to dashboard</a>
 <header>
   <h1>Text MMO - Live Dashboard</h1>
-  <button id="themeToggle" title="Toggle light/dark theme">theme</button>
-  <span class="meta"><span id="dot"></span><span id="status">connecting...</span></span>
+  <button id="themeToggle" type="button" title="Toggle light/dark theme" aria-label="Toggle light or dark theme" aria-pressed="false">theme</button>
+  <span class="meta" role="status" aria-live="polite"><span id="dot" aria-hidden="true"></span><span id="status">connecting...</span></span>
   <span class="meta">uptime <b id="uptime">-</b></span>
   <span class="meta">players online <b id="online">-</b></span>
   <span class="meta">connections <b id="conns">-</b></span>
@@ -303,6 +379,7 @@
   <div class="tab" data-tab="gm" role="tab" tabindex="-1" id="tab-gm" aria-selected="false" aria-controls="view-gm">GM</div>
 </div>
 
+<main id="main">
 <div id="view-overview" class="tabview active" role="tabpanel" aria-labelledby="tab-overview">
   <div class="panel">
     <h2>Health <span id="ovHealth" class="tag">-</span></h2>
@@ -310,10 +387,10 @@
   </div>
   <div class="panel">
     <h2>Trends</h2>
-    <div style="display:flex;gap:12px;flex-wrap:wrap">
-      <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">Players online <b class="trendval" id="ovPlayersVal">-</b></div><div class="trend" id="ovPlayers"></div></div>
-      <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">Top score <b class="trendval" id="ovScoreVal">-</b></div><div class="trend" id="ovScore"></div></div>
-      <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">Market orders <b class="trendval" id="ovVolumeVal">-</b></div><div class="trend" id="ovVolume"></div></div>
+    <div class="trendrow">
+      <div class="trendcell"><div class="trendlabel">Players online <b class="trendval" id="ovPlayersVal">-</b></div><div class="trend" id="ovPlayers"></div></div>
+      <div class="trendcell"><div class="trendlabel">Top score <b class="trendval" id="ovScoreVal">-</b></div><div class="trend" id="ovScore"></div></div>
+      <div class="trendcell"><div class="trendlabel">Market orders <b class="trendval" id="ovVolumeVal">-</b></div><div class="trend" id="ovVolume"></div></div>
     </div>
   </div>
   <div class="panel">
@@ -326,7 +403,7 @@
   <div class="grid">
     <div>
       <div class="panel">
-        <h2>World <span class="legend" style="font-size:11px;color:var(--dim);font-weight:normal">north is up | drag to pan | wheel to zoom | click a room for detail | solid tile = indoor, dashed = outdoor | red wash + W = wild (pack drops on death)</span></h2>
+        <h2>World <span class="legend" style="font-size:var(--fs-xs);color:var(--dim);font-weight:normal">north is up | drag to pan | wheel to zoom | click a room for detail | solid tile = indoor, dashed = outdoor | red wash + W = wild (pack drops on death)</span></h2>
         <div class="world-map"><canvas id="worldMapCanvas" width="1200" height="480" style="width:100%;height:480px;cursor:grab"></canvas></div>
         <div id="roomDrawer" style="display:none"></div>
         <div id="rooms" class="rooms"></div>
@@ -335,9 +412,9 @@
     <div>
       <div class="panel">
         <h2>History</h2>
-        <div style="display:flex;gap:12px;flex-wrap:wrap">
-          <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">Players online <b class="trendval" id="histPlayersVal">-</b></div><div class="trend" id="histPlayers"></div></div>
-          <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">Top score <b class="trendval" id="histScoreVal">-</b></div><div class="trend" id="histScore"></div></div>
+        <div class="trendrow">
+          <div class="trendcell"><div class="trendlabel">Players online <b class="trendval" id="histPlayersVal">-</b></div><div class="trend" id="histPlayers"></div></div>
+          <div class="trendcell"><div class="trendlabel">Top score <b class="trendval" id="histScoreVal">-</b></div><div class="trend" id="histScore"></div></div>
         </div>
       </div>
       <div class="panel">
@@ -457,10 +534,10 @@
       <div class="stat"><div class="v" id="st-med">-</div><div class="l">median (window)</div></div>
       <div class="stat"><div class="v" id="st-vol">-</div><div class="l">fills (window)</div></div>
     </div>
-    <div class="dim" style="font-size:11px;margin:8px 0 4px">Median sale price (line) + fills per bucket (bars) | <span id="st-tip">hover a bucket for its median + fills</span></div>
+    <div class="dim" style="font-size:var(--fs-xs);margin:8px 0 4px">Median sale price (line) + fills per bucket (bars) | <span id="st-tip">hover a bucket for its median + fills</span></div>
     <div class="trend" id="st-chart" style="height:110px"></div>
     <p class="empty" id="st-nochart" style="display:none">No sales in this window yet.</p>
-    <div class="dim" style="font-size:11px;margin:8px 0 4px" id="st-ladderHead"></div>
+    <div class="dim" style="font-size:var(--fs-xs);margin:8px 0 4px" id="st-ladderHead"></div>
     <div id="st-ladder"></div>
     <div class="tscroll"><table data-sort="steamOrders">
       <thead><tr><th>price</th><th>qty</th><th>seller</th><th>posted</th></tr></thead>
@@ -470,7 +547,7 @@
   </div>
   <div class="panel">
     <h2>Price per completed sale</h2>
-    <div style="flex:1;min-width:200px"><div class="dim" style="font-size:11px;margin-bottom:4px">One point per sale, oldest to newest - empty until the first trade <b class="trendval" id="m-priceHistVal">-</b></div><div class="trend" id="m-priceHist"></div></div>
+    <div class="trendcell"><div class="trendlabel">One point per sale, oldest to newest - empty until the first trade <b class="trendval" id="m-priceHistVal">-</b></div><div class="trend" id="m-priceHist"></div></div>
   </div>
   <div class="panel">
     <h2>Buy &amp; sell history <span class="legend"><span class="buy">buyer</span> <span class="sell">seller</span></span></h2>
@@ -507,12 +584,12 @@
 
 <div id="view-arena" class="tabview" role="tabpanel" aria-labelledby="tab-arena">
   <div class="panel">
-    <h2>Live matches <span class="legend" style="font-size:11px;color:var(--dim);font-weight:normal">read-only feed: match rooms are not world rooms, so they never appear on the map</span></h2>
+    <h2>Live matches <span class="legend" style="font-size:var(--fs-xs);color:var(--dim);font-weight:normal">read-only feed: match rooms are not world rooms, so they never appear on the map</span></h2>
     <div id="arenaLive"></div>
     <p class="empty" id="arenaNoLive" style="display:none">No live matches.</p>
   </div>
   <div class="panel">
-    <h2>Ladder <span class="legend" id="arenaLadderLegend" style="font-size:11px;color:var(--dim);font-weight:normal">zero-sum Elo, floor 100, top 20</span></h2>
+    <h2>Ladder <span class="legend" id="arenaLadderLegend" style="font-size:var(--fs-xs);color:var(--dim);font-weight:normal">zero-sum Elo, floor 100, top 20</span></h2>
     <div class="tscroll"><table>
       <thead><tr><th>#</th><th>character</th><th>rating</th><th>peak</th><th>W</th><th>L</th><th>D</th><th>matches</th></tr></thead>
       <tbody id="arenaLadder"></tbody>
@@ -520,7 +597,7 @@
     <p class="empty" id="arenaNoLadder" style="display:none">Nobody is rated yet.</p>
   </div>
   <div class="panel">
-    <h2>Tournaments <span class="legend" id="arenaTournamentLegend" style="font-size:11px;color:var(--dim);font-weight:normal">read-only view of arena_tournaments.json</span></h2>
+    <h2>Tournaments <span class="legend" id="arenaTournamentLegend" style="font-size:var(--fs-xs);color:var(--dim);font-weight:normal">read-only view of arena_tournaments.json</span></h2>
     <div id="arenaSeason"></div>
     <div id="arenaBrackets"></div>
     <p class="empty" id="arenaNoBrackets" style="display:none">No tournaments recorded.</p>
@@ -558,7 +635,7 @@
       <tbody id="agents"></tbody>
     </table></div>
     <p class="empty" id="noAgents" style="display:none">No online players.</p>
-    <p class="dim" style="font-size:11px">Breeding: <code>companion breed &lt;player&gt;</code> offers, <code>breed_accept|breed_decline|breed_cancel &lt;offer id&gt;</code> answers. Only acceptance moves gold. A breed is refused while 16 journal entries are pending.</p>
+    <p class="dim" style="font-size:var(--fs-xs)">Breeding: <code>companion breed &lt;player&gt;</code> offers, <code>breed_accept|breed_decline|breed_cancel &lt;offer id&gt;</code> answers. Only acceptance moves gold. A breed is refused while 16 journal entries are pending.</p>
   </div>
   <div class="panel">
     <h2>Recent agent actions<span class="sortctl">sort<select id="agentActivitySort"><option value="newest">newest first</option><option value="oldest">oldest first</option><option value="player">player A-Z</option><option value="cmd">action A-Z</option></select></span></h2>
@@ -770,13 +847,13 @@
     <h2>Comparison <span class="legend" id="runsCmpNote">tick runs above to compare them</span>
       <span class="sortctl">x-axis<select id="runsCmpAxis"></select></span>
       <span class="sortctl">chart<select id="runsCmpMetric"></select></span></h2>
-    <div style="display:flex;gap:12px;flex-wrap:wrap">
-      <div style="flex:1;min-width:280px">
-        <div class="dim" style="font-size:11px;margin-bottom:4px">latest <b class="trendval" id="runCmpVal">-</b></div>
+    <div class="trendrow">
+      <div class="trendcell">
+        <div class="trendlabel">latest <b class="trendval" id="runCmpVal">-</b></div>
         <div class="trend" id="runCmp" style="height:140px"></div>
         <div class="runlist" id="runCmpLegend"></div>
       </div>
-      <div style="flex:1;min-width:280px">
+      <div class="trendcell">
         <div class="tscroll"><table data-sort="runCmpTable">
           <thead><tr id="runCmpHead"></tr></thead>
           <tbody id="runCmpBody"></tbody>
@@ -794,7 +871,7 @@
       <span>treasury <b id="g-treasury">-</b></span>
       <span id="g-status">ws: disconnected</span>
     </div>
-    <div style="margin-top:10px;margin-bottom:8px;color:var(--dim);font-size:11px;">
+    <div style="margin-top:10px;margin-bottom:8px;color:var(--dim);font-size:var(--fs-xs);">
       GM stream connects to <code>ws://&lt;dashboard-host&gt;:<span id="g-gm-port">-</span></code> (same host as this page).
       Loopback-only: this console works from localhost; remote dashboards are read-only.
     </div>
@@ -917,6 +994,7 @@
     <div id="gmlog"></div>
   </div>
 </div>
+</main>
 
 <script>
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
@@ -1395,8 +1473,8 @@ const charts = {};
 // mode too). Callers pass keys; a raw hex still works as a fallback.
 function themePalette() {
   return (document.documentElement.dataset.theme === "light")
-    ? {blue: "#0b6bcb", purple: "#6e3ac9", amber: "#8a5a00",
-       series: ["#0b6bcb", "#6e3ac9", "#8a5a00", "#0f7a52", "#a03060", "#4a5568"]}
+    ? {blue: "#0b6bcb", purple: "#6e3ac9", amber: "#854d0e",
+       series: ["#0b6bcb", "#6e3ac9", "#854d0e", "#166534", "#a03060", "#4a5568"]}
     : {blue: "#79c0ff", purple: "#d2a8ff", amber: "#ffb454",
        series: ["#79c0ff", "#d2a8ff", "#ffb454", "#7ee787", "#ff9ecb", "#c9d1d9"]};
 }
@@ -1442,7 +1520,7 @@ function trendChart(id, values, colorKey, times) {
   }
   if (!u || u._empty === live) {
     if (u) { try { u.destroy(); } catch (e) {} }
-    const grid = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8b98a5");
+    const grid = cssVar("--border", "#26303c"), font = cssVar("--dim", "#8899aa");
     u = charts[id] = new uPlot({
       width: el.clientWidth || 260,
       height: 80,
@@ -1556,7 +1634,7 @@ function compareChart(id, labels, seriesList, xsList, axisMode) {
     return compareChart(id, labels, seriesList, xsList, axisMode);
   }
   if (!u) {
-    const border = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8b98a5");
+    const border = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8899aa");
     u = charts[id] = new uPlot({
       width: el.clientWidth || 260,
       height: 140,
@@ -1938,7 +2016,7 @@ function renderSteam(market) {
     let u = old;
     if (!u || u._dataKey !== dataKey) {
       if (u) { try { u.destroy(); } catch (e) {} }
-      const grid = cssVar("--border", "#2a333d"), font = cssVar("--dim", "#8b98a5");
+      const grid = cssVar("--border", "#26303c"), font = cssVar("--dim", "#8899aa");
       u = charts["st-chart"] = new uPlot({
         width: el.clientWidth || 260,
         height: H,
@@ -1998,7 +2076,7 @@ function renderSteam(market) {
     (tail.length ? `
     <div class="row"><span class="t">${tail[0][0]}g or more</span>
       <span class="c">x ${tail.reduce((a, [, n]) => a + n, 0)} order(s)</span></div>` : "") +
-    (bshown.length ? `<div class="dim" style="font-size:11px;margin:6px 0 2px">bids</div>` +
+    (bshown.length ? `<div class="dim" style="font-size:var(--fs-xs);margin:6px 0 2px">bids</div>` +
       bshown.map(([p, n]) => `
     <div class="row"><span class="t buy">${p}g</span>
       <span class="c">x ${n} bid${n === 1 ? "" : "s"}</span></div>`).join("") +
@@ -3286,6 +3364,7 @@ async function tick() {
     setSkeleton(false);
     $("dot").classList.add("stale");
     $("status").textContent = "no server connection";
+    $("status").style.color = "";
   }
 }
 
@@ -4063,6 +4142,8 @@ $("gm-boss-str")?.addEventListener("change", updateGMCosts);
 try {
   if (localStorage.getItem("dash2-theme") === "light") {
     document.documentElement.dataset.theme = "light";
+    document.body.dataset.theme = "light";
+    $("themeToggle").setAttribute("aria-pressed", "true");
   }
 } catch (e) { /* private mode: theming stays default */ }
 $("themeToggle").addEventListener("click", () => {
@@ -4070,6 +4151,8 @@ $("themeToggle").addEventListener("click", () => {
   const light = root.dataset.theme !== "light";
   if (light) root.dataset.theme = "light";
   else delete root.dataset.theme;
+  document.body.dataset.theme = light ? "light" : "dark";
+  $("themeToggle").setAttribute("aria-pressed", light ? "true" : "false");
   try { localStorage.setItem("dash2-theme", light ? "light" : "dark"); } catch (e) {}
   // Charts bake themed colors/axes at creation: drop them so they rebuild
   // themed. The map re-reads tokens on every render already, but its
