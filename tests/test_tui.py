@@ -868,6 +868,69 @@ def test_poller_stop_is_bounded():
     print("POLLER_STOP_OK")
 
 
+def test_poller_restart_does_not_revive_blocked_worker():
+    """#2552: stop/restart during a blocked fetch must leave only one worker."""
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    allow_new = threading.Event()
+    active = 0
+    peak = 0
+    count_lock = threading.Lock()
+
+    class _RestartClient:
+        def __init__(self):
+            self.first = True
+            self.calls = 0
+
+        def fetch(self):
+            nonlocal active, peak
+            with count_lock:
+                self.calls += 1
+            if self.first:
+                self.first = False
+                entered_first.set()
+                release_first.wait(10.0)
+                return snapshot_fixture()
+            with count_lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                allow_new.wait(10.0)
+                return snapshot_fixture()
+            finally:
+                with count_lock:
+                    active -= 1
+
+    client = _RestartClient()
+    poller = SnapshotPoller(client, interval=0.01)
+    poller.start()
+    old_thread = poller._thread
+    try:
+        assert entered_first.wait(2.0), "worker never entered fetch"
+        poller.stop()
+        assert old_thread.is_alive(), "old worker should still be blocked in fetch"
+        poller.start()
+        new_thread = poller._thread
+        assert new_thread is not old_thread, "restart did not spawn a new worker"
+        deadline = time.monotonic() + 2.0
+        while client.calls < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.calls >= 2, "new worker never entered fetch"
+        release_first.set()
+        deadline = time.monotonic() + 2.0
+        while old_thread.is_alive() and peak < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        allow_new.set()
+        time.sleep(0.1)
+        assert peak == 1, f"overlapping fetches after restart: peak={peak}"
+        assert not old_thread.is_alive(), "stopped worker kept polling after restart"
+    finally:
+        release_first.set()
+        allow_new.set()
+        poller.stop()
+    print("POLLER_RESTART_OK")
+
+
 def pump_until(app, predicate, timeout=2.0):
     """Drive app ticks until `predicate` holds, draining queued payloads."""
     live = _FakeLive()
@@ -1994,6 +2057,7 @@ def main():
     test_poller_wakes_for_requests()
     test_entry_point_only_blames_rich()
     test_poller_stop_is_bounded()
+    test_poller_restart_does_not_revive_blocked_worker()
     test_engine_never_imports_rich()
     if HAVE_RICH:
         test_panels()

@@ -110,8 +110,10 @@ class SnapshotPoller:
         self.client = client if client is not None else SnapshotClient()
         self.interval = interval
         self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._wake = threading.Event()
+        # Per-worker tokens: a restart must not clear the stop flag of a
+        # worker that is still unwinding from a blocking fetch.
+        self._stop = None
+        self._wake = None
         self._thread = None
         self._snapshot = None
         self._error = ""
@@ -127,19 +129,28 @@ class SnapshotPoller:
 
     def start(self):
         """Begin polling. Safe to call twice; the second call is a no-op."""
-        if self._thread is not None:
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="tui-snapshot", daemon=True
-        )
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None:
+                return
+            stop = threading.Event()
+            wake = threading.Event()
+            self._stop = stop
+            self._wake = wake
+            self._thread = threading.Thread(
+                target=self._run, args=(stop, wake), name="tui-snapshot", daemon=True
+            )
+            self._thread.start()
 
     def stop(self):
         """Stop polling and wait briefly for the thread to finish."""
-        self._stop.set()
-        self._wake.set()
-        thread, self._thread = self._thread, None
+        with self._lock:
+            stop, wake = self._stop, self._wake
+            thread, self._thread = self._thread, None
+            self._stop, self._wake = None, None
+            if stop is not None:
+                stop.set()
+            if wake is not None:
+                wake.set()
         if thread is not None:
             thread.join(timeout=2.0)
 
@@ -163,7 +174,9 @@ class SnapshotPoller:
         """Ask the worker for a snapshot fetch without blocking the caller."""
         with self._lock:
             self._refresh_requested = True
-        self._wake.set()
+            wake = self._wake
+        if wake is not None:
+            wake.set()
 
     def request_extra(self, tab, loader):
         """Queue one tab-endpoint fetch; repeat calls collapse while pending.
@@ -175,8 +188,10 @@ class SnapshotPoller:
             if tab in self._extra_pending:
                 return False
             self._extra_pending.add(tab)
-        self._jobs.put((tab, loader))
-        self._wake.set()
+            self._jobs.put((tab, loader))
+            wake = self._wake
+        if wake is not None:
+            wake.set()
         return True
 
     def _drain_extras(self):
@@ -217,14 +232,14 @@ class SnapshotPoller:
                     payloads[tab] = {"error": error}
             return self._extra_version, payloads, dict(self._extra_errors)
 
-    def _run(self):
-        while not self._stop.is_set():
+    def _run(self, stop, wake):
+        while not stop.is_set():
             # Clear before reading the request flag: a request that lands
             # after this point sets both the flag and the event, so it is
             # either seen right here or cuts the wait below. Clearing after
             # the wait can drop the event of a request that arrived just
             # before it (#1628).
-            self._wake.clear()
+            wake.clear()
             with self._lock:
                 forced = self._refresh_requested
                 self._refresh_requested = False
@@ -238,9 +253,13 @@ class SnapshotPoller:
                     with self._lock:
                         self._error = f"{type(exc).__name__}: {exc}"
                         self._version += 1
+            if stop.is_set():
+                break
             self._drain_extras()
-            self._wake.wait(self.interval)
-            if self._stop.is_set():
+            if stop.is_set():
+                break
+            wake.wait(self.interval)
+            if stop.is_set():
                 break
 
     def snapshot(self):
