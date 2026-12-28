@@ -22,5 +22,5 @@ The dashboard binds `127.0.0.1` by default and its reads have no auth. Setting `
 
 ## See also
 
-- [The dashboard](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Dashboard) explains the bind addresses, the write gates, and the metrics route.
-- [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) lists every environment variable named here.
+- [The dashboard](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Dashboard) explains the write gates.
+- [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) lists the bind addresses, the metrics route, and every environment variable named here.
