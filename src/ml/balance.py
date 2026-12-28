@@ -4236,7 +4236,7 @@ async def _capture_baseline(args):
         print(f"[balance] measurements: {path}")
     meta = dict(measurements["meta"])
     label = args.commit or "unknown"
-    meta["name"] = f"v0.11.0 balance baseline ({label})"
+    meta["name"] = f"v1.0.0 balance baseline ({label})"
     meta["baseline_commit"] = args.commit
     payload = {
         "schema": BASELINE_SCHEMA,
