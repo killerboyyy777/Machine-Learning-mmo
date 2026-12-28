@@ -27,7 +27,7 @@ import threading
 import time
 import traceback
 import unicodedata
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from os.path import abspath, dirname, join
@@ -20941,6 +20941,16 @@ def world_snapshot():
     # panel, the Bank tab and adaptive_score all read the same entry, and
     # each raw lookup re-runs the full default backfill.
     entries = {}
+    npcs_by_room = defaultdict(list)
+    for n in npcs.values():
+        npcs_by_room[n["room"]].append(n)
+    players_by_room = defaultdict(list)
+    for rid, member_ids in room_members.items():
+        players_by_room[rid] = [
+            players[pid]
+            for pid in member_ids
+            if pid in players and players[pid].logged_in
+        ]
 
     def entry_for(name):
         key = name.lower()
@@ -20965,7 +20975,7 @@ def world_snapshot():
                 ],
                 "players": [
                     {"name": p.name, "level": entry_for(p.name)["level"]}
-                    for p in players_in_room(rid)
+                    for p in players_by_room.get(rid, ())
                 ],
                 "npcs": [
                     {
@@ -20974,8 +20984,7 @@ def world_snapshot():
                         "hp": n["hp"],
                         "max_hp": n["max_hp"],
                     }
-                    for n in npcs.values()
-                    if n["room"] == rid
+                    for n in npcs_by_room.get(rid, ())
                 ],
                 "items": [_iname(i) for i in room_items.get(rid, [])],
                 "gold": room_gold.get(rid, 0),
