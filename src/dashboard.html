@@ -3206,6 +3206,12 @@ async function arenaFollowTick(id, gen) {
   try {
     const res = await fetch(`/api/arena/${encodeURIComponent(id)}`);
     if (!current()) return;
+    if (res.status === 400) {
+      arenaFollowStop();
+      $("arenaFollowStatus").textContent = `invalid match id #${id}`;
+      setHTML("arenaFollow", "");
+      return;
+    }
     if (res.status === 404) {
       // A finished match never comes back: stop the loop that outlived it.
       arenaFollowStop();
