@@ -22682,6 +22682,7 @@ def start_dashboard():
                         status = 200
                 except (TypeError, ValueError):
                     body = {"error": "match id must be a number"}
+                    status = 400
                 except (RuntimeError, KeyError):
                     # The game thread may seat or drop a fighter mid-read; a
                     # retry is cheaper than a traceback in the HTTP thread.
