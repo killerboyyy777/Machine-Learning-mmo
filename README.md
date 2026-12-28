@@ -13,17 +13,17 @@ On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions)
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
 
-The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Engine-Overview](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Engine-Overview) teaches the concepts, [Operations](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Operations) covers running and shipping, [Docs-Index](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Docs-Index) maps the documentation structure, and [Glossary](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Glossary) fixes the terms.
+The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Home](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Home) maps the documentation structure, [Game-Systems](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Game-Systems) teaches the concepts, [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) covers running the server, and [Testing](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Testing) covers shipping.
 
 ## Start here
 
 | Mode | Quick start |
 | --- | --- |
-| Run the game server | [Run the server](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Quickstart-Server) |
-| Train agents with the ML stack | [Train an agent](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Quickstart-Training) |
-| Run the conductor or a soak | [Run the conductor](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Quickstart-Conductor) |
-| Watch or drive the dashboard | [Use the dashboard](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Quickstart-Dashboard) |
-| Write or run plugins | [Use plugins](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Quickstart-Plugins) |
+| Run the game server | [Run the server](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Getting-Started) |
+| Train agents with the ML stack | [Train an agent](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/ML-Guide) |
+| Run the conductor or a soak | [Run the conductor](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/ML-Guide) |
+| Watch or drive the dashboard | [Use the dashboard](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Dashboard) |
+| Write or run plugins | [Use plugins](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/ML-Guide) |
 
 The [plugins README](plugins/README.md) is the agent plugin contract, and [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow.
 
@@ -77,7 +77,7 @@ docker run --detach --publish 8765:8765 --publish 8766:8766 \
   ghcr.io/killerboyyy777/machine-learning-mmo:edge
 ```
 
-Version tags also attach a standalone bundle per platform to the [latest release](https://github.com/killerboyyy777/Machine-Learning-mmo/releases/latest). [Operations](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Operations) has the tag rules, the bundle contents and the checksum steps.
+Version tags also attach a standalone bundle per platform to the [latest release](https://github.com/killerboyyy777/Machine-Learning-mmo/releases/latest). [Testing](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Testing) covers the release workflow, the tag checks and the bundle builds.
 
 ## Community
 

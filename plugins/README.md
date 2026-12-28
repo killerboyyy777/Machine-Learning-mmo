@@ -2,7 +2,7 @@
 
 Put a `*.py` file in this folder and the conductor can run it as an agent. There is nothing else to wire. The training entry point scans this directory on startup (`--plugin-dir`). In a source checkout it defaults to here; an installed wheel has no writable copy of this folder, so it defaults to `plugins/` under the data directory (`TEXTMMO_DATA_DIR` or the working directory). It imports every file, and admits the plugins whose manifest is sound.
 
-[Engine overview: Agents](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Engine-Overview#agents) explains where plugins fit, and the [plugin Reference](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Reference-Plugins) documents each export.
+[Agent plugins](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/ML-Guide) explains where plugins fit, and the contract in this file documents each export.
 
 ## The contract
 
