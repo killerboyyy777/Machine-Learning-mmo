@@ -13,7 +13,7 @@ On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions)
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
 
-The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Home](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Home) maps the documentation structure, [Game-Systems](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Game-Systems) teaches the concepts, [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) covers the server settings, and [Testing](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Testing) covers shipping.
+The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Home](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Home) maps the documentation structure, [Game-Systems](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Game-Systems) teaches the concepts, [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) covers the server settings, and [Testing](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Testing) covers shipping. For the 1.0 upgrade, [Upgrade to 1.0](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Upgrade-to-1.0) covers the `version: 1` config envelope, the strict reader, and `--migrate-config`.
 
 ## Start here
 
