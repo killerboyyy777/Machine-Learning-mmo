@@ -1222,7 +1222,7 @@ def _api_version_1487():
     assert "api_version" not in InheritedPlugin1487.__dict__
     assert manifest_problems(InheritedPlugin1487) == []
 
-    for bad in (True, 1.5, "1", 0, -1, PLUGIN_API_VERSION + 1):
+    for bad in (None, True, 1.5, "1", 0, -1, PLUGIN_API_VERSION + 1):
         BadVersion1487 = type(
             "BadVersion1487",
             (AgentPlugin,),
