@@ -501,12 +501,12 @@ class TorchDQNAgent:
         # A transition is sampled many times over its replay lifetime, so the
         # list-to-tensor conversion happens once here instead of on every
         # learn(). Values are unchanged: the same float32 rows come out.
-        if not self.her:
-            for key in ("state", "next_state"):
-                if key in transition:
-                    transition[key] = torch.as_tensor(
-                        transition[key], dtype=torch.float32
-                    )
+        for key in ("state", "next_state"):
+            value = transition.get(key)
+            if value is not None and (
+                not torch.is_tensor(value) or value.dtype != torch.float32
+            ):
+                transition[key] = torch.as_tensor(value, dtype=torch.float32)
         mask = transition.get("next_mask")
         if mask is not None and not torch.is_tensor(mask):
             transition["next_mask"] = torch.as_tensor(mask, dtype=torch.float32)
@@ -625,6 +625,8 @@ class TorchDQNAgent:
         if self.her:
             relabeled = []
             seen = set()
+            started = set()
+            segments = {}
             index = self._episode_index
             for t in batch:
                 if t.get("done") or float(t.get("reward", 0.0)) != 0.0:
@@ -635,36 +637,59 @@ class TorchDQNAgent:
                 if future is None:
                     continue
                 achieved = list(future["next_achieved"])
-                for original in her_segment(self.replay, t, achieved, index=index):
-                    marker = (id(original), tuple(float(v) for v in achieved))
+                goal_key = tuple(float(v) for v in achieved)
+                marker = (id(t), goal_key)
+                if marker in started:
+                    continue
+                started.add(marker)
+                segment_key = (t.get("episode"), goal_key)
+                segment = None
+                cached = segments.get(segment_key)
+                if cached is not None:
+                    offset = next((i for i, row in enumerate(cached) if row is t), None)
+                    # her_segment skips the starting row and same-step rows
+                    # via bisect_right, so a cached suffix is only reusable
+                    # when its next row has a strictly greater step.
+                    if (
+                        offset is not None
+                        and offset + 1 < len(cached)
+                        and cached[offset + 1].get("step", -1) > t.get("step", -1)
+                    ):
+                        segment = cached[offset:]
+                if segment is None:
+                    segment = her_segment(self.replay, t, achieved, index=index)
+                    if segment and segment_key not in segments:
+                        segments[segment_key] = segment
+                for original in segment:
+                    marker = (id(original), goal_key)
                     if marker in seen:
                         continue
                     seen.add(marker)
                     relabeled.append(her_relabel(original, achieved))
             batch = batch + relabeled
 
+        obs_states = torch.stack(
+            [torch.as_tensor(b["state"], dtype=torch.float32) for b in batch]
+        ).to(self.device)
+        next_states = torch.stack(
+            [torch.as_tensor(b["next_state"], dtype=torch.float32) for b in batch]
+        ).to(self.device)
         if self.her:
-            states = torch.tensor(
-                [list(b["state"]) + list(b.get("goal", self.goal)) for b in batch],
+            goals = torch.tensor(
+                [b.get("goal", self.goal) for b in batch],
                 dtype=torch.float32,
                 device=self.device,
             )
+            states = torch.cat((obs_states, goals), dim=1)
+            next_states = torch.cat((next_states, goals), dim=1)
         else:
-            states = torch.stack([b["state"] for b in batch]).to(self.device)
+            states = obs_states
         actions = torch.tensor(
             [b["action"] for b in batch], dtype=torch.int64, device=self.device
         )
         rewards = torch.tensor(
             [b["reward"] for b in batch], dtype=torch.float32, device=self.device
         )
-        if self.her:
-            next_states = torch.tensor(
-                [list(b["next_state"]) + list(b.get("goal", self.goal)) for b in batch],
-                dtype=torch.float32,
-                device=self.device,
-            )
-        else:
-            next_states = torch.stack([b["next_state"] for b in batch]).to(self.device)
         dones = torch.tensor(
             [b["done"] for b in batch], dtype=torch.float32, device=self.device
         )
@@ -839,15 +864,6 @@ class TorchDQNAgent:
         # HER, states already holds exactly these rows.
         rnd_loss = 0.0
         if rnd_weight > 0:
-            obs_states = (
-                torch.tensor(
-                    [b["state"] for b in batch],
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                if self.her
-                else states
-            )
             rnd_loss = self.update_rnd(obs_states)
 
         if self.gradient_sync is None:

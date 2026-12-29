@@ -265,6 +265,262 @@ def test_episode_index_is_her_only():
     print("HER_INDEX_OFF_OK")
 
 
+def test_her_stores_tensors_and_dedups_segments():
+    """Store observation tensors once and cache overlapping HER suffixes."""
+    import dqn_agent as dqn_module
+
+    agent = TorchDQNAgent(
+        her=True,
+        hidden=8,
+        replay_size=8,
+        batch_size=5,
+        rnd_hidden=8,
+        rnd_dim=4,
+        rnd_lambda=0.0,
+    )
+    achieved = [0.0] * GOAL_DIM
+    achieved[0] = 10.0
+    for step in range(5):
+        partial = [0.0] * GOAL_DIM
+        partial[0] = float(step + 1)
+        agent.store(
+            {
+                "state": [float(step)] * OBS_SIZE,
+                "action": 0,
+                "reward": 0.0,
+                "next_state": [float(step + 1)] * OBS_SIZE,
+                "done": False,
+                "goal": list(achieved),
+                "next_achieved": list(achieved if step == 4 else partial),
+                "episode": "e",
+                "step": step,
+            }
+        )
+    assert torch.is_tensor(agent.replay[0]["state"]), type(agent.replay[0]["state"])
+    assert torch.is_tensor(agent.replay[0]["next_state"]), type(
+        agent.replay[0]["next_state"]
+    )
+    assert not agent.replay[0]["state"].requires_grad
+
+    original_sample = dqn_module.sample_her_candidate
+    original_segment = dqn_module.her_segment
+    original_relabel = dqn_module.her_relabel
+    calls = []
+    relabeled = []
+
+    def fixed_sample(candidates, rng=None):
+        return max(candidates, key=lambda t: t["step"]) if candidates else None
+
+    def counted_segment(replay, transition, goal, index=None):
+        calls.append(transition["step"])
+        return original_segment(replay, transition, goal, index=index)
+
+    def counted_relabel(transition, goal):
+        relabeled.append((id(transition), tuple(float(v) for v in goal)))
+        return original_relabel(transition, goal)
+
+    import random
+
+    # Start the sampled batch at step 0 so one cached suffix covers the rest.
+    seed = 0
+    while True:
+        random.seed(seed)
+        if random.sample(range(agent.replay_filled), 5)[0] == 0:
+            break
+        seed += 1
+    random.seed(seed)
+    try:
+        dqn_module.sample_her_candidate = fixed_sample
+        dqn_module.her_segment = counted_segment
+        dqn_module.her_relabel = counted_relabel
+        losses = agent.learn()
+    finally:
+        dqn_module.sample_her_candidate = original_sample
+        dqn_module.her_segment = original_segment
+        dqn_module.her_relabel = original_relabel
+
+    assert all(v is not None for v in losses.values()), losses
+    random.seed(seed)
+    batch = [agent.replay[i] for i in random.sample(range(agent.replay_filled), 5)]
+    seen = set()
+    expected = []
+    for t in batch:
+        candidates = dqn_module.her_candidates(batch, t)
+        if not candidates:
+            continue
+        future = fixed_sample(candidates)
+        goal = list(future["next_achieved"])
+        goal_key = tuple(float(v) for v in goal)
+        for original in original_segment(
+            agent.replay, t, goal, index=agent._episode_index
+        ):
+            marker = (id(original), goal_key)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            expected.append(marker)
+    assert relabeled == expected, (relabeled, expected)
+    assert len(calls) == 1, calls
+    print("HER_TENSOR_SEGMENT_DEDUP_OK")
+
+
+def test_her_repeated_goal_keeps_full_suffix():
+    """A start that already reaches the goal must keep scanning for the next."""
+    import random
+
+    import dqn_agent as dqn_module
+
+    agent = TorchDQNAgent(
+        her=True,
+        hidden=8,
+        replay_size=4,
+        batch_size=3,
+        rnd_hidden=8,
+        rnd_dim=4,
+        rnd_lambda=0.0,
+    )
+    goal = [0.0] * GOAL_DIM
+    goal[0] = 4.0
+    for step, score in enumerate((1.0, 4.0, 4.0)):
+        achieved = [0.0] * GOAL_DIM
+        achieved[0] = score
+        agent.store(
+            {
+                "state": [float(step)] * OBS_SIZE,
+                "action": 0,
+                "reward": 0.0,
+                "next_state": [float(step + 1)] * OBS_SIZE,
+                "done": False,
+                "goal": list(goal),
+                "next_achieved": achieved,
+                "episode": "e",
+                "step": step,
+            }
+        )
+    seed = 0
+    while True:
+        random.seed(seed)
+        if random.sample(range(agent.replay_filled), 3) == [0, 1, 2]:
+            break
+        seed += 1
+    original_sample = dqn_module.sample_her_candidate
+    original_relabel = dqn_module.her_relabel
+    relabeled = []
+
+    def fixed_sample(candidates, rng=None):
+        return max(candidates, key=lambda t: t["step"]) if candidates else None
+
+    def counted_relabel(transition, achieved):
+        relabeled.append((id(transition), tuple(float(v) for v in achieved)))
+        return original_relabel(transition, achieved)
+
+    random.seed(seed)
+    try:
+        dqn_module.sample_her_candidate = fixed_sample
+        dqn_module.her_relabel = counted_relabel
+        losses = agent.learn()
+    finally:
+        dqn_module.sample_her_candidate = original_sample
+        dqn_module.her_relabel = original_relabel
+
+    assert all(v is not None for v in losses.values()), losses
+    seen = set()
+    expected = []
+    goal_key = tuple(float(v) for v in goal)
+    for t in agent.replay[:3]:
+        for original in her_segment(agent.replay, t, goal, index=agent._episode_index):
+            marker = (id(original), goal_key)
+            if marker not in seen:
+                seen.add(marker)
+                expected.append(marker)
+    assert relabeled == expected, (relabeled, expected)
+    assert len(expected) == 3, expected
+    print("HER_REPEATED_GOAL_OK")
+
+
+def test_her_cache_matches_uncached_on_duplicate_steps():
+    """Cached suffixes must respect bisect_right on duplicate steps."""
+    import random
+
+    import dqn_agent as dqn_module
+
+    agent = TorchDQNAgent(
+        her=True,
+        hidden=8,
+        replay_size=4,
+        batch_size=3,
+        rnd_hidden=8,
+        rnd_dim=4,
+        rnd_lambda=0.0,
+    )
+    scores = (1.0, 0.0, 3.0, 3.0)
+    steps = (0, 1, 1, 3)
+    for step, score in zip(steps, scores, strict=True):
+        achieved = [0.0] * GOAL_DIM
+        achieved[0] = score
+        agent.store(
+            {
+                "state": [float(step)] * OBS_SIZE,
+                "action": 0,
+                "reward": 0.0,
+                "next_state": [float(step + 1)] * OBS_SIZE,
+                "done": False,
+                "goal": [1.0] + [0.0] * (GOAL_DIM - 1),
+                "next_achieved": achieved,
+                "episode": "e",
+                "step": step,
+            }
+        )
+    seed = 0
+    while True:
+        random.seed(seed)
+        if random.sample(range(agent.replay_filled), 3) == [0, 1, 3]:
+            break
+        seed += 1
+    original_sample = dqn_module.sample_her_candidate
+    original_relabel = dqn_module.her_relabel
+    relabeled = []
+
+    def fixed_sample(candidates, rng=None):
+        return (
+            max(candidates, key=lambda t: sum(t["next_achieved"]))
+            if candidates
+            else None
+        )
+
+    def counted_relabel(transition, achieved):
+        relabeled.append((id(transition), tuple(float(v) for v in achieved)))
+        return original_relabel(transition, achieved)
+
+    random.seed(seed)
+    try:
+        dqn_module.sample_her_candidate = fixed_sample
+        dqn_module.her_relabel = counted_relabel
+        losses = agent.learn()
+    finally:
+        dqn_module.sample_her_candidate = original_sample
+        dqn_module.her_relabel = original_relabel
+
+    assert all(v is not None for v in losses.values()), losses
+    random.seed(seed)
+    batch = [agent.replay[i] for i in random.sample(range(agent.replay_filled), 3)]
+    seen = set()
+    expected = []
+    for t in batch:
+        candidates = dqn_module.her_candidates(batch, t)
+        if not candidates:
+            continue
+        goal = list(fixed_sample(candidates)["next_achieved"])
+        goal_key = tuple(float(v) for v in goal)
+        for original in her_segment(agent.replay, t, goal, index=agent._episode_index):
+            marker = (id(original), goal_key)
+            if marker not in seen:
+                seen.add(marker)
+                expected.append(marker)
+    assert relabeled == expected, (relabeled, expected)
+    print("HER_DUPLICATE_STEP_CACHE_OK")
+
+
 def main():
     test_sampled_and_relabeled_goals_share_scale()
     test_goal_conditioned_learn_with_both_goal_kinds()
@@ -273,6 +529,9 @@ def main():
     test_no_unreachable_post_relabel_guard()
     test_replay_fill_counter_and_episode_index()
     test_episode_index_is_her_only()
+    test_her_stores_tensors_and_dedups_segments()
+    test_her_repeated_goal_keeps_full_suffix()
+    test_her_cache_matches_uncached_on_duplicate_steps()
     print("ALL_HER_FIXES_OK")
 
 
