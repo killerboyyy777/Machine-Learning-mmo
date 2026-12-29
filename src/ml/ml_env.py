@@ -240,6 +240,9 @@ def harness_auth_token(name, secret=None):
 # them into stable indices for a fixed-size observation vector.
 ITEM_ID_TO_NAME = {k: v["name"] for k, v in srv.WORLD["items"].items()}
 NPC_ID_TO_NAME = {k: v["name"] for k, v in srv.WORLD["npcs"].items()}
+ITEM_NAME_TO_ID = {name: iid for iid, name in ITEM_ID_TO_NAME.items()}
+NPC_NAMES_SET = frozenset(NPC_ID_TO_NAME.values())
+ITEM_NAMES_SET = frozenset(ITEM_ID_TO_NAME.values())
 NPC_LIST = sorted(NPC_ID_TO_NAME.keys())
 # Frozen at import from world.json: dynamic ids (dungeon_shard_{n},
 # registered on demand at floor build) never enter this vocab. They still
@@ -3145,7 +3148,9 @@ class TextMMOEnv:
         try:
             return self._item_ids[key]
         except KeyError:
-            iid = srv.find_item_by_name(srv.ITEM_DEFS, key)
+            iid = ITEM_NAME_TO_ID.get(key)
+            if iid is None:
+                iid = srv.find_item_by_name(srv.ITEM_DEFS, key)
             self._item_ids[key] = iid
             return iid
 
@@ -3159,9 +3164,7 @@ class TextMMOEnv:
 
     def _mask(self):
         if getattr(self, "_mask_cache", None) is None:
-            self._flip_table = getattr(self, "_flip_table", [])
-            self._refresh_holdings()
-            self._refresh_mask_cache()
+            self._build_obs()
         return self._mask_cache
 
     def valid_action_mask(self):
@@ -4008,25 +4011,23 @@ class TextMMOEnv:
         floor_norm = min(s["dungeon_floor"], 20) / 20.0
 
         exits_mask = [1.0 if d in s["exits"] else 0.0 for d in DIRECTIONS]
-        static_names = set(NPC_ID_TO_NAME.values())
-        unknown_npcs = [n for n in s["npc_names"] if n not in static_names]
+        npc_names = set(s["npc_names"])
+        item_names = set(s["item_names"])
+        inv_names = s["inv_names"] or []
+        inv_name_set = set(inv_names)
+        unknown_npcs = [n for n in s["npc_names"] if n not in NPC_NAMES_SET]
         npc_presence = [
-            1.0 if NPC_ID_TO_NAME[nid] in s["npc_names"] else 0.0 for nid in NPC_LIST
+            1.0 if NPC_ID_TO_NAME[nid] in npc_names else 0.0 for nid in NPC_LIST
         ]
         item_presence = [
-            1.0 if ITEM_ID_TO_NAME[i] in s["item_names"] else 0.0 for i in ITEM_LIST
+            1.0 if ITEM_ID_TO_NAME[i] in item_names else 0.0 for i in ITEM_LIST
         ]
 
         inv_presence = [
-            1.0 if ITEM_ID_TO_NAME[i] in (s["inv_names"] or []) else 0.0
-            for i in ITEM_LIST
+            1.0 if ITEM_ID_TO_NAME[i] in inv_name_set else 0.0 for i in ITEM_LIST
         ]
         equipped_flag = 1.0 if s["equipped"] else 0.0
-        inv_unknown = (
-            1.0
-            if any(n not in ITEM_ID_TO_NAME.values() for n in (s["inv_names"] or []))
-            else 0.0
-        )
+        inv_unknown = 1.0 if any(n not in ITEM_NAMES_SET for n in inv_names) else 0.0
 
         ms = s.get("market_state")
         market_norm = min(s["market_orders"], 20) / 20.0
