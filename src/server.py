@@ -8991,7 +8991,11 @@ def stats_view(player):
         "quest_delver_active": (
             bool(entry.get("quest_delver_active", False)) if entry else False
         ),
-        "quest_delver_ready": bool(quest_delver_ready(entry)) if entry else False,
+        "quest_delver_ready": (
+            bool(entry.get("quest_delver_active", False) and quest_delver_ready(entry))
+            if entry
+            else False
+        ),
         "quest_remedy_active": (
             bool(entry.get("quest_remedy_active", False)) if entry else False
         ),

@@ -3865,6 +3865,14 @@ async def main():
     )
     assert lentry.get("dungeon_floors_cleared", 0) == 0
     assert srv.quest_delver_ready(kentry) and not srv.quest_delver_ready(lentry)
+    # stats_view readiness without an active quest leaks into ML observations
+    # and shaping, where _quest_ready already refuses turn-in (#2574).
+    kentry["quest_delver_active"] = False
+    assert srv.quest_delver_ready(kentry)
+    assert not srv._quest_ready(kentry, killer, "delver")
+    assert not srv.stats_view(killer)["quest_delver_ready"]
+    kentry["quest_delver_active"] = True
+    assert srv.stats_view(killer)["quest_delver_ready"]
     for p in list(srv.parties.values()):
         if killer.id in p.member_ids or leecher.id in p.member_ids:
             srv._delete_party(p)
