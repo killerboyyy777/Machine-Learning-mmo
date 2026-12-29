@@ -7,13 +7,13 @@
 
 A small, hackable text MMORPG engine. It needs Python 3.12 or newer; CI covers 3.12 and 3.14. Rooms, NPCs, items, loot, respawns, parties, a player market, instanced dungeons, and 1v1 and 2v2 arena matches all run over WebSocket with plain JSON messages. Because the protocol is just JSON, a human, a bot, and an LLM agent look identical to the server on the game port; GM control is a separate loopback-only surface.
 
-The WebSocket JSON protocol is version 2, and it stays 2 for the 1.x line: a v3 would be a 2.0 change unless a security fix forces one. A client that sends a different `protocol_version` at login is not refused. The welcome event reports the mismatch in `version_mismatch` and the session continues, so older clients keep working.
+The WebSocket JSON protocol is version 2. A client that sends a different `protocol_version` at login is not refused. The welcome event reports the mismatch in `version_mismatch` and the session continues, so older clients keep working.
 
 On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions), linear and DQN agents with curiosity, scripted baselines, a 50-agent conductor, and deterministic evaluation.
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
 
-The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Home](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Home) maps the documentation structure, [Game-Systems](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Game-Systems) teaches the concepts, [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) covers the server settings, and [Testing](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Testing) covers shipping. For the 1.0 upgrade, [Upgrade to 1.0](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Upgrade-to-1.0) covers the `version: 1` config envelope, the strict reader, and `--migrate-config`.
+The full documentation lives in the [wiki](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki). [Home](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Home) maps the documentation structure, [Game-Systems](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Game-Systems) teaches the concepts, [Configuration](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Configuration) covers the server settings, and [Testing](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Testing) covers shipping. [Upgrade to 1.0](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Upgrade-to-1.0) covers the `version: 1` config envelope, the strict reader, and `--migrate-config`; [Upgrade to 2.0](https://github.com/killerboyyy777/Machine-Learning-mmo/wiki/Upgrade-to-2.0) covers the breaking removals in the 2.0 line.
 
 ## Start here
 

@@ -37,7 +37,7 @@ except ImportError:
 
 import server as srv  # noqa: E402
 
-from . import AgentPlugin, register  # noqa: E402
+from . import PLUGIN_API_VERSION, AgentPlugin, register  # noqa: E402
 
 ACTION_INDEX = {name: index for index, name in enumerate(ACTIONS)}
 
@@ -53,6 +53,7 @@ class DetBaselinePlugin(AgentPlugin):
 
     name = "det_baseline"
     agent_type = "scripted"
+    api_version = PLUGIN_API_VERSION
 
     BANK_ROOMS = frozenset(("town_square", "market"))
     HEAL_ROOM = "healing_spring"

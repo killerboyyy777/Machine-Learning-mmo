@@ -571,11 +571,10 @@ _ML_CONFIG_FILE = srv._ML_CONFIG_FILE
 
 
 def _apply_ml_config():
-    """Apply ml_config.json under the same strict 1.0 contract as the server.
+    """Apply ml_config.json under the same strict contract as the server.
 
-    A malformed file, unknown key, misplaced key or out-of-range value raises
-    config_schema.ConfigError; a missing "version" is the v0 shape and stays
-    readable.
+    A malformed file, missing or unsupported "version", unknown key, misplaced
+    key or out-of-range value raises config_schema.ConfigError.
     """
     if not os.path.isfile(_ML_CONFIG_FILE):
         return

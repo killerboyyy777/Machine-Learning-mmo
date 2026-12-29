@@ -23,7 +23,7 @@ class ArenaMode(BaseMode):
     """Staged PvP bouts with isolated scoring."""
 
     name = "arena"
-    version = 1
+    version = 2
 
     @classmethod
     def config_schema(cls):

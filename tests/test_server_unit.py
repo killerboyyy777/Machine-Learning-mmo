@@ -371,7 +371,7 @@ def config_editor_check(folder):
     # turning every save into an HTTP 500 (#1390).
     path = os.path.join(folder, "trimmed.json")
     with open(path, "w") as fh:
-        fh.write("{}")
+        fh.write('{"version": 1}')
     ok, note, changed = config_write.write_edits(
         path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
     )
@@ -385,27 +385,29 @@ def config_editor_check(folder):
     assert ok and note == "no changes" and changed == [], (ok, note, changed)
     assert read_bytes(path) == digest
 
-    # An empty file is read as {} and must accept the first section too.
+    # A versioned file with no sections must accept the first section too.
     path = os.path.join(folder, "empty.json")
-    with open(path, "w"):
-        pass
+    write_text(path, '{\n  "version": 1\n}\n')
     ok, note, changed = config_write.write_edits(
         path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
     )
     assert ok and changed == ["limits.MAX_PLAYERS_PER_ROOM"], (ok, note, changed)
-    assert json.loads(read_text(path)) == {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
+    assert json.loads(read_text(path)) == {
+        "version": 1,
+        "limits": {"MAX_PLAYERS_PER_ROOM": 5},
+    }
 
     # A multi-line root keeps its shape: the new section goes in before the
     # closing brace, and the entry above it gains the separating comma.
     path = os.path.join(folder, "trimmed-pretty.json")
     with open(path, "w", newline="") as fh:
-        fh.write('{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n')
+        fh.write('{\n  "version": 1,\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n')
     ok, note, changed = config_write.write_edits(
         path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 5}}
     )
     assert ok and changed == ["limits.MAX_PLAYERS_PER_ROOM"], (ok, note, changed)
     assert read_text(path) == (
-        '{\n  "economy": {\n    "TAX_RATE": 0.1\n  },\n'
+        '{\n  "version": 1,\n  "economy": {\n    "TAX_RATE": 0.1\n  },\n'
         '  "limits": {\n    "MAX_PLAYERS_PER_ROOM": 5\n  }\n}\n'
     ), read_text(path)
 
@@ -415,7 +417,7 @@ def config_editor_check(folder):
     path = os.path.join(folder, "shared-line.json")
     write_text(
         path,
-        '{\n  "scoring": {\n'
+        '{\n  "version": 1,\n  "scoring": {\n'
         '    "ACTION_WINDOW": 25, "MIN_VARIETY": 0.1,\n'
         '    "DIFFICULTY_K": 1.0\n  }\n}\n',
     )
@@ -429,7 +431,7 @@ def config_editor_check(folder):
     # A blank line is not an entry: the new key goes before it and no comma
     # is appended to it.
     path = os.path.join(folder, "blank-section.json")
-    write_text(path, '{\n  "limits": {\n\n  }\n}\n')
+    write_text(path, '{\n  "version": 1,\n  "limits": {\n\n  }\n}\n')
     ok, note, changed = config_write.write_edits(
         path, "server", {"limits": {"MAX_PLAYERS_PER_ROOM": 15}}
     )
@@ -440,7 +442,8 @@ def config_editor_check(folder):
     path = os.path.join(folder, "blank-tail.json")
     write_text(
         path,
-        '{\n  "scoring": {\n    "ACTION_WINDOW": 25,\n    "MIN_VARIETY": 0.1\n\n  }\n}\n',
+        '{\n  "version": 1,\n  "scoring": {\n    "ACTION_WINDOW": 25,\n'
+        '    "MIN_VARIETY": 0.1\n\n  }\n}\n',
     )
     ok, note, changed = config_write.write_edits(
         path, "server", {"scoring": {"MIN_VARIETY": None}}
@@ -452,7 +455,8 @@ def config_editor_check(folder):
     path = os.path.join(folder, "huge-int.json")
     write_text(
         path,
-        '{\n  "scoring": {\n    "ACTION_WINDOW": %d\n  }\n}\n' % (10**400),
+        '{\n  "version": 1,\n  "scoring": {\n    "ACTION_WINDOW": %d\n  }\n}\n'
+        % (10**400),
     )
     ok, note, changed = config_write.write_edits(
         path, "server", {"scoring": {"ACTION_WINDOW": 25}}
@@ -897,7 +901,7 @@ def config_editor_check(folder):
     path = os.path.join(folder, "empty_section.json")
     with open(path, "w", newline="") as fh:
         fh.write(
-            '{\n  "economy": {\n  },\n  "commissions": {\n'
+            '{\n  "version": 1,\n  "economy": {\n  },\n  "commissions": {\n'
             '    "COMMISSION_TTL_SECONDS": 3600\n  }\n}\n'
         )
     real_srv = srv.CONFIG_FILE
@@ -914,7 +918,7 @@ def config_editor_check(folder):
     # --- a section with 1 entry can receive a second key ------------------
     path = os.path.join(folder, "single_entry_section.json")
     with open(path, "w", newline="") as fh:
-        fh.write('{\n  "leveling": {\n    "XP_BASE": 100\n  }\n}\n')
+        fh.write('{\n  "version": 1,\n  "leveling": {\n    "XP_BASE": 100\n  }\n}\n')
     real_srv = srv.CONFIG_FILE
     try:
         srv.CONFIG_FILE = path
@@ -5995,7 +5999,10 @@ async def main():
     )
     real_cfg, real_val = srv.CONFIG_FILE, srv.AUTH_TOKEN_REQUIRED
     try:
-        write_text(cfg_path, _json.dumps({"economy": {"AUTH_TOKEN_REQUIRED": "false"}}))
+        write_text(
+            cfg_path,
+            _json.dumps({"version": 1, "economy": {"AUTH_TOKEN_REQUIRED": "false"}}),
+        )
         srv.CONFIG_FILE = cfg_path
         try:
             srv._apply_config()
@@ -6003,7 +6010,10 @@ async def main():
             assert "AUTH_TOKEN_REQUIRED" in str(exc), exc
         else:
             raise AssertionError("legacy token alias accepted from the file")
-        write_text(cfg_path, _json.dumps({"flags": {"AUTH_TOKEN_REQUIRED": "yes"}}))
+        write_text(
+            cfg_path,
+            _json.dumps({"version": 1, "flags": {"AUTH_TOKEN_REQUIRED": "yes"}}),
+        )
         try:
             srv._apply_config()
         except srv.config_schema.ConfigError as exc:
@@ -6024,7 +6034,10 @@ async def main():
     )
     real_cfg3 = srv.CONFIG_FILE
     try:
-        write_text(cfg_path2, _json.dumps({"scoring": {"DUNGEON_MAX_FLOORs": 60}}))
+        write_text(
+            cfg_path2,
+            _json.dumps({"version": 1, "scoring": {"DUNGEON_MAX_FLOORs": 60}}),
+        )
         srv.CONFIG_FILE = cfg_path2
         try:
             srv._apply_config()
@@ -6051,7 +6064,12 @@ async def main():
     try:
         write_text(
             cfg_path3,
-            _json.dumps({"quests": {"QUEST_DELVER_FLOORS": 5, "QUEST_DELVER_XP": 99}}),
+            _json.dumps(
+                {
+                    "version": 1,
+                    "quests": {"QUEST_DELVER_FLOORS": 5, "QUEST_DELVER_XP": 99},
+                }
+            ),
         )
         srv.CONFIG_FILE = cfg_path3
         srv._apply_config()

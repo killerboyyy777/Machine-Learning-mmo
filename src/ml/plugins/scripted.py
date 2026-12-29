@@ -45,7 +45,7 @@ except ImportError:
 
 import server as srv  # noqa: E402
 
-from . import AgentPlugin, register  # noqa: E402
+from . import PLUGIN_API_VERSION, AgentPlugin, register  # noqa: E402
 
 
 def _keep_value(value):
@@ -64,6 +64,7 @@ class ScriptedPolicy(AgentPlugin):
 
     name = "base"
     agent_type = "scripted"
+    api_version = PLUGIN_API_VERSION
     # Ordered fallback when nothing role-specific fires.
     WANDER = ("rest", "look")
     # Circuit breaker (#357): this many consecutive picks of the SAME action
@@ -539,6 +540,7 @@ class GatherPlugin(ScriptedPolicy):
     the merchant, gear up when barehanded."""
 
     name = "gather"
+    api_version = PLUGIN_API_VERSION
 
     CRAFT_MATS: ClassVar = {
         "Iron Ore",
@@ -581,6 +583,7 @@ class DungeonPlugin(ScriptedPolicy):
     work the delver quest when the giver is present."""
 
     name = "dungeon"
+    api_version = PLUGIN_API_VERSION
 
     def plan(self, env, mask):
         s = env._state
@@ -634,6 +637,7 @@ class HunterPlugin(ScriptedPolicy):
     income paths a dedicated driver instead of leaving them unvisited."""
 
     name = "hunter"
+    api_version = PLUGIN_API_VERSION
 
     def _wild_room(self, env):
         best = None
@@ -694,6 +698,7 @@ class MarketPlugin(ScriptedPolicy):
     merchant-sell the rest."""
 
     name = "market"
+    api_version = PLUGIN_API_VERSION
 
     def plan(self, env, mask):
         s = env._state
@@ -733,6 +738,7 @@ class CommissionerPlugin(ScriptedPolicy):
     every future commission change."""
 
     name = "commissioner"
+    api_version = PLUGIN_API_VERSION
 
     def plan(self, env, mask):
         s = env._state
@@ -780,6 +786,7 @@ class GuildFounderPlugin(ScriptedPolicy):
     """
 
     name = "guild"
+    api_version = PLUGIN_API_VERSION
     HALL = "guild_hall"
     FOUND_GOLD = 120
     IDLE_STEPS = 600
@@ -891,6 +898,7 @@ class QuesterPlugin(ScriptedPolicy):
     One priority chain drives the full accept -> work -> turn-in loop."""
 
     name = "quester"
+    api_version = PLUGIN_API_VERSION
 
     def plan(self, env, mask):
         s = env._state
@@ -941,6 +949,7 @@ class CrafterPlugin(ScriptedPolicy):
     oils, tonics, charm, blades) under load."""
 
     name = "crafter"
+    api_version = PLUGIN_API_VERSION
 
     CRAFT_NAMES = (
         "craft_arrows",
@@ -994,6 +1003,7 @@ class PartyLeaderPlugin(ScriptedPolicy):
     lone leader keeps cycling until a partner accepts."""
 
     name = "party_leader"
+    api_version = PLUGIN_API_VERSION
 
     def plan(self, env, mask):
         s = env._state
@@ -1041,6 +1051,7 @@ class ArenaPlugin(ScriptedPolicy):
     """
 
     name = "arena"
+    api_version = PLUGIN_API_VERSION
     HEALTHY_HP_FRAC = 0.8
     # A queue entry that never pairs (pruned session, server restart, an
     # enter the server refused) would otherwise hold "queued" for the whole

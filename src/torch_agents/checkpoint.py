@@ -23,10 +23,6 @@ import time
 # loader refuses the other format and the next save overwrites it (#2013).
 WEIGHTS_NAME = "ml_torch_weights.pt"
 BEST_NAME = "ml_torch_best.pt"
-# The pre-split names the torch agent shared with the linear trainers. Read
-# once when the new file is absent; every save targets the new name.
-LEGACY_WEIGHTS_NAME = "ml_weights.json"
-LEGACY_BEST_NAME = "ml_best.json"
 
 # The largest step counter a float holds exactly. Epsilon decay and the RND
 # decay horizon divide the counter as a float, so a larger value is no longer
@@ -92,41 +88,9 @@ def sidecar_path(weights):
     return str(weights) + SIDECAR_SUFFIX
 
 
-def _legacy_weights_path(weights):
-    """The pre-rename .json file that still holds a .pt checkpoint's state."""
-    stem, ext = os.path.splitext(str(weights))
-    if ext != ".pt":
-        return None
-    legacy = stem + ".json"
-    return legacy if os.path.exists(legacy) else None
-
-
 def weights_present(weights):
-    """True when a checkpoint exists under its current or legacy name."""
-    if not weights:
-        return False
-    return os.path.exists(weights) or _legacy_weights_path(weights) is not None
-
-
-def resolve_read_path(path):
-    """The file to read for a checkpoint name, including the pre-split name.
-
-    Before the torch agent got its own checkpoint names it wrote the linear
-    trainers' ml_weights.json / ml_best.json. When the new file is absent,
-    read the old one as a fallback; a load never writes it back (#2013).
-    Paths with any other name are returned unchanged.
-    """
-    if not path or weights_present(path):
-        return path
-    name = os.path.basename(str(path))
-    legacy_name = {
-        WEIGHTS_NAME: LEGACY_WEIGHTS_NAME,
-        BEST_NAME: LEGACY_BEST_NAME,
-    }.get(name)
-    if legacy_name is None:
-        return path
-    legacy = os.path.join(os.path.dirname(str(path)), legacy_name)
-    return legacy if os.path.exists(legacy) else path
+    """True when a checkpoint exists at its own path."""
+    return bool(weights) and os.path.exists(weights)
 
 
 def resolve_device(override=None, config=None):
@@ -723,12 +687,9 @@ def load(agent, path=None):
     """
     if path is None:
         path = default_weights_path()
-    path = resolve_read_path(path)
     if not weights_present(path):
         print(f"No weights file at {path}, starting fresh.")
         return False
-    if not os.path.exists(path):
-        path = _legacy_weights_path(path)
     import torch
     from ml_env import N_ACTIONS, OBS_SIZE
     from versioning import epsilon_schedule_notes, version_notes
@@ -810,11 +771,8 @@ def read_best_score(path, agent=None):
     With an agent, a best file that refuses this policy shape is ignored:
     a leftover from another run must not pin the peak forever.
     """
-    path = resolve_read_path(path)
     if not weights_present(path):
         return float("-inf")
-    if not os.path.exists(path):
-        path = _legacy_weights_path(path)
     import torch
 
     try:
@@ -841,8 +799,6 @@ def resume(agent, weights, best_weights=None):
     fresh primary is never masked by an older peak. Its recorded peak still
     counts when the primary loads: the primary may predate the best save.
     """
-    weights = resolve_read_path(weights)
-    best_weights = resolve_read_path(best_weights)
     if load(agent, weights):
         agent.best_score = max(agent.best_score, read_best_score(best_weights, agent))
         return True, False
@@ -865,20 +821,8 @@ def read_farm_state(weights, model_steps, window):
     checkpoint.
     """
     try:
-        paths = [sidecar_path(weights)]
-        legacy = _legacy_weights_path(weights)
-        if legacy is not None:
-            paths.append(sidecar_path(legacy))
-        state = None
-        for path in paths:
-            try:
-                with open(path) as f:
-                    state = json.load(f)
-                break
-            except OSError:
-                continue
-        if state is None:
-            return None
+        with open(sidecar_path(weights)) as f:
+            state = json.load(f)
         if not isinstance(state, dict):
             raise TypeError("sidecar root must be an object")
         saved = int(state.get("steps", 0))
@@ -894,8 +838,15 @@ def read_farm_state(weights, model_steps, window):
         # A zero window is zero tolerance (an exact match), not one step.
         if 0 <= saved - int(model_steps) <= max(0, int(window)):
             return saved, int(state.get("last_save_step", -1))
-    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
-        pass
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+    ):
+        return None
     return None
 
 

@@ -1715,6 +1715,7 @@ def _checkpoint_count_regression():
 
     class SavingPlugin(AgentPlugin):
         name = "ckpt-count"
+        api_version = 2
         agent_type = "scripted"
 
         def __init__(self, writes):

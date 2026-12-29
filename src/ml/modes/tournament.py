@@ -83,28 +83,10 @@ def new_state():
     }
 
 
-def _migrate(data):
-    """Fill a saved state forward to the current version.
-
-    Version 1 kept the league fields at the top level; version 2 nests the
-    same rows under "league" so the league book has one schema. Missing keys
-    and older records are kept where they can be trusted. The ladder file and
-    every other save format stay untouched.
-    """
+def _normalize_state(data):
+    """Bound and normalize a version 2 state without filling v1 records."""
     state = new_state()
-    record = data.get("league")
-    if not isinstance(record, dict):
-        record = {
-            field: data.get(field)
-            for field in (
-                "season",
-                "season_matches",
-                "ratings",
-                "past_seasons",
-                "clamps",
-            )
-        }
-    state["league"] = LeagueBook(record).snapshot()
+    state["league"] = LeagueBook(data["league"]).snapshot()
     for field, cap in _CAPS.items():
         value = data.get(field)
         if isinstance(value, list):
@@ -146,8 +128,8 @@ def _future_version(data):
 def _bad_version(data):
     """True when a record carries a version that is not a usable integer.
 
-    A missing version is a legacy v1 record. A present non-integer one is
-    corruption: it must neither be loaded nor rotated over the backup (#2220).
+    A present non-integer one is corruption: it must neither be loaded nor
+    rotated over the backup (#2220).
     """
     if not isinstance(data, dict) or "version" not in data:
         return False
@@ -158,14 +140,9 @@ def _bad_version(data):
 def _torn_league(data):
     """True when a version 2 record carries no usable league object.
 
-    Version 1 kept the league fields at the top level, so only a record that
-    claims version 2 or later is expected to nest one (#2021). A v2 record
-    without it would migrate to a fresh season and rotate the good backup
-    away on the next save.
+    A v2 record without a league would start a fresh season and rotate the
+    good backup away on the next save (#2021).
     """
-    version = data.get("version", 1)
-    if isinstance(version, bool) or not isinstance(version, int) or version < 2:
-        return False
     league = data.get("league")
     # save_state never writes an empty league, so {} is corruption, not a
     # fresh season, and accepting it rotates the good backup away (#2172).
@@ -173,26 +150,25 @@ def _torn_league(data):
 
 
 def _usable_backup(path):
-    """The .1 copy when it is a record this build can migrate, else None.
+    """The .1 copy when it is a v2 record this build can read, else None.
 
-    A backup from a newer build is refused like a newer primary: adopting it
-    would migrate a half-understood record, and the next save would write
-    this build's version over it (#2153).
+    A backup from another version is refused like a primary of that version:
+    adopting it would write this build's version over it (#2153).
     """
     backup, _ = _read_state_file(path + ".1")
     if not isinstance(backup, dict):
         return None
-    version = backup.get("version", 1)
+    version = backup.get("version")
     if isinstance(version, bool) or not isinstance(version, int):
         print(
             f"Warning: tournament state {path}.1 version {version!r} is not an "
             "integer; ignoring it"
         )
         return None
-    if version > STATE_VERSION:
+    if version != STATE_VERSION:
         print(
-            f"Warning: tournament state {path}.1 version {version} is newer; "
-            "ignoring it"
+            f"Warning: tournament state {path}.1 version {version} is not "
+            f"v{STATE_VERSION}; ignoring it"
         )
         return None
     if _torn_league(backup):
@@ -236,28 +212,31 @@ def load_state(path=None):
             data = None
     if not isinstance(data, dict):
         return new_state()
-    if "version" in data:
-        version = data["version"]
-        if _bad_version(data):
-            print(
-                f"Warning: tournament state {path} version {version!r} is not an "
-                "integer"
-            )
-            backup = _usable_backup(path)
-            if backup is not None:
-                print(f"Warning: tournament state {path} recovered from {path}.1")
-                data = backup
-            else:
-                return new_state()
-        elif version > STATE_VERSION:
-            print(
-                f"Warning: tournament state {path} version {version} is newer; "
-                "starting fresh"
-            )
+    version = data.get("version")
+    if (
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version > STATE_VERSION
+    ):
+        print(
+            f"Warning: tournament state {path} version {version} is newer; "
+            "starting fresh"
+        )
+        return new_state()
+    if _bad_version(data) or version != STATE_VERSION:
+        print(
+            f"Warning: tournament state {path} version {version!r} is not "
+            f"v{STATE_VERSION}; starting fresh"
+        )
+        backup = _usable_backup(path)
+        if backup is not None:
+            print(f"Warning: tournament state {path} recovered from {path}.1")
+            data = backup
+        else:
             return new_state()
     if _torn_league(data):
-        # _migrate would hand the torn record to LeagueBook, which starts a
-        # fresh season and loses every standing (#2021).
+        # LeagueBook would start a fresh season and lose every standing
+        # (#2021).
         print(f"Warning: tournament state {path} league has the wrong type")
         backup = _usable_backup(path)
         if backup is not None:
@@ -265,7 +244,7 @@ def load_state(path=None):
             data = backup
         else:
             return new_state()
-    return _migrate(data)
+    return _normalize_state(data)
 
 
 def save_state(state, path=None):

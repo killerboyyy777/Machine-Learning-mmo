@@ -414,8 +414,10 @@ async def main():
             assert (
                 open(tour_path, "rb").read() == legacy_before
             ), "the server view rewrote a version 1 file"
-            assert legacy_view["season"] == 2, legacy_view
-            assert legacy_view["standings"][0]["name"] == "LegacyA", legacy_view
+            assert legacy_view["version"] == 2, legacy_view
+            assert all(
+                row["name"] != "LegacyA" for row in legacy_view["standings"]
+            ), legacy_view
             assert (
                 srv.tournament_snapshot(os.path.join(tmp, "absent.json"))[
                     "bracket_count"

@@ -186,23 +186,22 @@ def test_unversioned_is_format_one():
     print("UNVERSIONED_FORMAT_ONE_OK")
 
 
-def test_legacy_json_resume(tmp):
-    """#1649: a pre-rename .json checkpoint still resumes a .pt default."""
+def test_legacy_json_not_read(tmp):
+    """#2364: a pre-rename .json checkpoint is no longer resumed."""
     weights = os.path.join(tmp, "ml_farm_weights.pt")
     legacy = os.path.join(tmp, "ml_farm_weights.json")
     assert not checkpoint.weights_present(weights)
     with open(legacy, "w", encoding="utf-8") as handle:
         handle.write("{}")
-    assert checkpoint.weights_present(weights)
-    # The sidecar written beside the legacy run is read through the .pt name.
+    assert not checkpoint.weights_present(weights)
     checkpoint.write_farm_state(legacy, 104)
-    assert checkpoint.read_farm_state(weights, 100, 4) == (104, 104)
-    # Once the .pt file exists it wins, and so does its own sidecar.
+    assert checkpoint.read_farm_state(weights, 100, 4) is None
+    # Once the .pt file exists, its own sidecar is read.
     with open(weights, "w", encoding="utf-8") as handle:
         handle.write("{}")
     checkpoint.write_farm_state(weights, 108)
     assert checkpoint.read_farm_state(weights, 104, 4) == (108, 108)
-    print("LEGACY_JSON_RESUME_OK")
+    print("LEGACY_JSON_REFUSED_OK")
 
 
 try:
@@ -479,11 +478,11 @@ if HAVE_TORCH:
         print("WEIGHTS_PAIR_OK")
 
     def test_torch_checkpoint_names_do_not_collide(tmp):
-        # #2013: the torch agent and the linear trainers must not share
-        # ml_weights.json / ml_best.json.
-        assert checkpoint.WEIGHTS_NAME != checkpoint.LEGACY_WEIGHTS_NAME
-        assert checkpoint.BEST_NAME != checkpoint.LEGACY_BEST_NAME
-        legacy = os.path.join(tmp, checkpoint.LEGACY_WEIGHTS_NAME)
+        # #2013/#2364: the torch agent and the linear trainers do not share
+        # ml_weights.json / ml_best.json, and the pre-split names are refused.
+        assert checkpoint.WEIGHTS_NAME != "ml_weights.json"
+        assert checkpoint.BEST_NAME != "ml_best.json"
+        legacy = os.path.join(tmp, "ml_weights.json")
         new = os.path.join(tmp, checkpoint.WEIGHTS_NAME)
         agent = TorchDQNAgent(rnd_lambda=0.0)
         agent.t_step = 7
@@ -492,20 +491,18 @@ if HAVE_TORCH:
             before = handle.read()
 
         fresh = TorchDQNAgent(rnd_lambda=0.0)
-        # The pre-split file still resumes when the new one is absent...
-        assert checkpoint.load(fresh, new)
-        assert fresh.t_step == 7
-        # ...but a save writes the new name and leaves it untouched.
+        assert not checkpoint.load(fresh, new)
+        assert fresh.t_step == 0
         checkpoint.save(agent, new)
         with open(legacy, "rb") as handle:
             assert handle.read() == before
 
         best_new = os.path.join(tmp, checkpoint.BEST_NAME)
-        best_legacy = os.path.join(tmp, checkpoint.LEGACY_BEST_NAME)
+        best_legacy = os.path.join(tmp, "ml_best.json")
         peak = TorchDQNAgent(rnd_lambda=0.0)
         peak.best_score = 12.5
         checkpoint.save(peak, best_legacy)
-        assert checkpoint.read_best_score(best_new) == 12.5
+        assert checkpoint.read_best_score(best_new) == float("-inf")
         print("TORCH_CHECKPOINT_NAMES_OK")
 
     def _partial(agent, **overrides):
@@ -765,17 +762,17 @@ if HAVE_TORCH:
         print("COMPATIBILITY_MATRIX_OK")
 
     def test_legacy_json_resume_with_torch(tmp):
-        """#1649: a .json checkpoint still resumes through the .pt default."""
+        """#2364: a .json checkpoint no longer resumes through the .pt name."""
         agent = TorchDQNAgent(rnd_lambda=0.1)
         agent.t_step = 42
         legacy = os.path.join(tmp, "legacy_farm.json")
         checkpoint.save(agent, legacy)
         checkpoint.write_farm_state(legacy, 55)
         fresh = TorchDQNAgent(rnd_lambda=0.1)
-        assert checkpoint.load(fresh, legacy[:-5] + ".pt")
-        assert fresh.t_step == 42, fresh.t_step
-        assert checkpoint.read_farm_state(legacy[:-5] + ".pt", 54, 4) == (55, 55)
-        print("LEGACY_JSON_TORCH_OK")
+        assert not checkpoint.load(fresh, legacy[:-5] + ".pt")
+        assert fresh.t_step == 0, fresh.t_step
+        assert checkpoint.read_farm_state(legacy[:-5] + ".pt", 54, 4) is None
+        print("LEGACY_JSON_TORCH_REFUSED_OK")
 
     def test_failed_load_leaves_agent_untouched(tmp):
         path = os.path.join(tmp, "good.pt")
@@ -1270,7 +1267,7 @@ with tempfile.TemporaryDirectory() as folder:
     test_rnd_stats_reconcile_once()
     test_frozen_dims()
     test_unversioned_is_format_one()
-    test_legacy_json_resume(folder)
+    test_legacy_json_not_read(folder)
     if HAVE_TORCH:
         test_plain_device_default()
         test_save_schema_and_round_trip(folder)

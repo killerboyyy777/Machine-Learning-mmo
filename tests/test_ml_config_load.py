@@ -1,12 +1,11 @@
-"""ML config loader validation under the strict 1.0 contract (#988, #1491).
+"""ML config loader validation under the strict contract (#988, #1491, #2361).
 
 Run from the repo root:  python tests/test_ml_config_load.py
 
 The runtime loader applies the same config_schema rules as the dashboard
-writer before it mutates ml_env globals. Under 1.0 an invalid entry is a
-startup error with the full location, never a mid-training surprise and
-never a silent fallback to the default. A file without a version is the v0
-shape and stays readable.
+writer before it mutates ml_env globals. An invalid entry or a missing version
+is a startup error with the full location, never a mid-training surprise and
+never a silent fallback to the default.
 """
 
 import json
@@ -92,10 +91,9 @@ def test_valid_entries_are_applied():
     assert values["FORMATION_COOLDOWN_STEPS"] == 200
     assert values["CURRICULUM_THRESHOLDS"] == (0, 5, 15, 30)
     assert stage == 1  # a valid early threshold actually promotes the probe
-    # The v0 shape (no version) is migrated in memory and loads the same.
+    # The v0 shape (no version) is refused, not migrated in memory.
     legacy = {key: value for key, value in cfg.items() if key != "version"}
-    values, stage = _load(legacy, probe=_advance)
-    assert values["SOCIAL_PER_ALLY"] == 0.2 and stage == 1
+    _rejects(legacy, "version must be an integer", "got None")
     print("ML_CONFIG_VALID_OK")
 
 
@@ -122,13 +120,13 @@ def test_invalid_entries_fail_with_location():
         ({"reward_shaping": {"NO_SUCH_KNOB": 1}}, "NO_SUCH_KNOB"),
     )
     for cfg, fragment in cases:
-        _rejects(cfg, "ml/ml_config.json", fragment)
+        _rejects(dict(cfg, version=1), "ml/ml_config.json", fragment)
     print("ML_CONFIG_INVALID_OK")
 
 
 def test_wrong_section_and_version_are_refused():
     _rejects(
-        {"reward_shaping": {"CURRICULUM_THRESHOLDS": [0, 5, 15, 30]}},
+        {"version": 1, "reward_shaping": {"CURRICULUM_THRESHOLDS": [0, 5, 15, 30]}},
         "CURRICULUM_THRESHOLDS",
         "reward_shaping",
         "curriculum",

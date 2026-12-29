@@ -1,6 +1,6 @@
 """Live end-to-end protocol test (needs a live server).
 
-Prerequisites: fresh `scores.json` (`{}`), server started with
+Prerequisites: fresh `scores.json` (`{"version": 1, "scores": {}}`), server started with
 `TEXTMMO_GM_SEED=700`, then run from the repo root:
     python tests/test_live.py
 Covers: GM-seeded treasury math, gear-up, graveyard + instanced dungeon
@@ -424,7 +424,8 @@ async def main():
         lambda: gm_send("gm_reward", player="LiveA", gold=30)
     )
     assert has_treasury(msgs, 670.0, escrows), (
-        f"{msgs} -- did you reset scores.json to {{}} and start the server "
+        f'{msgs} -- did you reset scores.json to {{"version": 1, "scores": {{}}}} '
+        "and start the server "
         f"with TEXTMMO_GM_SEED=700 in this same shell session?"
     )
     print("LOGIN_GM_SEED_OK")

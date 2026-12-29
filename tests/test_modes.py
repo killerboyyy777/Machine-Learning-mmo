@@ -243,6 +243,7 @@ def parse_percent_mode(value):
 
 class PercentMode1087(BaseMode):
     name = "percent_mode_1087"
+    version = 2
 
     @classmethod
     def config_schema(cls):
@@ -251,6 +252,7 @@ class PercentMode1087(BaseMode):
 
 class RequiredPercentMode1087(BaseMode):
     name = "required_percent_mode_1087"
+    version = 2
 
     @classmethod
     def config_schema(cls):
@@ -279,7 +281,7 @@ rich.on_kill(rich_ctx, "Alice", "Bob")
 assert rich_ctx.mode_state["arena_score"] == 25.0
 print("ARENA_CONFIG_OK")
 
-# --- the mode API is pinned at v1 and select enforces it (#1487) ---
+# --- the mode API is pinned at v2 and select enforces it (#1487, #2362) ---
 from ml.modes import (  # noqa: E402
     MODE_API_VERSION,
     REGISTRY,
@@ -288,12 +290,12 @@ from ml.modes import (  # noqa: E402
     select,
 )
 
-assert MODE_API_VERSION == 1
+assert MODE_API_VERSION == 2
 assert BaseMode.version == MODE_API_VERSION
 for name in available():
     cls = get(name)
     assert check_version(cls) == MODE_API_VERSION, name
-    instantiate(name)  # every registered mode builds against v1
+    instantiate(name)  # every registered mode builds against v2
 print("MODE_API_PINNED_OK")
 
 
@@ -304,16 +306,16 @@ class FutureMode1487(BaseMode):
 
 register(FutureMode1487)
 try:
-    rejects(ValueError, lambda: select("future_mode_1487"), "v2 mode selected")
+    rejects(ValueError, lambda: select("future_mode_1487"), "v3 mode selected")
     rejects(
         ValueError,
         lambda: instantiate("future_mode_1487"),
-        "v2 mode instantiated directly",
+        "v3 mode instantiated directly",
     )
     try:
         select("future_mode_1487")
     except ValueError as exc:
-        assert "v1" in str(exc), exc
+        assert "v2" in str(exc), exc
 finally:
     REGISTRY.pop("future_mode_1487", None)
 
@@ -324,11 +326,18 @@ class UnversionedMode1487(BaseMode):
 
 register(UnversionedMode1487)
 try:
-    # One cycle of grace: a class that declares nothing of its own is
-    # admitted as the current version with a warning, never silently.
+    # The inherited-version grace is gone: the class must declare its own.
     assert "version" not in UnversionedMode1487.__dict__
-    assert check_version(UnversionedMode1487) == MODE_API_VERSION
-    assert select("unversioned_mode_1487").name == "unversioned_mode_1487"
+    rejects(
+        ValueError,
+        lambda: check_version(UnversionedMode1487),
+        "unversioned mode admitted",
+    )
+    rejects(
+        ValueError,
+        lambda: select("unversioned_mode_1487"),
+        "unversioned mode selected",
+    )
 finally:
     REGISTRY.pop("unversioned_mode_1487", None)
 
@@ -352,12 +361,12 @@ class FutureChild2355(FutureParent2355):
     name = "future_child_2355"
 
 
-# #2355: a subclass must not launder an unsupported parent version as v1.
+# #2355: a subclass must not launder an unsupported parent version.
 assert "version" not in FutureChild2355.__dict__
 rejects(
     ValueError,
     lambda: check_version(FutureChild2355),
-    "mode inheriting version 2 admitted as v1",
+    "mode inheriting a future version admitted",
 )
 
 
@@ -370,9 +379,13 @@ class CurrentChild2355(CurrentParent2355):
     name = "current_child_2355"
 
 
-# A parent that declares the supported version keeps the grace cycle.
+# #2362: even a parent with the supported version cannot supply the child's.
 assert "version" not in CurrentChild2355.__dict__
-assert check_version(CurrentChild2355) == MODE_API_VERSION
+rejects(
+    ValueError,
+    lambda: check_version(CurrentChild2355),
+    "mode inheriting the supported version admitted",
+)
 
 
 class FloatParent2355(BaseMode):
@@ -384,8 +397,6 @@ class FloatChild2355(FloatParent2355):
     name = "float_child_2355"
 
 
-# 1.0 == 1, but a float is not a valid declaration and must not be
-# laundered into the grace cycle.
 rejects(
     ValueError,
     lambda: check_version(FloatChild2355),

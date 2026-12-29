@@ -127,12 +127,19 @@ try:
         srv.SCORES.pop("cacheprobe", None)
         print("SCORE_ENTRY_NORMALIZED_ONCE_OK")
 
-        # Unversioned files remain readable as v1 (fresh "{}" seeds included).
+        # Unversioned files (including a bare "{}" seed) are refused in 2.0.
         _write(path, {"legacy": {"level": 3}})
-        assert set(srv.load_scores()) == {"legacy"}
+        assert srv.load_scores() == {}
+        assert srv.SCORES_FILE_BLOCKED is True
+        srv._set_scores_blocked(False)
         _write(path, {})
         assert srv.load_scores() == {}
-        print("SCORES_LEGACY_OK")
+        assert srv.SCORES_FILE_BLOCKED is True
+        srv._set_scores_blocked(False)
+        _write(path, {"version": 1, "scores": {}})
+        assert srv.load_scores() == {}
+        assert srv.SCORES_FILE_BLOCKED is False
+        print("SCORES_UNVERSIONED_REFUSED_OK")
 finally:
     srv.SCORES_FILE = _saved_file
     srv.SCORES.clear()

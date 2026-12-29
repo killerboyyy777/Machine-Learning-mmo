@@ -568,9 +568,9 @@ def format_value(spec, value):
 
 
 # ---------------------------------------------------------------------------
-# The 1.0 file envelope. Both operator files carry a top-level "version": 1.
-# A file without it is the pre-1.0 (v0) shape and is read as v0 in memory; a
-# version this build does not know is refused rather than half-read.
+# The file envelope. Both operator files must carry a top-level "version": 1.
+# A file without one, or with a version this build does not know, is refused
+# rather than half-read; --migrate-config writes the envelope for a v0 file.
 # ---------------------------------------------------------------------------
 
 CONFIG_VERSION = 1
@@ -582,16 +582,16 @@ class ConfigError(ValueError):
 
 
 def check_version(file_id, data, label=None):
-    """The envelope version of one parsed file: 0 when absent, 1 today.
+    """The envelope version of one parsed file, or ConfigError.
 
     label names the file in the error; an overlay must not be reported as the
     file it replaces (#2027).
     """
     label = label or FILES[file_id]["label"]
-    version = data.get("version", 0)
+    version = data.get("version")
     if isinstance(version, bool) or not isinstance(version, int):
         raise ConfigError(f"{label}: version must be an integer, got {version!r}")
-    if version < 0 or version > CONFIG_VERSION:
+    if version != CONFIG_VERSION:
         raise ConfigError(
             f"{label}: version {version} is not supported "
             f"by this build (it reads version {CONFIG_VERSION})"
@@ -602,11 +602,10 @@ def check_version(file_id, data, label=None):
 def entries(file_id, data, label=None):
     """Yield (Knob, value) for every operator entry, enforcing the contract.
 
-    The 1.0 contract: only known sections and keys, correctly nested, with
-    values inside the knob's bounds. Anything else raises ConfigError naming
-    the file, section, key and value, because a silent fallback to the
-    default is how a typo runs for months. A missing "version" is the v0
-    shape and stays readable.
+    Only known sections and keys, correctly nested, with values inside the
+    knob's bounds. Anything else raises ConfigError naming the file, section,
+    key and value, because a silent fallback to the default is how a typo runs
+    for months. The file must also carry the supported version envelope.
     """
     label = label or FILES[file_id]["label"]
     if not isinstance(data, dict):
