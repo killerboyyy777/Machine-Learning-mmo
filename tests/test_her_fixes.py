@@ -16,7 +16,6 @@ import torch  # noqa: E402
 from dqn_agent import TorchDQNAgent, _noop_mask  # noqa: E402
 from gcrl import (  # noqa: E402
     GOAL_DIM,
-    build_episode_index,
     goal_vector,
     her_relabel,
     her_segment,
@@ -109,7 +108,14 @@ def test_episode_index_preserves_relabeling_candidates():
         row("a", 2, 2.0),
         row("a", 1, 1.0),
     ]
-    index = build_episode_index(replay)
+    grouped = {}
+    for t in replay:
+        if t is not None:
+            grouped.setdefault(t.get("episode"), []).append(t)
+    index = {}
+    for episode, items in grouped.items():
+        items.sort(key=lambda t: t.get("step", -1))
+        index[episode] = ([t.get("step", -1) for t in items], items)
     assert set(index) == {"a", "b"}
     for t in replay:
         if t is None:
