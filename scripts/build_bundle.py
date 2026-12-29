@@ -45,6 +45,7 @@ NOTICE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 HIDDEN_IMPORTS = (
     "http.server",
     "ml.modes.arena",
+    "ml.plugins.det_baseline",
     "ml.plugins.linear",
     "ml.plugins.scripted",
     "runlog",
