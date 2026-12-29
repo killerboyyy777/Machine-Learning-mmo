@@ -6,6 +6,7 @@ Protocol is plain JSON over WebSocket. See README.md for the full list.
 """
 
 import asyncio
+import bisect
 import copy
 import glob
 import hashlib
@@ -1115,8 +1116,115 @@ gather_nodes = {
     for node_id, node in WORLD.get("gather_nodes", {}).items()
 }
 
+# Room index over `npcs`, ordered by creation so room views and snapshots keep
+# the same roster order as a filtered scan of npcs.values().
+_npcs_by_room = {}
+_npc_room_orders = {}
+_npc_index_seq = 0
+_npc_index_source = None
+
+
+def _npc_index_insert(npc):
+    global _npc_index_seq
+    global _npc_index_source
+    room = npc.get("room")
+    if room is None:
+        return
+    key = id(npc)
+    order = _npc_room_orders.get(key)
+    if order is None:
+        order = _npc_index_seq
+        _npc_index_seq += 1
+        _npc_room_orders[key] = order
+    orders, rows = _npcs_by_room.setdefault(room, ([], []))
+    pos = bisect.bisect_left(orders, order)
+    orders.insert(pos, order)
+    rows.insert(pos, npc)
+    _npc_index_source = (id(npcs), len(npcs))
+
+
+def _npc_index_remove(npc, room=None):
+    global _npc_index_source
+    room = npc.get("room") if room is None else room
+    if room is None:
+        return
+    entry = _npcs_by_room.get(room)
+    if entry is None:
+        return
+    orders, rows = entry
+    order = _npc_room_orders.get(id(npc))
+    if order is None:
+        return
+    pos = bisect.bisect_left(orders, order)
+    while pos < len(rows) and orders[pos] == order and rows[pos] is not npc:
+        pos += 1
+    if pos < len(rows) and rows[pos] is npc:
+        del orders[pos]
+        del rows[pos]
+    if not orders:
+        del _npcs_by_room[room]
+    _npc_index_source = (id(npcs), len(npcs))
+
+
+def _npc_index_move(npc, origin, dest):
+    if origin == dest:
+        return
+    _npc_index_remove(npc, origin)
+    npc["room"] = dest
+    _npc_index_insert(npc)
+
+
+def _npc_index_rebuild():
+    global _npc_index_seq
+    global _npc_index_source
+    _npcs_by_room.clear()
+    _npc_room_orders.clear()
+    _npc_index_seq = 0
+    for npc in npcs.values():
+        _npc_index_insert(npc)
+    _npc_index_source = (id(npcs), len(npcs))
+
+
+def _npc_index_sync():
+    if (id(npcs), len(npcs)) != _npc_index_source:
+        _npc_index_rebuild()
+
+
+class _NPCIndex(dict):
+    """NPC store that keeps the room index current on insert and removal."""
+
+    def __setitem__(self, key, value):
+        old = self.get(key)
+        if old is not None:
+            _npc_index_remove(old)
+        super().__setitem__(key, value)
+        _npc_index_insert(value)
+
+    def __delitem__(self, key):
+        old = self.get(key)
+        super().__delitem__(key)
+        if old is not None:
+            _npc_index_remove(old)
+
+    def pop(self, key, *default):
+        old = self.get(key)
+        result = super().pop(key, *default)
+        if old is not None:
+            _npc_index_remove(old)
+        return result
+
+    def clear(self):
+        for old in self.values():
+            _npc_index_remove(old)
+        super().clear()
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+
 # npc_id -> live npc state (mutable copy of the template)
-npcs = {}
+npcs = _NPCIndex()
 for nid, tmpl in WORLD["npcs"].items():
     npcs[nid] = {
         **tmpl,
@@ -1411,6 +1519,7 @@ def _sync_extra_spawns():
                         "spawn_room": tmpl["room"],
                         "target": None,
                     }
+    _npc_index_rebuild()
 
 
 RECIPES = WORLD.get("recipes", {})
@@ -1934,7 +2043,9 @@ def npcs_in_room(room_id):
     if d:
         f = d.floors.get(floor_from_room(room_id))
         return [g for g in (f.guards if f else []) if g["alive"]]
-    return [n for n in npcs.values() if n["room"] == room_id and n["alive"]]
+    _npc_index_sync()
+    _, rows = _npcs_by_room.get(room_id, ([], []))
+    return [n for n in rows if n["alive"]]
 
 
 def _party_size_in_room(room_id):
@@ -9275,7 +9386,7 @@ def respawn_npc(npc):
     if npc.get("hostile") and npc["room"] != home:
         # A hostile leashed across rooms respawns at home, not where it died,
         # so populations do not drift and stack on players (#2280).
-        npc["room"] = home
+        _npc_index_move(npc, npc["room"], home)
     rid = npc["room"]
     d = dungeon_for_room(rid)
     if d:
@@ -20951,9 +21062,7 @@ def world_snapshot():
     # panel, the Bank tab and adaptive_score all read the same entry, and
     # each raw lookup re-runs the full default backfill.
     entries = {}
-    npcs_by_room = defaultdict(list)
-    for n in npcs.values():
-        npcs_by_room[n["room"]].append(n)
+    _npc_index_sync()
     players_by_room = defaultdict(list)
     for rid, member_ids in room_members.items():
         players_by_room[rid] = [
@@ -20994,7 +21103,7 @@ def world_snapshot():
                         "hp": n["hp"],
                         "max_hp": n["max_hp"],
                     }
-                    for n in npcs_by_room.get(rid, ())
+                    for n in _npcs_by_room.get(rid, ([], []))[1]
                 ],
                 "items": [_iname(i) for i in room_items.get(rid, [])],
                 "gold": room_gold.get(rid, 0),
@@ -23692,7 +23801,7 @@ async def npc_apply(npc, intent, ctx, now):
         origin = npc["room"]
         if dest not in ROOMS or dest == origin or not _npc_can_enter(npc, dest):
             return
-        npc["room"] = dest
+        _npc_index_move(npc, origin, dest)
         _npc_apply_state(npc, intent, now)
         await sync_room(origin)
         await sync_room(dest)
@@ -24210,7 +24319,7 @@ async def world_tick(now):
             if exits:
                 dest = random.choice(list(exits.values()))
                 if dest in ROOMS:
-                    npc["room"] = dest
+                    _npc_index_move(npc, room_id, dest)
                     await sync_room(room_id)
                     await sync_room(dest)
     await _emit_npc_ambient(now)

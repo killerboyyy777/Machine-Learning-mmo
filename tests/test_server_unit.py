@@ -9628,6 +9628,52 @@ async def _test_commands(srv):
             srv.mark_intel_dirty()
         else:
             srv._INTEL_STORE.clear_dirty()
+    # The room index must match a filtered scan of npcs.values() in roster
+    # order across spawn, move, death, removal and direct npcs rebinding.
+    assert hasattr(srv, "_npcs_by_room")
+    saved_npcs = srv.npcs
+    rooms_to_check = ("town_square", "deep_forest", "forest_edge", "market")
+
+    def assert_room_index_parity():
+        for room in rooms_to_check:
+            want = [
+                n["name"]
+                for n in saved_npcs.values()
+                if n["room"] == room and n["alive"]
+            ]
+            assert [n["name"] for n in srv.npcs_in_room(room)] == want, room
+
+    try:
+        assert_room_index_parity()
+        probe = {
+            "id": "index_probe",
+            "name": "Index Probe",
+            "room": "town_square",
+            "spawn_room": "town_square",
+            "hostile": True,
+            "alive": True,
+            "hp": 10,
+            "max_hp": 10,
+            "attack": 1,
+        }
+        saved_npcs["index_probe"] = probe
+        assert_room_index_parity()
+        assert "index_probe" in [n["id"] for n in srv.npcs_in_room("town_square")]
+        srv._npc_index_move(probe, "town_square", "deep_forest")
+        assert_room_index_parity()
+        probe["alive"] = False
+        assert_room_index_parity()
+        probe["alive"] = True
+        srv._npc_index_move(probe, "deep_forest", "town_square")
+        assert_room_index_parity()
+        saved_npcs.pop("index_probe")
+        assert_room_index_parity()
+        srv.npcs = dict(saved_npcs)
+        assert_room_index_parity()
+    finally:
+        srv.npcs = saved_npcs
+        saved_npcs.pop("index_probe", None)
+    print("NPC_ROOM_INDEX_OK")
     print("SERVER_AUDIT_WAVE_OK")
 
 
