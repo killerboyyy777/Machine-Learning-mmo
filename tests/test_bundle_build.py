@@ -36,6 +36,21 @@ def test_lazy_ml_imports_are_frozen():
     print("BUNDLE_HIDDEN_IMPORTS_OK")
 
 
+def test_builtin_plugins_are_frozen():
+    """#2566: builtin plugins are imported by computed name, so PyInstaller
+    cannot discover a newly added one from static analysis."""
+    build_bundle = _build_bundle()
+    sys.path.insert(0, str(ROOT / "src"))
+    try:
+        from ml.plugins import _BUILTINS
+    finally:
+        sys.path.pop(0)
+    expected = {f"ml.plugins.{mod}" for mod in _BUILTINS if mod != "torch_plugin"}
+    missing = expected - set(build_bundle.HIDDEN_IMPORTS)
+    assert not missing, f"builtin plugins not frozen into the bundle: {sorted(missing)}"
+    print("BUNDLE_BUILTIN_PLUGINS_OK")
+
+
 def test_build_exe_passes_pyinstaller_flags():
     """#2056: the tuple only matters if build_exe puts it on the argv."""
     build_bundle = _build_bundle()
@@ -93,5 +108,6 @@ def test_version_ignores_branch_names():
 
 if __name__ == "__main__":
     test_lazy_ml_imports_are_frozen()
+    test_builtin_plugins_are_frozen()
     test_build_exe_passes_pyinstaller_flags()
     test_version_ignores_branch_names()
