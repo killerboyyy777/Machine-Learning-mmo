@@ -108,5 +108,6 @@ def test_version_ignores_branch_names():
 
 if __name__ == "__main__":
     test_lazy_ml_imports_are_frozen()
+    test_builtin_plugins_are_frozen()
     test_build_exe_passes_pyinstaller_flags()
     test_version_ignores_branch_names()
