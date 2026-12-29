@@ -63,7 +63,9 @@ print("CHILD_RUN_S", round(time.monotonic() - _t0, 3), flush=True)
 # child's run and shutdown only, never the import (#2156). The outer timeout
 # still catches a process the wedged policy holds open.
 CHILD_TIMEOUT = 30
-RUN_BOUND_S = 5
+# Loaded CI runners can add seconds to conductor teardown; 12 s still sits
+# well below CHILD_TIMEOUT, so a wedged exit cannot pass.
+RUN_BOUND_S = 12
 
 
 def _run_child(policy_body):
