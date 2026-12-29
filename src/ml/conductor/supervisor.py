@@ -19,6 +19,7 @@ import websockets
 from ml.transcript import TranscriptWriter
 
 from .lifecycle import AgentLifecycle, LaunchSpec, _PolicyExecutor
+from .registry import _accumulate_reward
 from .registry_backend import RegistryBusy
 
 # Reconnect backoff for dropped server connections (#290, slice 6/6):
@@ -50,24 +51,6 @@ def _env_floor(env):
     if s.get("is_dungeon"):
         return f"d{s.get('dungeon_floor', 0) or 0}"
     return s.get("room_id") or "unknown"
-
-
-def _accumulate_reward(total, value):
-    """Add one reward, ignoring values the accumulator cannot keep.
-
-    An env can return NaN or inf. Keeping it would make the episode and task
-    totals NaN for the rest of the run and write the invalid JSON token NaN
-    into metrics.jsonl; the registry, mixer and PBT already drop such values
-    (#2124).
-    """
-    try:
-        reward = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return total
-    if not math.isfinite(reward):
-        return total
-    candidate = total + reward
-    return candidate if math.isfinite(candidate) else total
 
 
 def _finite_reward(value):

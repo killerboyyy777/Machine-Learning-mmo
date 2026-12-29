@@ -205,30 +205,6 @@ def sample_her_candidate(candidates, rng=None):
     return r.choice(eligible)
 
 
-def sample_her_goal(candidates, rng=None):
-    """Pick one achieved goal from a list of eligible transitions."""
-    candidate = sample_her_candidate(candidates, rng)
-    return list(candidate["next_achieved"]) if candidate is not None else None
-
-
-def build_episode_index(replay):
-    """Index replay by episode for suffix lookups.
-
-    A batch can relabel up to batch_size transitions, so grouping once here
-    removes a full replay scan and sort from each lookup (#1150).
-    """
-    grouped = {}
-    for t in replay:
-        if t is None:
-            continue
-        grouped.setdefault(t.get("episode"), []).append(t)
-    index = {}
-    for episode, items in grouped.items():
-        items.sort(key=lambda t: t.get("step", -1))
-        index[episode] = ([t.get("step", -1) for t in items], items)
-    return index
-
-
 def her_segment(replay, transition, achieved, index=None):
     """Transitions from ``transition`` through the first one reaching a goal.
 

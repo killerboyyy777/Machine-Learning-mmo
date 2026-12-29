@@ -849,7 +849,8 @@ def test_gcrl_her_relabeling():
     assert relabeled["achieved_goal"] == achieved
     assert relabeled["relabeled"] is True
     assert transition["reward"] == 0.0 and transition["goal"] == desired
-    assert gcrl.sample_her_goal([transition], rng=_FixedRng()) == achieved
+    candidate = gcrl.sample_her_candidate([transition], rng=_FixedRng())
+    assert list(candidate["next_achieved"]) == achieved
 
     earlier = dict(transition, episode="e", step=0, done=False)
     later = dict(transition, episode="e", step=1, done=False)
@@ -1277,7 +1278,8 @@ def test_gcrl_her_reaching_transition_gets_credit():
     transitions = [step(0, 0.0), step(1, 1.0), step(2, 2.0)]
     goal = transitions[-1]["next_achieved"]
     candidates = gcrl.her_candidates(transitions, transitions[0])
-    assert gcrl.sample_her_goal(candidates, rng=_FixedRng()) == goal
+    candidate = gcrl.sample_her_candidate(candidates, rng=_FixedRng())
+    assert list(candidate["next_achieved"]) == goal
     segment = gcrl.her_segment(transitions, transitions[0], goal)
     assert segment == transitions
     rewards = [gcrl.her_relabel(t, goal)["reward"] for t in segment]
