@@ -1645,6 +1645,50 @@ test_own_identity_folds_case()
 test_dead_socket_ends_masked_step()
 
 
+def test_frozen_vocab_constants_and_single_holdings_refresh():
+    assert ml_env.NPC_NAMES_SET == frozenset(ml_env.NPC_ID_TO_NAME.values())
+    assert ml_env.ITEM_NAMES_SET == frozenset(ml_env.ITEM_ID_TO_NAME.values())
+    assert ml_env.ITEM_NAME_TO_ID == {
+        name: iid for iid, name in ml_env.ITEM_ID_TO_NAME.items()
+    }
+    assert ml_env.OBS_SIZE == 228 and len(ml_env.ACTIONS) == 69
+    e = TextMMOEnv("VocabProbe", step_delay=0)
+    herb = "healing_herb"
+    herb_name = ml_env.ITEM_ID_TO_NAME[herb]
+    npc_name = ml_env.NPC_ID_TO_NAME["treant"]
+    e._state["npc_names"] = [npc_name, "Unknown Beast", "Unknown Beast"]
+    e._state["item_names"] = [herb_name, "Unknown Drop"]
+    e._state["inv_names"] = [herb_name, "Unknown Relic"]
+    calls = []
+    original = e._refresh_holdings
+
+    def counted():
+        calls.append(1)
+        return original()
+
+    e._refresh_holdings = counted
+    obs = e._build_obs()
+    e.valid_action_mask()
+    assert len(calls) == 1, calls
+    assert obs["npc_unknown_count"] == 0.4, obs
+    assert obs["inv_unknown_flag"] == 1.0, obs
+    assert obs["npc_presence"] == [
+        1.0 if ml_env.NPC_ID_TO_NAME[nid] == npc_name else 0.0
+        for nid in ml_env.NPC_LIST
+    ], obs
+    assert obs["item_presence"] == [
+        1.0 if ml_env.ITEM_ID_TO_NAME[iid] == herb_name else 0.0
+        for iid in ml_env.ITEM_LIST
+    ], obs
+    assert obs["inv_presence"] == [
+        1.0 if ml_env.ITEM_ID_TO_NAME[iid] == herb_name else 0.0
+        for iid in ml_env.ITEM_LIST
+    ], obs
+    assert e._item_id(herb_name) == herb
+    assert e._item_id(herb) == herb
+    print("FROZEN_VOCAB_CONSTANTS_OK")
+
+
 def test_market_buy_reply_sets_fill_cost():
     # #2171: an unrelated inflow in the same step can hide the buy's gold
     # spend, so the server's reply is the exact cost.
@@ -1931,4 +1975,5 @@ test_observation_book_work_is_one_pass()
 test_step_timeout_sets_truncated()
 test_book_index_snapshot_seq_prevents_id_reuse()
 test_allies_norm_counts_party_and_companion()
+test_frozen_vocab_constants_and_single_holdings_refresh()
 print("ALL_ENV_PARSE_OK")
