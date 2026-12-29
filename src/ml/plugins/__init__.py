@@ -448,8 +448,11 @@ def check_api_version(plugin_cls, warn=True):
     non-base parent (#2355).
     """
     name = getattr(plugin_cls, "name", "?")
-    declared = plugin_cls.__dict__.get("api_version")
-    if declared is None:
+    undeclared = object()
+    if "api_version" in plugin_cls.__dict__:
+        declared = plugin_cls.__dict__["api_version"]
+    else:
+        declared = undeclared
         # A subclass may inherit from a parent other than the base class.
         # Treating a v2 parent as the pre-versioning default would launder it
         # into v1 and run it under v1 hooks (#2355). A non-int inherited value
@@ -464,7 +467,7 @@ def check_api_version(plugin_cls, warn=True):
                 ):
                     declared = inherited
                 break
-    if declared is None:
+    if declared is undeclared:
         if warn:
             print(
                 f"Warning: plugin {name!r} declares no api_version of its own; "
