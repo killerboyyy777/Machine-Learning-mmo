@@ -9435,10 +9435,16 @@ async def tick_bank_interest(now=None, force=False):
         stamp = _finite_number(item[1].get("bank_interest_ts", 0))
         return (stamp if stamp is not None else 0.0, item[0])
 
-    for key, entry in sorted(SCORES.items(), key=payout_order):
-        balance = entry.get("gold_bank", 0)
-        if not isinstance(balance, int) or isinstance(balance, bool) or balance <= 0:
-            continue
+    def eligible(item):
+        balance = item[1].get("gold_bank", 0)
+        return (
+            isinstance(balance, int) and not isinstance(balance, bool) and balance > 0
+        )
+
+    for key, entry in sorted(
+        (item for item in SCORES.items() if eligible(item)), key=payout_order
+    ):
+        balance = entry["gold_bank"]
         # The tick clock lives in bank.json, the payout stamp in scores.json
         # with the balance it paid into. A crash between the two saves leaves
         # the clock a period behind, so the stamp is the authority on whether

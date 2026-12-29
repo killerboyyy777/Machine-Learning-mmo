@@ -327,6 +327,59 @@ def test_interest_pays_oldest_first():
             setattr(srv, key, value)
 
 
+def test_interest_sorts_only_positive_balances():
+    keys = (
+        "BANK_INTEREST_RATES",
+        "BANK_INTEREST_TRANCHE_SIZE",
+        "BANK_INTEREST_CAP",
+        "BANK_INTEREST_SOURCE",
+        "tax_treasury",
+        "_last_bank_interest_ts",
+        "_bank_clock_pending",
+        "_bank_clock_saved",
+        "SCORES",
+        "sorted",
+    )
+    saved = {key: getattr(srv, key, None) for key in keys}
+    had_sorted = "sorted" in vars(srv)
+    seen_sorted = []
+
+    def tracking_sorted(iterable, *args, **kwargs):
+        rows = list(iterable)
+        seen_sorted.append([key for key, _ in rows])
+        return sorted(rows, *args, **kwargs)
+
+    try:
+        srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
+        srv.BANK_INTEREST_TRANCHE_SIZE = 10000
+        srv.BANK_INTEREST_CAP = 500
+        srv.BANK_INTEREST_SOURCE = 0
+        srv.tax_treasury = 1000.0
+        srv.sorted = tracking_sorted
+        srv.SCORES = {
+            "stub": {},
+            "zero": {"gold_bank": 0},
+            "bool": {"gold_bank": True},
+            "none": {"gold_bank": None},
+            "negative": {"gold_bank": -5},
+            "string": {"gold_bank": "100"},
+            "newer": {"gold_bank": 10000, "bank_interest_ts": 300.0},
+            "older": {"gold_bank": 10000, "bank_interest_ts": 100.0},
+        }
+        paid = asyncio.run(srv.tick_bank_interest(now=1000.0, force=True))
+        assert seen_sorted == [["newer", "older"]], seen_sorted
+        assert [row["player"] for row in paid] == ["older", "newer"], paid
+        assert srv.SCORES["bool"]["gold_bank"] is True
+        assert srv.SCORES["zero"]["gold_bank"] == 0
+        print("BANK_INTEREST_ELIGIBLE_SORT_OK")
+    finally:
+        for key, value in saved.items():
+            if key == "sorted" and not had_sorted:
+                vars(srv).pop("sorted", None)
+            else:
+                setattr(srv, key, value)
+
+
 def test_death_hits_purse_only():
     pl = mkplayer("BankDeath", 96002, room="deep_forest")
     entry = srv.get_score_entry(pl.name)
@@ -702,6 +755,7 @@ if __name__ == "__main__":
     test_interest_clock_persists()
     test_backup_recovery_does_not_rotate()
     test_interest_pays_oldest_first()
+    test_interest_sorts_only_positive_balances()
     test_death_hits_purse_only()
     test_floor_gold_overflow_sink_long_horizon()
     test_bank_persistence_old_and_current()
