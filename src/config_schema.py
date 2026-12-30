@@ -29,10 +29,8 @@ against ml_env by tests/test_server_unit.py, which fails if the module moves.
 
 from decimal import Decimal
 
-# ---------------------------------------------------------------------------
 # Bounds + help. type is "int" or "float"; "list" keys take a bracketed
 # list of numbers and are validated elementwise.
-# ---------------------------------------------------------------------------
 
 
 def _i(minimum, maximum, help_text, step=1):
@@ -106,9 +104,6 @@ class Knob:
         """
         return type(default)(value)
 
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 SERVER_SCHEMA = {
     "limits": {
@@ -300,8 +295,6 @@ SERVER_SCHEMA = {
     },
 }
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 ML_SCHEMA = {
     "reward_shaping": {
@@ -377,10 +370,8 @@ def knob_by_name(file_id, name):
     return None
 
 
-# ---------------------------------------------------------------------------
 # Presets. Each is a value set, not a rule change: applying one stages values
 # into the form for review. Nothing is written until the operator saves.
-# ---------------------------------------------------------------------------
 
 PRESETS = [
     {
@@ -567,11 +558,9 @@ def format_value(spec, value):
     return str(int(value))
 
 
-# ---------------------------------------------------------------------------
 # The file envelope. Both operator files must carry a top-level "version": 1.
 # A file without one, or with a version this build does not know, is refused
 # rather than half-read; --migrate-config writes the envelope for a v0 file.
-# ---------------------------------------------------------------------------
 
 CONFIG_VERSION = 1
 META_KEYS = ("_comment", "version")
