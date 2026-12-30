@@ -14,7 +14,6 @@ scheduling a tournament cannot shift combat or spawn rolls.
 """
 
 import json
-import math
 import os
 import random
 import shutil
@@ -22,6 +21,11 @@ import time
 from os.path import abspath, join
 
 from ml.league import DEFAULT_SEASON_MATCHES, RATING_FLOOR, LeagueBook
+
+try:
+    from .._common import _count, _number
+except ImportError:  # flat import
+    from _common import _count, _number
 
 STATE_VERSION = 2
 DEFAULT_BRACKET_SIZE = 8
@@ -54,18 +58,6 @@ _CAPS = {
     "history": MAX_HISTORY,
     "tournaments": MAX_TOURNAMENTS,
 }
-
-
-def _number(value, default):
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return number if math.isfinite(number) else default
-
-
-def _count(value, cap=1000000):
-    return max(0, min(int(_number(value, 0.0)), cap))
 
 
 def _copy_rows(rows):

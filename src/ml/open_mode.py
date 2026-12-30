@@ -19,9 +19,13 @@ entropy alone.
 
 import json
 import math
-import os
 
 from ml.diversity import normalized_entropy
+
+try:
+    from ._common import _write_json
+except ImportError:  # flat import
+    from _common import _write_json
 
 SCHEMA_VERSION = 1
 DEFAULT_WINDOW_S = 1800
@@ -202,18 +206,6 @@ def emergence_verdict(report, throughput_floor=0.8, min_bins=2):
         "throughput_held": throughput_held,
         "throughput_floor": throughput_floor,
     }
-
-
-def _write_json(path, obj):
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    tmp = os.path.abspath(path) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(obj, handle, sort_keys=True, indent=2)
-        handle.write("\n")
-    os.replace(tmp, path)
-    return os.path.abspath(path)
 
 
 def write_report(report, path):

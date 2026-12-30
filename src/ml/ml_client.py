@@ -26,11 +26,11 @@ import argparse
 import asyncio
 import contextlib
 import json
-import math
 import os
 import random
 
 try:
+    from ._common import _finite_number
     from .ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
     from .root_paths import data_dir
     from .runlog import seed_everything, start_run
@@ -42,6 +42,7 @@ try:
 except ImportError:
     # Running as a script (python src/ml/ml_client.py) or imported as a
     # top-level module (tests/test_persistence.py): no parent package.
+    from _common import _finite_number
     from ml_env import ACTIONS, N_ACTIONS, OBS_SIZE, TextMMOEnv, flatten_obs
     from root_paths import data_dir
     from runlog import seed_everything, start_run
@@ -148,14 +149,6 @@ class LinearQAgent:
             print(f"Warning: {path} is unreadable or invalid ({exc}); starting fresh.")
             return False
 
-        def finite_number(value):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return False
-            try:
-                return math.isfinite(float(value))
-            except (OverflowError, ValueError):
-                return False
-
         # A payload without format_version is format 1, like the torch
         # checkpoint loader; an older format is not read as current.
         format_version = data.get("format_version", 1) if isinstance(data, dict) else 1
@@ -181,12 +174,12 @@ class LinearQAgent:
             and all(
                 isinstance(row, list)
                 and len(row) == self.obs_size
-                and all(finite_number(value) for value in row)
+                and all(_finite_number(value) for value in row)
                 for row in weights
             )
             and isinstance(bias, list)
             and len(bias) == self.n_actions
-            and all(finite_number(value) for value in bias)
+            and all(_finite_number(value) for value in bias)
             and isinstance(steps, int)
             and not isinstance(steps, bool)
             and 0 <= steps <= MAX_TRAINING_STEPS

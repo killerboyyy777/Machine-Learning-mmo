@@ -14,20 +14,15 @@ import sys
 from ml.replay import load_transcript, replay_fingerprint
 from ml.repro import write_repro
 
+try:
+    from ._common import _finite
+except ImportError:  # flat import
+    from _common import _finite
+
 POLICIES = ("always_trust", "always_ignore", "learned")
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_PRIOR = 0.5
 TOLERANCE = 1e-9
-
-
-def _finite(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if number != number or number in (float("inf"), float("-inf")):
-        return None
-    return number
 
 
 def _as_dict(value):

@@ -17,6 +17,11 @@ tested in isolation and stays inert until a conductor opts in.
 import copy
 import math
 
+try:
+    from ._common import _count, _number
+except ImportError:  # flat import
+    from _common import _count, _number
+
 ELO_SCALE = 400.0
 ELO_EXPONENT_LIMIT = 300.0
 
@@ -51,18 +56,6 @@ RATING_FLOOR = 100.0
 K_FACTOR = 32.0
 DEFAULT_SEASON_MATCHES = 24
 MAX_PAST_SEASONS = 20
-
-
-def _number(value, default):
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return number if math.isfinite(number) else default
-
-
-def _count(value, cap=1000000):
-    return max(0, min(int(_number(value, 0.0)), cap))
 
 
 def _name_key(name):

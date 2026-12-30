@@ -340,8 +340,8 @@ def test_resumed_soak_reports_only_its_own_episodes():
     snap = soak.summarize(FakeCond())
     assert snap["episodes"] == 3, snap
     assert snap["mean_reward"] == 1.0, snap
-    episodes, reward, by_type = soak._attributed(
-        FakeCond().status(), FakeCond().resume_baseline()
+    episodes, reward, by_type = soak._Attribution(FakeCond().resume_baseline()).fold(
+        FakeCond().status()
     )
     assert (episodes, reward) == (3, 3.0), (episodes, reward)
     assert by_type["linear"] == {"alive": 1, "episodes": 3, "mean_reward": 1.0}, by_type
@@ -408,7 +408,7 @@ def test_attribution_keeps_a_negative_delta():
             ],
         }
     }
-    episodes, reward, by_type = soak._attributed(st, {"a": (10, 5.0)})
+    episodes, reward, by_type = soak._Attribution({"a": (10, 5.0)}).fold(st)
     assert (episodes, reward) == (2, -3.0), (episodes, reward)
     assert by_type["linear"] == {
         "alive": 1,
@@ -436,7 +436,7 @@ def test_attribution_resets_a_re_registered_row():
             ],
         }
     }
-    episodes, reward, _ = soak._attributed(st, {"a": (10, 5.0)})
+    episodes, reward, _ = soak._Attribution({"a": (10, 5.0)}).fold(st)
     assert (episodes, reward) == (2, 1.0), (episodes, reward)
     print("SOAK_REREGISTERED_ATTRIBUTION_OK")
 
@@ -460,7 +460,7 @@ def test_attribution_resets_a_reused_id_after_it_passes_the_old_count():
             ],
         }
     }
-    episodes, reward, _ = soak._attributed(st, {"a": (1.0, 10, 5.0)})
+    episodes, reward, _ = soak._Attribution({"a": (1.0, 10, 5.0)}).fold(st)
     assert (episodes, round(reward, 6)) == (25, 20.0), (episodes, reward)
     print("SOAK_REUSED_ID_ATTRIBUTION_OK")
 

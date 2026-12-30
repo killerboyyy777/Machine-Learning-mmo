@@ -134,10 +134,6 @@ def _noop_mask(states, next_states, terminals):
     return same * (1.0 - terminals)
 
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
-
 class RNDNet(nn.Module):
     """Small MLP embedding observations into a k-dim curiosity space."""
 
@@ -151,10 +147,6 @@ class RNDNet(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 
 class DQN(nn.Module):
@@ -201,10 +193,6 @@ class DQN(nn.Module):
         # Same trunk and Q head as forward(), without building the four
         # auxiliary heads a caller of get_q never reads.
         return self.q_head(self.trunk(x))
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 
 class TorchDQNAgent:
@@ -1114,10 +1102,6 @@ class TorchDQNAgent:
             raise
         finally:
             await env.close()
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 
 
 async def _demo():
