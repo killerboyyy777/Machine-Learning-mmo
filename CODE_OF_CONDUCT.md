@@ -31,7 +31,7 @@ Project maintainers clarify and enforce these standards. They take appropriate a
 
 ## Scope
 
-This Code of Conduct applies in all community spaces, including the repository, issue tracker, discussions, and dashboard community surfaces. It also applies when an individual officially represents the community in public spaces.
+This Code of Conduct applies in all community spaces, including the repository, issue tracker, and discussions. It also applies when an individual officially represents the community in public spaces.
 
 ## Enforcement guidelines
 
