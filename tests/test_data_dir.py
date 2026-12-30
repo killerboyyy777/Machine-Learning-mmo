@@ -169,6 +169,8 @@ print("PROBE " + json.dumps({
     "treasury": srv.tax_treasury,
     "collected": srv.tax_collected_lifetime,
     "sunk": srv.tax_sunk_lifetime,
+    "coffer": srv.ge_coffer["gold"],
+    "split": srv.GE_COFFER_TAX_SPLIT,
     "reserve": srv.TREASURY_RESERVE,
     "tax": tax,
     "payout": payout,
@@ -1049,9 +1051,17 @@ def test_stranded_fill_replays_on_import():
         assert info["payout"] + info["tax"] == price, info
         assert info["collected"] == info["tax"], info
         assert info["treasury"] == min(info["tax"], info["reserve"]), info
-        assert info["sunk"] == round(info["tax"] - info["treasury"], 2), info
-        # Conservation: every coin of tax is either banked or sunk.
-        assert info["treasury"] + info["sunk"] == info["collected"], info
+        # The GE coffer retains its declared share of the sunk overflow (#156).
+        assert info["coffer"] == round(
+            (info["tax"] - info["treasury"]) * info["split"], 2
+        ), info
+        assert info["sunk"] == round(
+            info["tax"] - info["treasury"] - info["coffer"], 2
+        ), info
+        # Conservation: every coin of tax is banked, sunk or retained.
+        assert (
+            info["treasury"] + info["sunk"] + info["coffer"] == info["collected"]
+        ), info
         assert info["seller_bank"] == info["payout"], info
         assert info["buyer_items"] == ["sword"], info
         # Control: an empty data dir replays nothing and credits nothing.

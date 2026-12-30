@@ -571,6 +571,18 @@ TAX_MINIMUM = economy_rules.TAX_MINIMUM
 # is the outflow the reserve exists to fund.
 TREASURY_RESERVE = 500.0
 
+# Grand Exchange item sink (#156). The coffer takes a declared share of the
+# market tax that the reserve sink would otherwise destroy, so it never draws
+# on TREASURY_RESERVE, which funds bank interest and standing bounties.
+GE_COFFER_VERSION = 1
+GE_COFFER_TAX_SPLIT = 0.5
+GE_COFFER_DAILY_QUOTA = 20
+GE_COFFER_ITEM_QUOTA = 5
+GE_SINK_ITEMS = frozenset(
+    ("iron_plate", "serpentbrand", "relic_aegis", "wardens_blade")
+)
+GE_COFFER_BUYER = "<ge-coffer>"
+
 # Bank vs purse (#153). The purse carries the death risk; the bank does not.
 # Funding 0 pays interest only from available treasury gold, so the feature
 # adds no faucet. Funding 1 mints, and stays opt-in for an operator who has
@@ -7470,6 +7482,13 @@ if WORLD_SEED is None:
 tax_treasury = float(WORLD_SEED)
 tax_collected_lifetime = 0.0
 tax_sunk_lifetime = 0.0  # gross inflow removed by the reserve sink (#403)
+ge_coffer = {
+    "version": GE_COFFER_VERSION,
+    "gold": 0.0,
+    "day": "",
+    "sunk_today": {},
+    "sunk_lifetime": 0,
+}
 BANK_SAVE_SECONDS = 30.0
 _BANK_FILE_BLOCKED = False
 _BANK_RECOVERED_FROM_BACKUP = False
@@ -9399,14 +9418,15 @@ def respawn_npc(npc):
             f.cleared = False
 
 
-def _treasury_credit(amount):
+def _treasury_credit(amount, coffer_share=0.0):
     """Bank one treasury inflow, sinking whatever the reserve does not need.
 
     Every inflow funnels through here (trade tax, stall-slot and broker fees,
     commission forfeits and collusion remainders) so the reserve sink cannot be
     bypassed by a new revenue path. Gross income still counts toward
     tax_collected_lifetime; only the amount the reserve can absorb is banked.
-    Returns the sunk amount.
+    A nonzero coffer_share retains that share of the sunk overflow for the GE
+    item sink instead of destroying it. Returns the sunk amount.
     """
     global tax_treasury, tax_collected_lifetime, tax_sunk_lifetime
     if amount <= 0:
@@ -9416,10 +9436,67 @@ def _treasury_credit(amount):
     sunk = round(amount - banked, 2)
     if banked:
         tax_treasury = round(tax_treasury + banked, 2)
-    if sunk:
-        tax_sunk_lifetime = round(tax_sunk_lifetime + sunk, 2)
-        _gold_destroyed(sunk, "treasury_sink")
+    retained = round(sunk * coffer_share, 2) if coffer_share and sunk > 0 else 0.0
+    if retained:
+        ge_coffer["gold"] = round(ge_coffer["gold"] + retained, 2)
+    destroyed = round(sunk - retained, 2)
+    if destroyed:
+        tax_sunk_lifetime = round(tax_sunk_lifetime + destroyed, 2)
+        _gold_destroyed(destroyed, "treasury_sink")
     return sunk
+
+
+def _ge_coffer_day():
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _ge_coffer_quota_left(iid):
+    if iid not in GE_SINK_ITEMS:
+        return 0
+    day = _ge_coffer_day()
+    if ge_coffer["day"] != day:
+        ge_coffer["day"] = day
+        ge_coffer["sunk_today"] = {}
+    used = int(ge_coffer["sunk_today"].get(iid, 0) or 0)
+    total = sum(int(v or 0) for v in ge_coffer["sunk_today"].values())
+    return max(0, min(GE_COFFER_ITEM_QUOTA - used, GE_COFFER_DAILY_QUOTA - total))
+
+
+def _ge_sink_offer(ask):
+    if not isinstance(ask, dict):
+        return False
+    iid = ask.get("item")
+    price = ask.get("price")
+    if iid not in GE_SINK_ITEMS or not isinstance(price, int) or price <= 0:
+        return False
+    return _ge_coffer_quota_left(iid) > 0 and ge_coffer["gold"] >= price
+
+
+def _ge_coffer_spend(amount):
+    ge_coffer["gold"] = max(0.0, round(ge_coffer["gold"] - amount, 2))
+
+
+def _ge_coffer_sunk(iid):
+    day = _ge_coffer_day()
+    if ge_coffer["day"] != day:
+        ge_coffer["day"] = day
+        ge_coffer["sunk_today"] = {}
+    used = ge_coffer["sunk_today"]
+    used[iid] = int(used.get(iid, 0) or 0) + 1
+    ge_coffer["sunk_lifetime"] = int(ge_coffer["sunk_lifetime"]) + 1
+
+
+def _ge_coffer_snapshot():
+    return {
+        "version": GE_COFFER_VERSION,
+        "gold": round(ge_coffer["gold"], 2),
+        "day": _ge_coffer_day(),
+        "sunk_today": dict(ge_coffer["sunk_today"]),
+        "sunk_lifetime": int(ge_coffer["sunk_lifetime"]),
+        "items": sorted(GE_SINK_ITEMS),
+        "daily_quota": GE_COFFER_DAILY_QUOTA,
+        "item_quota": GE_COFFER_ITEM_QUOTA,
+    }
 
 
 def _treasury_refund(amount):
@@ -16980,6 +17057,7 @@ async def cmd_market_list(player, msg):
             "collected_lifetime": round(tax_collected_lifetime, 2),
             "tax_rate": TAX_RATE,
             "tax_min": TAX_MINIMUM,
+            "ge_coffer": _ge_coffer_snapshot(),
         },
     )
 
@@ -16999,8 +17077,61 @@ def _realized_tax_pct():
     return round(100.0 * paid / gross, 2)
 
 
+async def _ge_sink_sweep(iid):
+    """Buy the cheapest eligible ask for `iid` with the coffer and delete it."""
+    best_ask = None
+    for a in market_orders:
+        if a["item"] != iid:
+            continue
+        if best_ask is None or (a["price"], a["ts"], a["id"]) < (
+            best_ask["price"],
+            best_ask["ts"],
+            best_ask["id"],
+        ):
+            best_ask = a
+    if not _ge_sink_offer(best_ask):
+        return False
+    journal = _market_fill_begin(
+        GE_COFFER_BUYER,
+        best_ask["seller"],
+        iid,
+        best_ask["price"],
+        order=best_ask,
+        via="sink",
+    )
+    if journal is None:
+        return False
+    market_orders.remove(best_ask)
+    mark_market_dirty()
+    seller_obj = _online_player(best_ask["seller"])
+    await _settle_market_fill(
+        None,
+        GE_COFFER_BUYER,
+        best_ask["seller"],
+        iid,
+        best_ask["price"],
+        "sink",
+        journal,
+    )
+    _market_fill_finish(journal)
+    if seller_obj is not None:
+        payout = economy_rules.market_net(best_ask["price"], TAX_RATE, TAX_MINIMUM)
+        await send(
+            seller_obj,
+            {
+                "type": "message",
+                "text": f"Your listing (order #{best_ask['id']}) was bought by the Grand Exchange sink for {payout} gold.",
+            },
+        )
+        await send(seller_obj, stats_view(seller_obj))
+    mark_scores_dirty()
+    return True
+
+
 async def _sweep_crossed_orders(iid):
     while True:
+        if await _ge_sink_sweep(iid):
+            continue
         best_bid = None
         for b in market_bids:
             if b["item"] != iid:
@@ -17125,6 +17256,20 @@ async def cmd_market_post(player, msg):
         "ts": time.time(),
         "gathered": gathered,
     }
+    equipped, armor, offhand = player.equipped, player.armor, player.offhand
+    player.inventory.remove(iid)
+    _spend_gathered(player, iid)
+    if player.equipped == iid and iid not in player.inventory:
+        player.equipped = None
+    if player.armor == iid and iid not in player.inventory:
+        player.armor = None
+    if player.offhand == iid and iid not in player.inventory:
+        player.offhand = None
+    market_orders.append(ask)
+    mark_scores_dirty()
+    mark_market_dirty()
+    if await _ge_sink_sweep(iid) and ask not in market_orders:
+        return
     # Standing-bid sweep (#158): a new ask lifts the best resting bid at or
     # above its price (wash-proof: own bids never match). The resting bid
     # set the price, so the fill books at the BID price; the bidder prepaid
@@ -17138,21 +17283,14 @@ async def cmd_market_post(player, msg):
             bid["buyer"], player.name, iid, bid["price"], order=ask, bid=bid
         )
         if journal is None:
+            market_orders.remove(ask)
+            player.inventory.append(iid)
+            player.equipped, player.armor, player.offhand = equipped, armor, offhand
+            mark_market_dirty()
             await send(
                 player, {"type": "error", "text": "The market is busy; try again."}
             )
             return
-    player.inventory.remove(iid)
-    _spend_gathered(player, iid)
-    if player.equipped == iid and iid not in player.inventory:
-        player.equipped = None
-    if player.armor == iid and iid not in player.inventory:
-        player.armor = None
-    if player.offhand == iid and iid not in player.inventory:
-        player.offhand = None
-    market_orders.append(ask)
-    mark_scores_dirty()
-    mark_market_dirty()
     if journal is not None:
         market_orders.remove(ask)
         market_bids.remove(bid)
@@ -17317,6 +17455,7 @@ def _market_fill_begin(
     refund=0,
     order=None,
     bid=None,
+    via="ask",
 ):
     """Journal a fill before its rows leave memory; None when it cannot."""
     if _finite_number(price) is None:
@@ -17334,6 +17473,8 @@ def _market_fill_begin(
         "order": order,
         "bid": bid,
     }
+    if via == "sink":
+        entry["sink"] = True
     entry["claims"] = _market_fill_claims(entry)
     path = _market_fill_sidecar(entry["claims"]["seller"])
     if not _atomic_json_write(path, entry, generations=0):
@@ -17360,7 +17501,7 @@ async def _market_fill_refund(journal):
 
 def _market_fill_finish(journal):
     """Keep the sidecar until a scores save holds every claim it paid."""
-    buyer = get_score_entry(journal["buyer"])
+    buyer = {} if journal.get("sink") else get_score_entry(journal["buyer"])
     seller = get_score_entry(journal["seller"])
     claims = {
         journal["claims"][kind]
@@ -17471,6 +17612,8 @@ def _market_row_saved(path):
 def _replay_market_fill(path, entry):
     """Finish a fill a crash interrupted before its payout was flushed."""
     held = set(entry["claims"].values())
+    if entry.get("sink"):
+        held.discard(entry["claims"]["delivered"])
     _recovery_settle_begin(held)
     try:
         return _replay_market_fill_rows(path, entry)
@@ -17482,25 +17625,31 @@ def _replay_market_fill_rows(path, entry):
     _market_backup_stale()
     _market_drop_row(entry.get("bid"), market_bids)
     _market_drop_row(entry.get("order"), market_orders)
-    buyer = get_score_entry(entry["buyer"])
+    sink = bool(entry.get("sink"))
+    buyer = None if sink else get_score_entry(entry["buyer"])
     seller = get_score_entry(entry["seller"])
     if not _recovery_claimed(seller, entry["claims"]["seller"]):
         tax, payout = economy_rules.settle_sale(entry["price"], TAX_RATE, TAX_MINIMUM)
-        _treasury_credit(tax)
+        _treasury_credit(tax, coffer_share=GE_COFFER_TAX_SPLIT)
         seller["gold_bank"] = seller.get("gold_bank", 0) + payout
+        if sink:
+            _ge_coffer_spend(entry["price"])
+            _item_destroyed(1, "ge_sink")
+            _ge_coffer_sunk(entry["item"])
         _recovery_record(seller, entry["claims"]["seller"])
     satisfied = {entry["claims"]["seller"]}
-    if not _recovery_claimed(buyer, entry["claims"]["delivered"]):
-        buyer.setdefault("item_bank", []).append(entry["item"])
-        _recovery_record(buyer, entry["claims"]["delivered"])
-    satisfied.add(entry["claims"]["delivered"])
-    if entry["refund"] > 0:
-        refund_claim = entry["claims"]["refund"]
-        if not _recovery_claimed(buyer, refund_claim):
-            buyer["gold_bank"] = buyer.get("gold_bank", 0) + entry["refund"]
-            _recovery_record(buyer, refund_claim)
-        # Already-claimed refunds must count too, or the sidecar never clears.
-        satisfied.add(refund_claim)
+    if buyer is not None:
+        if not _recovery_claimed(buyer, entry["claims"]["delivered"]):
+            buyer.setdefault("item_bank", []).append(entry["item"])
+            _recovery_record(buyer, entry["claims"]["delivered"])
+        satisfied.add(entry["claims"]["delivered"])
+        if entry["refund"] > 0:
+            refund_claim = entry["claims"]["refund"]
+            if not _recovery_claimed(buyer, refund_claim):
+                buyer["gold_bank"] = buyer.get("gold_bank", 0) + entry["refund"]
+                _recovery_record(buyer, refund_claim)
+            # Already-claimed refunds must count too, or the sidecar never clears.
+            satisfied.add(refund_claim)
     mark_scores_dirty()
     mark_market_dirty()
     _RECOVERY_APPLIED[entry["claims"]["seller"]] = (path, satisfied)
@@ -17529,7 +17678,8 @@ def _bank_fill_claims(entry, player):
             claims.append(journal["claims"]["seller"])
         delivered = journal["claims"]["delivered"]
         if (
-            journal["buyer"].lower() == player.name.lower()
+            not journal.get("sink")
+            and journal["buyer"].lower() == player.name.lower()
             and delivered in player.pack_fill_claims
             and not _recovery_claimed(entry, delivered)
         ):
@@ -17586,13 +17736,14 @@ async def _settle_market_fill(
     payout, buyer delivery (item_bank when the buyer is offline or pack-full),
     history, and both sides' trade score."""
     _market_backup_stale()
+    sink = via == "sink"
     # Commercial rounding, documented (#195.8): half away from zero, not
     # Python's banker's half-even (round(2.5) == 2 surprises sellers), and
     # the tax never eats the whole price -- 1g trades used to pay the
     # seller 0. Conservation holds: tax + payout == price, always.
     tax, seller_payout = economy_rules.settle_sale(price, TAX_RATE, TAX_MINIMUM)
-    _treasury_credit(tax)
-    buyer_entry = get_score_entry(buyer_name)
+    _treasury_credit(tax, coffer_share=GE_COFFER_TAX_SPLIT)
+    buyer_entry = None if sink else get_score_entry(buyer_name)
     seller_entry = get_score_entry(seller_name)
     seller_entry["tax_paid"] = seller_entry.get("tax_paid", 0.0) + tax
     # credit_gold pays live sellers directly (spendable immediately) and
@@ -17608,6 +17759,24 @@ async def _settle_market_fill(
                 _recovery_record(seller_entry, seller_claim)
             finally:
                 _recovery_settle_end((seller_claim,))
+    if sink:
+        # The coffer pays the ask and deletes the item instead of delivering
+        # it, so no buyer claim, trade history or score/XP is recorded.
+        _ge_coffer_spend(price)
+        _item_destroyed(1, "ge_sink")
+        _ge_coffer_sunk(iid)
+        await broadcast_gm(
+            {
+                "type": "ge_sink",
+                "item": ITEM_DEFS.get(iid, {}).get("name", iid),
+                "price": price,
+                "seller": seller_name,
+                "coffer": round(ge_coffer["gold"], 2),
+                "quota_left": _ge_coffer_quota_left(iid),
+            }
+        )
+        mark_scores_dirty()
+        return
     delivered = False
     if buyer is not None and not _pack_full(buyer):
         buyer.inventory.append(iid)
@@ -18391,7 +18560,7 @@ def tables_payload():
     dungeon_gold = sum(
         1 for rid in room_gold if isinstance(rid, str) and rid.startswith("d_")
     )
-    return {
+    payload = {
         "type": "tables",
         "commissions_open": open_c,
         "commissions_terminal": term_c,
@@ -18409,6 +18578,9 @@ def tables_payload():
         "npc_ai": _npc_ai_snapshot(),
         "intel": _intel_snapshot(),
     }
+    if ge_coffer["gold"] > 0 or ge_coffer["sunk_lifetime"] > 0:
+        payload["ge_coffer"] = _ge_coffer_snapshot()
+    return payload
 
 
 async def cmd_gm_tables(player, msg):
@@ -20462,7 +20634,7 @@ def _held_gold():
             _held_gold_warned = True
             _warn_coin("world", "held gold", total, f"clamped to {COIN_TOTAL_MAX}")
         total = COIN_TOTAL_MAX
-    return round(total + float(tax_treasury or 0), 6)
+    return round(total + float(tax_treasury or 0) + float(ge_coffer["gold"] or 0), 6)
 
 
 def _ledger_rebase():
@@ -21254,6 +21426,7 @@ def world_snapshot():
             "treasury": round(tax_treasury, 2),
             "collected_lifetime": round(tax_collected_lifetime, 2),
             "sunk_lifetime": round(tax_sunk_lifetime, 2),
+            "ge_coffer": _ge_coffer_snapshot(),
             "reserve": TREASURY_RESERVE,
             "tax_rate": TAX_RATE,
             "tax_min": TAX_MINIMUM,

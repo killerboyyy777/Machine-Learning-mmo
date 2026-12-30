@@ -26,7 +26,7 @@ ACQUISITION_WALL_CLOCK_KEYS = ("first_earn_at", "first_earn_s")
 # ledger counters depend on how much economy traffic the process saw, so
 # they stay out of the reproducibility fingerprint (#1570). They ride with
 # the gauges as evidence.
-INSTRUMENTATION_TABLE_PATHS = (("ledger",),)
+INSTRUMENTATION_TABLE_PATHS = (("ledger",), ("ge_coffer",))
 
 
 def _split_wall_clock(tables):
