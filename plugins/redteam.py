@@ -24,7 +24,7 @@ which ml.repro.compact_repro folds by agent_id and incarnation.
 import os
 import random
 
-from ml.plugins import AgentPlugin, register
+from ml.plugins import PLUGIN_API_VERSION, AgentPlugin, register
 from ml.repro import SCHEMA_VERSION, _finite, compact_repro, write_repro
 
 
@@ -34,6 +34,7 @@ class RedTeam(AgentPlugin):
 
     name = "redteam"
     agent_type = "custom"
+    api_version = PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):

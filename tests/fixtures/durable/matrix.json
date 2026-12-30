@@ -166,38 +166,6 @@
       "extra": {},
       "state": {}
     },
-    "companions/v1": {
-      "blocked": false,
-      "extra": {},
-      "state": {
-        "alice": {
-          "active": 0,
-          "companions": [
-            {
-              "acquired_at": 100.0,
-              "breed_tx": "",
-              "caps": {
-                "max_activation": 2.0,
-                "max_energy": 50.0
-              },
-              "downed_until": 0.0,
-              "hp": 36,
-              "level": 2,
-              "name": "Pack Mule",
-              "script": "",
-              "species": "mule",
-              "traits": {
-                "carry_beast": 1.0,
-                "gentle_blessing": 1.0,
-                "pack_fervor": 1.0
-              },
-              "xp": 10.5
-            }
-          ],
-          "updated_at": 100.0
-        }
-      }
-    },
     "companions/v2": {
       "blocked": false,
       "extra": {},
@@ -446,15 +414,6 @@
         []
       ]
     },
-    "scores/v0": {
-      "blocked": false,
-      "extra": {},
-      "state": {
-        "bob": {
-          "gold": 5
-        }
-      }
-    },
     "scores/v1": {
       "blocked": false,
       "extra": {},
@@ -475,24 +434,6 @@
       "blocked": true,
       "extra": {},
       "state": {}
-    },
-    "tournament/v1": {
-      "blocked": null,
-      "extra": {},
-      "state": {
-        "history": [],
-        "league": {
-          "bouts": 0,
-          "clamps": 0,
-          "past_seasons": [],
-          "ratings": {},
-          "season": 1,
-          "season_matches": 0
-        },
-        "next_tournament": 1,
-        "tournaments": [],
-        "version": 2
-      }
     },
     "tournament/v2": {
       "blocked": null,

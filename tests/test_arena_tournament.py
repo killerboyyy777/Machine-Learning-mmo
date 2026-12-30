@@ -188,22 +188,14 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
         assert json.load(handle) == future_backup
     os.remove(path + ".1")
 
+    # A v1 file (no version, top-level league fields) is not read in 2.0.
     legacy = {
         "season": 4,
         "ratings": {"p1": {"name": "P1", "rating": 1234.5, "matches": 9}},
     }
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(legacy, handle)
-    migrated = t.load_state(path)
-    assert migrated["version"] == t.STATE_VERSION, migrated
-    assert (
-        migrated["league"]["season"] == 4
-        and migrated["league"]["ratings"]["p1"]["rating"] == 1234.5
-    )
-    assert (
-        migrated["history"] == []
-        and migrated["league"]["ratings"]["p1"]["matches"] == 9
-    )
+    assert t.load_state(path) == t.new_state(), "v1 record was trusted"
 
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(
@@ -243,13 +235,12 @@ with tempfile.TemporaryDirectory(prefix="arena-season-") as tmp:
     assert t.load_state(os.path.join(tmp, "absent.json")) == t.new_state()
 print("STATE_FILE_VERSION_OK")
 
-# --- A version 1 file migrates into the nested league record ---------------
+# --- A version 1 file is refused; a valid version 2 file round-trips -------
 with tempfile.TemporaryDirectory(prefix="arena-v1-") as tmp:
     path = os.path.join(tmp, "arena_tournaments.json")
     v1 = {
         "version": 1,
         "season": 5,
-        "season_matches": 7,
         "ratings": {
             " a ": {
                 "name": "A",
@@ -261,33 +252,26 @@ with tempfile.TemporaryDirectory(prefix="arena-v1-") as tmp:
                 "matches": 4,
             },
         },
-        "history": [{"tournament": 2, "a": "A", "b": "B"}],
-        "tournaments": [{"id": 2, "season": 4, "entrants": ["A", "B"]}],
-        "past_seasons": [
-            {"season": 4, "matches": 24, "standings": [{"name": "A", "rating": 1090.0}]}
-        ],
-        "clamps": 3,
         "next_tournament": 3,
     }
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(v1, handle)
-    migrated = t.load_state(path)
-    assert migrated["version"] == t.STATE_VERSION
-    assert migrated["league"]["season"] == 5
-    assert migrated["league"]["season_matches"] == 7
-    assert migrated["league"]["clamps"] == 3
-    assert migrated["league"]["ratings"]["a"]["rating"] == 1111.0
-    assert migrated["league"]["ratings"]["a"]["peak"] == 1200.0
-    assert migrated["league"]["past_seasons"][0]["standings"][0]["rating"] == 1090.0
-    assert migrated["tournaments"][0]["id"] == 2
-    assert migrated["history"][0]["tournament"] == 2
-    assert migrated["next_tournament"] == 3
-    assert t.save_state(migrated, path)
+    assert t.load_state(path) == t.new_state(), "version 1 record was trusted"
+    # A version 2 backup still recovers a torn or unsupported primary.
+    v2 = t.new_state()
+    v2["league"]["season"] = 5
+    v2["ratings"] = {}
+    with open(path + ".1", "w", encoding="utf-8") as handle:
+        json.dump(v2, handle)
+    recovered = t.load_state(path)
+    assert recovered["version"] == t.STATE_VERSION
+    assert recovered["league"]["season"] == 5
+    assert t.save_state(recovered, path)
     assert json.load(open(path, encoding="utf-8"))["version"] == t.STATE_VERSION
-    assert t.load_state(path) == migrated
-print("VERSION_ONE_MIGRATION_OK")
+    assert t.load_state(path) == recovered
+print("VERSION_ONE_REFUSED_OK")
 
-# --- Migrated keys are canonical and unknown markers are refused (#1319/#1321) ---
+# --- Loaded keys are canonical and unknown markers are refused (#1319/#1321) ---
 with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
     path = os.path.join(tmp, "arena_tournaments.json")
 
@@ -297,8 +281,10 @@ with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
 
     write_state(
         {
-            "version": 1,
-            "ratings": {" A ": {"name": "A", "rating": 1234.5, "matches": 9}},
+            "version": t.STATE_VERSION,
+            "league": {
+                "ratings": {" A ": {"name": "A", "rating": 1234.5, "matches": 9}}
+            },
         }
     )
     padded = t.load_state(path)
@@ -309,10 +295,12 @@ with tempfile.TemporaryDirectory(prefix="arena-loader-") as tmp:
 
     write_state(
         {
-            "version": 1,
-            "ratings": {
-                " A ": {"name": "A", "rating": 1234.5, "matches": 9},
-                "a": {"name": "A", "rating": 1100.0, "matches": 3},
+            "version": t.STATE_VERSION,
+            "league": {
+                "ratings": {
+                    " A ": {"name": "A", "rating": 1234.5, "matches": 9},
+                    "a": {"name": "A", "rating": 1100.0, "matches": 3},
+                }
             },
         }
     )
@@ -398,16 +386,18 @@ with tempfile.TemporaryDirectory(prefix="arena-history-") as tmp:
     assert saved["league"]["past_seasons"][0]["standings"] == closed_at_close
 
 legacy_rows = [{"name": "A", "rating": 1030.53}]
-migrated = t._migrate(
+normalized = t._normalize_state(
     {
         "version": t.STATE_VERSION,
-        "season": 2,
-        "past_seasons": [{"season": 1, "matches": 24, "standings": legacy_rows}],
+        "league": {
+            "season": 2,
+            "past_seasons": [{"season": 1, "matches": 24, "standings": legacy_rows}],
+        },
     }
 )
-assert migrated["league"]["past_seasons"][0]["standings"] == legacy_rows
-assert migrated["league"]["past_seasons"][0]["standings"] is not legacy_rows
-assert migrated["league"]["past_seasons"][0]["standings"][0] is not legacy_rows[0]
+assert normalized["league"]["past_seasons"][0]["standings"] == legacy_rows
+assert normalized["league"]["past_seasons"][0]["standings"] is not legacy_rows
+assert normalized["league"]["past_seasons"][0]["standings"][0] is not legacy_rows[0]
 print("CLOSED_SEASON_IMMUTABILITY_OK")
 
 # --- A bout rejects names that resolve to one row (#1315) ---

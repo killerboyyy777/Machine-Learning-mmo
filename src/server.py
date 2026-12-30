@@ -963,6 +963,16 @@ def _argv_config_path(argv):
     return known.config
 
 
+def _argv_mode_config_path(argv):
+    """The --mode-config value from raw argv, for --migrate-config."""
+    import argparse
+
+    probe = argparse.ArgumentParser(add_help=False)
+    probe.add_argument("--mode-config")
+    known, _ = probe.parse_known_args(argv)
+    return known.mode_config
+
+
 # NOTE: _apply_config() is CALLED once at the bottom of the module (after
 # QUESTS), not here: every overridable global must exist before the single
 # apply pass, or whole config sections silently miss (#251).
@@ -2912,16 +2922,11 @@ def _score_backup_ready(path, after=0):
             continue
         if not isinstance(data, dict):
             return False
-        if not durable_state.version_supported(
-            data.get("version", SCORES_VERSION), (SCORES_VERSION,)
-        ):
-            # The default above is supported, so an unsupported marker is present.
-            if durable_state.version_newer(data["version"], (SCORES_VERSION,)):
+        if not durable_state.version_supported(data.get("version"), (SCORES_VERSION,)):
+            if durable_state.version_newer(data.get("version"), (SCORES_VERSION,)):
                 return False
             continue
         entries = data.get("scores")
-        if entries is None and "version" not in data:
-            entries = {k: v for k, v in data.items() if k != "version"}
         if not isinstance(entries, dict):
             continue
         if any(
@@ -3061,11 +3066,6 @@ def _torn_row(source, path, field, versions, label=""):
 
 def _decode_scores(data, source, path):
     entries = data.get("scores")
-    if entries is None and "version" not in data:
-        # Only a pre-version file is a flat table. A versioned envelope with
-        # a null table is torn, and decoding it as empty would let the next
-        # save evict the readable backups (#1525).
-        entries = {k: v for k, v in data.items() if k != "version"}
     if not isinstance(entries, dict):
         # A torn primary must not hide a good backup (#1385).
         print(f"Warning: {os.path.basename(source)} entries are not an object")
@@ -3161,7 +3161,6 @@ _SCORES_STORE = DURABLE.register(
         encode=lambda: {"version": SCORES_VERSION, "scores": SCORES},
         empty=dict,
         versions=(SCORES_VERSION,),
-        unversioned_version=SCORES_VERSION,
         read_generations=lambda: SCORES_BACKUP_GENERATIONS,
         quiet_read_errors=True,
         blocked=durable_state.Ref(lambda: SCORES_FILE_BLOCKED, _set_scores_blocked),
@@ -3306,7 +3305,7 @@ async def scores_save_loop():
 
 
 COMPANION_VERSION = 2
-COMPANION_LOADABLE_VERSIONS = (1, 2)
+COMPANION_LOADABLE_VERSIONS = (2,)
 COMPANION_MAX_PER_PLAYER = 8
 COMPANION_PASSIVE_NAMES = frozenset(
     str(spec.get("passive") or "")
@@ -16347,6 +16346,32 @@ except ImportError:
     pass
 
 
+# Migration reads raw v0 config files before the strict reader applies them,
+# so it runs before the config pass and startup.
+if __name__ == "__main__" and "--migrate-config" in sys.argv[1:]:
+    import config_write
+
+    _cli_config = _argv_config_path(sys.argv[1:])
+    if _cli_config and not os.path.isfile(_cli_config):
+        print(f"Could not start server: {_cli_config}: file not found")
+        raise SystemExit(2)
+    _status = 0
+    for _path, _file_id in (
+        (_cli_config or CONFIG_FILE, "server"),
+        (_config_file(join("ml", "ml_config.json")), "ml"),
+    ):
+        _state, _message = config_write.migrate_file(_path, _file_id)
+        print(_message)
+        if _state == "error":
+            _status = 1
+    _mode_path = _argv_mode_config_path(sys.argv[1:])
+    if _mode_path:
+        _state, _message = migrate_mode_config(_mode_path)
+        print(_message)
+        if _state == "error":
+            _status = 1
+    raise SystemExit(_status)
+
 # Single config pass, HERE at module bottom: every overridable global
 # (including the QUEST_* block above) exists by now, so no config section
 # misses (#251). Then sync the catalog copies from the tuned values.
@@ -24837,7 +24862,7 @@ def parse_args(argv=None):
         default=None,
         help="JSON file of {version: 1, modes: {mode: {knob: value}}} "
         "overrides used by --mode. Keys are mode names, so settings cannot "
-        "cross between modes; a bare {mode: {knob: value}} file is read as v0.",
+        "cross between modes; migrate a bare v0 file with --migrate-config.",
     )
     ap.add_argument(
         "--migrate-config",
@@ -24877,27 +24902,6 @@ if __name__ == "__main__":
     HTTP_HOST, HTTP_PORT = _args.http_host or "127.0.0.1", _args.http_port
     GM_PORT = _args.gm_port
     METRICS_ENABLED = _args.metrics
-    if _args.migrate_config:
-        # One-time envelope migration: the raw bytes move, so config_hash
-        # moves once and old checkpoints report "config differs" until they
-        # are retrained or re-saved. The .v0 backup keeps the old file.
-        import config_write
-
-        _status = 0
-        for _path, _file_id in (
-            (_args.config or CONFIG_FILE, "server"),
-            (_ML_CONFIG_FILE, "ml"),
-        ):
-            _state, _message = config_write.migrate_file(_path, _file_id)
-            print(_message)
-            if _state == "error":
-                _status = 1
-        if _args.mode_config:
-            _state, _message = migrate_mode_config(_args.mode_config)
-            print(_message)
-            if _state == "error":
-                _status = 1
-        raise SystemExit(_status)
     _mode_name = _args.mode or os.environ.get("TEXTMMO_MODE")
     if _mode_name:
         try:

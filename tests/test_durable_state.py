@@ -261,15 +261,15 @@ def test_bad_version_marker_falls_back_to_backup():
     print("BAD_VERSION_MARKER_FALLBACK_OK")
 
 
-def test_unversioned_payload_still_loads():
+def test_unversioned_payload_refused():
     with tempfile.TemporaryDirectory() as tmp:
         demo = Demo(tmp)
-        demo.adapter.unversioned_version = 1
         store = ds.Durable().register(demo.adapter)
         _write(demo.path, {"rows": [{"id": 5}]})
         opened = store.open()
-        assert opened.state == {"rows": [{"id": 5}]}, opened
-    print("UNVERSIONED_PAYLOAD_OK")
+        assert opened.state == {"rows": []}, opened
+        assert opened.blocked is True, opened
+    print("UNVERSIONED_PAYLOAD_REFUSED_OK")
 
 
 def test_newer_version_blocks_before_reading_backup():
@@ -840,7 +840,7 @@ if __name__ == "__main__":
     test_duplicate_keys_try_backup()
     test_version_marker_must_be_exact_int()
     test_bad_version_marker_falls_back_to_backup()
-    test_unversioned_payload_still_loads()
+    test_unversioned_payload_refused()
     test_newer_version_blocks_before_reading_backup()
     test_unreadable_primary_blocks_saves()
     test_quiet_store_warns_on_corrupt_primary()

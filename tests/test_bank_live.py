@@ -128,7 +128,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         config = os.path.join(tmp, "bank_config.json")
         with open(config, "w", encoding="utf-8") as fh:
-            json.dump({"economy": {"BANK_INTEREST_SECONDS": 1}}, fh)
+            json.dump({"version": 1, "economy": {"BANK_INTEREST_SECONDS": 1}}, fh)
         log = os.path.join(tmp, "server.log")
         env = dict(os.environ)
         env["TEXTMMO_DATA_DIR"] = tmp

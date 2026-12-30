@@ -42,11 +42,8 @@ Key design:
     start with. Do not add a second novelty payment on top (#417).
   - Save/load weights: <data dir>/ml_torch_weights.pt (torch.save format,
     separate from the JSON weights used by ml_client.py); torch_farm.py
-    defaults to ml_farm_weights.pt / ml_farm_best.pt instead, reading the
-    pre-rename .json names when only those exist. The pre-split shared
-    ml_weights.json / ml_best.json are still read when the new files are
-    absent, and never written. The data dir is TEXTMMO_DATA_DIR or the
-    working directory, never the installed package.
+    defaults to ml_farm_weights.pt / ml_farm_best.pt instead. The data dir
+    is TEXTMMO_DATA_DIR or the working directory, never the installed package.
     Note:
     obs/action growth (quest blocks, new actions) changes OBS_SIZE/N_ACTIONS,
     so older checkpoints need retraining (load warns instead of crashing on
@@ -110,7 +107,7 @@ def load_startup_weights(agent):
     while train() adopted the best peak, and a later worse score never
     replaced the file (#2016).
     """
-    best = checkpoint.resolve_read_path(agent.best_weights)
+    best = agent.best_weights
     loaded, from_best = checkpoint.resume(agent, agent.weights, best)
     if from_best:
         print(f"No primary checkpoint; resumed the best policy from {best}")

@@ -7,7 +7,7 @@ except ImportError:
     from ml_client import LinearQAgent
     from ml_env import N_ACTIONS, OBS_SIZE, flatten_obs
 
-from . import AgentPlugin, register
+from . import PLUGIN_API_VERSION, AgentPlugin, register
 
 
 @register
@@ -16,6 +16,7 @@ class LinearPlugin(AgentPlugin):
 
     name = "linear"
     agent_type = "linear"
+    api_version = PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):

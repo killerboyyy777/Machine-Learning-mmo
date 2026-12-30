@@ -18,8 +18,8 @@ a mode must treat it as turn state, not durable storage.
 
 The API is versioned. ``MODE_API_VERSION`` is the version this build
 implements, each mode declares its own ``version``, and ``select`` refuses
-a mode that declares another major. The v1 hooks are the ``BaseMode``
-surface; changing one is a v2 change.
+a mode that declares another major. The v2 hooks are the ``BaseMode``
+surface.
 
 The engine contains hook failures: a raising hook is logged with mode, hook
 and character, and the engine carries on as if the hook had returned its
@@ -35,9 +35,9 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 # The mode API version this build implements. A mode declares its own
-# ``version``; 1.0 pins both at 1, and a change to a hook signature or
-# return contract is a v2 change.
-MODE_API_VERSION = 1
+# ``version`` in its class body; 2.0 removes the inherited-version grace and
+# requires an explicit v2 declaration.
+MODE_API_VERSION = 2
 
 
 def _freeze(value):
@@ -115,13 +115,12 @@ class BaseMode:
     behavior is the default mode with zero overrides.
 
     ``version`` is the mode API version, not a mode release number.
-    ``MODE_API_VERSION`` is the version this build implements; 1.0 pins it
-    at 1 and ``select`` refuses a mode that declares a different major. The
-    v1 hooks are exactly the methods below: ``initial_state``,
-    ``spawn_room``, ``on_login``, ``on_respawn``, ``on_tick``,
-    ``score_kill``, ``score_death``, ``on_kill``, ``on_death`` and
-    ``config_schema``. Changing a hook signature or return contract is a
-    v2 change.
+    ``MODE_API_VERSION`` is the version this build implements; a subclass
+    must declare its own ``version`` and ``select`` refuses a mode that
+    declares another major. The v2 hooks are exactly the methods below:
+    ``initial_state``, ``spawn_room``, ``on_login``, ``on_respawn``,
+    ``on_tick``, ``score_kill``, ``score_death``, ``on_kill``, ``on_death``
+    and ``config_schema``.
     """
 
     name = "base"
@@ -270,7 +269,7 @@ def instantiate(name, **config):
     a mode whose hooks this build does not implement.
     """
     mode_cls = get(name)
-    check_version(mode_cls, warn=False)
+    check_version(mode_cls)
     return mode_cls(**config)
 
 
@@ -297,36 +296,13 @@ def _mode_config_version(path, version):
     return version
 
 
-def _split_mode_config(path, data):
-    """(version, modes) for one parsed mode config.
-
-    The envelope is recognized by its "modes" key. A version alone is not
-    an envelope: a hand-added "version": 1 on a bare config must not load as
-    empty while migration calls it current (#1739), so it is read as the v0
-    bare shape and migration rewrites the real envelope. An explicit
-    "version": 0 is dropped rather than read as a mode named "version". Load
-    and migration share this, so they cannot disagree about what a file
-    means.
-    """
-    version = _mode_config_version(path, data.get("version", 0))
-    if "modes" in data:
-        modes = data["modes"]
-        if not isinstance(modes, dict):
-            raise ValueError(f"mode config {path}: modes must be an object")
-        return version, modes
-    rest = {key: value for key, value in data.items() if key != "version"}
-    if version >= 1 and rest:
-        return 0, rest
-    return version, rest
-
-
 def load_config(path):
-    """Read the mode config from a JSON file, or {} when unusable.
+    """Read the versioned mode config from a JSON file, or {} when unusable.
 
-    1.0 shape: ``{"version": 1, "modes": {mode: {knob: value}}}``. A bare
-    ``{mode: {knob: value}}`` object is the v0 shape and is read with one
-    warning for this cycle. A version this build does not know raises
-    ValueError instead of being half-read.
+    Shape: ``{"version": 1, "modes": {mode: {knob: value}}}``. A bare
+    ``{mode: {knob: value}}`` file is refused; run
+    ``--migrate-config --mode-config <file>`` to write the envelope. A version
+    this build does not know raises ValueError instead of being half-read.
     """
     if not path:
         return {}
@@ -341,16 +317,22 @@ def load_config(path):
     if not isinstance(data, dict):
         print(f"Warning: mode config {path} must be a JSON object, ignoring.")
         return {}
-    version, data = _split_mode_config(path, data)
-    if version == 0:
-        print(
-            f"Warning: mode config {path} uses the v0 shape; "
-            f"run --migrate-config to write the version {MODE_CONFIG_VERSION} "
-            f"envelope"
+    version = data.get("version")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != MODE_CONFIG_VERSION
+    ):
+        raise ValueError(
+            f"mode config {path}: version must be {MODE_CONFIG_VERSION}, "
+            f"got {version!r}"
         )
+    modes = data.get("modes")
+    if not isinstance(modes, dict):
+        raise ValueError(f"mode config {path}: modes must be an object")
     return {
         str(key).strip().lower(): dict(value)
-        for key, value in data.items()
+        for key, value in modes.items()
         if isinstance(value, dict)
     }
 
@@ -360,7 +342,8 @@ def migrate_config(path):
 
     Returns (state, message) with state "migrated", "current" or "error".
     The original bytes are kept once as ``<path>.v0``; a second run on the
-    versioned file writes nothing.
+    versioned file writes nothing. Migration is the only remaining reader of
+    the bare v0 shape, so a 1.x operator can upgrade its file.
     """
     if not path:
         return "error", "no mode config file given"
@@ -376,9 +359,20 @@ def migrate_config(path):
     if not isinstance(data, dict):
         return "error", f"mode config {path}: top-level value must be an object"
     try:
-        version, modes = _split_mode_config(path, data)
+        version = _mode_config_version(path, data.get("version", 0))
     except ValueError as exc:
         return "error", str(exc)
+    if "modes" in data:
+        modes = data["modes"]
+        if not isinstance(modes, dict):
+            return "error", f"mode config {path}: modes must be an object"
+    else:
+        # A hand-added "version": 1 on a bare config is still the v0 shape
+        # (#1739); migration writes the real envelope instead of calling it
+        # current. An explicit version 0 is dropped, not read as a mode.
+        modes = {key: value for key, value in data.items() if key != "version"}
+        if version == MODE_CONFIG_VERSION:
+            version = 0
     if version == MODE_CONFIG_VERSION:
         return "current", f"mode config {path}: already version {version}"
 
@@ -411,42 +405,19 @@ def migrate_config(path):
     )
 
 
-def check_version(mode_cls, warn=True):
+def check_version(mode_cls):
     """Validate one mode class against MODE_API_VERSION, return its version.
 
-    Only a version declared on the class itself counts, and so does one
-    inherited from a parent other than the base class: a subclass that
-    inherits the base default is an extension written before the field
-    existed, and it is admitted as the current version with a warning for
-    this cycle instead of silently becoming a future major with the next
-    bump. A different declared major is refused, including one inherited
-    from a non-base parent (#2355): the hooks it expects are not this
-    build's hooks.
+    Only ``mode_cls.__dict__["version"]`` counts: an inherited version is
+    refused, so an old mode cannot silently pass as v2.
     """
     name = getattr(mode_cls, "name", "?")
-    declared = mode_cls.__dict__.get("version")
-    if declared is None:
-        # A subclass may inherit from a parent other than the base class.
-        # Treating a v2 parent as the pre-versioning default would launder it
-        # into v1 and run it under v1 hooks (#2355). A non-int inherited value
-        # is declared too, so it is refused below like a direct declaration.
-        for parent in mode_cls.__mro__[1:]:
-            inherited = parent.__dict__.get("version")
-            if inherited is not None:
-                if (
-                    isinstance(inherited, bool)
-                    or not isinstance(inherited, int)
-                    or inherited != MODE_API_VERSION
-                ):
-                    declared = inherited
-                break
-    if declared is None:
-        if warn:
-            print(
-                f"Warning: mode {name!r} declares no version of its own; "
-                f"admitting as v{MODE_API_VERSION} for this cycle"
-            )
-        return MODE_API_VERSION
+    if "version" not in mode_cls.__dict__:
+        raise ValueError(
+            f"mode {name!r} declares no version of its own; "
+            f"this build supports v{MODE_API_VERSION}"
+        )
+    declared = mode_cls.__dict__["version"]
     if isinstance(declared, bool) or not isinstance(declared, int):
         raise ValueError(f"mode {name!r} version {declared!r} must be an integer")
     if declared != MODE_API_VERSION:

@@ -10,7 +10,7 @@ import threading
 import time
 from contextlib import contextmanager
 
-from . import AgentPlugin, register
+from . import PLUGIN_API_VERSION, AgentPlugin, register
 
 try:
     from ..ml_env import GOAL_AXES, flatten_obs
@@ -52,6 +52,7 @@ class TorchPlugin(AgentPlugin):
 
     name = "torch"
     agent_type = "torch"
+    api_version = PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):

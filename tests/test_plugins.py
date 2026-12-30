@@ -91,6 +91,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "class Ext(AgentPlugin):\n"
             "    name = 'ext'\n"
             "    agent_type = 'custom'\n"
+            "    api_version = 2\n"
             "    def act(self, obs, aid, mask=None):\n"
             "        return 0\n"
         )
@@ -137,11 +138,11 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     order = [cond._next_slot()["label"] for _ in range(6)]
     assert order == ["gather", "gather", "dungeon"] * 2, order
-    # legacy single-runner dict still works
+    # a raw runner dict still works as one slot in runners
     cond2 = Conductor(
         os.path.join(tmp, "c2"),
         max_agents=2,
-        runner={"env_factory": lambda aid: None, "policy_fn": lambda o, a: 0},
+        runners=[{"env_factory": lambda aid: None, "policy_fn": lambda o, a: 0}],
     )
     assert cond2._next_slot()["label"] == "custom"
     assert Conductor(os.path.join(tmp, "c3"), max_agents=2)._next_slot() is None
@@ -387,6 +388,7 @@ def _reward_dsl_68():
     @register
     class _Rew(AgentPlugin):
         name = "rewtest"
+        api_version = 2
         agent_type = "custom"
 
         def act(self, obs, agent_id, mask=None):
@@ -663,6 +665,7 @@ async def _v1_hooks(tmpdir):
 
     class _HookPlugin(AgentPlugin):
         name = "hooktest2385"
+        api_version = 2
         agent_type = "custom"
 
         def __init__(self):
@@ -685,6 +688,7 @@ async def _v1_hooks(tmpdir):
     @register
     class _NoCheckpointPlugin(_HookPlugin):
         name = "nocheckpoint2385"
+        api_version = 2
 
         def load(self, path):
             loaded.append(path)
@@ -692,6 +696,7 @@ async def _v1_hooks(tmpdir):
 
     class _CheckpointPlugin(_HookPlugin):
         name = "hookcp2385"
+        api_version = 2
 
         def __init__(self):
             super().__init__()
@@ -778,6 +783,7 @@ def _admission_68():
         "class {cls}(AgentPlugin):\n"
         "    name = '{name}'\n"
         "    agent_type = '{agent_type}'\n"
+        "    api_version = 2\n"
         "    @classmethod\n"
         "    def config_schema(cls):\n"
         "        return {schema}\n"
@@ -865,6 +871,7 @@ def _import_probe_68():
         "@register\n"
         "class ProbeGood68(AgentPlugin):\n"
         "    name = 'probgood68'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
@@ -907,6 +914,7 @@ def _probe_paths_68():
         "@register\n"
         "class ProbeSibling68(AgentPlugin):\n"
         "    name = 'probsib68'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
@@ -931,6 +939,7 @@ def _probe_paths_68():
         "@register\n"
         "class ProbeData68(AgentPlugin):\n"
         "    name = 'probdc68'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
@@ -976,6 +985,7 @@ def _manifest_edges_68():
             {
                 "name": name,
                 "agent_type": agent_type,
+                "api_version": 2,
                 "config_schema": classmethod(lambda cls: dict(schema or {})),
                 "act": lambda self, obs, agent_id, mask=None: 0,
             },
@@ -1003,6 +1013,7 @@ def _manifest_edges_68():
         "@register\n"
         "class Stringly68(AgentPlugin):\n"
         "    name = 'stringly68'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "    @classmethod\n"
         "    def config_schema(cls):\n"
@@ -1032,6 +1043,7 @@ def _config_converters_1087():
 
     class PercentPlugin1087(AgentPlugin):
         name = "percent1087"
+        api_version = 2
         agent_type = "custom"
 
         @classmethod
@@ -1068,6 +1080,7 @@ def _config_converters_1087():
         "@register\n"
         "class ConverterBot1087(AgentPlugin):\n"
         "    name = 'converterbot1087'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    @classmethod\n"
@@ -1102,6 +1115,7 @@ def _nonfinite_config_is_refused():
 
     class Knobs(AgentPlugin):
         name = "knobs"
+        api_version = 2
 
         @classmethod
         def config_schema(cls):
@@ -1178,7 +1192,7 @@ _config_converters_1087()
 
 
 def _api_version_1487():
-    """The plugin API is pinned at v1 and admission enforces it (#1487)."""
+    """The plugin API is pinned at v2 and admission enforces it (#1487, #2363)."""
     from ml.plugins import (
         PLUGIN_API_VERSION,
         AgentPlugin,
@@ -1187,13 +1201,13 @@ def _api_version_1487():
         manifest_problems,
     )
 
-    assert PLUGIN_API_VERSION == 1
+    assert PLUGIN_API_VERSION == 2
     assert AgentPlugin.api_version == PLUGIN_API_VERSION
     discover()
     for name in sorted(REGISTRY):
         assert REGISTRY[name].api_version == PLUGIN_API_VERSION, name
         try:
-            instantiate(name)  # every shipped plugin builds against v1
+            instantiate(name)  # every shipped plugin builds against v2
         except ImportError:
             # Torch stays a lazy import; only its plugin may need an extra
             # dependency to build, and the offline job does not install it.
@@ -1208,7 +1222,7 @@ def _api_version_1487():
             return 0
 
     problems = manifest_problems(FuturePlugin1487)
-    assert any("api_version" in p and "v1" in p for p in problems), problems
+    assert any("api_version" in p and "v2" in p for p in problems), problems
 
     class InheritedPlugin1487(AgentPlugin):
         name = "inherited1487"
@@ -1217,10 +1231,9 @@ def _api_version_1487():
         def act(self, obs, agent_id, mask=None):
             return 0
 
-    # Only a version declared on the class counts: the inherited default is
-    # the pre-versioning grace, admitted with a warning for this cycle.
+    # Only a version declared on the class itself counts in 2.0.
     assert "api_version" not in InheritedPlugin1487.__dict__
-    assert manifest_problems(InheritedPlugin1487) == []
+    assert any("api_version" in p for p in manifest_problems(InheritedPlugin1487))
 
     for bad in (None, True, 1.5, "1", 0, -1, PLUGIN_API_VERSION + 1):
         BadVersion1487 = type(
@@ -1235,7 +1248,7 @@ def _api_version_1487():
         else:
             raise AssertionError(f"plugin api_version {bad!r} accepted")
 
-    # Admission refuses a v2 drop-in through load_plugins, not just the helper.
+    # Admission refuses a v3 drop-in through load_plugins, not just the helper.
     source = (
         "from ml.plugins import AgentPlugin, register\n"
         "\n"
@@ -1243,7 +1256,7 @@ def _api_version_1487():
         "class Future1487(AgentPlugin):\n"
         "    name = 'future1487'\n"
         "    agent_type = 'custom'\n"
-        "    api_version = 2\n"
+        "    api_version = 3\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
         "        return 0\n"
@@ -1270,6 +1283,7 @@ def _dropin_namespace_and_duplicates():
         "class {cls}(AgentPlugin):\n"
         "    name = '{name}'\n"
         "    agent_type = 'custom'\n"
+        "    api_version = 2\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
         "        return 0\n"
@@ -1337,7 +1351,7 @@ _api_version_1487()
 
 
 def _api_version_inherited_2355():
-    """#2355: a subclass cannot launder an unsupported parent version as v1."""
+    """#2355/#2363: a subclass cannot inherit any api_version."""
     from ml.plugins import (
         PLUGIN_API_VERSION,
         AgentPlugin,
@@ -1355,14 +1369,14 @@ def _api_version_inherited_2355():
 
     assert "api_version" not in FutureChild2355.__dict__
     try:
-        check_api_version(FutureChild2355, warn=False)
+        check_api_version(FutureChild2355)
     except ValueError as exc:
         assert "api_version" in str(exc), exc
     else:
-        raise AssertionError("inherited api_version 2 admitted as v1")
+        raise AssertionError("inherited future api_version admitted")
     assert any("api_version" in p for p in manifest_problems(FutureChild2355))
 
-    # A parent that declares the supported version keeps the grace cycle.
+    # #2363: even a parent with the supported version cannot supply the child's.
     class CurrentParent2355(AgentPlugin):
         name = "current_parent_2355"
         agent_type = "custom"
@@ -1372,8 +1386,13 @@ def _api_version_inherited_2355():
         name = "current_child_2355"
 
     assert "api_version" not in CurrentChild2355.__dict__
-    assert check_api_version(CurrentChild2355, warn=False) == PLUGIN_API_VERSION
-    assert manifest_problems(CurrentChild2355) == []
+    try:
+        check_api_version(CurrentChild2355)
+    except ValueError as exc:
+        assert "api_version" in str(exc), exc
+    else:
+        raise AssertionError("inherited supported api_version admitted")
+    assert any("api_version" in p for p in manifest_problems(CurrentChild2355))
 
     class FloatParent2355(AgentPlugin):
         name = "float_parent_2355"
@@ -1383,10 +1402,8 @@ def _api_version_inherited_2355():
     class FloatChild2355(FloatParent2355):
         name = "float_child_2355"
 
-    # 1.0 == 1, but a float is not a valid declaration and must not be
-    # laundered into the grace cycle.
     try:
-        check_api_version(FloatChild2355, warn=False)
+        check_api_version(FloatChild2355)
     except ValueError:
         pass
     else:
@@ -1407,6 +1424,7 @@ def _exit_at_import_2415():
         "@register\n"
         "class ExitGood2415(AgentPlugin):\n"
         "    name = 'exitgood2415'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
@@ -1420,6 +1438,7 @@ def _exit_at_import_2415():
         "@register\n"
         "class Partial2415(AgentPlugin):\n"
         "    name = 'partial2415'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
@@ -1464,6 +1483,7 @@ def _blocking_admission_2416():
         "@register\n"
         "class BlockGood2416(AgentPlugin):\n"
         "    name = 'blockgood2416'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"
@@ -1476,6 +1496,7 @@ def _blocking_admission_2416():
         "class {cls}(AgentPlugin):\n"
         "    name = '{name}'\n"
         "    agent_type = 'custom'\n"
+        "    api_version = 2\n"
     )
     schema = head.format(cls="BlockSchema2416", name="blockschema2416") + (
         "\n"
@@ -1523,6 +1544,7 @@ def _blocking_admission_2416():
         "@register\n"
         "class SecondImport2416(AgentPlugin):\n"
         "    name = 'secondimport2416'\n"
+        "    api_version = 2\n"
         "    agent_type = 'custom'\n"
         "\n"
         "    def act(self, obs, agent_id, mask=None):\n"

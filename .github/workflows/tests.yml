@@ -236,7 +236,7 @@ jobs:
           cache: pip
           cache-dependency-path: .github/workflows/tests.yml
       - run: pip install websockets==17.4
-      - run: echo '{}' > scores.json
+      - run: echo '{"version":1,"scores":{}}' > scores.json
       - run: |
           TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
           echo $! > server.pid
@@ -269,7 +269,7 @@ jobs:
           fi
           rm -rf live-env-data
           mkdir -p live-env-data
-          echo '{}' > live-env-data/scores.json
+          echo '{"version":1,"scores":{}}' > live-env-data/scores.json
           TEXTMMO_GM_SEED=700 TEXTMMO_DATA_DIR="$PWD/live-env-data" nohup python src/server.py > server.env.log 2>&1 &
           echo $! > server.pid
       - name: Wait for server health (fresh data dir)
@@ -428,7 +428,7 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
-      - run: echo '{}' > scores.json
+      - run: echo '{"version":1,"scores":{}}' > scores.json
       - run: TEXTMMO_GM_SEED=700 nohup python src/server.py > server.ci.log 2>&1 &
       - name: Wait for server health
         run: |

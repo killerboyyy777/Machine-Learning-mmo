@@ -246,7 +246,7 @@ def test_writer_handles_multiline_values():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "server_config.json"
         path.write_text(
-            '{\n  "economy": {\n    "TAX_RATE": 0.1,\n'
+            '{\n  "version": 1,\n  "economy": {\n    "TAX_RATE": 0.1,\n'
             '    "BANK_INTEREST_RATES": [\n      2.0,\n      1.0\n    ],\n'
             '    "INVENTORY_CAP": 24\n  }\n}\n',
             encoding="utf-8",
@@ -296,7 +296,8 @@ def test_writer_reports_temp_failure():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "server_config.json"
         path.write_text(
-            '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n', encoding="utf-8"
+            '{\n  "version": 1,\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+            encoding="utf-8",
         )
         real = config_write.tempfile.mkstemp
 
@@ -310,7 +311,9 @@ def test_writer_reports_temp_failure():
             )
             assert not ok and changed == [], (ok, note, changed)
             assert "could not write server_config.json" in note, note
-            state, message = config_write.migrate_file(str(path), "server")
+            v0_path = Path(tmp) / "v0.json"
+            v0_path.write_text('{"economy": {}}\n', encoding="utf-8")
+            state, message = config_write.migrate_file(str(v0_path), "server")
             assert state == "error" and "could not write" in message, (state, message)
         finally:
             config_write.tempfile.mkstemp = real
@@ -372,6 +375,7 @@ def test_loaders_apply_named_knobs():
             server_path.write_text(
                 json.dumps(
                     {
+                        "version": 1,
                         "economy": {
                             "TAX_RATE": 0.3,
                             "BANK_INTEREST_RATES": [2.0, 1.0],
@@ -393,6 +397,7 @@ def test_loaders_apply_named_knobs():
             ml_path.write_text(
                 json.dumps(
                     {
+                        "version": 1,
                         "reward_shaping": {"SOCIAL_PER_ALLY": 0.2},
                         "curriculum": {"CURRICULUM_THRESHOLDS": [0, 5, 15, 30]},
                     }
@@ -431,7 +436,7 @@ def test_config_writes_fsync_before_replace():
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server_config.json"
             path.write_text(
-                '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+                '{\n  "version": 1,\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
                 encoding="utf-8",
             )
             ok, note, changed = config_write.write_edits(
@@ -440,7 +445,12 @@ def test_config_writes_fsync_before_replace():
             assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
             assert calls == ["fsync", "replace"], calls
             calls.clear()
-            state, message = config_write.migrate_file(str(path), "server")
+            v0_path = Path(tmp) / "v0.json"
+            v0_path.write_text(
+                '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+                encoding="utf-8",
+            )
+            state, message = config_write.migrate_file(str(v0_path), "server")
             assert state == "migrated", (state, message)
             assert "fsync" in calls and calls.index("fsync") < calls.index(
                 "replace"
@@ -483,7 +493,7 @@ def test_config_rewrites_preserve_mode():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "server_config.json"
         path.write_text(
-            '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+            '{\n  "version": 1,\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
             encoding="utf-8",
         )
         os.chmod(path, 0o664)
@@ -492,9 +502,15 @@ def test_config_rewrites_preserve_mode():
         )
         assert ok and changed == ["economy.TAX_RATE"], (ok, note, changed)
         assert stat.S_IMODE(path.stat().st_mode) == 0o664
-        state, message = config_write.migrate_file(str(path), "server")
+        v0_path = Path(tmp) / "v0.json"
+        v0_path.write_text(
+            '{\n  "economy": {\n    "TAX_RATE": 0.1\n  }\n}\n',
+            encoding="utf-8",
+        )
+        os.chmod(v0_path, 0o664)
+        state, message = config_write.migrate_file(str(v0_path), "server")
         assert state == "migrated", (state, message)
-        assert stat.S_IMODE(path.stat().st_mode) == 0o664
+        assert stat.S_IMODE(v0_path.stat().st_mode) == 0o664
     print("CONFIG_MODE_PRESERVE_OK")
 
 

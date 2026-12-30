@@ -142,8 +142,7 @@ class Adapter:
     encode: object = None
     empty: object = _empty_dict
     versions: tuple = (1,)
-    # None rejects a payload without a version key. Scores accepts one as v1.
-    unversioned_version: object = None
+    # A payload without a version key is always rejected.
     # How many rotated copies the read side tries.
     read_generations: object = _one_generation
     # A payload that is valid JSON but not an object tries the backup instead
@@ -484,7 +483,7 @@ class Store:
                     continue
                 version = None
             else:
-                version = data.get("version", adapter.unversioned_version)
+                version = data.get("version")
                 if not version_supported(version, adapter.versions):
                     if _newer_version(data, adapter.versions) is None:
                         # A missing or non-integer marker is corruption, not a

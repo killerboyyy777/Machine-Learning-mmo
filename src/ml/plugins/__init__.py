@@ -18,12 +18,13 @@ External plugins live in ``--plugin-dir``: any ``*.py`` file defining
 ``AgentPlugin`` subclasses decorated with :func:`register` is picked up
 by :func:`discover`::
 
-    from ml.plugins import AgentPlugin, register
+    from ml.plugins import PLUGIN_API_VERSION, AgentPlugin, register
 
     @register
     class MyBot(AgentPlugin):
         name = "mybot"
         agent_type = "custom"
+        api_version = PLUGIN_API_VERSION
 
         @classmethod
         def config_schema(cls):
@@ -65,8 +66,9 @@ _ABANDONED_MODULES = set()
 _BUILTINS = ("linear", "torch_plugin", "scripted", "det_baseline")
 
 # The plugin API version this build implements. A plugin declares its own
-# ``api_version``; 1.0 pins both at 1, and admission refuses another major.
-PLUGIN_API_VERSION = 1
+# ``api_version`` in its class body; 2.0 removes the inherited-version grace
+# and requires an explicit v2 declaration.
+PLUGIN_API_VERSION = 2
 
 __all__ = [
     "KNOWN_AGENT_TYPES",
@@ -111,9 +113,10 @@ class AgentPlugin:
     """One agent kind. Subclass + :func:`register` to add a new one.
 
     ``api_version`` is the plugin API version, not a plugin release number.
-    ``PLUGIN_API_VERSION`` is the version this build implements; 1.0 pins it
-    at 1 and admission refuses a plugin that declares another major. The v1
-    surface is the members below plus the manifest fields admission checks.
+    ``PLUGIN_API_VERSION`` is the version this build implements; a subclass
+    must declare its own ``api_version`` and admission refuses a plugin that
+    declares another major. The v2 surface is the members below plus the
+    manifest fields admission checks.
     """
 
     name = "base"
@@ -436,44 +439,19 @@ def _name_problem(plugin_cls):
     return None
 
 
-def check_api_version(plugin_cls, warn=True):
-    """Validate one plugin class against PLUGIN_API_VERSION.
+def check_api_version(plugin_cls):
+    """Validate one plugin class against PLUGIN_API_VERSION, return its version.
 
-    Only a version declared on the class itself counts, and so does one
-    inherited from a parent other than the base class: a subclass that
-    inherits the base default is a plugin written before the field existed,
-    and it is admitted as the current version with a warning for this cycle
-    instead of silently becoming a future major with the next bump. A
-    different declared major is refused, including one inherited from a
-    non-base parent (#2355).
+    Only ``plugin_cls.__dict__["api_version"]`` counts: an inherited version
+    is refused, so an old plugin cannot silently pass as v2.
     """
     name = getattr(plugin_cls, "name", "?")
-    undeclared = object()
-    if "api_version" in plugin_cls.__dict__:
-        declared = plugin_cls.__dict__["api_version"]
-    else:
-        declared = undeclared
-        # A subclass may inherit from a parent other than the base class.
-        # Treating a v2 parent as the pre-versioning default would launder it
-        # into v1 and run it under v1 hooks (#2355). A non-int inherited value
-        # is declared too, so it is refused below like a direct declaration.
-        for parent in plugin_cls.__mro__[1:]:
-            inherited = parent.__dict__.get("api_version")
-            if inherited is not None:
-                if (
-                    isinstance(inherited, bool)
-                    or not isinstance(inherited, int)
-                    or inherited != PLUGIN_API_VERSION
-                ):
-                    declared = inherited
-                break
-    if declared is undeclared:
-        if warn:
-            print(
-                f"Warning: plugin {name!r} declares no api_version of its own; "
-                f"admitting as v{PLUGIN_API_VERSION} for this cycle"
-            )
-        return PLUGIN_API_VERSION
+    if "api_version" not in plugin_cls.__dict__:
+        raise ValueError(
+            f"plugin {name!r} declares no api_version of its own; "
+            f"this build supports v{PLUGIN_API_VERSION}"
+        )
+    declared = plugin_cls.__dict__["api_version"]
     if isinstance(declared, bool) or not isinstance(declared, int):
         raise ValueError(f"api_version {declared!r} must be an integer")
     if declared != PLUGIN_API_VERSION:
@@ -670,7 +648,7 @@ def instantiate(name, **config):
     plugin whose manifest this build would refuse.
     """
     plugin_cls = get(name)
-    check_api_version(plugin_cls, warn=False)
+    check_api_version(plugin_cls)
     return plugin_cls(**config)
 
 

@@ -144,7 +144,6 @@ class Conductor:
         mean_lifetime_episodes=100,
         floors=None,
         pbt=None,
-        runner=None,
         runners=None,
         url="ws://localhost:8765",
         resume=True,
@@ -228,11 +227,9 @@ class Conductor:
         self.supervisor_at_end = None
         self._agent_saves = {}
         # Slots (#152): weighted round-robin over agent kinds. `runners`
-        # is a list of slot specs (plugin or raw); legacy `runner` is one
-        # slot. Empty = track-only mode (no supervised tasks).
+        # is a list of slot specs (plugin or raw). Empty = track-only mode
+        # (no supervised tasks).
         raw_slots = list(runners or [])
-        if runner is not None:
-            raw_slots.append(runner)
         self._slots = [_materialize_slot(s, url, seed=seed) for s in raw_slots]
         self._cycle = [i for i, s in enumerate(self._slots) for _ in range(s["weight"])]
         self._cursor = 0

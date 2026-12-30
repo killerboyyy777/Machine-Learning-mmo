@@ -118,7 +118,7 @@ except ValueError as e:
 
 class FutureSelectorMode1487(BaseMode):
     name = "future_selector_mode_1487"
-    version = 2
+    version = 3
 
 
 modes.register(FutureSelectorMode1487)
@@ -126,7 +126,7 @@ try:
     rejects(
         ValueError,
         lambda: select("future_selector_mode_1487"),
-        "v2 mode accepted by the selector",
+        "v3 mode accepted by the selector",
     )
 finally:
     modes.REGISTRY.pop("future_selector_mode_1487", None)
@@ -134,22 +134,24 @@ print("SELECTOR_CONFIG_OK")
 
 with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
     path = os.path.join(tmp, "modes.json")
-    # v0 bare object: still read, with a warning for this cycle.
+    # v0 bare object: refused in 2.0, while migration still rewrites it.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"ARENA": {"kill_points": 12}, "not_a_dict": 4}, handle)
-    loaded = load_config(path)
-    assert loaded == {"arena": {"kill_points": 12}}, loaded
-    assert select("arena", loaded).kill_points == 12.0
+    rejects(ValueError, lambda: load_config(path), "v0 mode config read")
 
-    # The 1.0 envelope.
+    # The version 1 envelope.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"version": 1, "modes": {"arena": {"kill_points": 3}}}, handle)
     assert load_config(path) == {"arena": {"kill_points": 3}}
+    assert select("arena", load_config(path)).kill_points == 3.0
 
-    # A future version is refused, not half-read.
+    # A future version or a missing modes object is refused, not half-read.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"version": 2, "modes": {}}, handle)
     rejects(ValueError, lambda: load_config(path), "future mode config read")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "arena": {"kill_points": 3}}, handle)
+    rejects(ValueError, lambda: load_config(path), "unwrapped mode config read")
 
     # Migration writes the envelope once, byte-stably, and is a no-op after.
     with open(path, "w", encoding="utf-8") as handle:
@@ -163,21 +165,21 @@ with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
     assert Path(path).read_bytes() == first
     assert Path(path + ".v0").exists()
 
-    # An explicit version 0 on the bare shape means the same as omitted:
-    # load reads the modes, migration wraps them and drops the stray key.
+    # An explicit version 0 on the bare shape is refused, and migration
+    # wraps the modes and drops the stray key.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"version": 0, "arena": {"kill_points": 4}}, handle)
-    assert load_config(path) == {"arena": {"kill_points": 4}}
+    rejects(ValueError, lambda: load_config(path), "v0 mode config read")
     state, message = modes.migrate_config(path)
     assert state == "migrated", (state, message)
     migrated = json.loads(Path(path).read_text())
     assert migrated == {"version": 1, "modes": {"arena": {"kill_points": 4}}}, migrated
 
-    # A version without the envelope is not an empty envelope (#1739): the
-    # modes must survive and migration must write the real envelope.
+    # A version without the envelope is refused on read (#1739), while
+    # migration must still write the real envelope.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"version": 1, "arena": {"kill_points": 3}}, handle)
-    assert load_config(path) == {"arena": {"kill_points": 3}}
+    rejects(ValueError, lambda: load_config(path), "unwrapped mode config read")
     state, message = modes.migrate_config(path)
     assert state == "migrated", (state, message)
     assert json.loads(Path(path).read_text()) == {
@@ -185,10 +187,11 @@ with tempfile.TemporaryDirectory(prefix="mode-selector-") as tmp:
         "modes": {"arena": {"kill_points": 3}},
     }
 
-    # A "modes" object without a version keeps its meaning through migration.
+    # A "modes" object without a version is refused on read, while migration
+    # writes the version line around it.
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"modes": {"arena": {"kill_points": 2}}}, handle)
-    assert load_config(path) == {"arena": {"kill_points": 2}}
+    rejects(ValueError, lambda: load_config(path), "unversioned mode config read")
     state, message = modes.migrate_config(path)
     assert state == "migrated", (state, message)
     assert json.loads(Path(path).read_text()) == {

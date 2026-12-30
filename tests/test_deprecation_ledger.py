@@ -1,11 +1,13 @@
-"""Deprecation ledger (#2302): every legacy adapter is named and decided.
+"""Deprecation ledger (#2302): every remaining legacy adapter is named and decided.
 
 Run from the repo root: python tests/test_deprecation_ledger.py
 
-The prose ledger lives in the wiki, on Upgrade-to-1.0. This test pins the same
-ids mechanically: each row's code markers must exist, every legacy marker the
-code still carries must belong to a row, and every row must carry a decision
-and, when it is a removal, the earliest release that may drop it.
+The prose ledger lives in the wiki, on Upgrade-to-1.0 and Upgrade-to-2.0.
+This test pins the same ids mechanically: each row's code markers must exist,
+every legacy marker the code still carries must belong to a row, and every row
+must carry a decision and, when it is a removal, the earliest release that may
+drop it. 2.0.0 removed the nine rows slated for it (#2360-#2368); the two
+current save-version pins keep discovery strict against a v1 regression.
 """
 
 import os
@@ -17,66 +19,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # id -> decision, earliest removal release, removal issue, code markers.
 # A marker is (path relative to the repo root, exact text in that file).
 LEDGER = {
-    "mode-config-v0": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2360,
-        "markers": [
-            ("src/ml/modes/__init__.py", "def _split_mode_config(path, data):"),
-            ("src/ml/modes/__init__.py", "uses the v0 shape; "),
-        ],
-    },
-    "config-v0": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2361,
-        "markers": [
-            ("src/config_schema.py", 'version = data.get("version", 0)'),
-        ],
-    },
-    "mode-version-inherited": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2362,
-        "markers": [
-            (
-                "src/ml/modes/__init__.py",
-                "warning for this cycle. A version this build does not know raises",
-            ),
-            (
-                "src/ml/modes/__init__.py",
-                "admitting as v{MODE_API_VERSION} for this cycle",
-            ),
-        ],
-    },
-    "plugin-version-inherited": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2363,
-        "markers": [
-            (
-                "src/ml/plugins/__init__.py",
-                "and it is admitted as the current version with a warning "
-                "for this cycle",
-            ),
-            (
-                "src/ml/plugins/__init__.py",
-                "admitting as v{PLUGIN_API_VERSION} for this cycle",
-            ),
-        ],
-    },
-    "checkpoint-legacy-names": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2364,
-        "markers": [
-            (
-                "src/torch_agents/checkpoint.py",
-                'LEGACY_WEIGHTS_NAME = "ml_weights.json"',
-            ),
-            ("src/torch_agents/checkpoint.py", 'LEGACY_BEST_NAME = "ml_best.json"'),
-        ],
-    },
     "checkpoint-format-version-absent": {
         "decision": "keep",
         "removal": None,
@@ -86,52 +28,20 @@ LEDGER = {
             ("src/ml/ml_client.py", 'data.get("format_version", 1)'),
         ],
     },
-    "runner-raw-slot": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2365,
-        "markers": [
-            ("src/ml/conductor/conductor.py", "if runner is not None:"),
-        ],
-    },
-    "save-arena-tournaments-v1": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2366,
+    "save-arena-tournaments-v2": {
+        "decision": "keep",
+        "removal": None,
+        "issue": None,
         "markers": [
             ("src/ml/modes/tournament.py", "STATE_VERSION = 2"),
-            ("src/ml/modes/tournament.py", "def _migrate(data):"),
         ],
     },
-    "save-companions-v1": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2367,
+    "save-companions-v2": {
+        "decision": "keep",
+        "removal": None,
+        "issue": None,
         "markers": [
-            ("src/server.py", "COMPANION_LOADABLE_VERSIONS = (1, 2)"),
-        ],
-    },
-    "save-scores-unversioned": {
-        "decision": "remove",
-        "removal": "2.0.0",
-        "issue": 2368,
-        "markers": [
-            ("src/server.py", "unversioned_version=SCORES_VERSION"),
-            (
-                "src/server.py",
-                'data.get("version", SCORES_VERSION), (SCORES_VERSION,)',
-            ),
-            (
-                "src/server.py",
-                'if entries is None and "version" not in data:\n'
-                "            entries = {k: v for k, v in data.items() if k != "
-                '"version"}',
-            ),
-            (
-                "src/server.py",
-                'if entries is None and "version" not in data:\n'
-                "        # Only a pre-version file is a flat table.",
-            ),
+            ("src/server.py", "COMPANION_LOADABLE_VERSIONS = (2,)"),
         ],
     },
     "protocol-version-less-client": {

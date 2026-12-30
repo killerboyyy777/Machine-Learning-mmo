@@ -47,7 +47,7 @@ for name, store in srv.DURABLE._stores.items():
         "generations": adapter.generations(),
     }
 stores["tournament"] = {
-    "versions": list(range(1, tour.STATE_VERSION + 1)),
+    "versions": [tour.STATE_VERSION],
     "empty": None,
     "generations": 0,
 }
@@ -259,11 +259,10 @@ def test_matrix():
         versions = {_version(path) for path in (FIXTURES / store).glob("v*.json")}
         readable = set(info["versions"])
         assert readable <= versions, (store, sorted(readable - versions))
-        allowed = {max(readable) + 1}
-        if store == "scores":
-            # The unversioned file every pre-version release wrote.
-            allowed.add(0)
-        assert versions - readable == allowed, (store, sorted(versions - readable))
+        assert versions - readable == {max(readable) + 1}, (
+            store,
+            sorted(versions - readable),
+        )
     for key, result in results.items():
         store = result["store"]
         info = stores[store]
@@ -293,12 +292,11 @@ def test_matrix():
                 )
     # Independent checks on the interesting migrations, so a mistaken record
     # cannot make the golden agree with itself.
-    scores = results["scores/v0"]["state"]
-    assert scores == {"bob": {"gold": 5}}, scores
-    for key in ("companions/v1", "companions/v2"):
-        state = results[key]["state"]
-        assert state["alice"]["companions"][0]["species"] == "mule", state
-    v2 = results["companions/v2"]["state"]["alice"]["companions"][0]
+    scores = results["scores/v1"]["state"]
+    assert scores == {"alice": {"gold": 42, "level": 2, "xp": 7.0}}, scores
+    state = results["companions/v2"]["state"]
+    assert state["alice"]["companions"][0]["species"] == "mule", state
+    v2 = state["alice"]["companions"][0]
     assert v2["traits"]["carry_beast"] == 0.75, v2
     assert v2["caps"]["max_activation"] == 3.5, v2
     journal = results["breeding_journal/v1"]["state"]
@@ -308,7 +306,7 @@ def test_matrix():
     assert intel[0][0]["guild"] == 7 and intel[0][0]["source"] == "sensor", intel
     assert results["trust/v1"]["extra"]["reported"] == [["alice", 5]]
     assert results["freight/v1"]["extra"]["stats"] == {"delivered": 1, "posted": 2}
-    tournament = results["tournament/v1"]["state"]
+    tournament = results["tournament/v2"]["state"]
     assert tournament["version"] == 2 and isinstance(tournament["league"], dict)
 
     if os.environ.get("RECORD_MATRIX"):

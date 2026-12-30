@@ -364,7 +364,7 @@ def test_traits_drive_passives():
 
 def test_version_migration_and_reload():
     assert srv.COMPANION_VERSION == 2, srv.COMPANION_VERSION
-    assert 1 in srv.COMPANION_LOADABLE_VERSIONS
+    assert srv.COMPANION_LOADABLE_VERSIONS == (2,)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "companions.json")
         legacy = {
@@ -386,12 +386,18 @@ def test_version_migration_and_reload():
         }
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(legacy, handle)
+        assert srv.load_companions(path) == {}, "version 1 record was loaded"
+        print("VERSION_ONE_REFUSED_OK")
+
+        current = dict(legacy, version=2)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(current, handle)
         loaded = srv.load_companions(path)
         rec = loaded["legacy"]["companions"][0]
         assert set(rec["traits"]) == set(pet_breeding.DEFAULT_TRAIT_NAMES)
         assert all(value == 1.0 for value in rec["traits"].values()), rec
         assert rec["caps"] == pet_breeding.DEFAULT_CAPS, rec
-        print("VERSION_MIGRATION_OK")
+        print("VERSION_TWO_DEFAULTS_OK")
 
         saved = srv.COMPANION_PLAYERS
         srv.COMPANION_PLAYERS = loaded

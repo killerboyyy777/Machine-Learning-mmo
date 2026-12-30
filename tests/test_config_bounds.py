@@ -1,11 +1,10 @@
-"""server_config.json obeys the strict 1.0 config contract (#981, #1491).
+"""server_config.json obeys the strict config contract (#981, #1491, #2361).
 
 Run from the repo root:  python tests/test_config_bounds.py
 
-A file without a version is the v0 shape and stays readable in memory. A
-file with an unknown key, wrong nesting, a bad type, an out-of-range value
-or an unsupported version stops startup with the full location instead of
-keeping the default.
+A file without a version is refused like an unsupported version. A file with
+an unknown key, wrong nesting, a bad type or an out-of-range value stops
+startup with the full location instead of keeping the default.
 """
 
 import json
@@ -53,13 +52,16 @@ try:
         path = os.path.join(tmp, "server_config.json")
         srv.CONFIG_FILE = path
 
-        # A v0 file (no version) is the pre-1.0 shape and loads as before.
-        _write(path, {"economy": {"TAX_RATE": 0.25, "GROUND_ITEM_CAP": 40}})
-        srv._apply_config()
-        assert srv.TAX_RATE == 0.25 and srv.GROUND_ITEM_CAP == 40
-        print("CONFIG_V0_IN_MEMORY_OK")
+        # A v0 file (no version) is refused, not half-read.
+        _rejects(
+            path,
+            {"economy": {"TAX_RATE": 0.25, "GROUND_ITEM_CAP": 40}},
+            "version must be an integer",
+            "got None",
+        )
+        print("CONFIG_V0_REFUSED_OK")
 
-        # The 1.0 envelope with valid values applies them.
+        # The version 1 envelope with valid values applies them.
         _write(
             path,
             {
@@ -81,7 +83,7 @@ try:
         before_min, before_max = srv.GUILD_NAME_MIN, srv.GUILD_NAME_MAX
         _rejects(
             path,
-            {"guilds": {"GUILD_NAME_MIN": 30, "GUILD_NAME_MAX": 5}},
+            {"version": 1, "guilds": {"GUILD_NAME_MIN": 30, "GUILD_NAME_MAX": 5}},
             "GUILD_NAME_MIN",
             "GUILD_NAME_MAX",
         )
@@ -103,20 +105,22 @@ try:
         # Unknown keys fail with file, section, key and value.
         _rejects(
             path,
-            {"scoring": {"DUNGEON_MAX_FLOORs": 60}},
+            {"version": 1, "scoring": {"DUNGEON_MAX_FLOORs": 60}},
             "server_config.json",
             "scoring.DUNGEON_MAX_FLOORs",
             "60",
         )
         # A real global outside the schema cannot be redirected.
-        _rejects(path, {"flags": {"CONFIG_FILE": "/tmp/evil.json"}}, "flags")
+        _rejects(
+            path, {"version": 1, "flags": {"CONFIG_FILE": "/tmp/evil.json"}}, "flags"
+        )
         assert srv.CONFIG_FILE == path
         print("CONFIG_UNKNOWN_KEY_FATAL_OK")
 
         # Wrong nesting names where the key belongs.
         _rejects(
             path,
-            {"scoring": {"TAX_RATE": 0.2}},
+            {"version": 1, "scoring": {"TAX_RATE": 0.2}},
             "TAX_RATE",
             "scoring",
             "economy",
@@ -124,18 +128,30 @@ try:
         # Out-of-range values and bad types fail the same way.
         _rejects(
             path,
-            {"limits": {"MAX_PLAYERS_PER_ROOM": 0}},
+            {"version": 1, "limits": {"MAX_PLAYERS_PER_ROOM": 0}},
             "MAX_PLAYERS_PER_ROOM",
             "0",
             "outside",
         )
-        _rejects(path, {"economy": {"TAX_RATE": "abc"}}, "TAX_RATE", "abc")
+        _rejects(
+            path, {"version": 1, "economy": {"TAX_RATE": "abc"}}, "TAX_RATE", "abc"
+        )
         # A section that is not an object is a nesting error, not a skip.
-        _rejects(path, {"economy": 5}, "'economy'", "must be an object")
+        _rejects(path, {"version": 1, "economy": 5}, "'economy'", "must be an object")
         # An unknown section is refused even when it is empty or comment-only.
-        _rejects(path, {"bogus": {}}, "unknown section", "bogus")
-        _rejects(path, {"bogus": {"_comment": "hi"}}, "unknown section", "bogus")
-        _rejects(path, {"reward_shaping": {}}, "unknown section", "other config")
+        _rejects(path, {"version": 1, "bogus": {}}, "unknown section", "bogus")
+        _rejects(
+            path,
+            {"version": 1, "bogus": {"_comment": "hi"}},
+            "unknown section",
+            "bogus",
+        )
+        _rejects(
+            path,
+            {"version": 1, "reward_shaping": {}},
+            "unknown section",
+            "other config",
+        )
         _rejects(path, [], "top-level value must be an object")
         print("CONFIG_BAD_SHAPE_FATAL_OK")
 
@@ -144,17 +160,19 @@ try:
         assert not hasattr(srv, "CONFIG_BOOL_KEYS")
         _rejects(
             path,
-            {"economy": {"AUTH_TOKEN_REQUIRED": "false"}},
+            {"version": 1, "economy": {"AUTH_TOKEN_REQUIRED": "false"}},
             "AUTH_TOKEN_REQUIRED",
         )
-        _rejects(path, {"flags": {"AUTH_TOKEN_REQUIRED": "false"}}, "flags")
+        _rejects(
+            path, {"version": 1, "flags": {"AUTH_TOKEN_REQUIRED": "false"}}, "flags"
+        )
         assert srv.AUTH_TOKEN_REQUIRED == _saved["AUTH_TOKEN_REQUIRED"]
         print("CONFIG_TOKEN_ALIAS_RETIRED_OK")
 
         # A failed load leaves no partial override behind.
         _write(
             path,
-            {"economy": {"TAX_RATE": 0.33}, "scoring": {"NOPE": 1}},
+            {"version": 1, "economy": {"TAX_RATE": 0.33}, "scoring": {"NOPE": 1}},
         )
         before_bad = srv.TAX_RATE
         try:

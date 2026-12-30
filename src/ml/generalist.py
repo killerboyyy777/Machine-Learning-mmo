@@ -83,16 +83,20 @@ def cross_archetype_reward(signals, weights=None):
 
 def _plugin_base():
     """Imported lazily so module import never touches the plugin registry."""
-    from ml.plugins import AgentPlugin
+    from ml.plugins import PLUGIN_API_VERSION, AgentPlugin
 
-    return AgentPlugin
+    return PLUGIN_API_VERSION, AgentPlugin
 
 
-class GeneralistPlugin(_plugin_base()):
+_PLUGIN_API_VERSION, _PluginBase = _plugin_base()
+
+
+class GeneralistPlugin(_PluginBase):
     """Policy whose reward spans every archetype."""
 
     name = "generalist"
     agent_type = "custom"
+    api_version = _PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):
@@ -102,11 +106,12 @@ class GeneralistPlugin(_plugin_base()):
         return self.scale * cross_archetype_reward(signals)
 
 
-class PuristPlugin(_plugin_base()):
+class PuristPlugin(_PluginBase):
     """Specialist baseline trained on a single doctrine."""
 
     name = "purist"
     agent_type = "custom"
+    api_version = _PLUGIN_API_VERSION
 
     @classmethod
     def config_schema(cls):
