@@ -42,9 +42,8 @@ Key design:
     start with. Do not add a second novelty payment on top (#417).
   - Save/load weights: <data dir>/ml_torch_weights.pt (torch.save format,
     separate from the JSON weights used by ml_client.py); torch_farm.py
-    defaults to ml_farm_weights.pt / ml_farm_best.pt instead, reading the
-    pre-rename .json names when only those exist. The data dir is
-    TEXTMMO_DATA_DIR or the working directory, never the installed package.
+    defaults to ml_farm_weights.pt / ml_farm_best.pt instead. The data dir
+    is TEXTMMO_DATA_DIR or the working directory, never the installed package.
     Note:
     obs/action growth (quest blocks, new actions) changes OBS_SIZE/N_ACTIONS,
     so older checkpoints need retraining (load warns instead of crashing on
