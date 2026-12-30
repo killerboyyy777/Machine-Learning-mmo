@@ -23,6 +23,7 @@ This file is for humans and agents working in this repo.
 - End a finished wave by pruning its leftovers: `python scripts/prune_worktrees.py worktree <path>` for each worktree, `python scripts/prune_worktrees.py campaign <out-dir>` once the campaign index is published, and `git gc` after a large merge batch. The helper keeps the campaign index and the measurements beside it, drops caches, and refuses any path a running process holds.
 - Keep the issue tracker current: update, close, delete, or split issues as work changes. Prefer subagents for research and audits, and keep going without check-in questions.
 - Every new pull request needs a subagent review before it is merged, in addition to the main-account review and green CI. Address any requested changes first.
+- Rebase a PR once onto current master and push once, then wait for active or queued workflow runs to finish. A new push cancels in-flight required jobs under the concurrency group and leaves stale cancelled checks blocking merge.
 - Never add Co-Authored-By or any other commit trailer unless asked. Dependabot PRs need a rebase request before merge.
 
 ## Wiki
