@@ -32,7 +32,11 @@ informational only and never gates a run.
 
 import json
 import math
-import os
+
+try:
+    from ._common import _write_json
+except ImportError:  # flat import
+    from _common import _write_json
 
 SCHEMA_VERSION = 2
 
@@ -255,18 +259,6 @@ def pilot_report(curves, min_bins=2, lead_tolerance=0.0, objective=None, weights
         "lead_curve": leads,
         "lengths": lengths,
     }
-
-
-def _write_json(path, obj):
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    tmp = os.path.abspath(path) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(obj, handle, sort_keys=True, indent=2)
-        handle.write("\n")
-    os.replace(tmp, path)
-    return os.path.abspath(path)
 
 
 def write_report(report, path):

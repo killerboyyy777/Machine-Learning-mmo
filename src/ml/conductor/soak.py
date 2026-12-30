@@ -357,23 +357,6 @@ def _delta(st, baseline):
     return episodes, reward, by_type
 
 
-def _attributed(st, baseline):
-    """This run's episodes, reward and per-type totals, shaped like status().
-
-    Each agent contributes only what it added since the baseline, so a
-    resumed population does not double-count the previous run (#1879).
-    """
-    episodes, reward, by_type = _delta(st, baseline)
-    shaped = {}
-    for name, (own_episodes, own_reward, alive) in by_type.items():
-        shaped[name] = {
-            "alive": alive,
-            "episodes": own_episodes,
-            "mean_reward": round(own_reward / max(1, own_episodes), 4),
-        }
-    return episodes, reward, shaped
-
-
 class _Attribution:
     """This run's counters, folded as the population changes.
 
@@ -415,7 +398,7 @@ class _Attribution:
         return self.totals()
 
     def totals(self):
-        """The folded report, shaped like _attributed's by_type."""
+        """The folded report, shaped like status()."""
         by_type = {
             name: {
                 "alive": cell["alive"],

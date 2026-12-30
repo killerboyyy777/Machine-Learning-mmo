@@ -13,6 +13,11 @@ import time
 from itertools import chain
 from datetime import datetime, timezone
 
+try:
+    from ._common import _finite_number, _write_json
+except ImportError:  # flat import
+    from _common import _finite_number, _write_json
+
 SCHEMA_VERSION = 1
 METRIC_NAMES = ("agent_step_ms", "env_reset_ms", "ws_rtt_ms")
 # Rows kept in memory. The JSONL file is the complete record, so a long
@@ -41,15 +46,6 @@ def _percentile(sorted_values, q):
         len(sorted_values) - 1, max(0, int(round(q * (len(sorted_values) - 1))))
     )
     return sorted_values[index]
-
-
-def _finite_number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except (OverflowError, ValueError):
-        return False
 
 
 def summarize(samples, enabled=True):
@@ -82,18 +78,6 @@ def summarize(samples, enabled=True):
         "enabled": bool(enabled),
         "metrics": metrics,
     }
-
-
-def _write_json(path, obj):
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    tmp = os.path.abspath(path) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(obj, handle, sort_keys=True, indent=2)
-        handle.write("\n")
-    os.replace(tmp, path)
-    return os.path.abspath(path)
 
 
 def _read_samples(path):

@@ -21,18 +21,12 @@ import time
 from ml.repro import repro_fingerprint, write_repro
 from ml.transcript import read_transcript
 
+try:
+    from ._common import _finite
+except ImportError:  # flat import
+    from _common import _finite
+
 SCHEMA_VERSION = 1
-
-
-def _finite(value):
-    """Return a finite float, or None for anything else (never raises)."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if number != number or number in (float("inf"), float("-inf")):
-        return None
-    return number
 
 
 def _as_dict(value):

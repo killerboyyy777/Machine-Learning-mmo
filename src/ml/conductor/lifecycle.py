@@ -269,10 +269,7 @@ class AgentLifecycle:
 
     def drop_specs(self, agent_ids):
         for aid in agent_ids:
-            try:
-                self._specs.pop(aid, None)
-            except Exception:
-                pass
+            self._specs.pop(aid, None)
 
     def take_all(self):
         """Empty the tables and return the tasks that were live."""

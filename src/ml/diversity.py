@@ -12,7 +12,11 @@ researcher to investigate, not a failure condition and not a gate threshold.
 
 import json
 import math
-import os
+
+try:
+    from ._common import _write_json
+except ImportError:  # flat import
+    from _common import _write_json
 
 SCHEMA_VERSION = 1
 DEFAULT_COLLAPSE_TOP_SHARE = 0.8
@@ -231,18 +235,6 @@ def diversity_timeline(rows, window=100, **filters):
     if in_window:
         result.append(accumulator.summary(collapse_top_share, filters))
     return result
-
-
-def _write_json(path, obj):
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    tmp = os.path.abspath(path) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(obj, handle, sort_keys=True, indent=2)
-        handle.write("\n")
-    os.replace(tmp, path)
-    return os.path.abspath(path)
 
 
 def write_summary(summary, path):

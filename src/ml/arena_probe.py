@@ -32,9 +32,7 @@ MATCH_TIMEOUT_S = 150.0
 HISTORY_WAIT_S = 6.0
 POLL_S = 0.5
 FIGHT_POLL_S = 0.3
-SECOND_SNAPSHOT_TRIES = 3
 UNKNOWN_VERB_TEXT = "unknown command"
-MATCHES = 2
 
 SKIP_REASON = "arena not in this build: the server does not route the arena verb"
 
