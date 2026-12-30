@@ -292,10 +292,10 @@ print("DASHBOARD_OK")
 rm = re.search(r"function renderMarket\(m\) \{(.*?)\n\}\n", html, re.DOTALL)
 assert rm, "renderMarket not found"
 body = rm.group(1)
-assert "m.treasury ?? 0" in body or "treasury ?? 0" in body, "treasury default missing"
-assert "m.collected_lifetime ?? 0" in body or "collected_lifetime ?? 0" in body
-assert "m.trade_count ?? 0" in body or "trade_count ?? 0" in body
-assert "m.orders || []" in body or "orders || []" in body
+assert "m.treasury ?? 0" in body, "treasury default missing"
+assert "m.collected_lifetime ?? 0" in body, "lifetime default missing"
+assert "m.trade_count ?? 0" in body, "trade count default missing"
+assert "m.orders || []" in body, "orders default missing"
 print("MARKET_DEFAULTS_OK")
 
 # --- GM console follows the page origin, not hardcoded loopback (#236) ---
@@ -352,7 +352,7 @@ print("GM_PORT_OK")
 rd = re.search(r"function renderRoomDrawer\(byId\) \{(.*?)\n\}\n", html, re.DOTALL)
 assert rd, "renderRoomDrawer not found"
 assert 'addEventListener("click"' not in rd.group(1), "roomClose listener stacks"
-assert ".onclick" in rd.group(1) or "onclick=" in html, "roomClose has no single bind"
+assert '$("roomClose").onclick' in rd.group(1), "roomClose has no single bind"
 print("DRAWER_LISTENER_OK")
 
 # 6. m-priceHist charts time order, independent of the table's display sort.

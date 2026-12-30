@@ -75,10 +75,7 @@ def mkplayer(name, pid, gold=0):
 
 
 def unplayer(p):
-    try:
-        srv.remove_member(p)
-    except Exception:
-        pass
+    srv.remove_member(p)
     srv.players.pop(p.id, None)
     srv.SCORES.pop(p.name.lower(), None)
 

@@ -22,6 +22,26 @@ import server as srv  # noqa: E402
 NOW = time.time()
 FUTURE = NOW + 3600
 
+ROLLBACK_STATE_KEYS = (
+    "SCORES",
+    "BANK_INTEREST_SOURCE",
+    "tax_treasury",
+    "_last_bank_interest_ts",
+    "_bank_clock_pending",
+    "_bank_clock_saved",
+    "_bank_interest_ticks",
+    "_bank_interest_paid",
+    "_bank_interest_paid_treasury",
+    "_bank_interest_paid_mint",
+    "_bank_dirty",
+    "_scores_dirty",
+)
+
+
+def save_rollback_state():
+    return {key: getattr(srv, key) for key in ROLLBACK_STATE_KEYS}
+
+
 # The shared gate: a stamp in the future is stale, an in-window one waits.
 assert srv._throttle_waiting(NOW, FUTURE, 60) is False
 assert srv._throttle_waiting(NOW, NOW - 30, 60) is True
@@ -102,21 +122,7 @@ print("BANK_CLOCK_OK")
 
 def test_bank_interest_clock_rollback():
     """A backward or oscillating wall clock cannot pay one period twice."""
-    keys = (
-        "SCORES",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "_bank_interest_ticks",
-        "_bank_interest_paid",
-        "_bank_interest_paid_treasury",
-        "_bank_interest_paid_mint",
-        "_bank_dirty",
-        "_scores_dirty",
-    )
-    saved = {key: getattr(srv, key) for key in keys}
+    saved = save_rollback_state()
     t = 1790000000.0
     interval = srv.BANK_INTEREST_SECONDS
     try:
@@ -177,21 +183,7 @@ def test_bank_interest_clock_rollback():
 
 def test_bank_interest_forward_control():
     """Normal forward ticks and both funding sources stay exact."""
-    keys = (
-        "SCORES",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "_bank_interest_ticks",
-        "_bank_interest_paid",
-        "_bank_interest_paid_treasury",
-        "_bank_interest_paid_mint",
-        "_bank_dirty",
-        "_scores_dirty",
-    )
-    saved = {key: getattr(srv, key) for key in keys}
+    saved = save_rollback_state()
     t = 1790000000.0
     interval = srv.BANK_INTEREST_SECONDS
     created = srv.LEDGER["gold"]["created"]

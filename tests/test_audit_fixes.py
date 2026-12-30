@@ -474,8 +474,14 @@ def test_supervisor_drops_non_finite_reward():
         mlog = MetricsLogger(path)
         sup = Supervisor(reg, metrics=mlog)
         await sup.start_agent("a0", lambda aid: _NanEnv(), lambda o, a: 0, max_steps=1)
-        await asyncio.sleep(0.3)
-        row = sup.status()["agents"]["a0"]
+        deadline = time.monotonic() + 5.0
+        while True:
+            agents = sup.status()["agents"]
+            if "a0" in agents and agents["a0"]["episodes"] >= 1:
+                break
+            assert time.monotonic() < deadline, "NaN episode did not finish"
+            await asyncio.sleep(0.01)
+        row = agents["a0"]
         assert row["reward"] == row["reward"], row
         await sup.stop_all()
         mlog.flush()

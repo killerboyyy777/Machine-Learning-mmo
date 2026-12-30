@@ -167,11 +167,9 @@ r = env_score._compute_reward(2.5, 0.0, 0, 0.0, 0.0, 1)
 assert abs(r - 3.05) < 1e-9, r  # social + formation bonus on 1->2
 print("SCORE_MODE_OK")
 
-# =====================================================================
 # #68: custom reward formulas. Everything below is offline -- env
 # construction is pure, and _reward_signals/_compute_reward never touch
 # a socket.
-# =====================================================================
 
 # --- the issue's own formula, evaluated as written ---
 _ISSUE = "0.5*xp_delta + 1.2*profit - 0.1*deaths"
@@ -625,10 +623,8 @@ assert (
 assert _hk._last_formation_step == -(10**9), "the hook path moved the cursor"
 print("FORMATION_PULSE_OK")
 
-# =====================================================================
 # #435 residuals round 2 (items 1-4): init semantics, single-count
 # errors, per-episode counters, similarity hints.
-# =====================================================================
 
 # --- 1: steps_since_death starts at steps (both 0 fresh); a bare 0 is
 # "episode start" iff deaths_total is still 0, "just died" otherwise ---

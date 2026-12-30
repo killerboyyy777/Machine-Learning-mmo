@@ -16,27 +16,14 @@ ROOT = os.path.join(BASE, "src")
 sys.path.insert(0, ROOT)
 import server as srv  # noqa: E402
 
+try:
+    from tests import helpers_fixtures  # noqa: E402
+except ImportError:
+    import helpers_fixtures  # noqa: E402
+
+handler_method = helpers_fixtures.handler_method
+
 SRC = os.path.join(ROOT, "server.py")
-
-
-def handler_method(name):
-    with open(SRC, encoding="utf-8") as fh:
-        tree = ast.parse(fh.read())
-    start = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "start_dashboard"
-    )
-    handler = next(
-        n for n in start.body if isinstance(n, ast.ClassDef) and n.name == "Handler"
-    )
-    method = next(
-        n for n in handler.body if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
-    ns = dict(srv.__dict__)
-    exec(compile(module, SRC, "exec"), ns)
-    return ns[name]
 
 
 class Stub:

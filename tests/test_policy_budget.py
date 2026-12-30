@@ -210,8 +210,10 @@ def test_supervisor_carries_the_budget_and_its_specs():
         task = sup._tasks["sup"]
         assert task.policy_timeout == 0.2, task.policy_timeout
         assert len(sup._specs["sup"]) == 10, sup._specs["sup"]
-        await asyncio.sleep(0.6)
-        assert "sup" not in sup._tasks
+        deadline = time.monotonic() + 5.0
+        while "sup" in sup._tasks:
+            assert time.monotonic() < deadline, "policy timeout did not reap task"
+            await asyncio.sleep(0.01)
         return metrics
 
     metrics = asyncio.run(main())

@@ -19,7 +19,14 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 )
 
-import server as srv
+import server as srv  # noqa: E402
+
+try:
+    from tests import helpers_fixtures  # noqa: E402
+except ImportError:
+    import helpers_fixtures  # noqa: E402
+
+row = helpers_fixtures.intel_row
 
 READ_COUNTERS = ("queries_served", "cache_hits", "cache_misses")
 
@@ -30,25 +37,6 @@ class FakeWS:
 
 def texts(inbox):
     return [m["text"] for m in inbox if isinstance(m, dict) and "text" in m]
-
-
-def row(seq, ts, **kw):
-    rec = {
-        "seq": seq,
-        "ts": ts,
-        "guild": 1,
-        "observer": "aria",
-        "room": "deep_forest",
-        "kind": "hostile",
-        "subject": "treant",
-        "value": "alive",
-        "confidence": 100,
-        "source": "sensor",
-        "repeats": 1,
-        "first_ts": ts,
-    }
-    rec.update(kw)
-    return rec
 
 
 def clear_pool(rows=None, seq=0):
