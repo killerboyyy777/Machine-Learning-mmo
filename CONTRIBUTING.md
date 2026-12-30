@@ -62,7 +62,7 @@ To apply or reapply the rule after creating or transferring the repo, run:
 bash scripts/enable-protection.sh
 ```
 
-That script issues the exact ruleset defined in `scripts/enable-protection.sh`. Issue #132 lists the required checks.
+Issue #132 lists the required checks.
 
 ## Release process
 

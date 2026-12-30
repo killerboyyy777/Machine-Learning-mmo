@@ -83,7 +83,6 @@ def start_bundle(exe, work, stream, env):
             if os.name != "nt" or attempt == START_ATTEMPTS - 1:
                 raise
             time.sleep(START_RETRY_SECONDS)
-    raise AssertionError("unreachable")
 
 
 def check_ports_free():
