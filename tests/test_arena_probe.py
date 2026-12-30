@@ -359,7 +359,6 @@ def test_pure_checks():
         "deltas": {"a": 16.0, "b": 16.0, "c": -16.0, "d": -16.0},
     }
     other = dict(same, deltas={"a": 17.0, "b": 17.0, "c": -17.0, "d": -17.0})
-    assert probe.match_fingerprint(same) == probe.match_fingerprint(same)
     assert probe.match_fingerprint(same) != probe.match_fingerprint(other)
     print("ARENA_PURE_OK")
 

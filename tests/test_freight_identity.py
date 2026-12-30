@@ -13,6 +13,11 @@ ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 sys.path.insert(0, ROOT)
 import server as srv  # noqa: E402
 
+try:
+    from tests import helpers_fixtures  # noqa: E402
+except ImportError:
+    import helpers_fixtures  # noqa: E402
+
 SENT = []
 ITEM = sorted(srv.ITEM_DEFS)[0]
 ORIGIN, DEST = "market", "smithy"
@@ -32,17 +37,7 @@ srv.sync_room = _noop
 
 
 def _player(name, pid, room=ORIGIN, gold=100, inventory=()):
-    return srv.Player(
-        ws=None,
-        id=pid,
-        name=name,
-        logged_in=True,
-        hp=20,
-        max_hp=20,
-        room=room,
-        gold=gold,
-        inventory=list(inventory),
-    )
+    return helpers_fixtures.freight_player(name, room, gold, inventory, pid=pid)
 
 
 def _run(player, **msg):

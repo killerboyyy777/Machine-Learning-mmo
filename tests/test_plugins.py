@@ -355,11 +355,9 @@ _bughunt_377()
 print("BUGHUNT_377_OK")
 
 
-# =====================================================================
 # #68: the researcher-injected-Python half of the reward DSL. A plugin
 # supplies reward(signals); the conductor carries it to the supervisor,
 # which hands it to the env.
-# =====================================================================
 
 
 def _reward_dsl_68():
@@ -845,7 +843,7 @@ def _admission_68():
     assert "badschema68" in reasons, reasons
     assert "config_schema" in reasons["badschema68"], reasons["badschema68"]
     # One bad file does not stop the good one in the same directory.
-    assert isinstance(get("goodbot68")(), object)
+    assert get("goodbot68")().name == "goodbot68"
     # A rejected plugin is not selectable.
     try:
         get("badtype68")

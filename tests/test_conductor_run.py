@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from unittest import mock
 
 sys.path.insert(
@@ -58,8 +59,10 @@ async def _supervisor_flow(tmpdir):
         if aid != "k3":
             cm._lifetimes[aid] = 1  # one episode each, then churn death
         await sup.start_agent(aid, lambda i: FakeEnv(), lambda o, a: 0, max_steps=5)
-    await asyncio.sleep(0.5)
-    assert reg.get("k1").episodes >= 1 and reg.get("k2").episodes >= 1
+    deadline = time.monotonic() + 5.0
+    while not (reg.get("k1").episodes >= 1 and reg.get("k2").episodes >= 1):
+        assert time.monotonic() < deadline, "supervised episodes did not finish"
+        await asyncio.sleep(0.01)
     assert reg.get("k1").alive is False  # hook-fired lifetime expiry
     assert await sup.reap() >= 1  # dead tasks reaped
     assert "k1" not in sup._specs and "k2" not in sup._specs

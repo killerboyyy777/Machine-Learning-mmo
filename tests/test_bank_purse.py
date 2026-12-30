@@ -47,6 +47,23 @@ def capture_send():
     return sent, original
 
 
+BANK_STATE_KEYS = (
+    "BANK_INTEREST_RATES",
+    "BANK_INTEREST_TRANCHE_SIZE",
+    "BANK_INTEREST_CAP",
+    "BANK_INTEREST_SOURCE",
+    "tax_treasury",
+    "_last_bank_interest_ts",
+    "_bank_clock_pending",
+    "_bank_clock_saved",
+    "SCORES",
+)
+
+
+def save_bank_state(*extra):
+    return {key: getattr(srv, key) for key in BANK_STATE_KEYS + extra}
+
+
 def test_deposit_withdraw_and_stats():
     sent, original = capture_send()
     pl = mkplayer("BankUnitA", 96001)
@@ -88,18 +105,7 @@ def test_deposit_withdraw_and_stats():
 
 
 def test_interest_tranches_and_treasury_floor():
-    keys = (
-        "BANK_INTEREST_RATES",
-        "BANK_INTEREST_TRANCHE_SIZE",
-        "BANK_INTEREST_CAP",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "SCORES",
-    )
-    saved = {key: getattr(srv, key) for key in keys}
+    saved = save_bank_state()
     try:
         srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
         srv.BANK_INTEREST_TRANCHE_SIZE = 10000
@@ -159,22 +165,12 @@ def test_interest_mint_is_opt_in():
 
 
 def test_interest_counters_in_snapshot():
-    keys = (
-        "BANK_INTEREST_RATES",
-        "BANK_INTEREST_TRANCHE_SIZE",
-        "BANK_INTEREST_CAP",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "SCORES",
+    saved = save_bank_state(
         "_bank_interest_ticks",
         "_bank_interest_paid",
         "_bank_interest_paid_treasury",
         "_bank_interest_paid_mint",
     )
-    saved = {key: getattr(srv, key) for key in keys}
     try:
         srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
         srv.BANK_INTEREST_TRANCHE_SIZE = 10000
@@ -279,18 +275,7 @@ def test_backup_recovery_does_not_rotate():
 
 
 def test_interest_pays_oldest_first():
-    keys = (
-        "BANK_INTEREST_RATES",
-        "BANK_INTEREST_TRANCHE_SIZE",
-        "BANK_INTEREST_CAP",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "SCORES",
-    )
-    saved = {key: getattr(srv, key) for key in keys}
+    saved = save_bank_state()
     try:
         srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
         srv.BANK_INTEREST_TRANCHE_SIZE = 10000
@@ -328,19 +313,8 @@ def test_interest_pays_oldest_first():
 
 
 def test_interest_sorts_only_positive_balances():
-    keys = (
-        "BANK_INTEREST_RATES",
-        "BANK_INTEREST_TRANCHE_SIZE",
-        "BANK_INTEREST_CAP",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "SCORES",
-        "sorted",
-    )
-    saved = {key: getattr(srv, key, None) for key in keys}
+    saved = save_bank_state()
+    saved["sorted"] = getattr(srv, "sorted", None)
     had_sorted = "sorted" in vars(srv)
     seen_sorted = []
 
@@ -609,18 +583,7 @@ def test_ml_bank_state_mask_and_observation():
 
 
 def test_interest_clock_holds_for_scores():
-    keys = (
-        "BANK_INTEREST_RATES",
-        "BANK_INTEREST_TRANCHE_SIZE",
-        "BANK_INTEREST_CAP",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "SCORES",
-    )
-    saved = {key: getattr(srv, key) for key in keys}
+    saved = save_bank_state()
     try:
         srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]
         srv.BANK_INTEREST_TRANCHE_SIZE = 10000
@@ -653,22 +616,7 @@ def test_interest_clock_holds_for_scores():
 
 
 def test_interest_restart_no_double_pay():
-    keys = (
-        "BANK_INTEREST_RATES",
-        "BANK_INTEREST_TRANCHE_SIZE",
-        "BANK_INTEREST_CAP",
-        "BANK_INTEREST_SOURCE",
-        "tax_treasury",
-        "_last_bank_interest_ts",
-        "_bank_clock_pending",
-        "_bank_clock_saved",
-        "SCORES",
-        "SCORES_FILE",
-        "BANK_FILE",
-        "_bank_dirty",
-        "_scores_dirty",
-    )
-    saved = {key: getattr(srv, key) for key in keys}
+    saved = save_bank_state("SCORES_FILE", "BANK_FILE", "_bank_dirty", "_scores_dirty")
     with tempfile.TemporaryDirectory() as tmp:
         try:
             srv.BANK_INTEREST_RATES = [2.0, 1.0, 0.5]

@@ -8784,9 +8784,7 @@ async def main():
     print("XP_CURVE_RELOAD_OK")
 
 
-# ---------------------------------------------------------------------------
 # Companion DroneLang (#534) unit tests
-# ---------------------------------------------------------------------------
 
 
 async def _test_parse_and_validate(srv):
