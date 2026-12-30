@@ -470,6 +470,7 @@
     <h2>Market</h2>
     <div class="statrow">
       <div class="stat"><div class="v" id="m-treasury">-</div><div class="l">GM treasury</div></div>
+      <div class="stat"><div class="v" id="m-coffer">-</div><div class="l">GE coffer</div></div>
       <div class="stat"><div class="v" id="m-lifetime">-</div><div class="l">tax collected (lifetime)</div></div>
       <div class="stat"><div class="v" id="m-trades">-</div><div class="l">completed trades</div></div>
     </div>
@@ -484,6 +485,7 @@
       <div class="stat"><div class="v" id="mt-orders">-</div><div class="l">open asks</div></div>
       <div class="stat"><div class="v" id="mt-bids">-</div><div class="l">open bids</div></div>
       <div class="stat"><div class="v" id="mt-fills">-</div><div class="l">recorded fills</div></div>
+      <div class="stat"><div class="v" id="mt-quota">-</div><div class="l">GE sink quota today</div></div>
     </div>
     <div class="statrow">
       <div class="stat"><div class="v" id="mt-ttl">-</div><div class="l">order lifetime</div></div>
@@ -1842,6 +1844,8 @@ function renderMarket(m) {
   // Partial-snapshot tolerant like v1 (#246): every field defaults.
   const treasury = m.treasury ?? 0;
   $("m-treasury").textContent = treasury.toFixed(1);
+  const coffer = m.ge_coffer || {};
+  $("m-coffer").textContent = (coffer.gold ?? 0).toFixed(1);
   $("m-lifetime").textContent = (m.collected_lifetime ?? 0).toFixed(1);
   $("m-trades").textContent = m.trade_count ?? 0;
   $("g-treasury").textContent = treasury.toFixed(1);
@@ -1922,6 +1926,9 @@ function renderMarketTerms(market) {
   $("mt-orders").textContent = (m.orders || []).length;
   $("mt-bids").textContent = (m.bids || []).length;
   $("mt-fills").textContent = (m.history || []).length;
+  const c = m.ge_coffer || {};
+  const usedToday = Object.values(c.sunk_today || {}).reduce((a, b) => a + Number(b || 0), 0);
+  $("mt-quota").textContent = c.daily_quota == null ? "-" : usedToday + "/" + c.daily_quota;
   const r = m.rules || {};
   $("mt-ttl").textContent = ttlLabel(r.order_ttl_s);
   $("mt-slots").textContent = r.slots_base ?? "-";
@@ -3887,6 +3894,14 @@ function gmlog(text, cls) {
   while ($("gmlog").children.length > 200) $("gmlog").lastChild.remove();
 }
 
+function gmLogEvent(msg, raw) {
+  if (msg && msg.type === "ge_sink") {
+    gmlog(`GE sink bought ${msg.item} for ${msg.price}g from ${msg.seller}; coffer ${msg.coffer}g, ${msg.quota_left} left today`);
+    return;
+  }
+  gmlog((msg && msg.text) || raw);
+}
+
 function gmOpen() {
   // A second click during a handshake would orphan the first socket and
   // drain its queue through the newer, still-CONNECTING socket (#1020).
@@ -3908,7 +3923,7 @@ function gmOpen() {
       for (const m of gmBuf.splice(0)) sock.send(JSON.stringify(m));
     };
     ws.onmessage = ev => {
-      try { gmlog(JSON.parse(ev.data).text || ev.data); }
+      try { gmLogEvent(JSON.parse(ev.data), ev.data); }
       catch { gmlog(ev.data); }
       // A GM ack may have spent treasury: pull a fresh snapshot now so the
       // readout and cost labels correct within a round trip, not next poll.

@@ -64,7 +64,10 @@ is first-class here, not an ignored detail:
   - the observation carries the live tax terms plus our listings' net worth;
   - `step()` returns an info dict with per-step `gold_delta`, the live tax
     terms, any detected buy fill (`market_fill`), and our standing orders
-    with nets (`own_orders`) so trainers can attribute tax-aware P&L.
+    with nets (`own_orders`) so trainers can attribute tax-aware P&L;
+  - the `market` reply carries an additive `ge_coffer` snapshot (version,
+    gold, UTC day, daily quota and curated sink items), which the env mirrors
+    into state without changing the observation or action spaces.
 
 Disposition (quicksell vs hold vs speculate) is decided, not hardcoded:
   - every holding carries merchant value vs best-market-ask margin
@@ -1624,6 +1627,7 @@ class TextMMOEnv:
             "pack_max": INVENTORY_CAP,
             "market_orders": 0,
             "market_state": None,
+            "ge_coffer": None,
             "tax_rate": TAX_RATE,
             "tax_min": TAX_MINIMUM,
             "other_players": 0,
@@ -1901,6 +1905,9 @@ class TextMMOEnv:
                 event["history"] = [row for row in rows if isinstance(row, dict)]
             self._market_snapshot_seq += 1
             self._state["market_state"] = event
+            coffer = event.get("ge_coffer")
+            if isinstance(coffer, dict):
+                self._state["ge_coffer"] = dict(coffer)
             self._state["tax_rate"] = event.get("tax_rate", self._state["tax_rate"])
             self._state["tax_min"] = event.get("tax_min", self._state["tax_min"])
             # A list reply can predate a cancel sent after it was requested:

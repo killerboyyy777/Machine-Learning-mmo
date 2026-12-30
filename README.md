@@ -9,6 +9,8 @@ A small, hackable text MMORPG engine. It needs Python 3.12 or newer; CI covers 3
 
 The WebSocket JSON protocol is version 2. A client that sends a different `protocol_version` at login is not refused. The welcome event reports the mismatch in `version_mismatch` and the session continues, so older clients keep working.
 
+The `market` reply includes `ge_coffer`, a versioned snapshot of the tax-funded item sink. Its gold comes only from a declared share of the market tax that overflows the 500g treasury reserve, never from the reserve itself. The coffer buys curated over-supplied listings up to a UTC daily quota, pays the seller, and deletes the item without counting as a player trade.
+
 On top sits an ML stack: a Gym-style environment with (228 obs dims, 69 actions), linear and DQN agents with curiosity, scripted baselines, a 50-agent conductor, and deterministic evaluation.
 
 > A human designs and leads this project. AI coding assistants wrote much of the implementation.
