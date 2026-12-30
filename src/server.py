@@ -176,7 +176,6 @@ COMPANION_REVIVE_GOLD_PER_MINUTE = 10
 # 0.35/agent-hour against a 0.5 floor (#590). The pet still pulls some heat.
 COMPANION_AGGRO_SHARE = 0.10
 COMPANION_ASSIST_WINDOW_SECONDS = 5.0
-COMPANION_ATTACK_COOLDOWN = 0.65
 # The pet rides the owner's own attack swing: it hits the same hostile once
 # per owner swing, for at most this fraction of that swing's damage, and it
 # never free-attacks on its own clock -- the failure that no per-mob% ceiling
@@ -829,10 +828,8 @@ XP_GROWTH = 1.5
 LEVEL_HP_PER_LEVEL = 5
 LEVEL_ATK_PER_LEVEL = 1
 
-# ---------------------------------------------------------------------------
 # Optional config file: server_config.json overrides any of the above
 # constants.  Delete a key (or the whole file) to fall back to the default.
-# ---------------------------------------------------------------------------
 _FROZEN = bool(getattr(sys, "frozen", False))
 
 
@@ -1040,9 +1037,7 @@ def apply_xp_loss(entry, pct):
     return levels_lost
 
 
-# ---------------------------------------------------------------------------
 # World data
-# ---------------------------------------------------------------------------
 
 with open(WORLD_FILE, encoding="utf-8") as f:
     WORLD = json.load(f)
@@ -1727,9 +1722,7 @@ if _WORLD_ERRORS:
 
 _id_counter = itertools.count(1)
 
-# ---------------------------------------------------------------------------
 # Parties + instanced dungeons + commissions
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -2214,9 +2207,7 @@ def _room_is_risk(room_id):
     return bool(room.get("risk") or room.get("wild"))
 
 
-# ---------------------------------------------------------------------------
 # Scoring system
-# ---------------------------------------------------------------------------
 
 SCORES_VERSION = 1
 SCORES_FILE_BLOCKED = False
@@ -5778,9 +5769,7 @@ async def apply_death_penalty(player, gold_lost=0):
     return applied
 
 
-# ---------------------------------------------------------------------------
 # Buffs (GM-triggered world events)
-# ---------------------------------------------------------------------------
 
 buffs = {"xp": 0.0, "gold": 0.0}
 
@@ -5876,9 +5865,7 @@ async def award_xp(name, amount, reason):
     return leveled
 
 
-# ---------------------------------------------------------------------------
 # Player state
-# ---------------------------------------------------------------------------
 
 
 def _player_buff_amount(player, category):
@@ -8147,9 +8134,7 @@ async def _return_companion_with_owner(owner):
     )
 
 
-# ---------------------------------------------------------------------------
 # Companion DroneLang parser/validator (#534)
-# ---------------------------------------------------------------------------
 
 
 class DroneLangError(Exception):
@@ -8730,14 +8715,23 @@ def _confirm_issued_token(player, sent):
         mark_scores_dirty()
 
 
+_DIAG_WARN_MAX = 20
+_diag_warn_count = defaultdict(int)
+
+
+def _warn_send_error(source, player, exc):
+    count = _diag_warn_count[source]
+    if count >= _DIAG_WARN_MAX:
+        return
+    _diag_warn_count[source] = count + 1
+    player_id = getattr(player, "id", "?")
+    print(f"[{source}] player_id={player_id} {type(exc).__name__}: {exc}", flush=True)
+
+
 def _drop_outbound_head(player):
     """Drop the oldest queued frame and its bytes (#2342)."""
     dropped = player.outbound.popleft()
-    queued = getattr(player, "outbound_bytes", 0) - len(dropped)
-    try:
-        player.outbound_bytes = max(0, queued)
-    except AttributeError:
-        pass
+    player.outbound_bytes = max(0, player.outbound_bytes - len(dropped))
 
 
 async def send(player, payload):
@@ -8746,25 +8740,30 @@ async def send(player, payload):
         payload = cached_text if payload is cached_payload else json.dumps(payload)
     if hasattr(player, "outbound") and player.outbound is not None:
         try:
+            # Minimal send sinks in probes carry only the deque.
+            player.outbound_bytes = getattr(player, "outbound_bytes", 0)
             if len(player.outbound) >= player.outbound.maxlen:
                 _drop_outbound_head(player)
             while (
                 player.outbound
-                and getattr(player, "outbound_bytes", 0) + len(payload)
-                > OUTBOUND_BYTES_MAX
+                and player.outbound_bytes + len(payload) > OUTBOUND_BYTES_MAX
             ):
                 _drop_outbound_head(player)
             player.outbound.append(payload)
-            player.outbound_bytes = getattr(player, "outbound_bytes", 0) + len(payload)
+            player.outbound_bytes += len(payload)
             ev = getattr(player, "outbound_event", None)
             if ev is not None:
                 ev.set()
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            _warn_send_error("send-queue", player, exc)
+            return
     try:
         await player.ws.send(payload)
-    except Exception:
+    except websockets.ConnectionClosed:
+        return
+    except Exception as exc:
+        _warn_send_error("send", player, exc)
         return
     _confirm_issued_token(player, payload)
 
@@ -8790,9 +8789,7 @@ async def _outbound_writer(player):
             ev.clear()
             while player.outbound:
                 msg = player.outbound.popleft()
-                player.outbound_bytes = max(
-                    0, getattr(player, "outbound_bytes", 0) - len(msg)
-                )
+                player.outbound_bytes = max(0, player.outbound_bytes - len(msg))
                 try:
                     await player.ws.send(msg)
                 except Exception:
@@ -8807,7 +8804,8 @@ async def _outbound_writer(player):
                 _confirm_issued_token(player, msg)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            _warn_send_error("outbound-writer", player, exc)
             await asyncio.sleep(0.1)
 
 
@@ -9944,9 +9942,7 @@ async def _notify_party(party, text):
             await send(p, {"type": "message", "text": text})
 
 
-# ---------------------------------------------------------------------------
 # Command handlers
-# ---------------------------------------------------------------------------
 
 
 # Bad-token attempts by peer: [failures, locked_until]. Bounded because the
@@ -12497,9 +12493,7 @@ async def cmd_commission_cancel(player, msg):
     await send(player, stats_view(player))
 
 
-# ---------------------------------------------------------------------------
 # Player guilds (#588): membership lifecycle
-# ---------------------------------------------------------------------------
 # Charter and disband are hall acts like commission post/fill; info and leave
 # are bookkeeping and stay global. A guild is never leaderless and never loses
 # its name to an instant recharter: succession runs before the leave commits,
@@ -16202,9 +16196,7 @@ async def cmd_help(player, msg):
     )
 
 
-# ---------------------------------------------------------------------------
 # Quests
-# ---------------------------------------------------------------------------
 
 QUEST_GUARD_NPC = "guard"
 QUEST_CHARM_INPUTS = {"treant_bark": 1, "troll_hide": 1, "ectoplasm": 1}
@@ -16293,20 +16285,6 @@ QUEST_GIVERS = {
 def is_quest_giver(npc_id: str) -> bool:
     """Check if an NPC is a registered quest giver."""
     return npc_id in QUEST_GIVERS
-
-
-def get_quest_giver(npc_id: str) -> dict | None:
-    """Get quest giver info by NPC ID."""
-    return QUEST_GIVERS.get(npc_id)
-
-
-def get_quest_givers_in_room(room_id: str) -> list[dict]:
-    """Get all quest givers present in a room."""
-    givers = []
-    for npc_id, info in QUEST_GIVERS.items():
-        if info.get("room") == room_id:
-            givers.append({"npc_id": npc_id, **info})
-    return givers
 
 
 QUESTS = {
@@ -16657,8 +16635,8 @@ async def cmd_quest(player, msg):
 
     def _record_turnin():
         global quest_feed_seq
-        entry[qid_key(entry, qid, "completions")] = (
-            entry.get(qid_key(entry, qid, "completions"), 0) + 1
+        entry[qid_key(qid, "completions")] = (
+            entry.get(qid_key(qid, "completions"), 0) + 1
         )
         _note_turnin_time()
         quest_feed_seq += 1
@@ -16873,7 +16851,7 @@ QUEST_COMPLETION_KEYS = {
 }
 
 
-def qid_key(entry, qid, kind):
+def qid_key(qid, kind):
     keys = QUEST_COMPLETION_KEYS if kind == "completions" else QUEST_ACTIVE_KEYS
     return keys[qid]
 
@@ -18130,9 +18108,7 @@ async def cmd_market_buy_modify(player, msg):
     await send(player, stats_view(player))
 
 
-# ---------------------------------------------------------------------------
 # GM commands (treasury-priced, loopback GM stream only)
-# ---------------------------------------------------------------------------
 
 
 def _is_gm(player):
@@ -18696,8 +18672,10 @@ async def handle_gm_connection(ws):
     writer_task = asyncio.create_task(_outbound_writer(player))
     try:
         await GMPort(player).serve(ws)
-    except Exception:
+    except websockets.ConnectionClosed:
         pass
+    except Exception as exc:
+        _warn_send_error("gm-stream", player, exc)
     finally:
         GM_STREAMS.discard(player)
         writer_task.cancel()
@@ -18707,9 +18685,7 @@ async def handle_gm_connection(ws):
             pass
 
 
-# ---------------------------------------------------------------------------
 # Arena ratings: a zero-sum Elo ladder in its own file (#653)
-# ---------------------------------------------------------------------------
 # One delta is computed from the mean rating of each side and the other is
 # its negation, so a match cannot mint or destroy rating. The floor is the
 # one place that property bends, so the clamp is counted instead of hidden:
@@ -18901,8 +18877,8 @@ def _arena_rating(name):
     return row["rating"] if row else ARENA_RATING_DEFAULT
 
 
-def _arena_expected(rating, opponent):
-    return expected_score(rating, opponent)
+# test_server_unit.py pins this name for the large-gap Elo check.
+_arena_expected = expected_score
 
 
 def _arena_side_mean(names):
@@ -18991,7 +18967,7 @@ def _arena_rate_match(match, winner_team):
     else:
         result = 1.0 if winner_team == 1 else 0.0
     delta1 = ARENA_K * (
-        result - _arena_expected(_arena_side_mean(sides[1]), _arena_side_mean(sides[2]))
+        result - expected_score(_arena_side_mean(sides[1]), _arena_side_mean(sides[2]))
     )
     if winner_team == 0:
         outcome1, outcome2 = "draw", "draw"
@@ -19161,9 +19137,7 @@ def arena_snapshot():
     }
 
 
-# ---------------------------------------------------------------------------
 # Arena: queues, matches, PvP (#652)
-# ---------------------------------------------------------------------------
 # A match owns one instanced room, the way a dungeon owns d_<id>_f<n>: the id
 # is not a ROOMS key, so the world map, its NPCs, ml_env's ROOM_LIST, the
 # dashboard snapshot and every ROOMS-keyed helper never see it. Teams are a
@@ -20305,9 +20279,7 @@ def bad_string_arg(cmd, msg):
     return None
 
 
-# ---------------------------------------------------------------------------
 # Telemetry + live dashboard
-# ---------------------------------------------------------------------------
 
 # The dashboard has no auth, so it binds loopback unless the operator opts
 # into LAN exposure with TEXTMMO_HTTP_HOST or --http-host (#1146). The game
@@ -20814,9 +20786,7 @@ def _market_spread(orders, bids):
     return {"best_bid": best_bid["price"], "best_ask": best_ask["price"]}
 
 
-# ---------------------------------------------------------------------------
 # Read-only agent exports (#2292, #2297): the catalog and the HTTP API shape.
-# ---------------------------------------------------------------------------
 
 
 def _market_metadata():
@@ -21746,11 +21716,9 @@ def _runs_payload(query, root=None):
         }
 
 
-# ---------------------------------------------------------------------------
 # Config editor (#63). Two operator-editable files, one endpoint pair:
 # GET returns the editable schema + current values, POST writes a batch of
 # edits. Writes are refused off-box (see the loopback gate in do_POST).
-# ---------------------------------------------------------------------------
 _ML_CONFIG_FILE = _config_file(join("ml", "ml_config.json"))
 _CONFIG_BODY_MAX = 64 * 1024
 _CONFIG_VALUES_MAX = 200
@@ -22168,12 +22136,10 @@ def _config_apply(file_id, edits):
     }
 
 
-# ---------------------------------------------------------------------------
 # One-click training launches (#64). Read routes describe what can be launched
 # and what is running; the two POST routes start and stop a trainer process.
 # The POST pair is gated exactly like the config write above (loopback peer,
 # local Origin, application/json) because both start code on this box.
-# ---------------------------------------------------------------------------
 _TRAIN_BODY_MAX = 8 * 1024
 
 # The child we spawned, if any. Process state is the only thing that has to
@@ -22212,7 +22178,7 @@ def _gm_ws_url():
     return _ws_url(GM_HOST, GM_PORT)
 
 
-def _train_alive(proc):
+def _proc_alive(proc):
     return proc is not None and proc.poll() is None
 
 
@@ -22220,7 +22186,7 @@ def _train_payload():
     """Status of the launched trainer. Never carries an absolute path."""
     with _train_lock:
         proc, meta = _train_proc, dict(_train_meta)
-    if meta.get("pid") and not _train_alive(proc):
+    if meta.get("pid") and not _proc_alive(proc):
         # poll() has reaped it; record the exit once so the panel can show a
         # finished run instead of spinning on a dead pid.
         meta["running"] = False
@@ -22229,14 +22195,14 @@ def _train_payload():
             if _train_proc is proc:
                 _train_meta.update(meta)
     out = {
-        "running": bool(meta.get("running")) and _train_alive(proc),
+        "running": bool(meta.get("running")) and _proc_alive(proc),
         "trainer": meta.get("trainer", ""),
         "label": meta.get("label", ""),
-        "pid": meta.get("pid") if _train_alive(proc) else None,
+        "pid": meta.get("pid") if _proc_alive(proc) else None,
         "started_at": meta.get("started_at"),
         "elapsed_s": (
             round(time.time() - meta["started_at"], 1)
-            if meta.get("started_at") and _train_alive(proc)
+            if meta.get("started_at") and _proc_alive(proc)
             else 0
         ),
         "returncode": meta.get("returncode"),
@@ -22311,7 +22277,7 @@ def _train_start(body):
         return 500, {"ok": False, "error": "trainer script not found"}
 
     with _train_lock:
-        if _train_alive(_train_proc):
+        if _proc_alive(_train_proc):
             return 409, {
                 "ok": False,
                 "error": "a training run is already going",
@@ -22359,7 +22325,7 @@ def _train_stop():
     """Signal the trainer this server started. (status, payload)."""
     with _train_lock:
         proc = _train_proc
-        if not _train_alive(proc):
+        if not _proc_alive(proc):
             return 409, {
                 "ok": False,
                 "error": "no training run to stop",
@@ -22400,10 +22366,6 @@ _AGENT_MAX_DURATION = 86400.0
 _agent_lock = threading.RLock()
 _agent_proc = None
 _agent_meta = {}
-
-
-def _agent_alive(proc):
-    return proc is not None and proc.poll() is None
 
 
 def _agent_slot(name, config):
@@ -22564,7 +22526,7 @@ def _agent_payload():
     """What the dashboard polls: the child this server started, and its state."""
     with _agent_lock:
         proc = _agent_proc
-        if proc is not None and not _agent_alive(proc):
+        if proc is not None and not _proc_alive(proc):
             if _agent_meta.get("returncode") is None:
                 _agent_meta["returncode"] = proc.returncode
                 if proc.returncode:
@@ -22577,7 +22539,7 @@ def _agent_payload():
         meta = {k: v for k, v in _agent_meta.items() if not k.startswith("_")}
     started = meta.get("started_at")
     meta["elapsed_s"] = round(time.time() - started, 1) if started else 0.0
-    meta["running"] = _agent_alive(_agent_proc)
+    meta["running"] = _proc_alive(_agent_proc)
     return meta
 
 
@@ -22697,7 +22659,7 @@ def _agents_start(body):
     ]
     global _agent_proc, _agent_meta
     with _agent_lock:
-        if _agent_alive(_agent_proc):
+        if _proc_alive(_agent_proc):
             return 409, {
                 "ok": False,
                 "error": "an agent run is already going",
@@ -22757,7 +22719,7 @@ def _agents_stop():
     """Signal the conductor this server started. (status, payload)."""
     with _agent_lock:
         proc = _agent_proc
-        if not _agent_alive(proc):
+        if not _proc_alive(proc):
             return 409, {
                 "ok": False,
                 "error": "no agent run to stop",
@@ -23426,14 +23388,12 @@ def start_dashboard():
         raise
 
 
-# ---------------------------------------------------------------------------
 # Standing guild bounties (#337) - world-state-posted commissions from the
 # Adventurers Guild, funded by earmarked treasury gold. One open bounty per
 # family; expiry refunds the escrow to the treasury. Runs on the npc_ai_loop
 # tick with its own 60s throttle. Payouts are priced NET of death drain:
 # expected drain ~= deaths/kill x avg penalty (~0.29 x ~6g ~= ~1.8g/kill
 # overnight), so per-kill payouts sit above it by family risk.
-# ---------------------------------------------------------------------------
 
 
 def _standing_post(family_key, target, kills, reward_gold, reward_xp, now):
@@ -23646,12 +23606,7 @@ def tick_standing_bounties(now):
             )
 
 
-# ---------------------------------------------------------------------------
-LEASH_RANGE = 5
-AGGRO_RANGE = 1
-
 # NPC AI loop - runs independently of any player connection
-# ---------------------------------------------------------------------------
 
 
 def _npc_tick_context(npc):

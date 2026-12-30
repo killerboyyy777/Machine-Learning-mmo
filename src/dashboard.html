@@ -1485,13 +1485,23 @@ function seriesColor(i) {
   const s = themePalette().series;
   return s[((i % s.length) + s.length) % s.length];
 }
+let diagWarns = 0;
+function warnBounded(label, detail) {
+  if (diagWarns < 10) {
+    diagWarns += 1;
+    console.warn(label, detail);
+  }
+}
 // Epoch seconds to HH:MM:SS for hover timestamps.
 function fmtTs(ts) {
   try {
     const d = new Date((ts || 0) * 1000);
     const p = n => String(n).padStart(2, "0");
     return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-  } catch (e) { return ""; }
+  } catch (e) {
+    warnBounded("fmtTs: bad timestamp", ts);
+    return "";
+  }
 }
 function trendChart(id, values, colorKey, times) {
   const el = document.getElementById(id);
@@ -1745,7 +1755,7 @@ const ACT_MODES = {
   cmd: ["cmd", a => a.cmd || "", 1],
 };
 function renderActivityView() {
-  const mode = ($("activitySort") || {}).value || "newest";
+  const mode = $("activitySort").value || "newest";
   const rows = sortDivList(actData, mode, ACT_MODES, "newest");
   setHTML("activity", rows.map(activityRow).join("") || `<span class="empty">No activity yet.</span>`);
 }
@@ -1809,7 +1819,10 @@ function actStream() {
     };
     src.onmessage = ev => {
       let a;
-      try { a = JSON.parse(ev.data); } catch (e) { return; }
+      try { a = JSON.parse(ev.data); } catch (e) {
+        warnBounded("activity stream: malformed frame", e);
+        return;
+      }
       if (!a) return;
       const seq = a.seq ?? 0;
       // A lower seq means the server restarted and reset activity_seq; the
@@ -1980,7 +1993,7 @@ function renderSteam(market) {
   const itemOrders = orders.filter(o => o.item === item);
   const itemBids = allBids.filter(b => b.item === item);
   const itemFills = fills.filter(h => h.item === item);
-  const range = parseInt((($("steamRange") || {}).value || "0"), 10) || 0;
+  const range = parseInt(($("steamRange").value || "0"), 10) || 0;
   const window = range > 0 ? itemFills.slice(-range) : itemFills;
   const wprices = window.map(h => h.price);
   // Stats row.
@@ -2130,7 +2143,7 @@ function renderDungeons(dungeons) {
     return;
   }
   // Sortable instances (owner sort rule): max floor or party size.
-  const mode = ($("dungeonSort") || {}).value || "floor-desc";
+  const mode = $("dungeonSort").value || "floor-desc";
   const modes = {
     "floor-desc": ["floor", d => d.max_floor_reached || 0, -1],
     "floor-asc": ["floor", d => d.max_floor_reached || 0, 1],
@@ -2209,7 +2222,7 @@ function renderAgents(players) {
   }
   // Sortable feed (owner sort rule); default newest-first by monotonic
   // seq (HH:MM:SS strings sort wrong across midnight, fallback only).
-  const mode = ($("agentActivitySort") || {}).value || "newest";
+  const mode = $("agentActivitySort").value || "newest";
   const feedModes = {
     newest: ["newest", a => a.seq ?? -1, -1],
     oldest: ["oldest", a => a.seq ?? -1, 1],
@@ -2393,7 +2406,7 @@ function renderQuests(q) {
     quest: ["quest", t => t.qid || "", 1],
   };
   const feed = sortDivList(qs.recent_turnins || [],
-    (($("questFeedSort") || {}).value || "newest"), feedModes, "newest");
+    ($("questFeedSort").value || "newest"), feedModes, "newest");
   setHTML("questFeed", feed.map(t => `
     <div class="row">
       <span class="t">${esc(t.t)}</span>
